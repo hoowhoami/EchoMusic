@@ -388,6 +388,7 @@ export const usePlaylistStore = defineStore('playlist', {
     findPlaylistByIdentity: userActions.findPlaylistByIdentity,
     isFavoriteAlbum: userActions.isFavoriteAlbum,
     isOwnedPlaylist: userActions.isOwnedPlaylist,
+    canManagePlaylistSongs: userActions.canManagePlaylistSongs,
     getCreatedPlaylists: userActions.getCreatedPlaylists,
     resolveNumericListId: userActions.resolveNumericListId,
     rememberPlaylistSongs: favoritesActions.rememberPlaylistSongs,

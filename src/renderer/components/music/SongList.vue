@@ -546,7 +546,7 @@ const addToPlaybackQueues = computed(() =>
 
 const contextMenuCanRemove = computed(() => {
   if (!props.enableRemoveFromPlaylist || !contextMenuTarget.value) return false;
-  return playlistStore.isOwnedPlaylist(props.parentPlaylistId, userStore.info?.userid);
+  return playlistStore.canManagePlaylistSongs(props.parentPlaylistId, userStore.info?.userid);
 });
 
 const extensionContextMenuItems = computed(() => {

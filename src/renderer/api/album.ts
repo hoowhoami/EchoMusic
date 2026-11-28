@@ -51,8 +51,12 @@ export type AlbumCategory = '1' | '2';
 
 const ALBUM_CATEGORY_CHUNK = 50;
 
-/** 服务端子模块未带 /album/batch 时只提示一次，之后全部按音乐专辑处理 */
-let batchEndpointMissing = false;
+/**
+ * 类别接口不可用时只提示一次，之后全部按音乐专辑处理。
+ * 上游 KuGouMusicApi 没有 /album/batch，能一次查多张专辑类别的只有它自带的
+ * /longaudio/album/detail（按 album_id 逗号批量，返回里带 category）。
+ */
+let categoryEndpointUnavailable = false;
 
 /**
  * 取消收藏专辑
@@ -66,7 +70,7 @@ export function unfavoriteAlbum(listid: string | number) {
 /**
  * 批量回查专辑内容类别（收藏列表接口不返回类别）
  * 返回 专辑 ID → 类别；查不到的 ID 不在映射里，调用方按音乐专辑处理。
- * 服务端还没升级到带 /album/batch 的子模块时静默降级，不影响收藏页展示。
+ * 接口不可用时静默降级，不影响收藏页展示。
  */
 export async function getAlbumCategories(
   ids: (string | number)[],
@@ -77,8 +81,8 @@ export async function getAlbumCategories(
   for (let start = 0; start < uniqueIds.length; start += ALBUM_CATEGORY_CHUNK) {
     const chunk = uniqueIds.slice(start, start + ALBUM_CATEGORY_CHUNK);
     try {
-      const res = await request.get('/album/batch', {
-        params: { ids: chunk.join(',') },
+      const res = await request.get('/longaudio/album/detail', {
+        params: { album_id: chunk.join(',') },
         skipKugouVerification: true,
       });
       const list = Array.isArray(res?.data)
@@ -92,8 +96,8 @@ export async function getAlbumCategories(
         if (id && (category === '1' || category === '2')) categories.set(id, category);
       }
     } catch (error) {
-      if (!batchEndpointMissing) {
-        batchEndpointMissing = true;
+      if (!categoryEndpointUnavailable) {
+        categoryEndpointUnavailable = true;
         console.warn('[album] 批量类别接口不可用，专辑暂按音乐专辑处理', error);
       }
       break;

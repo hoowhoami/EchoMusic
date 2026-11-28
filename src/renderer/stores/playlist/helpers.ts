@@ -113,6 +113,23 @@ export const findLikedPlaylist = (playlists: PlaylistMeta[]): PlaylistMeta | und
   return index === -1 ? undefined : playlists[index];
 };
 
+/**
+ * 这个歌单里的歌能不能删。
+ *
+ * 与「能不能改歌单信息/封面」不是同一件事：默认收藏（isDefault）是账号自带、不允许改名换封面，
+ * 但它终归是自己的歌单，被误收藏的歌必须能从这里移除，否则收藏兜底落进来之后用户自己都清不掉。
+ * 收藏夹（source === 2）是别人的歌单，一律不许动。
+ */
+export const canRemoveSongsFromPlaylist = (
+  playlist: PlaylistMeta | undefined,
+  currentUserId?: number,
+): boolean => {
+  if (!playlist || !currentUserId) return false;
+  if (playlist.source === 2) return false;
+  if (playlist.isDefault === true) return true;
+  return playlist.listCreateUserid === currentUserId;
+};
+
 export const resolveSongQueueKey = (song: Song): string => {
   if (String(song.mixSongId ?? '0') !== '0') return `mx:${String(song.mixSongId)}`;
   if (song.hash) return `hash:${song.hash.toLowerCase()}`;

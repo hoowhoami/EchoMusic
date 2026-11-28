@@ -120,8 +120,6 @@ onBeforeUnmount(() => {
   unbindListeners();
   releaseScrollLock();
 });
-
-defineExpose({ place });
 </script>
 
 <template>
