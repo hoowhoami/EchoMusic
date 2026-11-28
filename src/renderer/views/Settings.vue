@@ -444,7 +444,9 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '翻译与音译字号',
       '歌词行间距',
       '文字字重',
-      ...(currentPlatform === 'win32' ? ['任务栏歌词', '歌词位置', '最大宽度', '逐字高亮'] : []),
+      ...(currentPlatform === 'win32'
+        ? ['任务栏歌词', '歌词位置', '歌词对齐', '中间', '居中', '最大宽度', '逐字高亮']
+        : []),
     ],
   },
   {

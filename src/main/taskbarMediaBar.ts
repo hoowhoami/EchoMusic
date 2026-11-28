@@ -4,6 +4,7 @@ import { ipcRegistry } from './ipc/registry';
 import { getMainWindow, quitApplication, showMainWindow } from './window';
 import { getMainAppSettings, setMainAppSetting } from './storage/settings';
 import { getNativeTaskbarLyric, type NativeTaskbarLyricSession } from './native/platform';
+import { nativeWindowHandle } from './native/handle';
 import {
   DEFAULT_TASKBAR_LYRIC_SETTINGS,
   normalizeTaskbarLyricSettings,
@@ -306,9 +307,7 @@ async function createBar(): Promise<void> {
     else await candidate.loadFile(join(__dirname, '../../dist/taskbar-player.html'));
     await ready;
     if (win !== candidate || !usable(candidate) || !enabled || quitting) return;
-    const handle = candidate.getNativeWindowHandle();
-    const hwnd =
-      handle.length >= 8 ? handle.readBigUInt64LE().toString() : String(handle.readUInt32LE());
+    const hwnd = nativeWindowHandle(candidate);
     session = new native.TaskbarLyricSession(hwnd, nativeWidth(), (value) => {
       lastLayoutAt = Date.now();
       if (win !== candidate || !usable(candidate) || !enabled || quitting) return;
@@ -460,13 +459,12 @@ export function registerTaskbarPlayerHandlers(): void {
   );
   ipcRegistry.registerListener(
     'taskbar-player:content-width',
-    (event, payload: number | { width?: number; align?: TaskbarContentAlign; left?: number }) => {
+    (event, payload: { width?: number; align?: TaskbarContentAlign; left?: number }) => {
       if (!usable(win) || event.sender.id !== win.webContents.id) return;
-      // 老版本只发一个数字，这里两边都认。
-      const width = typeof payload === 'number' ? payload : Number(payload?.width);
+      const width = Number(payload?.width);
       if (!Number.isFinite(width) || width <= 0) return;
-      const align = typeof payload === 'object' && payload?.align ? payload.align : 'start';
-      const left = typeof payload === 'object' ? Number(payload?.left) : Number.NaN;
+      const align = payload?.align ?? 'start';
+      const left = Number(payload?.left);
       contentWidth = Math.min(settings.maxWidth, width);
       contentAlign = align === 'center' ? 'center' : 'start';
       contentLeft = Number.isFinite(left) ? left : null;

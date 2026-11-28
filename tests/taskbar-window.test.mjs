@@ -1,4 +1,5 @@
 import * as throttling from '../src/main/windowBackgroundThrottling.ts';
+import { nativeWindowHandle } from '../src/main/native/handle.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -202,6 +203,7 @@ function setup({
             : null,
       },
       './windowBackgroundThrottling': throttling,
+      './native/handle': { nativeWindowHandle },
       './nowPlaying': {
         bindVisibleNowPlayingWindow(_win, available) {
           isBarAvailable = available;
@@ -379,11 +381,14 @@ test('content clipping leaves unused region clickable and honors right anchoring
   f.handlers.get('taskbar-player:set-settings')({ sender: { id: 1 } }, { position: 'right' });
   f.sessions[0].emit();
   const before = { ...win.bounds };
-  f.listeners.get('taskbar-player:content-width')({ sender: { id: win.webContents.id } }, 190);
+  f.listeners.get('taskbar-player:content-width')(
+    { sender: { id: win.webContents.id } },
+    { width: 190 },
+  );
   assert.deepEqual(win.bounds, before);
   assert.equal(win.shape[0].width, 190);
   assert.equal(win.shape[0].x, win.bounds.width - 190);
-  f.listeners.get('taskbar-player:content-width')({ sender: { id: 999 } }, 300);
+  f.listeners.get('taskbar-player:content-width')({ sender: { id: 999 } }, { width: 300 });
   assert.equal(win.shape[0].width, 190);
   f.api.cleanupTaskbarPlayer();
 });
@@ -645,7 +650,10 @@ test('left and right preferences keep distinct alignment even when only one safe
   };
   f.sessions[0].emit(available);
   const win = f.windows[0];
-  f.listeners.get('taskbar-player:content-width')({ sender: { id: win.webContents.id } }, 180);
+  f.listeners.get('taskbar-player:content-width')(
+    { sender: { id: win.webContents.id } },
+    { width: 180 },
+  );
   assert.equal(win.bounds.x, 1192);
   assert.equal(win.shape[0].x, 220);
   set({ sender: { id: 1 } }, { position: 'left' });
@@ -657,11 +665,17 @@ test('left and right preferences keep distinct alignment even when only one safe
   assert.equal(win.shape[0].x, 220);
   assert.equal(f.handlers.get('taskbar-player:get-state')().anchor, 'right');
   // hover 展开只扩展有效裁切，不移动窗口，也不会超出已确认的空闲区域。
-  f.listeners.get('taskbar-player:content-width')({ sender: { id: win.webContents.id } }, 400);
+  f.listeners.get('taskbar-player:content-width')(
+    { sender: { id: win.webContents.id } },
+    { width: 400 },
+  );
   assert.equal(win.bounds.x, 1192);
   assert.equal(win.shape.length, 0);
   // 离开 hover 后重新裁切，空白区域恢复穿透。
-  f.listeners.get('taskbar-player:content-width')({ sender: { id: win.webContents.id } }, 180);
+  f.listeners.get('taskbar-player:content-width')(
+    { sender: { id: win.webContents.id } },
+    { width: 180 },
+  );
   assert.equal(win.shape[0].x, 220);
   assert.equal(win.shape[0].width, 180);
   f.api.cleanupTaskbarPlayer();

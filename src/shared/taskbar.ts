@@ -7,7 +7,7 @@ export type TaskbarPlayingDisplay = 'cover' | 'lyrics' | 'both';
 export type TaskbarPausedDisplay = 'cover' | 'name' | 'both';
 
 export interface TaskbarLyricSettings {
-  position: 'auto' | 'left' | 'center' | 'right';
+  position: 'auto' | 'left' | 'middle' | 'right';
   maxWidth: number;
   fontSize: number;
   fontFamily: string;
@@ -76,7 +76,7 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
       ? Math.round(Math.min(max, Math.max(min, input)))
       : fallback;
   const normalized: TaskbarLyricSettings = {
-    position: ['auto', 'left', 'center', 'right'].includes(value.position ?? '')
+    position: ['auto', 'left', 'middle', 'right'].includes(value.position ?? '')
       ? value.position!
       : defaults.position,
     maxWidth: number(value.maxWidth, defaults.maxWidth, 160, 800),
@@ -132,10 +132,10 @@ export function resolveTaskbarLyricRegion(
 ) {
   if (!layout.available || !Number.isFinite(layout.scaleFactor) || layout.scaleFactor <= 0)
     return null;
-  // center 也要先落到某一块空闲区上：两块空闲区中间隔着任务栏按钮，
+  // 「中间」也要先落到某一块空闲区上：两块空闲区中间隔着任务栏按钮，
   // 没法跨簇居中，只能在选中那一块里居中。
   const side =
-    settings.position === 'auto' || settings.position === 'center'
+    settings.position === 'auto' || settings.position === 'middle'
       ? layout.centered && layout.left.width >= layout.right.width
         ? 'left'
         : 'right'
@@ -153,7 +153,13 @@ export function resolveTaskbarLyricRegion(
   const resolveSide = (regionSide: 'left' | 'right') => {
     const rect = layout[regionSide];
     // 可用区域与内容锚定分开：回退到另一块空闲区时仍保留用户选择的对齐方向。
-    const anchor = settings.position === 'auto' ? regionSide : settings.position;
+    // 用户选的是「中间」，而锚点只有左/中/右三档：中间档在空闲区里按中央对齐。
+    const anchor =
+      settings.position === 'auto'
+        ? regionSide
+        : settings.position === 'middle'
+          ? 'center'
+          : settings.position;
     if (![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)) return null;
     const scale = layout.scaleFactor;
     const width = Math.floor(Math.min(settings.maxWidth, rect.width / scale - 16));

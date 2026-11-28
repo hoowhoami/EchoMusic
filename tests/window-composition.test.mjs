@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
+import { nativeWindowHandle } from '../src/main/native/handle.ts';
 const compile = (path) =>
   transformSync(readFileSync(new URL(path, import.meta.url), 'utf8'), {
     loader: 'ts',
@@ -31,6 +32,7 @@ function setup({ available = true, diagnostics, legacy = false, modeMax = Infini
       if (name === 'electron') return { nativeTheme: { shouldUseDarkColors: false } };
       if (name === '../native/platform')
         return { getNativePlatform: () => (available ? native : null) };
+      if (name === '../native/handle') return { nativeWindowHandle };
       if (name === './backgroundMaterial') return materialModule.exports;
       throw new Error(name);
     },
