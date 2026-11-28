@@ -5,6 +5,7 @@
 import { BrowserWindow, screen, type Display } from 'electron';
 import { join } from 'node:path';
 import { getNativeWallpaper, type NativeWallpaperMonitor } from '../native/platform';
+import { nativeWindowHandle } from '../native/handle';
 import type { WallpaperFramePolicy } from './policy';
 import { installWindowBackgroundThrottling } from '../windowBackgroundThrottling';
 import log from '../logger';
@@ -18,6 +19,8 @@ export interface WallpaperSurface {
   lyricCoverage: number;
   /** 渲染层最近一次上报的歌词区域（屏幕物理像素）；没上报过就是 null。 */
   lyricRect: { x: number; y: number; width: number; height: number } | null;
+  /** 壁纸里的插件自绘画面没接帧率契约：冻结时宿主只能把窗口一起收起来。 */
+  pluginFrameUnsupported: boolean;
   /** 这块屏当前的省电档位；每块屏各算各的。 */
   policy: WallpaperFramePolicy | null;
   attached: boolean;
@@ -37,11 +40,14 @@ export interface WallpaperOcclusionEvent {
   lyricCoverage: number;
 }
 
-/** BrowserWindow 的原生句柄统一转成十进制字符串，与 native 侧的解析保持一致。 */
-const nativeHandle = (win: BrowserWindow): string => {
-  const buffer = win.getNativeWindowHandle();
-  return buffer.length >= 8 ? buffer.readBigUInt64LE(0).toString() : String(buffer.readUInt32LE(0));
-};
+/** 等首帧的上限：dev 下壁纸窗口要重新加载整个前端，不能无限期等。 */
+const FIRST_PAINT_TIMEOUT_MS = 1500;
+/** 挂载前先让窗口显示一下，避免桌面上出现一块空白。 */
+const ATTACH_SETTLE_MS = 60;
+/** 挂上之后复摆的时机（毫秒）：覆盖「挂上 → 首帧 → 缩放稳定」这段窗口期。 */
+const ATTACH_RESTACK_DELAYS_MS = [60, 400, 1200];
+/** 原生遮挡扫描的间隔，桌面被窗口挡住靠它发现。 */
+const OCCLUSION_POLL_MS = 500;
 
 /**
  * 壁纸在该显示器上应占的矩形：左右按整屏算（工作区左右会被桌面浮窗挤掉几像素，
@@ -108,7 +114,7 @@ const waitForFirstPaint = (win: BrowserWindow): Promise<void> =>
       clearTimeout(timer);
       resolve();
     };
-    const timer = setTimeout(finish, 1500);
+    const timer = setTimeout(finish, FIRST_PAINT_TIMEOUT_MS);
     win.once('ready-to-show', finish);
     win.webContents.once('did-fail-load', finish);
   });
@@ -176,6 +182,7 @@ export const createWallpaperSurface = async (
     rect: bounds,
     nativeRect,
     scaleFactor: scaleOf(display),
+    pluginFrameUnsupported: false,
     applied: null,
   };
   // 监听要在 loadURL 之前挂上：ready-to-show 可能就在加载过程中触发，晚了就漏掉。
@@ -191,9 +198,9 @@ export const createWallpaperSurface = async (
   await painted;
   // 首帧已经有了，再让窗口显示一小会儿，避免刚挂上去时桌面上出现一块空白。
   candidate.showInactive();
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  await new Promise((resolve) => setTimeout(resolve, ATTACH_SETTLE_MS));
   try {
-    const handle = nativeHandle(candidate);
+    const handle = nativeWindowHandle(candidate);
     native.wallpaperAttach(handle);
     native.wallpaperResize(handle, nativeRect.x, nativeRect.y, nativeRect.width, nativeRect.height);
     surface.attached = true;
@@ -212,7 +219,7 @@ export const createWallpaperSurface = async (
     );
     // 挂载完立刻复摆几次：Chromium 在窗口「重新显示」时会按屏幕坐标恢复自己那份
     // bounds，插屏时系统报的矩形也可能滞后。三次覆盖「挂上→首帧→缩放稳定」这段窗口期。
-    for (const delay of [60, 400, 1200]) {
+    for (const delay of ATTACH_RESTACK_DELAYS_MS) {
       const timer = setTimeout(() => {
         if (surface.win.isDestroyed()) return;
         try {
@@ -223,7 +230,7 @@ export const createWallpaperSurface = async (
       }, delay);
       surface.win.once('closed', () => clearTimeout(timer));
     }
-    surface.monitor = new native.WallpaperMonitor(handle, 500, (state) => {
+    surface.monitor = new native.WallpaperMonitor(handle, OCCLUSION_POLL_MS, (state) => {
       // 只认明确的 false：原生模块版本不一致时字段可能读成 undefined，
       // 用 !state.alive 会把它当成窗口没了，进而每 5 秒重建一次。
       if (state.alive === false) {
@@ -261,7 +268,7 @@ export const placeWallpaperSurface = (surface: WallpaperSurface): void => {
   if (surface.win.isVisible?.() === false) return;
   try {
     const { x, y, width, height } = surface.nativeRect;
-    native.wallpaperResize(nativeHandle(surface.win), x, y, width, height);
+    native.wallpaperResize(nativeWindowHandle(surface.win), x, y, width, height);
   } catch (error) {
     log.warn('[Wallpaper] 摆放窗口失败:', error);
   }
@@ -331,7 +338,7 @@ export const destroyWallpaperSurface = (surface: WallpaperSurface): void => {
   const native = getNativeWallpaper();
   if (native && surface.attached) {
     try {
-      native.wallpaperDetach(nativeHandle(surface.win));
+      native.wallpaperDetach(nativeWindowHandle(surface.win));
     } catch (error) {
       log.warn('[Wallpaper] 解挂失败:', error);
     }

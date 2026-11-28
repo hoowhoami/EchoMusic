@@ -53,11 +53,14 @@ type Callback =
 pub struct WallpaperOcclusion {
     pub coverage: f64,
     pub lyric_coverage: f64,
-    pub fullscreen: bool,
     /// 窗口句柄是否还有效。桌面层被 Explorer 重建时子窗口会被一起销毁，
     /// 而 Electron 侧不一定收到通知，靠这里报给主进程去重建。
     pub alive: bool,
 }
+
+/// 采样间隔的合法区间（毫秒）：太快会不停唤醒渲染层，太慢则拖动窗口后要等很久才恢复。
+const INTERVAL_MIN_MS: i32 = 120;
+const INTERVAL_MAX_MS: i32 = 5000;
 
 const DESKTOP_CLASSES: [&str; 6] = [
     "Progman",
@@ -412,7 +415,6 @@ unsafe fn measure(child: HWND, lyric: Option<CoverRect>) -> WallpaperOcclusion {
     let none = WallpaperOcclusion {
         coverage: 0.0,
         lyric_coverage: 0.0,
-        fullscreen: false,
         alive: true,
     };
     let monitor = MonitorFromWindow(child, MONITOR_DEFAULTTONEAREST);
@@ -465,15 +467,9 @@ unsafe fn measure(child: HWND, lyric: Option<CoverRect>) -> WallpaperOcclusion {
         }
         _ => 0.0,
     };
-    // 独占全屏的 D3D 程序不一定留下一个铺满屏幕的顶层窗口，用系统通知状态补一刀。
-    let exclusive = is_exclusive_fullscreen();
-    // 全屏只认系统通知状态（独占 D3D 全屏 / 演示模式）。整块屏被窗口盖住不在这里判：
-    // 那属于渲染层「占比超 80% 就暂停刷新」的档位，画面原地冻住等窗口挪开；
-    // 藏起窗口在用户眼里就是壁纸突然消失，鼠标划过任务栏放大预览时尤其明显。
     WallpaperOcclusion {
         coverage: (coverage * 100.0).round() / 100.0,
         lyric_coverage: (lyric_coverage * 100.0).round() / 100.0,
-        fullscreen: exclusive,
         alive: true,
     }
 }
@@ -500,7 +496,7 @@ fn run(
     region: Arc<Mutex<Option<CoverRect>>>,
 ) {
     let hwnd = HWND(child as *mut c_void);
-    let mut last: Option<(i32, i32, bool)> = None;
+    let mut last: Option<(i32, i32)> = None;
     while !stopped.load(Ordering::Acquire) {
         // 句柄没了说明桌面层被重建（显示桌面、切虚拟桌面、Explorer 重启），
         // 挂在它下面的子窗口会被系统直接销毁；这个线程本来就在跑，顺手报一次。
@@ -509,7 +505,6 @@ fn run(
                 WallpaperOcclusion {
                     coverage: 0.0,
                     lyric_coverage: 0.0,
-                    fullscreen: false,
                     alive: false,
                 },
                 ThreadsafeFunctionCallMode::NonBlocking,
@@ -524,14 +519,13 @@ fn run(
         let key = (
             (state.coverage * 100.0) as i32,
             (state.lyric_coverage * 100.0) as i32,
-            state.fullscreen,
         );
         if last != Some(key) {
             last = Some(key);
             let _ = callback.call(state, ThreadsafeFunctionCallMode::NonBlocking);
         }
         thread::sleep(Duration::from_millis(
-            interval.load(Ordering::Acquire).max(120) as u64,
+            interval.load(Ordering::Acquire).max(INTERVAL_MIN_MS) as u64,
         ));
     }
 }
@@ -562,7 +556,9 @@ impl WallpaperMonitor {
             .build_threadsafe_function::<WallpaperOcclusion>()
             .build_callback(|ctx| Ok(ctx.value))?;
         let stopped = Arc::new(AtomicBool::new(false));
-        let interval = Arc::new(AtomicI32::new(interval_ms.clamp(120, 5000)));
+        let interval = Arc::new(AtomicI32::new(
+            interval_ms.clamp(INTERVAL_MIN_MS, INTERVAL_MAX_MS),
+        ));
         let region = Arc::new(Mutex::new(None));
         let (flag, tick) = (stopped.clone(), interval.clone());
         let region_for_thread = region.clone();
@@ -600,8 +596,10 @@ impl WallpaperMonitor {
     /// 调整采样间隔（毫秒）。
     #[napi]
     pub fn set_interval(&self, interval_ms: i32) {
-        self.interval
-            .store(interval_ms.clamp(120, 5000), Ordering::Release);
+        self.interval.store(
+            interval_ms.clamp(INTERVAL_MIN_MS, INTERVAL_MAX_MS),
+            Ordering::Release,
+        );
     }
 
     #[napi]

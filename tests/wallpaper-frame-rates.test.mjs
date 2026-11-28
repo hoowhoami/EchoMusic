@@ -3,8 +3,7 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
 
-// 绘制帧率是连续值（滑杆 30–240 逐帧），省电档按 20% 自动算；
-// 老配置里存的是档位名，必须就地换算成帧数，不能把用户设置读丢。
+// 绘制帧率是连续值（滑杆 30–240 逐帧），省电档按 20% 自动算。
 function load(file) {
   const module = { exports: {} };
   const source = transformSync(readFileSync(new URL(file, import.meta.url), 'utf8'), {
@@ -36,15 +35,6 @@ test('配过的屏用自己的帧率，另一块屏不受影响', () => {
   assert.equal(frameRateOf(settings, 'c'), 120);
 });
 
-test('老配置的档位名就地换算成帧数', () => {
-  const settings = normalizeWallpaperSettings({
-    frameProfile: 'insane',
-    frameProfiles: { a: 'fast' },
-  });
-  assert.equal(settings.frameRate, 240);
-  assert.deepEqual(settings.frameRates, { a: 90 });
-});
-
 test('帧率被夹进 30–240，脏值直接丢掉', () => {
   const settings = normalizeWallpaperSettings({
     frameRate: 900,
@@ -67,14 +57,15 @@ test('省电档按当前帧率的 20% 四舍五入', () => {
   assert.equal(occludedFpsOf(1), 1);
 });
 
-test('屏幕刷新率降下来后，存下来的帧率被夹回真实上限', () => {
-  // 副屏从 144Hz 改成 60Hz：存着的 144 不能一直显示成「设定 144 帧 / 当前 60 帧」
+test('刷新率是瞬时读数，不拿来改写用户设的帧率', () => {
+  // 一次 60Hz 的读数（省电、扩展坞重连、虚拟显示器）不该把用户设的 144 永久写成 60：
+  // 上限在生效处夹，配置里保留用户的选择。
   const { rates, changed } = reconcileFrameRates({ main: 144, side: 144 }, [
     { id: 'main', refreshRate: 144 },
     { id: 'side', refreshRate: 60 },
   ]);
-  assert.deepEqual(rates, { main: 144, side: 60 });
-  assert.equal(changed, true);
+  assert.deepEqual(rates, { main: 144, side: 144 });
+  assert.equal(changed, false);
 });
 
 test('拔掉或重连换过 id 的屏，旧键被丢掉', () => {

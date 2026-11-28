@@ -1,8 +1,9 @@
-import { useLyricStore, type LyricLine } from '@/stores/lyric';
+import { lyricLinesFromPayload, useLyricStore } from '@/stores/lyric';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingStore } from '@/stores/setting';
 import type { NowPlayingAppearancePayload, NowPlayingSnapshot } from '../../shared/nowPlaying';
 import { portraitLyricCollapsed } from '@/views/lyric/portraitCollapseState';
+import { mirrorOffsetPair } from '../../shared/lyricOffset';
 
 /**
  * 壁纸窗口没有自己的播放引擎，画面所需的播放进度与歌词全部来自主窗口广播的快照。
@@ -15,7 +16,6 @@ export function connectWallpaperSync(): () => void {
   const playerStore = usePlayerStore();
   const lyricStore = useLyricStore();
   const settingStore = useSettingStore();
-  let lyricRevision = -1;
   let disposed = false;
 
   // 皮肤与视图模式跟主窗口保持一致，主窗口一换肤桌面壁纸立即跟着变。
@@ -27,14 +27,14 @@ export function connectWallpaperSync(): () => void {
     portraitLyricCollapsed.value = appearance.portraitLyricCollapsed === true;
   };
 
-  const apply = (snapshot: NowPlayingSnapshot | null) => {
-    if (disposed || !snapshot) return;
-    if (snapshot.appearance) applyAppearance(snapshot.appearance);
-    playerStore.applyNowPlayingMirror(snapshot.playback);
-    const lyric = snapshot.lyric;
-    if (!lyric || lyric.revision === lyricRevision) return;
-    lyricRevision = lyric.revision;
-    const lines = (lyric.lines ?? []) as unknown as LyricLine[];
+  /**
+   * 快照走到这里已经是「合并后的完整态」：preload 把增量 patch 合进上一条，未变化的行数组沿用旧值。
+   * 行数组与标量是两条独立的更新线——主窗口改歌词偏移、切译文时只发标量，revision 不动。
+   * 所以这里逐字段覆盖，不按 revision 去重整包；去重会让壁纸里的偏移与译文滞后到下一次歌词刷新。
+   * 写入同值不会触发响应式更新，重复覆盖没有代价。
+   */
+  const applyLyric = (lyric: NowPlayingSnapshot['lyric']) => {
+    const lines = lyricLinesFromPayload(lyric.lines ?? []);
     lyricStore.lines = lines;
     lyricStore.displayLines = lines;
     lyricStore.loadedHash = lyric.trackId ?? '';
@@ -42,19 +42,26 @@ export function connectWallpaperSync(): () => void {
     lyricStore.hasRomanization = Boolean(lyric.hasRomanization);
     lyricStore.tips = lyric.tips ?? '';
     lyricStore.isLoading = Boolean(lyric.isLoading);
-    // 译/音译/文字转换与歌词偏移也要镜像：少一样，壁纸里的歌词就和主界面不一致
-    // （没有译文、或者整体错开半拍）。
+    // 译/音译/文字转换也要镜像：少一样，壁纸里的歌词就和主界面不一致。
     lyricStore.wantTranslation = Boolean(lyric.wantTranslation);
     lyricStore.wantRomanization = Boolean(lyric.wantRomanization);
     lyricStore.textConversionMode = lyric.textConversionMode;
     lyricStore.lyricSyncWarning = lyric.syncWarning === true;
-    // 快照给的是主窗口叠加后的「有效偏移」；壁纸窗口不跑全局校准，直接存成该曲的单曲偏移，
-    // 重复收到同一快照也只是覆盖同一个值，不会叠加。
+    // 偏移是两份事实：单曲微调与全局校准，镜像各存各的，不做加减换算。
+    // 拿「有效值」反推单曲那一份时，用的是镜像启动时读到的全局校准，主窗口改过它就一定错。
+    const offsets = mirrorOffsetPair(lyric.trackTimeOffset, lyric.globalTimeOffset);
+    lyricStore.globalTimeOffsetMs = offsets.globalOffsetMs;
     const offsetHash = lyric.trackId ?? '';
-    const offsetMs = Math.round(Number(lyric.timeOffset) || 0);
-    if (offsetHash && lyricStore.timeOffsetMap[offsetHash] !== offsetMs) {
-      lyricStore.timeOffsetMap[offsetHash] = offsetMs;
+    if (offsetHash && lyricStore.timeOffsetMap[offsetHash] !== offsets.trackOffsetMs) {
+      lyricStore.timeOffsetMap[offsetHash] = offsets.trackOffsetMs;
     }
+  };
+
+  const apply = (snapshot: NowPlayingSnapshot | null) => {
+    if (disposed || !snapshot) return;
+    if (snapshot.appearance) applyAppearance(snapshot.appearance);
+    playerStore.applyNowPlayingMirror(snapshot.playback);
+    if (snapshot.lyric) applyLyric(snapshot.lyric);
   };
 
   // 先订阅再取基线，两步之间播出的快照不会丢。

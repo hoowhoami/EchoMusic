@@ -152,7 +152,6 @@ export interface NativeWallpaperOcclusion {
   coverage: number;
   /** 同一批窗口盖住「歌词区域」的比例。 */
   lyricCoverage: number;
-  fullscreen: boolean;
   /** 窗口句柄是否还有效；桌面层重建后子窗口会被销毁。 */
   alive: boolean;
 }
@@ -190,7 +189,7 @@ export function getNativeWallpaper(): NativeWallpaper | null {
       typeof candidate.WallpaperMonitor !== 'function'
     )
       throw new Error('Rebuild echo-platform-adaptor for the desktop wallpaper');
-    wallpaper = candidate as unknown as NativeWallpaper;
+    wallpaper = candidate as NativeWallpaper;
   } catch (error) {
     log.warn('[NativePlatform] Wallpaper unavailable:', error);
   }

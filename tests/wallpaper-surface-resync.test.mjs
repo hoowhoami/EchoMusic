@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
+import { nativeWindowHandle } from '../src/main/native/handle.ts';
 
 // 插副屏时 Electron 报的 bounds 常是滞后的：新屏先以主屏原点 (0,0) 出现，几百毫秒后
 // 才挪到本来的位置。窗口按创建那一刻的矩形挂上去，就留在主屏上，而设置里勾的是副屏，
@@ -34,6 +35,7 @@ function load(file) {
   const require = (id) => {
     if (id === 'electron') return electronStub;
     if (id === '../native/platform') return { getNativeWallpaper: () => nativeStub };
+    if (id === '../native/handle') return { nativeWindowHandle };
     if (id === '../windowBackgroundThrottling') return { installWindowBackgroundThrottling() {} };
     if (id === '../logger') return { default: { info() {}, warn() {}, error() {} } };
     if (id === 'node:path') return { join: (...parts) => parts.join('/') };

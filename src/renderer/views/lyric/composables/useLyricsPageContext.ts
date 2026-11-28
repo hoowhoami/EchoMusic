@@ -125,34 +125,47 @@ export function useLyricsPageContext(
       assertActive();
       return fn(...args);
     };
+  // 壁纸窗口是主窗口的只读镜像：这里打出去的播放动作只会改到主窗口，自己的画面
+  // 下一秒又被镜像覆盖回去。不做静默忽略 —— 明确抛错，插件才能发现壁纸态并收起控件。
+  const readOnlyPlayback = (actions: Record<string, (...args: never[]) => unknown>) =>
+    Object.fromEntries(
+      Object.keys(actions).map((name) => [
+        name,
+        () => {
+          assertActive();
+          throw new Error(`壁纸窗口是只读镜像，不能控制播放（playback.${name}）`);
+        },
+      ]),
+    ) as typeof actions;
+  const playbackActions = {
+    toggle: action(() => player.togglePlay()),
+    next: action(() => player.next()),
+    prev: action(() => player.prev()),
+    seek: action((seconds: number) => {
+      if (!Number.isFinite(seconds)) throw new Error('播放位置必须是有限数值');
+      player.seek(Math.max(0, Math.min(seconds, player.duration || 0)));
+    }),
+    setVolume: action((volume: number) => {
+      if (!Number.isFinite(volume)) throw new Error('音量必须是有限数值');
+      player.setVolume(Math.max(0, Math.min(volume, 100)));
+    }),
+    toggleMute: action(controls.toggleMute),
+    setPlaybackRate: action((rate: number) => {
+      if (!Number.isFinite(rate) || rate <= 0) throw new Error('播放速度必须为正数');
+      controls.setPlaybackRate(rate);
+    }),
+    cycleMode: action(controls.cyclePlayMode),
+    setMode: action((mode: PlayMode) => {
+      if (!['sequential', 'list', 'random', 'single'].includes(mode))
+        throw new Error('无效的播放模式');
+      player.setPlayMode(mode);
+    }),
+  };
   return {
     state,
     close: action(() => player.toggleLyricView(false)),
     panels: { open: action(openPanel), close: action(closePanel) },
-    playback: {
-      toggle: action(() => player.togglePlay()),
-      next: action(() => player.next()),
-      prev: action(() => player.prev()),
-      seek: action((seconds: number) => {
-        if (!Number.isFinite(seconds)) throw new Error('播放位置必须是有限数值');
-        player.seek(Math.max(0, Math.min(seconds, player.duration || 0)));
-      }),
-      setVolume: action((volume: number) => {
-        if (!Number.isFinite(volume)) throw new Error('音量必须是有限数值');
-        player.setVolume(Math.max(0, Math.min(volume, 100)));
-      }),
-      toggleMute: action(controls.toggleMute),
-      setPlaybackRate: action((rate: number) => {
-        if (!Number.isFinite(rate) || rate <= 0) throw new Error('播放速度必须为正数');
-        controls.setPlaybackRate(rate);
-      }),
-      cycleMode: action(controls.cyclePlayMode),
-      setMode: action((mode: PlayMode) => {
-        if (!['sequential', 'list', 'random', 'single'].includes(mode))
-          throw new Error('无效的播放模式');
-        player.setPlayMode(mode);
-      }),
-    },
+    playback: view.wallpaper.value ? readOnlyPlayback(playbackActions) : playbackActions,
     favorite: {
       toggle: action(async () => {
         if (favoriteBusy.value || !currentTrack.value) return;

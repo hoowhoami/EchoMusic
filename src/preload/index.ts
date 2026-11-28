@@ -733,6 +733,8 @@ contextBridge.exposeInMainWorld('electron', {
       invokeWithPlainPayload<WallpaperState>('wallpaper:set-settings', settings),
     setLyricRect: (rect: WallpaperLyricRect) =>
       invokeWithPlainPayload<null>('wallpaper:set-lyric-rect', rect),
+    reportPluginFrameSupport: (supported: boolean) =>
+      invokeWithPlainPayload<null>('wallpaper:plugin-frame-support', supported),
     onStateChange: (callback: (state: WallpaperState) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, state: WallpaperState) =>
         callback(state);

@@ -10,6 +10,11 @@ const props = defineProps<{
   portraitCollapsed?: boolean;
   /** 壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
   lyricColor?: string;
+  /**
+   * 壁纸窗口里插件（皮肤）自己画歌词时为真。此时只让出内置歌词版面（工具栏 + 内置版式），
+   * 插件自己的内容照常显示——插件页就挂在本组件内部，整页隐藏会把插件一起藏掉。
+   */
+  yieldLyricsToPlugin?: boolean;
 }>();
 
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
@@ -408,6 +413,9 @@ const currentTrackLyricHash = computed(() =>
 );
 
 const ensureLyricsForCurrentTrack = () => {
+  // 壁纸窗口是只读镜像：整份歌词（含译文/音译/同步状态）都由主窗口的快照送过来，
+  // 它自己再请求一遍既多打一枪网络，又可能用较旧的响应覆盖掉快照刚写好的歌词。
+  if (isWallpaper.value) return;
   const track = currentTrack.value;
   if (!track) return;
 
@@ -505,6 +513,7 @@ onUnmounted(() => {
       'is-portrait': isBuiltinSkin && viewMode === 'portrait',
       'is-plugin-page': !!pluginPage,
       'is-clear-wallpaper': isWallpaper && props.clearBackground,
+      'is-plugin-lyrics': props.yieldLyricsToPlugin === true,
     }"
     :style="pageStyle"
     @mousemove="handlePageMouseMove"
@@ -1182,6 +1191,13 @@ onUnmounted(() => {
   top: 96px;
   display: flex;
   flex-direction: column;
+}
+
+/* 插件在壁纸里接管歌词：宿主只让出内置歌词表面，插件内容（.plugin-lyrics-content）不受影响。
+   旧写法在壁纸页用 body 类名整页 visibility: hidden，连插件页一起藏掉了。 */
+.lyric-page.is-plugin-lyrics .lyric-page-toolbar,
+.lyric-page.is-plugin-lyrics .lyric-page-body {
+  visibility: hidden;
 }
 
 .lyric-page-content {

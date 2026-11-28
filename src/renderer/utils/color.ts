@@ -65,6 +65,33 @@ export const rgbToHex = (r: number, g: number, b: number): string => {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 };
 
+export interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+}
+
+/** 解析 #rgb / #rrggbb，解析不出来时返回兜底色（画布只认 rgba 字符串，这里统一做一次转换）。 */
+export const parseHexColor = (value: string, fallback: RgbColor = { r: 0, g: 0, b: 0 }): RgbColor =>
+  hexToRgb(value) ?? fallback;
+
+/** 通道值拼回 #rrggbb，供 CSS 背景色使用。 */
+export const hexColor = (color: RgbColor): string => rgbToHex(color.r, color.g, color.b);
+
+/** 按比例把一种颜色混向另一种颜色（ratio 为后者的占比），用于派生配色的中间调。 */
+export const mixRgbColor = (from: RgbColor, to: RgbColor, ratio: number): RgbColor => {
+  const weight = Math.min(1, Math.max(0, ratio));
+  return {
+    r: Math.round(from.r + (to.r - from.r) * weight),
+    g: Math.round(from.g + (to.g - from.g) * weight),
+    b: Math.round(from.b + (to.b - from.b) * weight),
+  };
+};
+
+/** 画布能直接用的 rgba 颜色。 */
+export const rgba = (color: RgbColor, alpha: number): string =>
+  `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha})`;
+
 interface Hsl {
   h: number; // [0, 360)
   s: number; // [0, 1]

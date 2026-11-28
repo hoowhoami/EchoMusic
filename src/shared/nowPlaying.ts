@@ -100,6 +100,13 @@ export interface NowPlayingLyricPayload {
   lines: LyricLinePayload[];
   currentIndex: number;
   timeOffset: number;
+  /**
+   * 偏移按两件事随快照走：单曲微调与全局校准。
+   * 只送相加后的合计值时，镜像窗口必须反推单曲那一份，而它手里的全局校准是启动时读的库值，
+   * 主窗口运行中改了它收不到，反推出来的值一定是错的；两份各存各的就不会重复叠加。
+   */
+  trackTimeOffset: number;
+  globalTimeOffset: number;
   wantTranslation: boolean;
   wantRomanization: boolean;
   textConversionMode: LyricTextConversionMode;
@@ -160,6 +167,8 @@ export const DEFAULT_NOW_PLAYING_LYRIC: NowPlayingLyricPayload = {
   lines: [],
   currentIndex: -1,
   timeOffset: 0,
+  trackTimeOffset: 0,
+  globalTimeOffset: 0,
   wantTranslation: false,
   wantRomanization: false,
   textConversionMode: 'none',

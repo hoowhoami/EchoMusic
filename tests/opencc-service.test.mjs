@@ -335,6 +335,7 @@ async function syncFixture(t, service, targets = ['nowPlaying', 'miniPlayer', 'd
     '@/utils/playbackQueuePresentation': { getPlaybackQueuePresentation: () => ({ title: '' }) },
     '@/stores/playlist/helpers': { resolveFavoriteSongKey: () => 'a' },
     '../../shared/nowPlaying': nowPlaying,
+    '../../shared/lyricOffset': offset,
     '../../shared/desktopLyric': desktopLyric,
     '../../shared/lyricColor': lyricColor,
     '../../shared/miniPlayer': miniPlayer,

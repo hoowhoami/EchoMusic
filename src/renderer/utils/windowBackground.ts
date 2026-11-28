@@ -3,10 +3,7 @@ import {
   type WindowBackground,
 } from '../../shared/windowBackground';
 import type { WindowBackgroundTransparentMode } from '../../shared/windowBackgroundStrategy';
-
-/** 当前窗口是否是动态壁纸（桌面层）。 */
-const isDesktopWallpaperSurface = () =>
-  window.location.hash.replace(/^#/, '').split(/[?#]/)[0] === '/wallpaper';
+import { isWallpaperSurface } from './windowSurface';
 
 export function applyWindowBackground(
   value: WindowBackground,
@@ -14,7 +11,7 @@ export function applyWindowBackground(
 ) {
   // 动态壁纸是桌面层，不是应用窗口：套用主窗口的「窗口背景」透明度会让
   // 壁纸整体半透明，把系统壁纸透上来，这里直接跳过。
-  if (isDesktopWallpaperSurface()) return;
+  if (isWallpaperSurface()) return;
   const background = resolveRendererWindowBackground(value, options.transparentMode);
   const root = document.documentElement;
   root.classList.toggle('app-background-enabled', background.enabled);

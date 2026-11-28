@@ -6,9 +6,12 @@ import { portraitLyricCollapsed } from '@/views/lyric/portraitCollapseState';
 import { setPageFrozen } from '@/utils/pageFreeze';
 import { setRenderFrameRate } from '@/utils/frameBudget';
 import { setWallpaperFrameMode } from '@/wallpaper/frameContract';
+import { resolvePaintFrame, type WallpaperPaintInput } from '@/wallpaper/paintMode';
+import { startPluginFrameGate } from '@/wallpaper/pluginFrameGate';
+import { lyricRegionKey, shouldReportLyricRegion } from '@/wallpaper/lyricRegion';
 import { pluginRuntimeState } from '@/plugins/runtime';
 import WallpaperDim from './WallpaperDim.vue';
-import { hexColor, mixColor, parseHexColor } from './hexColor';
+import { hexColor, mixRgbColor, parseHexColor } from '@/utils/color';
 import WallpaperParticles from './WallpaperParticles.vue';
 import {
   DEFAULT_WALLPAPER_SETTINGS,
@@ -39,7 +42,7 @@ const BASE_TINT_RATIO = 0.15;
 const baseColor = computed(() => {
   const dim = parseHexColor(palette.value.dim);
   const tint = parseHexColor(palette.value.particle, { r: 255, g: 255, b: 255 });
-  return hexColor(mixColor(dim, tint, BASE_TINT_RATIO));
+  return hexColor(mixRgbColor(dim, tint, BASE_TINT_RATIO));
 });
 // 配色自带的歌词颜色只在「仅歌词」时生效；「跟随播放页」必须与播放页完全一致。
 const lyricColor = computed(() =>
@@ -62,20 +65,110 @@ const frozen = computed(() => {
 // 冻结/解冻：看不见时整页停画，连 rAF 都不再要帧。
 watch(frozen, (value) => setPageFrozen(value), { immediate: true });
 
-// 帧预算：把主进程算出的目标帧率交给页面侧的绘制循环；冻结时不发帧。
+// 帧预算：把主进程算出的目标帧率交给页面侧的绘制循环（冻结由 frameBudget 自己判断）。
 watch(
-  () => (frozen.value ? 0 : (state.value?.frameRate ?? 0)),
+  // 冻结由 frameBudget 自己按 pageFreeze 判断；这里只下发预算，不能拿 0 兼职
+  // 「冻结」（0 的语义是不限，会把预算整个放开）。
+  () => state.value?.frameRate ?? 0,
   (fps) => setRenderFrameRate(fps),
   { immediate: true },
 );
 
+// 冻结预热：冻结会让自绘壁纸的插件立刻停下循环，可冷启动时它连第一帧都还没画过 ——
+// 桌面上就只剩底色，看着像「壁纸没画出来」。暂停这种「把画面停在最后一句给人看」的
+// 冻结先放开一小会儿，让插件把当前这帧画完再冻住；被窗口盖住、窗口本身隐藏时没人看，
+// 直接冻，不多烧这一秒。
+// 插件自绘的画面在冻结时根本不排帧，冷启动时它要等自己的引擎与素材就绪才画得出内容 ——
+// 头一秒画出来的还是一片空场景（实测：帧确实在出，桌面上什么都没有）。所以不是「放开
+// 一次」就够，而是按逐渐拉长的间隔补几次唤醒，每次只放开一小会儿；最后一次冻住的
+// 就是有内容的那一帧。
+const WARM_UP_PULSE_MS = 1000;
+const WARM_UP_GAPS_MS = [0, 1000, 2000, 4000];
+const warmingUp = ref(false);
+// 插件是否已接上帧率契约：由下面的 startPluginFrameGate 回填。
+const pluginFrameActive = ref(false);
+let warmUpTimer: ReturnType<typeof setTimeout> | null = null;
+let warmUpGapTimer: ReturnType<typeof setTimeout> | null = null;
+const clearWarmUpTimers = () => {
+  if (warmUpTimer) clearTimeout(warmUpTimer);
+  if (warmUpGapTimer) clearTimeout(warmUpGapTimer);
+  warmUpTimer = null;
+  warmUpGapTimer = null;
+};
+const endWarmUp = () => {
+  clearWarmUpTimers();
+  // 放开这段时间正好够插件画出当前一帧；冻住之后画面就停在那一帧上。
+  warmingUp.value = false;
+};
+const runWarmUpStep = (step: number) => {
+  const gap = WARM_UP_GAPS_MS[step];
+  if (gap === undefined) {
+    warmingUp.value = false;
+    return;
+  }
+  warmUpGapTimer = setTimeout(() => {
+    warmUpGapTimer = null;
+    warmingUp.value = true;
+    warmUpTimer = setTimeout(() => {
+      warmUpTimer = null;
+      warmingUp.value = false;
+      runWarmUpStep(step + 1);
+    }, WARM_UP_PULSE_MS);
+  }, gap);
+};
+// 'warming' 是「还没冻住」的过渡态：帧率按设置值放行，冻结标志先不下发。
+// 判据在 @/wallpaper/paintMode 里，页面只负责把状态喂进去。
+const paintInput = computed<WallpaperPaintInput>(() => ({
+  frozen: frozen.value,
+  warmingUp: warmingUp.value,
+  frameRate: state.value?.frameRate ?? 0,
+  configuredFrameRate: settings.value.frameRate,
+}));
 // 帧率契约：同一份设定也下发给插件（插件自绘循环走自己的 rAF，宿主碰不到）。
 // 冻结时仍然带上原来的帧率，让插件知道恢复后该按多少帧跑。
 watch(
-  () => [frozen.value, state.value?.frameRate ?? 0] as const,
-  ([isFrozen, fps]) => setWallpaperFrameMode(fps, isFrozen),
+  paintInput,
+  (input) => {
+    const plan = resolvePaintFrame(input);
+    setWallpaperFrameMode(plan.fps, plan.frozen);
+  },
   { immediate: true },
 );
+watch(
+  () => [frozen.value, state.value?.reason, settings.value.pauseBehavior] as const,
+  ([isFrozen, reason, pauseBehavior]) => {
+    if (!isFrozen || reason !== 'paused' || pauseBehavior !== 'freeze') {
+      endWarmUp();
+      return;
+    }
+    clearWarmUpTimers();
+    runWarmUpStep(0);
+  },
+  { immediate: true },
+);
+// 插件中途重载（换皮肤、重进壁纸页）：新文档又要重新加载引擎，再补一轮唤醒。
+watch(pluginFrameActive, (active) => {
+  if (!active || !frozen.value || state.value?.reason !== 'paused') return;
+  clearWarmUpTimers();
+  runWarmUpStep(0);
+});
+
+// 插件自绘的壁纸（3D 皮肤那类）跑在自己的文档里，上面那条 watch 送不进它：这里
+// 把同一份设定 postMessage 过去，并等它回 ack。一直等不到就说明这个插件不接契约，
+// 交给主进程把窗口一起收起来 —— 隐藏窗口 Chromium 不出帧，插件也就停住了。
+let stopPluginFrameGate: (() => void) | null = null;
+onMounted(() => {
+  stopPluginFrameGate = startPluginFrameGate({
+    onSupportChange: (supported) => {
+      pluginFrameActive.value = supported;
+      void window.electron?.wallpaper?.reportPluginFrameSupport?.(supported);
+    },
+  });
+});
+onUnmounted(() => {
+  stopPluginFrameGate?.();
+  stopPluginFrameGate = null;
+});
 
 // 歌词区域上报：省电判定看的是「歌词那块地方有没有被窗口盖住」，所以要告诉主进程
 // 它现在在屏幕上的哪儿。每秒读一次布局，位置/尺寸变了才发，避免无意义的 IPC。
@@ -101,27 +194,24 @@ const measureLyricRegion = () => {
 };
 let lyricRegionTimer: ReturnType<typeof setInterval> | null = null;
 let lastLyricRegion = '';
-const reportLyricRegion = () => {
-  // 冻结时画面不动，位置也不会变；此时测量只会白白唤起一次布局。
-  if (frozen.value) return;
+const reportLyricRegion = (force = false) => {
   const region = measureLyricRegion();
-  const key = [region.left, region.top, region.width, region.height]
-    .map((value) => Math.round(value))
-    .join(',');
-  if (key === lastLyricRegion) return;
+  const key = lyricRegionKey(region);
+  if (!shouldReportLyricRegion(lastLyricRegion, key, force)) return;
   lastLyricRegion = key;
   void window.electron.wallpaper.setLyricRect(region).catch(() => undefined);
 };
+
+// 冻结启停同时是「布局可能已经变了但不再测量」的时刻：强制重报一次，
+// 主进程手里的歌词矩形不会停在冻结前的旧坐标上。
+watch(frozen, () => reportLyricRegion(true));
 
 let disposeState: (() => void) | null = null;
 let disposeSync: (() => void) | null = null;
 
 // 主进程改过窗口尺寸（换分辨率、换屏、缩放变化）后，之前上报的屏幕坐标全部失效，
-// 而布局本身可能没变、去重键照样命中，所以要清掉去重键强制重报一次。
-const handleWindowResize = () => {
-  lastLyricRegion = '';
-  reportLyricRegion();
-};
+// 而布局本身可能没变、去重键照样命中，所以强制重报一次。
+const handleWindowResize = () => reportLyricRegion(true);
 
 // 壁纸窗口是桌面层上的一层画面：html/body/#app 必须透明，
 // 否则「仅歌词」的样式再透也透不出桌面。与桌面歌词、Mini 播放器同一套做法。
@@ -140,7 +230,8 @@ const PLUGIN_LYRICS_EVENT = 'echomusic:wallpaper-lyrics';
 const PLUGIN_LYRICS_TIMEOUT = 3000;
 const pluginLyrics = ref(false);
 let pluginLyricsTimer: ReturnType<typeof setTimeout> | null = null;
-// 用 body 类名而不是内联样式：插件自己的样式表也按这个类名让位。
+// body 类名留给插件自己的样式表按需让位；宿主自己怎么让位由 LyricPage 的 prop 决定，
+// 不在这里整页隐藏（插件页就挂在歌词页内部，整页隐藏会把它一起藏掉）。
 const setPluginLyrics = (present: boolean) => {
   pluginLyrics.value = present;
   document.body.classList.toggle('wallpaper-plugin-lyrics', present);
@@ -193,16 +284,25 @@ onMounted(async () => {
   requestPluginLyrics();
   disposeSync = connectWallpaperSync();
   reportLyricRegion();
-  lyricRegionTimer = setInterval(reportLyricRegion, 1000);
+  // 冻结时画面和布局都不动，周期测量只会白白唤起一次布局；冻结的启停本身
+  // 由下面那条 watch 强制重报，主进程手里始终是当前矩形。
+  lyricRegionTimer = setInterval(() => {
+    if (!frozen.value) reportLyricRegion();
+  }, 1000);
   window.addEventListener('resize', handleWindowResize);
+  // 先订阅再取基线：反过来的话，两者之间发生的那一次状态变化会永久丢掉，
+  // 这块屏就一直停在初始帧率/初始冻结态，直到下一次策略变化才恢复。
+  let receivedLiveState = false;
+  disposeState = window.electron.wallpaper.onStateChange((next) => {
+    receivedLiveState = true;
+    state.value = next;
+  });
   try {
-    state.value = await window.electron.wallpaper.getState();
+    const initial = await window.electron.wallpaper.getState();
+    if (!receivedLiveState) state.value = initial;
   } catch {
     // 读取失败时按默认设置渲染，不影响画面
   }
-  disposeState = window.electron.wallpaper.onStateChange((next) => {
-    state.value = next;
-  });
 });
 
 onUnmounted(() => {
@@ -212,6 +312,7 @@ onUnmounted(() => {
   document.body.classList.remove('wallpaper-plugin-lyrics');
   if (lyricRegionTimer) clearInterval(lyricRegionTimer);
   lyricRegionTimer = null;
+  clearWarmUpTimers();
   setPageFrozen(false);
   setWindowClass(false);
   disposeState?.();
@@ -229,6 +330,7 @@ onUnmounted(() => {
       :clear-background="settings.contentMode === 'lyric'"
       :portrait-collapsed="portraitLyricCollapsed"
       :lyric-color="lyricColor"
+      :yield-lyrics-to-plugin="pluginLyrics"
     />
     <!-- 「仅歌词」：贴边压暗 + 浮尘粒子，让画面有层次 -->
     <template v-if="settings.contentMode === 'lyric'">
@@ -297,11 +399,6 @@ onUnmounted(() => {
 .wallpaper-root :deep(select),
 .wallpaper-root :deep(.no-drag) {
   display: none !important;
-}
-
-/* 插件（皮肤）声明自己能画歌词时才隐藏宿主自己的歌词页；否则宿主歌词始终在。 */
-body.wallpaper-plugin-lyrics .lyric-page {
-  visibility: hidden !important;
 }
 </style>
 

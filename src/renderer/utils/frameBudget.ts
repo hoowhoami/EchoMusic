@@ -1,3 +1,5 @@
+import { isPageFrozen } from './pageFreeze';
+
 /**
  * 壁纸窗口的渲染帧预算。
  *
@@ -7,8 +9,13 @@
  *
  * 预算由壁纸窗口按策略下发（0 = 不限）。每个循环各自计数，避免多个循环互相
  * 抢配额把其中一路饿死；主窗口从不设置预算，永远是 0，行为不受影响。
+ *
+ * 冻结不用 0 表达：0 的语义是「不限」，用它兼职会得到「一冻结就放开所有限制」。
+ * 冻结由 pageFreeze 单独判定，这里只负责在冻结期间不向合成器要帧。
  */
 let budgetFps = 0;
+/** 冻结期间的自检间隔：不解冻就一直等，解冻后自动接回预算。 */
+const FROZEN_RETRY_MS = 250;
 const lastDrawAt = new Map<string, number>();
 
 export const setRenderFrameRate = (fps: number): void => {
@@ -42,13 +49,26 @@ export const scheduleDrawFrame = (key: string, draw: (now: number) => void): Fra
       draw(now);
     });
   };
-  if (budgetFps <= 0) {
-    request();
-    return handle;
-  }
-  const wait = (lastDrawAt.get(key) ?? 0) + 1000 / budgetFps - performance.now();
-  if (wait <= 0) request();
-  else handle.timer = setTimeout(request, wait);
+  const armBudget = () => {
+    if (budgetFps <= 0) {
+      request();
+      return;
+    }
+    const wait = (lastDrawAt.get(key) ?? 0) + 1000 / budgetFps - performance.now();
+    if (wait <= 0) request();
+    else handle.timer = setTimeout(request, wait);
+  };
+  // 冻结期间只用慢速 setTimeout 自检（不碰 requestAnimationFrame，合成器就不会被叫醒），
+  // 解冻后第一轮自检就把循环接回预算，不用各个循环各自订阅冻结事件。
+  const waitWhileFrozen = () => {
+    handle.timer = null;
+    if (isPageFrozen()) {
+      handle.timer = setTimeout(waitWhileFrozen, FROZEN_RETRY_MS);
+      return;
+    }
+    armBudget();
+  };
+  waitWhileFrozen();
   return handle;
 };
 

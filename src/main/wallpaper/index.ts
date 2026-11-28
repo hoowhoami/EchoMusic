@@ -8,6 +8,8 @@ import { ipcRegistry } from '../ipc/registry';
 import { getMainWindow } from '../window';
 import { getMainAppSettings, setMainAppSetting } from '../storage/settings';
 import { setDesktopLyricExclusionHook, updateDesktopLyricSettings } from '../desktopLyric';
+import { getDesktopLyricSettings } from '../desktopLyric/store';
+import { setWindowThrottlingOverride } from '../windowBackgroundThrottling';
 import { getNowPlayingSnapshot, onNowPlayingChange } from '../nowPlaying';
 import { getNativeWallpaper, isExclusiveFullscreenActive } from '../native/platform';
 import {
@@ -97,8 +99,9 @@ const refreshDisplayRates = (): void => {
 };
 
 /**
- * 存下来的每屏帧率按「真实存在的屏 + 这块屏的实时刷新率」收敛一遍，变了就落盘。
- * 返回是否改过设置（改过就要重播状态，设置页的滑杆跟着回落）。
+ * 清掉已经拔掉的屏留下的帧率键，变了就落盘。
+ * 返回是否改过设置（改过就要重播状态）。
+ * 这里不按实时刷新率收敛：刷新率是瞬时读数，落盘一次就把用户的选择压死了。
  */
 const reconcileFrameRatesInto = (): boolean => {
   const { rates, changed } = reconcileFrameRates(settings.frameRates, listDisplays());
@@ -255,38 +258,46 @@ const applyPolicy = () => {
       // 否则窗口压在阈值上动一下就会冻结→解冻→冻结地抖。
       previousReason: surface.policy?.reason,
     });
-    surface.policy = policy;
+    // 插件自绘的壁纸（3D 皮肤那类）跑自己的渲染循环，宿主冻住的只是宿主自己的画：
+    // 插件照旧全速跑，实测 143 帧/秒。这种插件只能靠「窗口看不见」来止住，所以
+    // 判定为停在原地时连窗口一起收起来。接了帧率契约的插件会回 ack，不会走到这里。
+    const effective =
+      surface.pluginFrameUnsupported && policy.reason === 'covered'
+        ? { ...policy, visible: false }
+        : policy;
+    surface.policy = effective;
     // 逐个窗口比对「已经下发过的策略」：新建的窗口是在上一轮之后才出现的，
     // 不比对自己那份就会一直停在创建时的可见状态。
     const applied = surface.applied;
     if (
       applied &&
-      applied.frameRate === policy.frameRate &&
-      applied.visible === policy.visible &&
-      applied.reason === policy.reason
+      applied.frameRate === effective.frameRate &&
+      applied.visible === effective.visible &&
+      applied.reason === effective.reason
     ) {
       continue;
     }
     changed = true;
     surface.applied = {
-      frameRate: policy.frameRate,
-      visible: policy.visible,
-      reason: policy.reason,
+      frameRate: effective.frameRate,
+      visible: effective.visible,
+      reason: effective.reason,
     };
     try {
       // setFrameRate() 只对离屏渲染生效，对挂在桌面层的窗口完全不起作用；
       // 帧预算改由渲染层的 setRenderFrameRate() 执行（见 utils/frameBudget.ts）。
-      surface.win.webContents.setBackgroundThrottling(!policy.visible);
+      // 节流只声明策略，写入由 windowBackgroundThrottling 统一负责。
+      setWindowThrottlingOverride(surface.win, !effective.visible);
     } catch (error) {
       log.warn('[Wallpaper] 设置帧率失败:', error);
     }
     // 隐藏的窗口 Chromium 不再合成，比降到 0fps 更省。
-    if (policy.visible && !surface.win.isVisible()) {
+    if (effective.visible && !surface.win.isVisible()) {
       surface.win.showInactive();
       // 重新显示时 Chromium 会按屏幕坐标恢复 bounds，子窗口会偏一个宿主原点。
       placeWallpaperSurface(surface);
     }
-    if (!policy.visible) {
+    if (!effective.visible) {
       // 隐藏之后 Chromium 认页面为 hidden，合成与 rAF 才会真停。
       // 注意：隐藏期间不能再调 placeWallpaperSurface —— 原生摆放带 SWP_SHOWWINDOW，
       // 会把窗口在 Win32 层偷偷显示回来，而 Chromium 仍当它隐藏，桌面上就留一块空壳。
@@ -551,10 +562,12 @@ const resyncSurfaces = () => {
 
 /**
  * 排几次复摆：显示器事件本身会连着来（系统先报新屏、再报工作区变化），
- * 只在事件当下摆一次仍可能拿到旧矩形，所以按 0 / 300 / 1000ms 各来一遍。
+ * 只在事件当下摆一次仍可能拿到旧矩形，所以按这几个时间点各来一遍。
  */
+const RESYNC_DELAYS_MS = [0, 300, 1000];
+
 const scheduleResync = () => {
-  for (const delay of [0, 300, 1000]) {
+  for (const delay of RESYNC_DELAYS_MS) {
     const timer = setTimeout(() => {
       invalidateDisplayCache();
       resyncSurfaces();
@@ -564,7 +577,12 @@ const scheduleResync = () => {
 };
 
 // 与桌面歌词互斥：两套歌词同时占桌面没有意义，也会多一份渲染。
+// 互斥只朝一个方向走——后开的那套让前面那套：打开壁纸就关掉桌面歌词，
+// 关掉壁纸不再替用户打开它。那项开关是用户自己的选择（可能他刚手动关掉），
+// 程序替他打开等于悄悄改了他的设置；要再开，他去设置里点。反方向同理，
+// 打开桌面歌词会让壁纸让位（见 desktopLyric 的 exclusion hook）。
 const releaseDesktopLyric = async () => {
+  if (getDesktopLyricSettings().enabled === false) return;
   try {
     await updateDesktopLyricSettings({ enabled: false });
   } catch (error) {
@@ -674,7 +692,12 @@ export const registerWallpaperHandlers = (): void => {
   ipcRegistry.registerHandler('wallpaper:get-state', (event) => {
     if (!isTrustedSender(event)) throw new Error('Invalid wallpaper sender');
     loadSettings();
-    return state();
+    // 壁纸窗口问的是「我这块屏现在该怎么画」：拿代表屏那份会让副屏按主屏的档位
+    // 起步，直到第一次广播才纠正。主窗口/设置页仍然是全局面貌。
+    const surface = Array.from(surfaces.values()).find(
+      (item) => !item.win.isDestroyed() && item.win.webContents.id === event.sender.id,
+    );
+    return surface ? surfaceState(surface) : state();
   });
   ipcRegistry.registerHandler('wallpaper:set-enabled', (event, value: boolean) => {
     if (!isMainSender(event.sender.id)) throw new Error('Invalid wallpaper sender');
@@ -693,6 +716,18 @@ export const registerWallpaperHandlers = (): void => {
       return updateWallpaperSettings(value);
     },
   );
+  // 壁纸窗口上报「插件自绘的画面接不接帧率契约」：不接的插件宿主停不住它的循环，
+  // 判定为停下时只能把窗口一起收起来，靠 Chromium 对隐藏窗口不出帧来止住。
+  ipcRegistry.registerHandler('wallpaper:plugin-frame-support', (event, supported: boolean) => {
+    const surface = Array.from(surfaces.values()).find(
+      (item) => !item.win.isDestroyed() && item.win.webContents.id === event.sender.id,
+    );
+    if (!surface || typeof supported !== 'boolean') return null;
+    if (surface.pluginFrameUnsupported === !supported) return null;
+    surface.pluginFrameUnsupported = !supported;
+    applyPolicy();
+    return null;
+  });
   // 壁纸窗口上报「歌词区域」在屏幕上的位置：省电判定看的是这块地方有没有被盖住，
   // 而不是整块屏。挂载完成前也会先报一次，那时还找不到窗口，忽略即可。
   ipcRegistry.registerHandler('wallpaper:set-lyric-rect', (event, rect: WallpaperLyricRect) => {

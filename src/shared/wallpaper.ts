@@ -72,46 +72,6 @@ export const DEFAULT_WALLPAPER_PALETTE_KEY: WallpaperPaletteKey = 'ink';
 export const getWallpaperPalette = (key: WallpaperPaletteKey | undefined): WallpaperPalette =>
   WALLPAPER_PALETTES.find((item) => item.key === key) ?? WALLPAPER_PALETTES[0];
 
-/** 绘制性能档位：一个档位同时决定「正常播放」与「桌面被遮挡」两档帧率。 */
-export type WallpaperFrameProfile =
-  | 'smooth'
-  | 'flow'
-  | 'high'
-  | 'plus'
-  | 'fast'
-  | 'max'
-  | 'ceiling'
-  | 'turbo'
-  | 'ultra'
-  | 'extreme'
-  | 'insane';
-
-export interface WallpaperFramePreset {
-  key: WallpaperFrameProfile;
-  label: string;
-  /** 正常渲染时的目标帧率。 */
-  playing: number;
-  /** 桌面被窗口挡住时的目标帧率。 */
-  occluded: number;
-}
-
-/** 最低 30 帧（再低歌词滚动会明显顿），最高 240Hz；档位只是上限，屏幕刷新率更低时由合成器自动压回。 */
-export const WALLPAPER_FRAME_PRESETS: WallpaperFramePreset[] = [
-  { key: 'smooth', label: '流畅', playing: 30, occluded: 10 },
-  { key: 'flow', label: '顺滑', playing: 45, occluded: 15 },
-  { key: 'high', label: '高帧', playing: 60, occluded: 20 },
-  { key: 'plus', label: '进阶', playing: 75, occluded: 25 },
-  { key: 'fast', label: '极速', playing: 90, occluded: 30 },
-  { key: 'max', label: '满血', playing: 120, occluded: 40 },
-  { key: 'ceiling', label: '天花板', playing: 144, occluded: 48 },
-  { key: 'turbo', label: '超频', playing: 165, occluded: 55 },
-  { key: 'ultra', label: '超凡', playing: 180, occluded: 60 },
-  { key: 'extreme', label: '极致', playing: 200, occluded: 66 },
-  { key: 'insane', label: '极限', playing: 240, occluded: 80 },
-];
-
-export const DEFAULT_WALLPAPER_FRAME_PROFILE: WallpaperFrameProfile = 'high';
-
 /** 帧率量程：滑杆轨道固定铺满这段区间，真正能拖到多少由这块屏的刷新率决定。 */
 export const WALLPAPER_MIN_FPS = 30;
 export const WALLPAPER_MAX_FPS = 240;
@@ -134,13 +94,6 @@ export const clampFrameRate = (fps: number): number =>
  */
 export const paceFpsOf = (fps: number): number =>
   Number.isFinite(fps) && fps > 0 ? Math.min(WALLPAPER_MAX_FPS, Math.round(fps)) : 0;
-
-export const getWallpaperFramePreset = (
-  key: WallpaperFrameProfile | undefined,
-): WallpaperFramePreset =>
-  WALLPAPER_FRAME_PRESETS.find((item) => item.key === key) ??
-  WALLPAPER_FRAME_PRESETS.find((item) => item.key === DEFAULT_WALLPAPER_FRAME_PROFILE) ??
-  WALLPAPER_FRAME_PRESETS[0];
 
 /**
  * 把持久化的屏幕 id 收敛到「当前真实存在的屏幕」上。
@@ -188,9 +141,7 @@ export const DEFAULT_WALLPAPER_SETTINGS: WallpaperSettings = {
   displayIds: [],
   contentMode: 'follow',
   pauseBehavior: 'freeze',
-  frameRate:
-    WALLPAPER_FRAME_PRESETS.find((item) => item.key === DEFAULT_WALLPAPER_FRAME_PROFILE)?.playing ??
-    60,
+  frameRate: 60,
   frameRates: {},
   palette: DEFAULT_WALLPAPER_PALETTE_KEY,
   texture: { ...DEFAULT_WALLPAPER_TEXTURE },
@@ -290,18 +241,9 @@ const normalizeTexture = (
   };
 };
 
-/**
- * 老配置里存的是档位名（'insane' 这种），新配置存帧数。
- * 这里把两种写法都读成帧数，读不出来返回 null 交给调用方兜底。
- */
-const readFrameRate = (value: unknown): number | null => {
-  if (typeof value === 'number' && Number.isFinite(value)) return clampFrameRate(value);
-  if (typeof value === 'string') {
-    const preset = WALLPAPER_FRAME_PRESETS.find((item) => item.key === value);
-    if (preset) return clampFrameRate(preset.playing);
-  }
-  return null;
-};
+/** 只认数字帧率并夹进量程；读不出来返回 null，交给调用方兜底。 */
+const readFrameRate = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? clampFrameRate(value) : null;
 
 /** 每块屏的帧率表：键为显示器 id，值夹进量程；认得档位名的老值就地换算，其余丢掉。 */
 const normalizeFrameRates = (input: unknown): Record<string, number> => {
@@ -327,29 +269,28 @@ export const frameRateOf = (
 ): number => settings.frameRates?.[displayId] ?? settings.frameRate;
 
 /**
- * 把每屏帧率收敛到「当前真实存在的屏 + 这块屏真实的刷新率」。
+ * 丢掉已经不存在的屏留下的帧率键。
  *
- * 两件事只能在这里收：屏幕重插、换口之后 id 会变，旧屏的键再没人读得懂，留着只会越攒越多；
- * 用户在系统里把屏从 144Hz 降到 60Hz 之后，存下来的 144 不会自己变小，界面上就会出现
- * 「设定 144 帧 / 当前 60 帧」这种自相矛盾的显示。
+ * 只做这一件事：屏幕重插、换口之后 id 会变，旧屏的键再没人读得懂，留着只会越攒越多。
+ *
+ * 刷新率刻意不在这里参与收敛。刷新率是瞬时事实——虚拟显示器、扩展坞、系统省电、
+ * 驱动重连都可能让一次读数掉到 60，而那一次读数写进配置就是永久的：用户设的 144 被
+ * 改成 60 之后，就算刷新率恢复也不会自己变回来。上限在真正生效的地方夹
+ * （主进程 applyPolicy 用 Math.min(设定, 当前刷新率)），配置里保留的始终是用户的选择。
  */
 export const reconcileFrameRates = (
   rates: Record<string, number>,
-  displays: readonly Pick<WallpaperDisplay, 'id' | 'refreshRate'>[],
+  displays: readonly Pick<WallpaperDisplay, 'id'>[],
 ): { rates: Record<string, number>; changed: boolean } => {
-  const limits = new Map(displays.map((display) => [display.id, display.refreshRate]));
+  const existing = new Set(displays.map((display) => display.id));
   const next: Record<string, number> = {};
   let changed = false;
   for (const [id, value] of Object.entries(rates ?? {})) {
-    const limit = limits.get(id);
-    // 屏已经不在了：这个键没有任何读者，直接丢掉。
-    if (limit === undefined) {
+    if (!existing.has(id)) {
       changed = true;
       continue;
     }
-    const capped = limit > 0 ? Math.min(value, limit) : value;
-    if (capped !== value) changed = true;
-    next[id] = capped;
+    next[id] = value;
   }
   return { rates: next, changed };
 };
@@ -358,9 +299,6 @@ export const normalizeWallpaperSettings = (
   input: Partial<WallpaperSettings> | null | undefined = {},
 ): WallpaperSettings => {
   const raw = (input ?? {}) as Partial<WallpaperSettings> & {
-    // 老配置字段：存的是档位名，读出来立刻换算成帧数，之后一律只认 frameRate/frameRates。
-    frameProfile?: unknown;
-    frameProfiles?: unknown;
     frameRate?: unknown;
     frameRates?: unknown;
   };
@@ -376,12 +314,8 @@ export const normalizeWallpaperSettings = (
       ? (raw.contentMode as WallpaperContentMode)
       : DEFAULT_WALLPAPER_SETTINGS.contentMode,
     pauseBehavior: raw.pauseBehavior === 'hide' ? 'hide' : 'freeze',
-    // 老配置读 frameProfile（档位名），新配置读 frameRate（帧数），两者都换算成帧数。
-    frameRate:
-      readFrameRate(raw.frameRate) ??
-      readFrameRate(raw.frameProfile) ??
-      DEFAULT_WALLPAPER_SETTINGS.frameRate,
-    frameRates: normalizeFrameRates(raw.frameRates ?? raw.frameProfiles),
+    frameRate: readFrameRate(raw.frameRate) ?? DEFAULT_WALLPAPER_SETTINGS.frameRate,
+    frameRates: normalizeFrameRates(raw.frameRates),
     palette: PALETTE_KEYS.includes(raw.palette as WallpaperPaletteKey)
       ? (raw.palette as WallpaperPaletteKey)
       : DEFAULT_WALLPAPER_PALETTE_KEY,

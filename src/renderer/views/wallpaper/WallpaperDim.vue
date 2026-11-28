@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue';
-import { parseHexColor, rgba } from './hexColor';
+import { parseHexColor, rgba } from '@/utils/color';
 
 /**
  * 壁纸「仅歌词」的压暗层：中心一层很淡的压暗，越靠屏幕边缘越暗。

@@ -1,6 +1,10 @@
 /// <reference types="@webgpu/types" />
 
 import { onWallpaperFrameModeChange, readWallpaperFrameMode } from '../../wallpaper/frameContract';
+import { cancelScheduledFrame, scheduleDrawFrame, type FrameHandle } from '../../utils/frameBudget';
+
+/** 每个自绘画布一个预算键，互不抢配额（见 utils/frameBudget）。 */
+let nextGraphicsSurfaceId = 0;
 
 export interface PluginGraphicsCapabilities {
   webgpu: boolean;
@@ -349,11 +353,10 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
         outputVerification: 'unverified',
       };
       const listeners = new Set<(state: PluginGraphicsCanvasState) => void>();
-      let animation: number | null = null;
-      let animationTimer: ReturnType<typeof setTimeout> | null = null;
+      const animationKey = `plugin-graphics:${nextGraphicsSurfaceId++}`;
+      let animation: FrameHandle | null = null;
       let animationUnsubscribe: (() => void) | null = null;
       let animationGeneration = 0;
-      let lastFrameAt = 0;
       let redraw: (() => void) | null = null;
       const emit = () => {
         for (const callback of listeners)
@@ -361,10 +364,8 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
       };
       const stop = () => {
         animationGeneration++;
-        if (animation !== null) window.cancelAnimationFrame(animation);
+        cancelScheduledFrame(animation);
         animation = null;
-        if (animationTimer !== null) clearTimeout(animationTimer);
-        animationTimer = null;
         animationUnsubscribe?.();
         animationUnsubscribe = null;
       };
@@ -554,11 +555,10 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
           stop();
           const generation = animationGeneration;
           const alive = () => generation === animationGeneration && state.status === 'ready';
-          // 壁纸帧率契约：插件自绘循环按宿主下发的目标帧率出帧，冻结时停住并等解除。
-          // 主窗口没有帧率预算（fps 0、frozen false），走这里与原来的每帧 rAF 完全一致。
+          // 壁纸帧率契约：冻结时停住、等解除；出帧节奏交给 frameBudget 的统一预算调度器，
+          // 与浮尘、歌词共用同一套「到点才向合成器要帧」。主窗口预算恒为 0，等价于每帧 rAF。
           const schedule = () => {
-            const mode = readWallpaperFrameMode();
-            if (mode.frozen) {
+            if (readWallpaperFrameMode().frozen) {
               animationUnsubscribe ??= onWallpaperFrameModeChange(() => {
                 animationUnsubscribe?.();
                 animationUnsubscribe = null;
@@ -566,21 +566,11 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
               });
               return;
             }
-            if (mode.fps <= 0) {
-              animation = window.requestAnimationFrame(tick);
-              return;
-            }
-            if (animationTimer !== null) clearTimeout(animationTimer);
-            const wait = Math.max(0, lastFrameAt + 1000 / mode.fps - performance.now());
-            animationTimer = setTimeout(() => {
-              animationTimer = null;
-              if (!alive()) return;
-              animation = window.requestAnimationFrame(tick);
-            }, wait);
+            animation = scheduleDrawFrame(animationKey, tick);
           };
           const tick = () => {
+            animation = null;
             if (!alive()) return;
-            lastFrameAt = performance.now();
             let completed = false;
             deps.runCallback('图形动画', () => {
               surface.render(draw);
@@ -591,7 +581,7 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
             // Hidden/detached canvases skip GPU work; browser RAF also pauses in the background.
             schedule();
           };
-          animation = window.requestAnimationFrame(tick);
+          schedule();
           return () => {
             if (generation === animationGeneration) stop();
           };

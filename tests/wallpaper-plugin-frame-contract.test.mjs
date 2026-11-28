@@ -115,10 +115,38 @@ test('响应式镜像与快照同源', () => {
 });
 
 test('壁纸页面把同一份设定下发给插件', () => {
+  const plan = load('../src/renderer/wallpaper/paintMode.ts');
+  const base = { frozen: false, warmingUp: false, frameRate: 60, configuredFrameRate: 60 };
+  // 正常播放：预算原样放行，不冻结
+  assert.deepEqual(plan.resolvePaintFrame(base), { fps: 60, frozen: false });
+  // 暂停冻结前的预热：主进程给的预算是 0，要按设置值放行，且不能带冻结
+  assert.deepEqual(
+    plan.resolvePaintFrame({
+      ...base,
+      frozen: true,
+      warmingUp: true,
+      frameRate: 0,
+      configuredFrameRate: 48,
+    }),
+    {
+      fps: 48,
+      frozen: false,
+    },
+  );
+  // 预热结束：冻住，帧率仍报该报的值（插件恢复后据此排帧）
+  assert.deepEqual(
+    plan.resolvePaintFrame({ ...base, frozen: true, frameRate: 0, configuredFrameRate: 48 }),
+    {
+      fps: 0,
+      frozen: true,
+    },
+  );
+  // 窗口不可见时的冻结不走预热
+  assert.equal(plan.resolvePaintMode({ ...base, frozen: true, configuredFrameRate: 48 }), 'frozen');
+  // 页面确实把这份判据原样下发给契约
   const page = readSource('../src/renderer/views/wallpaper/WallpaperPage.vue');
   assert.match(page, /import \{ setWallpaperFrameMode \} from '@\/wallpaper\/frameContract';/);
-  assert.match(page, /setWallpaperFrameMode\(fps, isFrozen\)/);
-  assert.match(page, /\[frozen\.value, state\.value\?\.frameRate \?\? 0\] as const/);
+  assert.match(page, /setWallpaperFrameMode\(plan\.fps, plan\.frozen\)/);
 });
 
 test('歌词页上下文的 view 里带 fps 与 frozen', () => {
@@ -132,15 +160,13 @@ test('歌词页上下文的 view 里带 fps 与 frozen', () => {
 
 test('宿主托管的插件动画循环按契约排帧', () => {
   const graphics = readSource('../src/renderer/plugins/runtime/graphics.ts');
-  assert.match(graphics, /readWallpaperFrameMode\(\)/);
-  assert.match(graphics, /if \(mode\.frozen\) \{/);
-  assert.match(graphics, /1000 \/ mode\.fps/);
+  assert.match(graphics, /readWallpaperFrameMode\(\)\.frozen/);
   assert.match(graphics, /animationUnsubscribe \?\?= onWallpaperFrameModeChange/);
-  // 主窗口 fps 0 时必须还是每帧 rAF，不能退化成不画
-  assert.match(
-    graphics,
-    /if \(mode\.fps <= 0\) \{\s*animation = window\.requestAnimationFrame\(tick\);/,
-  );
+  // 出帧节奏统一交给 frameBudget 的预算调度器，不再自建定时器
+  assert.match(graphics, /animation = scheduleDrawFrame\(animationKey, tick\);/);
+  assert.match(graphics, /cancelScheduledFrame\(animation\)/);
+  assert.doesNotMatch(graphics, /animationTimer/);
+  assert.doesNotMatch(graphics, /1000 \/ mode\.fps/);
 });
 
 test('契约文档写明事件名与 0 表示不限', () => {

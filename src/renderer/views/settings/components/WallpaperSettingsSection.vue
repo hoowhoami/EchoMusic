@@ -92,7 +92,6 @@ type TextureKnob = {
   min: number;
   max: number;
   step: number;
-  unit: 'px' | 'percent';
 };
 
 const textureKnobs: TextureKnob[] = [
@@ -104,7 +103,6 @@ const textureKnobs: TextureKnob[] = [
     min: 0,
     max: 100,
     step: 1,
-    unit: 'percent',
   },
   {
     key: 'edgeDim',
@@ -114,7 +112,6 @@ const textureKnobs: TextureKnob[] = [
     min: 0,
     max: 100,
     step: 1,
-    unit: 'percent',
   },
   {
     key: 'curve',
@@ -124,7 +121,6 @@ const textureKnobs: TextureKnob[] = [
     min: 0,
     max: 100,
     step: 1,
-    unit: 'percent',
   },
   {
     key: 'particleDensity',
@@ -134,7 +130,6 @@ const textureKnobs: TextureKnob[] = [
     min: 0,
     max: 200,
     step: 5,
-    unit: 'percent',
   },
   {
     key: 'particleSize',
@@ -144,7 +139,6 @@ const textureKnobs: TextureKnob[] = [
     min: 0,
     max: 200,
     step: 5,
-    unit: 'percent',
   },
   {
     key: 'particleSpeed',
@@ -154,19 +148,8 @@ const textureKnobs: TextureKnob[] = [
     min: 0,
     max: 200,
     step: 5,
-    unit: 'percent',
   },
 ];
-
-// 界面上按百分比/像素显示，存进设置里的仍是原始单位
-const KNOB_SCALE: Record<string, number> = {
-  centerDim: 100,
-  edgeDim: 100,
-  curve: 100,
-  particleDensity: 100,
-  particleSize: 100,
-  particleSpeed: 100,
-};
 
 const dimKnobs = textureKnobs.filter((item) => item.group === 'dim');
 const particleKnobs = textureKnobs.filter((item) => item.group === 'particle');
@@ -178,16 +161,14 @@ const currentTexture = computed<WallpaperTextureSettings>(
   () => settings.value.texture ?? DEFAULT_WALLPAPER_TEXTURE,
 );
 
-const knobValue = (knob: TextureKnob) =>
-  Math.round(currentTexture.value[knob.key] * KNOB_SCALE[knob.key]);
+// 滑杆按百分比显示（0~200），存进设置里的仍是 0~2 的系数。
+const knobValue = (knob: TextureKnob) => Math.round(currentTexture.value[knob.key] * 100);
 
 const setTextureKnob = (knob: TextureKnob, value: number) => {
-  const scale = KNOB_SCALE[knob.key];
-  void setSettings({ texture: { ...currentTexture.value, [knob.key]: value / scale } });
+  void setSettings({ texture: { ...currentTexture.value, [knob.key]: value / 100 } });
 };
 
-const formatKnob = (knob: TextureKnob, value: number) =>
-  knob.unit === 'percent' ? value + '%' : value.toFixed(1) + 'px';
+const formatKnob = (value: number) => value + '%';
 
 // 压暗、壁纸穿透与浮尘各自一个开关，关掉时它下面的参数也一起收起来
 const setTextureFlag = (
@@ -526,7 +507,7 @@ const displayLabel = (display: WallpaperState['displays'][number]) =>
               :max="knob.max"
               :step="knob.step"
               show-value
-              :format-value="(value: number) => formatKnob(knob, value)"
+              :format-value="(value: number) => formatKnob(value)"
               :model-value="knobValue(knob)"
               @update:model-value="setTextureKnob(knob, Number($event))"
             />
@@ -556,7 +537,7 @@ const displayLabel = (display: WallpaperState['displays'][number]) =>
               :max="knob.max"
               :step="knob.step"
               show-value
-              :format-value="(value: number) => formatKnob(knob, value)"
+              :format-value="(value: number) => formatKnob(value)"
               :model-value="knobValue(knob)"
               @update:model-value="setTextureKnob(knob, Number($event))"
             />

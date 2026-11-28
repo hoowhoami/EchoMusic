@@ -202,6 +202,12 @@ const sanitizeLyric = (
     lines,
     currentIndex: Math.round(toFiniteNumber(payload.currentIndex, snapshot.lyric.currentIndex)),
     timeOffset: Math.round(toFiniteNumber(payload.timeOffset, snapshot.lyric.timeOffset)),
+    trackTimeOffset: Math.round(
+      toFiniteNumber(payload.trackTimeOffset, snapshot.lyric.trackTimeOffset),
+    ),
+    globalTimeOffset: Math.round(
+      toFiniteNumber(payload.globalTimeOffset, snapshot.lyric.globalTimeOffset),
+    ),
     wantTranslation:
       payload.wantTranslation === undefined
         ? snapshot.lyric.wantTranslation

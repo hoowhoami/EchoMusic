@@ -441,6 +441,7 @@ export interface IElectronAPI {
       height: number;
       dpr: number;
     }) => Promise<null>;
+    reportPluginFrameSupport: (supported: boolean) => Promise<null>;
     onStateChange: (callback: (state: WallpaperState) => void) => () => void;
   };
   taskbarLyric: {

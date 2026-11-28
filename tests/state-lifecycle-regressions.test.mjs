@@ -444,6 +444,8 @@ function persistFixture() {
     {
       '../../shared/storePersistence': { getStorePersistenceKey: (id) => id },
       '@/utils/logger': logger,
+      // 持久化插件会问「这个窗口是不是只读镜像」：测试跑在主窗口语境，给 false。
+      '@/utils/windowSurface': { isWallpaperSurface: () => false },
     },
     { ...clock, electron: { storage } },
   );

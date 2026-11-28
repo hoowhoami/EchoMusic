@@ -19,6 +19,7 @@ import type {
   NowPlayingLyricPayload,
   NowPlayingSnapshot,
 } from '../../../shared/nowPlaying';
+import { DEFAULT_NOW_PLAYING_LYRIC } from '../../../shared/nowPlaying';
 import type { IconifyIcon } from '@iconify/types';
 import * as icons from '@/icons';
 import type { Song } from '@/models/song';
@@ -162,18 +163,9 @@ const clonePlaybackQueue = (queue: ReturnType<typeof usePlaylistStore>['activeQu
       }
     : null;
 
+// 从共享默认值长出来：快照字段以后增加时，这里跟着自动补齐，不会因为漏字段编译报错。
 const createFallbackLyricSnapshot = (): NowPlayingLyricPayload => ({
-  trackId: null,
-  revision: 0,
-  lines: [],
-  currentIndex: -1,
-  timeOffset: 0,
-  wantTranslation: false,
-  wantRomanization: false,
-  textConversionMode: 'none',
-  hasTranslation: false,
-  hasRomanization: false,
-  mode: 'none',
+  ...DEFAULT_NOW_PLAYING_LYRIC,
   tips: '暂无歌词',
 });
 
