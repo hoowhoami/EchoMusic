@@ -409,9 +409,11 @@ const playDeckEnter = () => {
     });
   }, 20);
 };
-// 增、删、换序都重播：只要这摞卡的顺序变了就重新招一遍
+// 入场动画只跟「这摞卡本身变了」走：新增、删掉、重新排序都要重新招一遍。
+// 不能盯 ordered：滚轮只是把 cursor 转了一格，卡片还是那几张，
+// 盯旋转后的视图会把换序当成「来了新卡」，让入场动画跟回弹动画叠在一起播。
 watch(
-  () => ordered.value.map((entry) => entry.key).join('|'),
+  () => list.value.map((entry) => entry.key).join('|'),
   () => playDeckEnter(),
   { immediate: true },
 );

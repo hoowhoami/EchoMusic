@@ -28,6 +28,7 @@ import { PLAYER_SESSION_KEYS } from '../../shared/playerSession';
 import { createPlayerState } from './player/state';
 import type { ResumeScopeKind, ResumeScopeMeta } from './player/resume';
 import {
+  activeResumeClaim,
   dedupeAlbumAudiobookScopes,
   forgetResumeScope,
   pruneEmptyScopes,
@@ -827,6 +828,20 @@ export const usePlayerStore = defineStore(
     );
     onScopeDispose(() => clearInterval(sleepTimerInterval));
 
+    // 续播位置的定时保存每秒一次，必须有人收：它的回收注册写在 setup 阶段，因为 init()
+    // 会跨多个 await，等落回里面时 Vue 已经没有活动 effect scope，那时调 onScopeDispose
+    // 只会打一条 warn、什么都不注册，定时器与 watch 都收不回来（node --test 里表现为
+    // 文件级 60s 超时）。setup 阶段注册的回收归 pinia 的 store scope 所有，store.$dispose()
+    // 与组件卸载都会执行到。
+    let resumeSaveTimer: ReturnType<typeof setInterval> | null = null;
+    let resumeSaveWatchStop: (() => void) | null = null;
+    onScopeDispose(() => {
+      if (resumeSaveTimer) clearInterval(resumeSaveTimer);
+      resumeSaveTimer = null;
+      resumeSaveWatchStop?.();
+      resumeSaveWatchStop = null;
+    });
+
     const toggleLyricView = (open?: boolean) => {
       state.isLyricViewOpen = open ?? !state.isLyricViewOpen;
     };
@@ -834,7 +849,6 @@ export const usePlayerStore = defineStore(
     // 切歌重入保护：防止极短音频 / 临近结尾 seek / 异常重复 EOF 等场景下
     // handlePlaybackEnded 在上一次切歌尚未完成时被再次触发，导致连续多次切换。
     let handlingPlaybackEnd = false;
-    let resumeSaveTimer: ReturnType<typeof setInterval> | null = null;
     // 记录线归属由起播时的认领决定（详情页点播 vs 其它入口），这里不再按队列前缀猜。
     const currentResumeEntry = () =>
       resolveResumeEntry(state, {
@@ -845,12 +859,13 @@ export const usePlayerStore = defineStore(
           state.currentSourceQueueId ?? playlistStore.activeQueueId,
         ),
         // 这次起播没带认领时用队列上的归属兜底：重启恢复出来的队列不会走起播那条路
-        claim:
-          state.resumeClaim ??
+        claim: activeResumeClaim(
+          state,
           resumeClaimFromQueues(
             playlistStore.playbackQueues,
             state.currentSourceQueueId ?? playlistStore.activeQueueId,
           ),
+        ),
       });
     const handlePlaybackEnded = async () => {
       if (handlingPlaybackEnd) return;
@@ -1195,12 +1210,13 @@ export const usePlayerStore = defineStore(
             targetTrack,
             state.currentSourceQueueId ?? playlistStore.activeQueueId,
           ),
-          claim:
-            state.resumeClaim ??
+          claim: activeResumeClaim(
+            state,
             resumeClaimFromQueues(
               playlistStore.playbackQueues,
               state.currentSourceQueueId ?? playlistStore.activeQueueId,
             ),
+          ),
         }),
       );
       state.currentTimeUpdatedAt = Date.now();
@@ -1220,8 +1236,7 @@ export const usePlayerStore = defineStore(
     const init = async () => {
       const initialRequestSeq = state.playbackRequestSeq;
       // 长内容续播：播放中每秒记录一次进度，暂停时补记一次。
-      // 必须放在第一个 await 之前注册：await 之后 Vue 已经没有活动 effect scope，
-      // 那时再调 onScopeDispose 会静默失效，定时器与 watch 都收不回来。
+      // 这里只负责创建；回收由 setup 阶段注册的 onScopeDispose 负责（见 resumeSaveTimer 声明处）。
       if (!resumeSaveTimer) {
         resumeSaveTimer = setInterval(() => {
           if (!getPlaybackIsPlaying(state)) return;
@@ -1232,11 +1247,9 @@ export const usePlayerStore = defineStore(
             title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name,
           });
         }, 1000);
-        onScopeDispose(() => {
-          if (resumeSaveTimer) clearInterval(resumeSaveTimer);
-          resumeSaveTimer = null;
-        });
-        watch(
+      }
+      if (!resumeSaveWatchStop) {
+        resumeSaveWatchStop = watch(
           () => getPlaybackIsPlaying(state),
           (playing) => {
             if (playing) return;
@@ -1747,16 +1760,21 @@ export const usePlayerStore = defineStore(
         return;
       }
       state.currentTrackId = playback.trackId || null;
+      // 镜像窗口没有音源：这里只留渲染要用的元信息，audioUrl 为空表示不可播。
       state.currentTrackSnapshot = {
         id: playback.trackId,
         name: playback.title,
+        title: playback.title,
         artist: playback.artist,
         albumName: playback.album ?? '',
         coverUrl: playback.coverUrl ?? '',
         duration: playback.duration,
-        // 与主窗口派生歌词标识的方式一致（nowPlaying/sync 用 track.hash 作为 lyricHash）。
-        hash: playback.lyricHash,
-      } as unknown as Song;
+        // 快照里的 trackId 就是主窗口的曲目标识，历史/收藏也按它认同一首；
+        // 歌词标识走 hash，与主窗口派生方式一致（nowPlaying/sync 用 track.hash 作为 lyricHash）。
+        mixSongId: playback.trackId,
+        hash: playback.lyricHash ?? '',
+        audioUrl: '',
+      };
       state.currentTime = playback.currentTime;
       state.currentTimeUpdatedAt = playback.updatedAt || Date.now();
       state.duration = playback.duration;

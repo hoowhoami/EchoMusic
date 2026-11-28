@@ -82,6 +82,14 @@ export const useHistoryStore = defineStore('history', () => {
    */
   const playRecordVersion = ref(0);
 
+  /**
+   * 用户主动清空历史的次数。
+   *
+   * 清空之后 entries 是空数组，而「读失败」「还没读完」也是空数组；想按历史裁剪
+   * 续播记录的一方必须能分辨这两种空，否则要么把数据全删，要么什么都不删。
+   */
+  const clearVersion = ref(0);
+
   /** 退场动画进行中时，标记对应歌曲的 historyKey。SongList 据此渲染 is-leaving class */
   const promotedKey = ref<string | null>(null);
   /** 正在被删除的歌曲 historyKey 集合（退场动画期间标记，动画结束后实际移除） */
@@ -263,6 +271,7 @@ export const useHistoryStore = defineStore('history', () => {
   const clear = () => {
     generation += 1;
     hydrated.value = true;
+    clearVersion.value += 1;
     entries.value = [];
     removingKeys.value = new Set();
     promotedKey.value = null;
@@ -315,6 +324,7 @@ export const useHistoryStore = defineStore('history', () => {
     entries,
     maxEntries,
     hydrated,
+    clearVersion,
     listenedTotalMs,
     playRecordVersion,
     promotedKey,

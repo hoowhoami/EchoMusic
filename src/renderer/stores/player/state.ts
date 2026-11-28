@@ -75,12 +75,18 @@ export const createPlayerState = () => ({
   volume: DEFAULT_PLAYER_VOLUME,
   lastNonZeroVolume: DEFAULT_PLAYER_VOLUME,
   currentTime: 0,
-  /** 续播进度：曲目 id → 记录线（entry）→ 进度；同一首在不同卡上各记各的。 */
-  resumePositions: {} as Record<string, Record<string, ResumePosition>>,
+  /**
+   * 续播进度：曲目 id → 记录线（entry）→ 进度；同一首在不同卡上各记各的。
+   * 旧快照里这一层只有「曲目 → 进度」，读到时由 resume.ts 就地升级成两层，
+   * 因此类型上把两种形状都算作合法值，读写处一律先过 isResumeRecord 判定。
+   */
+  resumePositions: {} as Record<string, ResumePosition | Record<string, ResumePosition>>,
   /** 详情页续播桶：有声 / 专辑 / 歌单 / 歌手各 20 条，顺序即 LRU。 */
   resumeScopes: [] as ResumeScopeRef[],
   /** 当前这次起播的认领来源；不持久化，换队列/换入口时会重设。 */
   resumeClaim: null as ResumeClaim | null,
+  /** 用户刚删掉的那张续播卡（entry 串）；本次播放不再认领它，换一次起播就清空。 */
+  resumeClaimMuted: null as string | null,
   // EOF survives pause events; resuming an exhausted source must reload it.
   playbackEnded: false,
   currentTimeUpdatedAt: 0,

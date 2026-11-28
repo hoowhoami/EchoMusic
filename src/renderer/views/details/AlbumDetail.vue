@@ -57,6 +57,7 @@ import {
   iconHeartFilled,
   iconShare,
 } from '@/icons';
+import { useDeferredResumePlay } from '@/composables/useDeferredResumePlay';
 import { replaceQueueAndPlay } from '@/utils/playback';
 import { copyShareTarget, createShareTarget } from '@/utils/share';
 import { useUserStore } from '@/stores/user';
@@ -714,21 +715,17 @@ watch(
   },
 );
 
-// 与 SongList 的目标行高亮时长保持一致，高亮结束再续播
-const RESUME_PLAY_DELAY_MS = 1800;
-let resumePlayTimer: number | null = null;
-
-const clearResumePlayTimer = () => {
-  if (resumePlayTimer !== null) {
-    window.clearTimeout(resumePlayTimer);
-    resumePlayTimer = null;
-  }
-};
-
 // 缓存里的旧页面也会收到路由变化：只有「当前就是这一页」时才允许定位与续播
 const isCurrentRoute = () =>
   String(route.name ?? '') === 'album-detail' &&
   String(route.params.id ?? '') === String(getAlbumId());
+// 延迟续播的归属校验与取消统一收在 composable 里，三个详情页共用同一份边界。
+const { clearResumePlayTimer, scheduleResumePlay } = useDeferredResumePlay({
+  isActive: () => isActive.value,
+  isDisposed: () => disposed,
+  isCurrentRoute,
+  playSong: handleSongDoubleTapPlay,
+});
 
 // 页面被切走就把还没到点的续播取消掉，免得它隔着页面把播放抢过去
 watch(isActive, (value) => {
@@ -738,32 +735,6 @@ watch(isActive, (value) => {
     lastLocateAt = 0;
   }
 });
-
-const playFromResumePoint = async (song: Song, resumeAt: number) => {
-  if (disposed || !isActive.value || !isCurrentRoute()) return;
-  if (playerStore.currentTrackId !== String(song.id)) {
-    await handleSongDoubleTapPlay(song);
-    // 等音源挂上、拿到时长再跳，早一步会被加载完的时间回报覆盖回 0
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      if (playerStore.currentTrackId === String(song.id) && playerStore.duration > 0) break;
-      await new Promise((resolve) => window.setTimeout(resolve, 150));
-    }
-  } else if (!playerStore.isPlaying) {
-    void playerStore.togglePlay();
-  }
-  if (resumeAt > 0 && Math.abs(playerStore.currentTime - resumeAt) > 5) {
-    playerStore.seek(resumeAt);
-  }
-};
-
-const scheduleResumePlay = (song: Song, resumeAt = 0) => {
-  clearResumePlayTimer();
-  resumePlayTimer = window.setTimeout(() => {
-    resumePlayTimer = null;
-    if (disposed || !isActive.value || !isCurrentRoute()) return;
-    void playFromResumePoint(song, resumeAt);
-  }, RESUME_PLAY_DELAY_MS);
-};
 
 // 同一个按钮 3 秒内只认第一下：不重复定位、不重复高亮
 const LOCATE_COOLDOWN_MS = 3000;

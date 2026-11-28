@@ -67,7 +67,10 @@ export function useAppRuntime(
   };
 
   onMounted(async () => {
-    void useOutputStore().bind();
+    // 输出绑定一挂上就会按本地设置回写一次 output:set-enabled。壁纸窗口是只读镜像，
+    // 它的设置要么还没水合、要么根本不是权威值，回写会把主窗口正在用的网络播放设备
+    // 直接关掉 —— 这一步只属于真正拥有播放的窗口，所以镜像路由要跳过它。
+    if (!isWallpaperRoute?.value) void useOutputStore().bind();
     if (!isMiniPlayerRoute.value) lifetime.add(installWindowFrame());
     await router.isReady();
     if (!lifetime.active) return;
@@ -84,10 +87,6 @@ export function useAppRuntime(
         );
       }),
     );
-    if (isMiniPlayerRoute.value) {
-      void refreshPlugins({ miniPlayer: true });
-      return;
-    }
     if (isWallpaperRoute?.value) {
       // 壁纸窗口只是桌面层上的一张画面：不初始化播放引擎、不抢播放状态、
       // 不发布歌词与进度、不碰托盘/更新检查/剪贴板分享。
@@ -95,6 +94,10 @@ export function useAppRuntime(
       appearance.start();
       appearance.apply();
       void refreshPlugins();
+      return;
+    }
+    if (isMiniPlayerRoute.value) {
+      void refreshPlugins({ miniPlayer: true });
       return;
     }
 
@@ -142,16 +145,26 @@ export function useAppRuntime(
     // 两个前提：历史必须真的读成功了（读失败/未读完时 entries 是空的，据此裁剪会把数据全删），
     // 且当前窗口要拥有播放引擎（壁纸窗口只做镜像，不该改动这份数据）。
     const canPruneResume = () => historyStore.hydrated && !isWallpaperRoute?.value;
-    const pruneResumeWithHistory = () => {
+    const pruneResumeWithHistory = (cleared = false) => {
       if (!canPruneResume()) return;
       const trackIds = historyStore.entries.map((entry) => resolveSongHistoryId(entry.song));
-      // 空列表不能当作「历史里一首都不剩」的证据：只要有一次读到空快照，裁剪就会把
-      // 续播记录和全部桶一起删光，之后任何页面都再没有续播卡可显示。
-      if (trackIds.length === 0) return;
+      // 空列表本身不是「历史里一首都不剩」的证据：读失败、还没读完时它同样是空的，
+      // 据此裁剪会把续播记录和全部桶删光。只有用户真的按了清空（clearVersion 递增）
+      // 那次空才可信 —— 否则「清空播放历史」之后续播卡会一直留着，点开就是一首
+      // 历史里已经没有的歌。
+      if (trackIds.length === 0 && !cleared) return;
       activePlayer.pruneResumeAgainstHistory(trackIds);
     };
     pruneResumeWithHistory();
     if (canPruneResume()) activePlayer.dedupeAlbumAudiobookScopes();
+    // 「清空」这次的空要单独认：清空后再清空一次，entries 的长度一直是 0，
+    // 下面的长度/版本 watch 不会动，只能靠历史自己递增的清空版本号。
+    lifetime.add(
+      watch(
+        () => historyStore.clearVersion,
+        () => pruneResumeWithHistory(true),
+      ),
+    );
 
     // 续播卡的三个开关与停留时长跟着设置走：设置页一改，下一次弹卡立即生效
     const syncResumeHintConfig = () => {
@@ -180,9 +193,8 @@ export function useAppRuntime(
       ),
     );
     lifetime.add(
-      watch(
-        [() => historyStore.entries.length, () => historyStore.playRecordVersion],
-        pruneResumeWithHistory,
+      watch([() => historyStore.entries.length, () => historyStore.playRecordVersion], () =>
+        pruneResumeWithHistory(),
       ),
     );
 

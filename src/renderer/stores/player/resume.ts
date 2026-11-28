@@ -11,6 +11,8 @@ import { HISTORY_MAX_ENTRIES } from '@/utils/historyLimits';
 export const RESUME_MIN_DURATION_SEC = 30;
 /** 接着播时往回倒 3 秒，免得正好卡在上一句结尾。 */
 export const RESUME_REWIND_SEC = 3;
+/** 停在结尾这么多秒以内就算听完了：接着播只剩几秒，不如从头放。 */
+export const RESUME_END_GUARD_SEC = 1;
 /** 每种详情页（有声、专辑、歌手、歌单）最多记多少个：跟播放历史共用同一份容量上限。 */
 export const RESUME_MAX_PER_KIND = HISTORY_MAX_ENTRIES;
 
@@ -36,6 +38,8 @@ export const RESUME_SCOPE_LABEL: Record<ResumeScopeKind, string> = {
 export type ResumeState = Pick<PlayerState, 'resumePositions' | 'resumeScopes'> & {
   /** 当前起播的认领来源；缺省等于没有认领（单曲线）。 */
   resumeClaim?: ResumeClaim | null;
+  /** 本次播放里被用户删掉的桶（entry 串）：不再认领，免得被队列归属重建。 */
+  resumeClaimMuted?: string | null;
 };
 
 export interface ResumeEntryContext {
@@ -76,6 +80,22 @@ export const resumeClaimFromQueues = (
   if (!id || !queues) return null;
   const queue = queues.find((item) => String(item.id ?? '') === id);
   return queue?.resumeScope ?? null;
+};
+
+/**
+ * 本次播放实际归属的桶：内存里的认领优先，没有就用队列上记着的那份（重启恢复的队列）。
+ * 用户刚删掉那张卡时，本次播放不再认领它 —— 否则每秒一次的写入会照着队列上的归属
+ * 把桶原地重建回来，删除看着等于没生效。
+ */
+export const activeResumeClaim = (
+  state: ResumeState,
+  fromQueues: ResumeClaim | null,
+): ResumeClaim | null => {
+  const claim = state.resumeClaim ?? fromQueues;
+  if (!claim) return null;
+  const muted = toKey(state.resumeClaimMuted);
+  if (muted && muted === scopeEntry(claim.kind, toKey(claim.id))) return null;
+  return claim;
 };
 
 export interface ResumeScopeMeta {
@@ -193,10 +213,7 @@ const entryKey = (entry: unknown): string => toKey(entry) || RESUME_SINGLE_ENTRY
 
 /** 旧快照里进度只有一层「曲目 → 记录」：读到就地升级成两层，记录本身原样保留。 */
 const upgradeLegacyPositions = (state: ResumeState): void => {
-  const positions = state.resumePositions as unknown as Record<
-    string,
-    ResumePosition | ResumeLines
-  >;
+  const positions = state.resumePositions;
   for (const trackId of Object.keys(positions)) {
     const value = positions[trackId];
     if (isResumeRecord(value)) {
@@ -209,10 +226,7 @@ const upgradeLegacyPositions = (state: ResumeState): void => {
 
 /** 写路径专用：拿到这首曲目的记录线表，遇到旧结构顺手升级。 */
 const linesOf = (state: ResumeState, trackId: string): ResumeLines => {
-  const positions = state.resumePositions as unknown as Record<
-    string,
-    ResumePosition | ResumeLines
-  >;
+  const positions = state.resumePositions;
   const value = positions[trackId];
   if (isResumeRecord(value)) {
     const upgraded: ResumeLines = { [entryKey(value.entry)]: value };
@@ -229,7 +243,7 @@ const linesOf = (state: ResumeState, trackId: string): ResumeLines => {
 const lineOf = (state: ResumeState, trackId: string, entry: string): ResumePosition | undefined => {
   const key = toKey(trackId);
   if (!key) return undefined;
-  const value = state.resumePositions[key] as unknown as ResumePosition | ResumeLines | undefined;
+  const value = state.resumePositions[key];
   if (!value) return undefined;
   if (isResumeRecord(value)) return entryKey(value.entry) === entryKey(entry) ? value : undefined;
   return value[entryKey(entry)];
@@ -239,7 +253,7 @@ const lineOf = (state: ResumeState, trackId: string, entry: string): ResumePosit
 const newestLineOf = (state: ResumeState, trackId: string): ResumePosition | undefined => {
   const key = toKey(trackId);
   if (!key) return undefined;
-  const value = state.resumePositions[key] as unknown as ResumePosition | ResumeLines | undefined;
+  const value = state.resumePositions[key];
   if (!value) return undefined;
   if (isResumeRecord(value)) return value;
   let newest: ResumePosition | undefined;
@@ -254,7 +268,7 @@ const newestLineOf = (state: ResumeState, trackId: string): ResumePosition | und
 const dropLine = (state: ResumeState, trackId: string, entry: string): void => {
   const key = toKey(trackId);
   if (!key) return;
-  const value = state.resumePositions[key] as unknown as ResumePosition | ResumeLines | undefined;
+  const value = state.resumePositions[key];
   if (!value) return;
   if (isResumeRecord(value)) {
     if (entryKey(value.entry) === entryKey(entry)) delete state.resumePositions[key];
@@ -272,26 +286,32 @@ const dropTrack = (state: ResumeState, trackId: string): void => {
 
 /** 桶里存的只是「当前那一首」；没人指向的位置记录顺手清掉。 */
 const pruneUnreferenced = (state: ResumeState): void => {
-  const positions = state.resumePositions as unknown as Record<
-    string,
-    ResumePosition | ResumeLines
-  >;
+  const positions = state.resumePositions;
+  // 先把桶索引建成集合：这个方法每秒都跑一遍，若在曲目 × 桶上双重扫描，
+  // 记录一多就是 O(n²)，播放时的主线程会被这点清理拖出可见卡顿。
+  const referencedTracks = new Set<string>();
+  const referencedLines = new Map<string, Set<string>>();
+  for (const scope of state.resumeScopes) {
+    const trackId = toKey(scope.trackId);
+    if (!trackId) continue;
+    referencedTracks.add(trackId);
+    const lines = referencedLines.get(trackId);
+    const line = scopeEntry(scope.kind, scope.id);
+    if (lines) lines.add(line);
+    else referencedLines.set(trackId, new Set([line]));
+  }
   for (const trackId of Object.keys(positions)) {
     const value = positions[trackId];
     if (!value) continue;
     if (isResumeRecord(value)) {
       const single = entryKey(value.entry) === RESUME_SINGLE_ENTRY;
-      if (!single && !state.resumeScopes.some((scope) => scope.trackId === trackId)) {
-        delete positions[trackId];
-      }
+      if (!single && !referencedTracks.has(trackId)) delete positions[trackId];
       continue;
     }
+    const lines = referencedLines.get(trackId);
     for (const line of Object.keys(value)) {
       if (line === RESUME_SINGLE_ENTRY) continue;
-      const referenced = state.resumeScopes.some(
-        (scope) => scope.trackId === trackId && scopeEntry(scope.kind, scope.id) === line,
-      );
-      if (!referenced) delete value[line];
+      if (!lines?.has(line)) delete value[line];
     }
     if (!Object.keys(value).length) delete positions[trackId];
   }
@@ -378,20 +398,15 @@ export const forgetResumeScope = (state: ResumeState, kind: ResumeScopeKind, id:
   if (index < 0) return;
   const [removed] = state.resumeScopes.splice(index, 1);
   if (removed?.trackId) dropLine(state, removed.trackId, scopeEntry(kind, key));
-  // 正好在播这本/这张时，把认领一起撤掉：否则每秒一次的写入会照旧认领这个桶，
-  // 一秒后把它原地重建回来，用户的删除看起来等于没生效。
+  // 正好在播这本/这张时，把认领一起撤掉并记下「这次播放别再认它」：否则每秒一次的写入
+  // 会照旧认领这个桶，一秒后把它原地重建回来，用户的删除看起来等于没生效。只清认领不够，
+  // 队列上记着归属时还会被 activeResumeClaim 兜底捞回来。
   if (state.resumeClaim && state.resumeClaim.kind === kind && toKey(state.resumeClaim.id) === key) {
     state.resumeClaim = null;
   }
+  state.resumeClaimMuted = scopeEntry(kind, key);
   pruneUnreferenced(state);
 };
-
-/** 按 id 找桶条目，找不到返回 null（给详情页判断「这本书以前听过没有」）。 */
-export const findResumeScope = (
-  state: ResumeState,
-  kind: ResumeScopeKind,
-  id: string,
-): PlayerState['resumeScopes'][number] | null => findScope(state, kind, toKey(id));
 
 /** 起播位置：只读本条记录线，接着它上次的位置（往回倒几秒）；别的线记的进度既不用也不动。 */
 export const resolveResumePosition = (
@@ -406,6 +421,9 @@ export const resolveResumePosition = (
   if (!(total >= RESUME_MIN_DURATION_SEC)) return 0;
   const position = Number(record.position) || 0;
   if (position <= RESUME_REWIND_SEC) return 0;
+  // 上次已经放到结尾（或差不到一秒）就是听完了：这时候再倒 3 秒等于「从结尾前 2 秒」
+  // 开始放，点一下播放就立刻结束，用户会以为播放坏了。
+  if (position >= total - RESUME_END_GUARD_SEC) return 0;
   return Math.max(0, Math.round(position - RESUME_REWIND_SEC));
 };
 
@@ -445,6 +463,9 @@ export const rememberResumePosition = (
     previous &&
     Math.abs(previous.position - safePosition) < 3 &&
     Math.abs(previous.duration - total) < 1;
+  // updatedAt 是给用户看的时间轴，不是心跳：位置没动就不刷新它。每秒一次的定时
+  // 记录若把它推成「刚刚」，持久化的 deep watch 会跟着每秒写一次整份续播快照。
+  const touched = !unchanged;
   if (!unchanged) {
     lines[line] = {
       position: Math.round(safePosition),
@@ -476,13 +497,26 @@ export const rememberResumePosition = (
     const scope = findScope(state, parsed.kind, parsed.id);
     const cached = readMeta(metaKey(parsed.kind, parsed.id));
     if (scope) {
-      scope.trackId = key;
-      scope.updatedAt = touch();
+      // 换歌、补上歌单信息、或者这一秒的位置真的动了，才算这张卡变了：
+      // 三者都没有时连 updatedAt 都不动，「最近在听」不会被心跳永远钉在这一张上。
+      let scopeChanged = false;
+      if (scope.trackId !== key) {
+        scope.trackId = key;
+        scopeChanged = true;
+      }
       // 歌单桶的 collection 串只在页面打开时知道，补到桶上，历史页收藏/跳转都靠它。
-      if (cached?.routeId && scope.routeId !== cached.routeId) scope.routeId = cached.routeId;
-      if (cached?.routeType && scope.routeType !== cached.routeType)
+      if (cached?.routeId && scope.routeId !== cached.routeId) {
+        scope.routeId = cached.routeId;
+        scopeChanged = true;
+      }
+      if (cached?.routeType && scope.routeType !== cached.routeType) {
         scope.routeType = cached.routeType;
-      moveToFront(state, scope);
+        scopeChanged = true;
+      }
+      if (scopeChanged || touched) {
+        scope.updatedAt = touch();
+        moveToFront(state, scope);
+      }
       trimKind(state, parsed.kind);
     } else {
       state.resumeScopes.unshift({

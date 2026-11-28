@@ -268,6 +268,8 @@ function fixture(t, kind) {
     '@/components/ui/tooltip': { showElementTooltip: () => false, hideElementTooltip() {} },
     '@/utils/locateFeedback': { createLocateFeedback: () => ({ show() {} }) },
     '@/stores/player/resume': {
+      // 归属过滤：真实实现会静音刚删掉的续播卡，这里给等价的最小实现。
+      activeResumeClaim: (state, fromQueues) => state?.resumeClaim ?? fromQueues ?? null,
       resumeRecordForScope: () => null,
       resumeRecordOfTrack: () => null,
       resumeTrackRecords: () => [],
@@ -353,6 +355,13 @@ function fixture(t, kind) {
     '../../../shared/object': object,
     '../../shared/object': object,
   };
+  // 详情页的延迟续播改成独立模块（归属感知 seek），这里加载真实实现而不是桩：
+  // 它的依赖只有自己的类型，跑真实逻辑才能验证「不是自己的点播就不 seek」。
+  deps['@/utils/deferredResume'] = load('../src/renderer/utils/deferredResume.ts', deps);
+  deps['@/composables/useDeferredResumePlay'] = load(
+    '../src/renderer/composables/useDeferredResumePlay.ts',
+    deps,
+  );
   deps['@/composables/useDetailComments'] = load(
     '../src/renderer/composables/useDetailComments.ts',
     deps,

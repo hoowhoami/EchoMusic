@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ResumeDeck from '@/components/music/ResumeDeck.vue';
+import { dialogStackOpen } from '@/components/ui/dialogStack';
 import { usePlayerStore } from '@/stores/player';
 import { usePlaylistStore } from '@/stores/playlist';
 import {
@@ -313,9 +314,9 @@ const stopRefresh = () => {
   }
 };
 /**
- * 读卡片该显示的进度：
- * - 卡指的就是正在播的这一首 → 直接用播放器的当前时间，数字每秒都在走；
- * - 否则读存储里那条记录（存储 3 秒才写一次，切走的歌就停在最后记下的位置）。
+ * 读卡片该显示的进度：永远读存储里那条记录。
+ * 卡说的是「上次听到哪」，不是「现在听到哪」——拿播放器的当前时间去顶，
+ * 正播这一首时数字会从 00:00 一路涨上去，看着就像记录被清零、重新开始记了。
  */
 const readCardRecord = (scope: ResumeScopeLike) => {
   const kind = String(scope.kind ?? '');
@@ -323,15 +324,7 @@ const readCardRecord = (scope: ResumeScopeLike) => {
   const owned = (playerStore.resumeScopes ?? []).find(
     (item) => String(item.kind) === kind && String(item.id) === id,
   );
-  const stored = playerStore.resumeRecordForScope(owned ?? scope);
-  const ownerTrack = String(owned?.trackId ?? '');
-  const playingThisOne =
-    ownerTrack !== '' && ownerTrack === String(playerStore.currentTrackId ?? '');
-  if (!playingThisOne || !playerStore.isPlaying) return stored;
-  return {
-    position: Number(playerStore.currentTime) || 0,
-    title: String(playerStore.currentTrackSnapshot?.name ?? stored?.title ?? ''),
-  };
+  return playerStore.resumeRecordForScope(owned ?? scope);
 };
 
 const startRefresh = () => {
@@ -519,9 +512,9 @@ watch(
 <template>
   <Teleport to="body">
     <Transition name="resume-hint">
+      <!-- 有对话框开着就先不画：这一层比对话框高，硬画上去会盖住设置那类弹窗 -->
       <div
-        v-if="resumeHintState.open"
-        :key="resumeHintState.token"
+        v-if="resumeHintState.open && !dialogStackOpen"
         ref="cardEl"
         class="resume-hint no-drag"
         :class="{ 'is-ready': ready, 'is-list': listExpanded }"
@@ -537,6 +530,7 @@ watch(
         <!-- 一摞卡就是搜索页那一摞：叠放、滚轮换序、单击打开、双击展开、右键删除全在 ResumeDeck 里 -->
         <ResumeDeck
           ref="deckRef"
+          :key="resumeHintState.token"
           :entries="deckEntries"
           :deletable="!resumeHintState.persistent"
           :card-width="CARD_WIDTH"

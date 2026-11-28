@@ -228,6 +228,8 @@ function setup({
     './stateMachine': stateMachine,
     './embeddedMetadata': embeddedMetadata,
     './resume': {
+      // 归属过滤：桩里没有静音卡，直接透传队列推断出的 claim。
+      activeResumeClaim: (_state, fromQueues) => fromQueues ?? null,
       resolveResumeEntry: () => 'single',
       resolveResumePosition: () => 0,
       resumeClaimFromQueues: () => null,

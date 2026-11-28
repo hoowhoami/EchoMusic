@@ -18,6 +18,7 @@ import { isPlayableSong } from '@/utils/song';
 import type { PlayerState } from './state';
 import type { ResumeScopeKind } from './resume';
 import {
+  activeResumeClaim,
   resolveResumeEntry,
   resolveResumePosition,
   resumeClaimFromQueues,
@@ -1494,6 +1495,8 @@ export const createPlaybackManager = (
     // 认领只在这次起播有效：详情页点播会带；队列上记着归属的（详情页起播那次写下的），
     // 在同一队列里点别的歌、上一首下一首也接着认，否则整张连播会掉回单曲线。
     state.resumeClaim = options?.resumeClaim ?? queueResumeClaim(options?.sourceQueueId ?? null);
+    // 新的起播就是新的一次播放：上次删卡留下的静音不再适用。
+    state.resumeClaimMuted = null;
     state.mvAudioFallbackFailureReason = '';
     deferredPreResolvedFallback = null;
     fmAdvanceId++;
@@ -1582,9 +1585,10 @@ export const createPlaybackManager = (
       albumId: track.albumId ?? null,
       ...resumeOwnership(track, state.currentSourceQueueId),
       // 认领优先用这次起播带的；没有就退回队列上记着的归属（重启恢复的队列没有起播认领）
-      claim:
-        state.resumeClaim ??
+      claim: activeResumeClaim(
+        state,
         resumeClaimFromQueues(playlistStore.playbackQueues, state.currentSourceQueueId),
+      ),
     });
     state.currentTime = resolveResumePosition(
       state,

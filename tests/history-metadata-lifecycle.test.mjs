@@ -73,6 +73,8 @@ function fixture(t) {
     },
     // 历史页读续播记录，这里只给一个空记录源。
     '@/stores/player/resume': {
+      // 归属过滤：真实实现会静音刚删掉的续播卡，这里给等价的最小实现。
+      activeResumeClaim: (state, fromQueues) => state?.resumeClaim ?? fromQueues ?? null,
       RESUME_SCOPE_LABEL: {
         audiobook: '有声',
         album: '专辑',
