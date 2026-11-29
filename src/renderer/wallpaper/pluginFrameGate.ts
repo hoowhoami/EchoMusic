@@ -37,15 +37,13 @@ const postMode = (frame: HTMLIFrameElement, mode: WallpaperFrameMode): void => {
   }
 };
 
-/** 页面里的跨源 iframe：contentDocument 为 null 就说明宿主读不到它的文档。 */
-export const crossOriginFrames = (root: Document): HTMLIFrameElement[] =>
-  Array.from(root.querySelectorAll('iframe')).filter((frame) => {
-    try {
-      return frame.contentDocument === null;
-    } catch {
-      return true;
-    }
-  });
+/**
+ * 页面里的插件画面帧：插件自己把 iframe 插进壁纸页，宿主要发的就是这些帧。
+ * 不能按「跨源」来筛——开发时宿主是 http://、插件是 file:// 才算跨源；打包后宿主页面
+ * 也是 file://，与插件帧同源，筛完一个都不剩，插件就永远收不到帧率与冻结信号。
+ */
+export const pluginFrames = (root: Document): HTMLIFrameElement[] =>
+  Array.from(root.querySelectorAll('iframe'));
 
 export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() => void) => {
   // 认到过 ack 的插件窗口。插件页重载后 contentWindow 会换一个新对象，这里自然
@@ -65,15 +63,16 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
     ackTimer = null;
   };
 
-  const everyAcked = (frames: HTMLIFrameElement[]): boolean =>
-    frames.length > 0 &&
-    frames.every((frame) => {
+  // 只要有一个帧回过话就算受控。插件会在壁纸页里插别的 iframe（内嵌视频、统计帧之类），
+  // 它们不会回 ack；要求每帧都回话会把这种壁纸误判成不受控，主进程就把它收起来了。
+  const anyAcked = (frames: HTMLIFrameElement[]): boolean =>
+    frames.some((frame) => {
       const win = frame.contentWindow;
       return win !== null && acked.has(win);
     });
 
   const sync = (): void => {
-    const frames = crossOriginFrames(document);
+    const frames = pluginFrames(document);
     if (!frames.length) {
       // 没插件在画：把状态清掉，下次装上新插件重新判定。
       clearAckTimer();
@@ -82,7 +81,7 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
     }
     const mode = readWallpaperFrameMode();
     for (const frame of frames) postMode(frame, mode);
-    if (everyAcked(frames)) {
+    if (anyAcked(frames)) {
       clearAckTimer();
       report(true);
       return;
@@ -99,12 +98,12 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
   const onMessage = (event: MessageEvent): void => {
     const data = event.data as { channel?: unknown } | null;
     if (!data || data.channel !== PLUGIN_FRAME_ACK) return;
-    // 只认页面里那些跨源插件帧发来的 ack。
-    const frames = crossOriginFrames(document);
+    // 只认页面里那些插件帧发来的 ack。
+    const frames = pluginFrames(document);
     const fromPlugin = frames.some((frame) => frame.contentWindow === event.source);
     if (!fromPlugin || !event.source) return;
     acked.add(event.source as Window);
-    if (!everyAcked(frames)) return;
+    if (!anyAcked(frames)) return;
     clearAckTimer();
     report(true);
   };

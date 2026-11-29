@@ -64,11 +64,50 @@ const frame = () => ({
   contentWindow: { postMessage: (message) => posted.push(message) },
 });
 
-test('跨源 iframe 才算插件画面，同源的不发消息', () => {
+test('页面里的 iframe 都算插件画面，同源也要发（打包后宿主与插件都是 file://）', () => {
   const same = { contentDocument: {}, contentWindow: {} };
   const cross = frame();
   frames.splice(0, frames.length, same, cross);
-  assert.deepEqual(api.crossOriginFrames(documentStub), [cross]);
+  assert.deepEqual(api.pluginFrames(documentStub), [same, cross]);
+});
+
+test('同源插件帧也要收得到设定，ack 之后照样报受控', () => {
+  posted.length = 0;
+  const same = {
+    contentDocument: {},
+    contentWindow: { postMessage: (message) => posted.push(message) },
+  };
+  frames.splice(0, frames.length, same);
+  const reports = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    ackWaitMs: 60,
+    repostMs: 1000,
+  });
+  assert.equal(posted.length, 1, '同源帧也要收到帧率设定');
+  assert.equal(posted[0].frozen, true);
+  listeners.get('message')({ data: { channel: api.PLUGIN_FRAME_ACK }, source: same.contentWindow });
+  assert.deepEqual(reports, [true]);
+  stop();
+});
+
+test('页面里还有别的 iframe 时，只要插件帧回了 ack 就算受控', () => {
+  posted.length = 0;
+  const stranger = { contentDocument: null, contentWindow: { postMessage: () => {} } };
+  const plugin = frame();
+  frames.splice(0, frames.length, stranger, plugin);
+  const reports = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    ackWaitMs: 120,
+    repostMs: 1000,
+  });
+  listeners.get('message')({
+    data: { channel: api.PLUGIN_FRAME_ACK },
+    source: plugin.contentWindow,
+  });
+  assert.deepEqual(reports, [true], '陌生帧不回话也不影响判定');
+  stop();
 });
 
 test('把当前帧率设定 postMessage 给插件，收到 ack 才认为受控', async () => {
