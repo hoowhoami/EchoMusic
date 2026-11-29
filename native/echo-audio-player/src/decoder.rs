@@ -91,6 +91,9 @@ pub struct DecoderData {
     discard_before_secs: Option<f64>,
     /// 直播流的单调连续时间轴基点（上一 chunk 结束秒数）；仅 live 时使用。
     live_chunk_end: Option<f64>,
+    /// Icecast（`icy-*` 响应头）直播流标志：无时长、不可 seek 的广播流，
+    /// 与 HLS live（FFmpeg metadata 判定）共同决定 timelineKind。
+    icecast_live: bool,
 }
 
 impl DecoderData {
@@ -102,7 +105,7 @@ impl DecoderData {
         packet_cache: PacketCacheOptions,
         stream_options: &StreamOptions,
     ) -> Result<Self, String> {
-        let (source, stream_options) =
+        let (source, stream_options, icecast_live) =
             open_decoder_input(&url, interrupt.clone(), stream_options)?;
         if !is_network_url(&url) {
             return Self::from_source(
@@ -112,6 +115,7 @@ impl DecoderData {
                 interrupt,
                 source,
                 packet_cache,
+                false,
             );
         }
         // 网络流先嗅探 HLS 签名：m3u8 交给 FFmpeg 自带 HLS demuxer（分片经
@@ -138,7 +142,7 @@ impl DecoderData {
                 interrupt.clone(),
             )
             .map_err(|e| format!("failed to create HLS decoder: {e}"))?;
-            return Self::from_reader(reader, interrupt, mix_sample_rate);
+            return Self::from_reader(reader, interrupt, mix_sample_rate, false);
         }
         Self::from_source(
             url,
@@ -147,6 +151,7 @@ impl DecoderData {
             interrupt,
             source,
             packet_cache,
+            icecast_live,
         )
     }
 
@@ -157,6 +162,7 @@ impl DecoderData {
         interrupt: Arc<AtomicBool>,
         source: Box<dyn ReadSeek>,
         packet_cache: PacketCacheOptions,
+        icecast_live: bool,
     ) -> Result<Self, String> {
         let reader = AudioReader::new_with_audio_stream_packet_cache_and_interrupt(
             source,
@@ -165,13 +171,14 @@ impl DecoderData {
             interrupt.clone(),
         )
         .map_err(|err| format!("failed to create audio decoder: {err}"))?;
-        Self::from_reader(reader, interrupt, mix_sample_rate)
+        Self::from_reader(reader, interrupt, mix_sample_rate, icecast_live)
     }
 
     fn from_reader(
         mut reader: AudioReader,
         interrupt: Arc<AtomicBool>,
         mix_sample_rate: Option<u32>,
+        icecast_live: bool,
     ) -> Result<Self, String> {
         let embedded_metadata =
             crate::embedded_metadata::EmbeddedMetadata::from_reader(&mut reader);
@@ -192,6 +199,7 @@ impl DecoderData {
             source_sample_format,
             discard_before_secs: None,
             live_chunk_end: None,
+            icecast_live,
         })
     }
 
@@ -205,9 +213,10 @@ impl DecoderData {
             .unwrap_or_default()
     }
 
-    /// 是否为直播流（HLS live 等）。直播流时长未知且不可 seek。
+    /// 是否为直播流：HLS live（引擎 metadata）或 Icecast 广播流（响应头 `icy-*`）。
+    /// 直播流时长未知且不可 seek。
     pub fn is_live(&self) -> bool {
-        self.reader.is_live()
+        self.reader.is_live() || self.icecast_live
     }
 
     /// 媒体时间轴能力，独立于未知/零时长：live/finite/unknown + 是否可 seek。

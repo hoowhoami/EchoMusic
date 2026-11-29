@@ -13,16 +13,16 @@ pub fn open(
     interrupt: Arc<AtomicBool>,
     options: &StreamOptions,
 ) -> Result<Box<dyn ReadSeek>, String> {
-    open_with_route(url, interrupt, options).map(|(source, _)| source)
+    open_with_route(url, interrupt, options).map(|(source, _, _)| source)
 }
 
-/// 打开网络源并返回实际选中的代理路由，供嵌套资源（如 HLS 分片）沿用，
-/// 避免回退到已失败的代理或直连。
+/// 打开网络源并返回实际选中的代理路由与 Icecast 直播标志，供嵌套资源（如 HLS 分片）
+/// 沿用同一代理，避免回退到已失败的代理或直连；icecast 标志由响应头 `icy-*` 判定。
 pub(super) fn open_with_route(
     url: &str,
     interrupt: Arc<AtomicBool>,
     options: &StreamOptions,
-) -> Result<(Box<dyn ReadSeek>, Option<String>), String> {
+) -> Result<(Box<dyn ReadSeek>, Option<String>, bool), String> {
     let candidates = if options.http_proxies.is_empty() {
         vec![None]
     } else {
@@ -40,7 +40,10 @@ pub(super) fn open_with_route(
             },
             interrupt.clone(),
         ) {
-            Ok(source) => return Ok((Box::new(source) as Box<dyn ReadSeek>, proxy_url)),
+            Ok(source) => {
+                let icecast_live = source.is_icecast_live();
+                return Ok((Box::new(source) as Box<dyn ReadSeek>, proxy_url, icecast_live));
+            }
             Err(error) => {
                 let can_fallback = can_fallback_proxy_candidate(&error);
                 last_error = Some(error);

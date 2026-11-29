@@ -147,6 +147,10 @@ pub struct HttpAudioSource {
     /// The total size (in bytes) of the audio file, determined via server probing.
     content_length: Option<u64>,
 
+    /// Whether the probe response carried Icecast (`icy-*`) headers, i.e. the input is a
+    /// broadcast-style live stream (radio relay) rather than a seekable finite file.
+    icecast_live: bool,
+
     /// Whether nonzero byte offsets can be reopened with a Range request.
     range_supported: bool,
 
@@ -303,7 +307,7 @@ impl HttpAudioSource {
             .map_err(|e| HttpError::Transport(e.to_string()))?;
 
         let active_token = handle.token();
-        let (content_length, range_supported, stream_end, body_reader) = rt.block_on(async {
+        let (content_length, range_supported, stream_end, body_reader, icecast_live) = rt.block_on(async {
             tokio::select! {
                 res = Self::probe_stream(&client, url, options.recv_timeout) => res,
 
@@ -317,6 +321,7 @@ impl HttpAudioSource {
             url: url.to_string(),
             client,
             content_length,
+            icecast_live,
             range_supported,
             current_pos: 0,
             body_reader: Some(body_reader),
@@ -343,6 +348,13 @@ impl HttpAudioSource {
         self.cancel_bridge_stop = Some(stop);
         self.cancel_bridge_thread = Some(thread);
         self
+    }
+
+    /// Whether the initial probe saw Icecast (`icy-*`) response headers. Such HTTP
+    /// inputs are endless broadcast streams: no duration, no seeking, no EOF.
+    #[must_use]
+    pub fn is_icecast_live(&self) -> bool {
+        self.icecast_live
     }
 
     fn sync_cancel_state(&mut self) {
@@ -390,7 +402,7 @@ impl HttpAudioSource {
         client: &Client,
         url: &str,
         recv_timeout: Duration,
-    ) -> Result<(Option<u64>, bool, Option<u64>, AsyncReader)> {
+    ) -> Result<(Option<u64>, bool, Option<u64>, AsyncReader, bool)> {
         let response = tokio::time::timeout(
             recv_timeout,
             client.get(url).header(header::RANGE, "bytes=0-").send(),
@@ -399,18 +411,27 @@ impl HttpAudioSource {
         .map_err(|_| HttpError::Timeout)?
         .map_err(|e| HttpError::Transport(e.to_string()))?;
 
-        let (content_length, range_supported, stream_end) = match response.status() {
+        // Icecast/Shoutcast broadcast relays announce themselves with `icy-*` response
+        // headers (`icy-name`, `icy-metadata`, `icy-br`, ...). Such streams are endless
+        // live broadcasts: no duration, no seeking.
+        let icecast_live = response
+            .headers()
+            .keys()
+            .any(|key| key.as_str().starts_with("icy-"));
+
+        let (content_length, range_supported, stream_end, icecast_live) = match response.status() {
             StatusCode::PARTIAL_CONTENT => {
                 let content_range = Self::parse_and_validate_content_range(&response, 0, None)?;
                 (
                     content_range.total,
                     true,
                     Some(content_range.end.saturating_add(1)),
+                    icecast_live,
                 )
             }
             StatusCode::OK => {
                 let content_length = response.content_length();
-                (content_length, false, content_length)
+                (content_length, false, content_length, icecast_live)
             }
             status => return Err(HttpError::Status(status.as_u16()).into()),
         };
@@ -421,7 +442,7 @@ impl HttpAudioSource {
         let stream = response.bytes_stream().map_err(io::Error::other);
         let reader: AsyncReader = Box::pin(StreamReader::new(stream));
 
-        Ok((content_length, range_supported, stream_end, reader))
+        Ok((content_length, range_supported, stream_end, reader, icecast_live))
     }
 
     fn parse_content_range(value: &str) -> Option<ContentRange> {
