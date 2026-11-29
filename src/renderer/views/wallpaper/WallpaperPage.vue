@@ -85,8 +85,21 @@ watch(
 const WARM_UP_PULSE_MS = 1000;
 const WARM_UP_GAPS_MS = [0, 1000, 2000, 4000];
 const warmingUp = ref(false);
+// 整轮预热（含中间那几段间隔）。间隔里 warmingUp 是 false，但画面还没露出来：
+// 这时候把插件画面显示出来只会看到它一跳一跳地换帧，所以藏与让位都按整轮算。
+const warmUpSession = ref(false);
 // 插件是否已接上帧率契约：由下面的 startPluginFrameGate 回填。
 const pluginFrameActive = ref(false);
+// 这个窗口里的插件画出过画面没有。只有「从没画出来过」才值得预热：正常暂停时最后
+// 一帧就停在屏幕上，再放开一次只会让画面动一下停一下。
+const pluginPainted = ref(false);
+// 这一轮暂停迟早要预热（插件还没画过画面，且此刻是冻着的暂停态）。接管歌词要等它
+// 走完：预热期间插件画面是藏着的，这时候把宿主歌词让出去就是整整一段空白。
+const warmUpPending = computed(
+  () => frozen.value && state.value?.reason === 'paused' && !pluginPainted.value,
+);
+// 预热期间插件已经声明要接管歌词：先记下来，等画面露出来再切，免得中途出现空白。
+let pendingPluginLyrics = false;
 let warmUpTimer: ReturnType<typeof setTimeout> | null = null;
 let warmUpGapTimer: ReturnType<typeof setTimeout> | null = null;
 const clearWarmUpTimers = () => {
@@ -95,15 +108,24 @@ const clearWarmUpTimers = () => {
   warmUpTimer = null;
   warmUpGapTimer = null;
 };
+// 醒够了：画面已经有内容，冻在这一帧上，以后不再预热。
+const finishWarmUp = () => {
+  clearWarmUpTimers();
+  warmingUp.value = false;
+  warmUpSession.value = false;
+  pluginPainted.value = true;
+};
+// 预热被打断（开始播放、窗口被盖住、插件掉了）：不再当作画好了，下次暂停再来。
 const endWarmUp = () => {
   clearWarmUpTimers();
-  // 放开这段时间正好够插件画出当前一帧；冻住之后画面就停在那一帧上。
   warmingUp.value = false;
+  warmUpSession.value = false;
 };
 const runWarmUpStep = (step: number) => {
+  if (step === 0) warmUpSession.value = true;
   const gap = WARM_UP_GAPS_MS[step];
   if (gap === undefined) {
-    warmingUp.value = false;
+    finishWarmUp();
     return;
   }
   warmUpGapTimer = setTimeout(() => {
@@ -135,9 +157,20 @@ watch(
   { immediate: true },
 );
 watch(
-  () => [frozen.value, state.value?.reason, settings.value.pauseBehavior] as const,
-  ([isFrozen, reason, pauseBehavior]) => {
-    if (!isFrozen || reason !== 'paused' || pauseBehavior !== 'freeze') {
+  () =>
+    [
+      frozen.value,
+      state.value?.reason,
+      settings.value.pauseBehavior,
+      pluginFrameActive.value,
+      pluginPainted.value,
+    ] as const,
+  ([isFrozen, reason, pauseBehavior, frameActive, painted]) => {
+    // 播过就说明插件画得出来：之后暂停直接冻住最后那帧，不再预热。
+    if (reason === 'playing' && !painted) pluginPainted.value = true;
+    // 只有「插件还没画出过画面」的暂停值得预热（冷启动那一刻）；其余暂停把最后一帧
+    // 冻住就好，再放开一次只会让人看到画面动一下停一下。
+    if (!isFrozen || reason !== 'paused' || pauseBehavior !== 'freeze' || !frameActive || painted) {
       endWarmUp();
       return;
     }
@@ -146,11 +179,18 @@ watch(
   },
   { immediate: true },
 );
-// 插件中途重载（换皮肤、重进壁纸页）：新文档又要重新加载引擎，再补一轮唤醒。
-watch(pluginFrameActive, (active) => {
+// 插件中途重载（换皮肤、重进壁纸页）：新文档要重新加载引擎，暂停状态下再补一轮唤醒。
+watch(pluginFrameActive, (active, previous) => {
+  if (active === previous) return;
+  pluginPainted.value = false;
   if (!active || !frozen.value || state.value?.reason !== 'paused') return;
   clearWarmUpTimers();
   runWarmUpStep(0);
+});
+// 预热期间插件照常排帧，但画面先藏起来：暂停时不该让人看到它反复动一下停一下。
+// 藏起来不影响绘制（实测 opacity:0 时插件仍按 60 帧在排 rAF）。
+watch(warmUpSession, (on) => document.body.classList.toggle('wallpaper-warming', on), {
+  immediate: true,
 });
 
 // 插件自绘的壁纸（3D 皮肤那类）跑在自己的文档里，上面那条 watch 送不进它：这里
@@ -228,8 +268,14 @@ const setWindowClass = (present: boolean) => {
 const PLUGIN_MODE_EVENT = 'echomusic:wallpaper-mode';
 const PLUGIN_LYRICS_EVENT = 'echomusic:wallpaper-lyrics';
 const PLUGIN_LYRICS_TIMEOUT = 3000;
+// 插件就绪得比宿主问话晚是常态（引擎、素材、iframe 都在加载）：一次问不到不能就
+// 永远当作「插件不画歌词」，隔一秒再问，最多问这么多次。
+const PLUGIN_LYRICS_RETRY_MS = 1000;
+const PLUGIN_LYRICS_RETRY_MAX = 30;
 const pluginLyrics = ref(false);
 let pluginLyricsTimer: ReturnType<typeof setTimeout> | null = null;
+let pluginLyricsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let pluginLyricsRetryCount = 0;
 // body 类名留给插件自己的样式表按需让位；宿主自己怎么让位由 LyricPage 的 prop 决定，
 // 不在这里整页隐藏（插件页就挂在歌词页内部，整页隐藏会把它一起藏掉）。
 const setPluginLyrics = (present: boolean) => {
@@ -241,27 +287,72 @@ const clearPluginLyricsTimer = () => {
   clearTimeout(pluginLyricsTimer);
   pluginLyricsTimer = null;
 };
+const clearPluginLyricsRetry = () => {
+  if (pluginLyricsRetryTimer) clearTimeout(pluginLyricsRetryTimer);
+  pluginLyricsRetryTimer = null;
+  pluginLyricsRetryCount = 0;
+};
+const askPluginLyrics = () => {
+  window.dispatchEvent(
+    new CustomEvent(PLUGIN_MODE_EVENT, { detail: { mode: settings.value.contentMode } }),
+  );
+};
+// 问完等回话：超时或回 false 都算这一轮没问到，隔一会儿再问，直到接管或次数用尽。
+const schedulePluginLyricsRetry = () => {
+  if (pluginLyricsRetryTimer) return;
+  if (pluginLyrics.value || pendingPluginLyrics) return;
+  if (pluginLyricsRetryCount >= PLUGIN_LYRICS_RETRY_MAX) return;
+  pluginLyricsRetryTimer = setTimeout(() => {
+    pluginLyricsRetryTimer = null;
+    pluginLyricsRetryCount += 1;
+    if (pluginLyrics.value || pendingPluginLyrics) return;
+    askPluginLyrics();
+    pluginLyricsTimer = setTimeout(() => {
+      pluginLyricsTimer = null;
+      setPluginLyrics(false);
+      schedulePluginLyricsRetry();
+    }, PLUGIN_LYRICS_TIMEOUT);
+  }, PLUGIN_LYRICS_RETRY_MS);
+};
 // 插件回话：只有明确声明 available 为真才接管歌词。
 const handlePluginLyrics = (event: Event) => {
   const detail = (event as CustomEvent<{ available?: boolean }>).detail;
   if (detail?.available !== true) {
     clearPluginLyricsTimer();
+    pendingPluginLyrics = false;
     setPluginLyrics(false);
+    schedulePluginLyricsRetry();
     return;
   }
   clearPluginLyricsTimer();
+  clearPluginLyricsRetry();
+  // 预热还没走完：等画面露出来再让位，否则中间会空一段。
+  if (warmUpSession.value || warmUpPending.value) {
+    pendingPluginLyrics = true;
+    return;
+  }
   setPluginLyrics(true);
 };
-// 每次切换内容模式都重新询问插件；超时按「插件没有歌词」处理。
+// 预热一结束就把攒着的接管补上。
+watch(
+  () => [warmUpSession.value, warmUpPending.value, pendingPluginLyrics] as const,
+  ([warming, pendingWarmUp, pending]) => {
+    if (warming || pendingWarmUp || !pending) return;
+    pendingPluginLyrics = false;
+    setPluginLyrics(true);
+  },
+);
+// 每次切换内容模式都重新询问插件；超时按「插件没有歌词」处理，并继续重问。
 const requestPluginLyrics = () => {
   clearPluginLyricsTimer();
+  clearPluginLyricsRetry();
+  pendingPluginLyrics = false;
   setPluginLyrics(false);
-  window.dispatchEvent(
-    new CustomEvent(PLUGIN_MODE_EVENT, { detail: { mode: settings.value.contentMode } }),
-  );
+  askPluginLyrics();
   pluginLyricsTimer = setTimeout(() => {
     pluginLyricsTimer = null;
     setPluginLyrics(false);
+    schedulePluginLyricsRetry();
   }, PLUGIN_LYRICS_TIMEOUT);
 };
 
@@ -309,7 +400,10 @@ onUnmounted(() => {
   window.removeEventListener('resize', handleWindowResize);
   window.removeEventListener(PLUGIN_LYRICS_EVENT, handlePluginLyrics);
   clearPluginLyricsTimer();
+  clearPluginLyricsRetry();
+  pendingPluginLyrics = false;
   document.body.classList.remove('wallpaper-plugin-lyrics');
+  document.body.classList.remove('wallpaper-warming');
   if (lyricRegionTimer) clearInterval(lyricRegionTimer);
   lyricRegionTimer = null;
   clearWarmUpTimers();
@@ -410,5 +504,11 @@ html.wallpaper-frozen *::before,
 html.wallpaper-frozen *::after {
   animation-play-state: paused !important;
   transition: none !important;
+}
+
+/* 预热期间插件照常排帧，但画面先不露出来：暂停时不该让人看到它反复动一下停一下。
+   只在壁纸窗口里挂这个类，不影响主窗口。 */
+body.wallpaper-warming iframe {
+  opacity: 0;
 }
 </style>
