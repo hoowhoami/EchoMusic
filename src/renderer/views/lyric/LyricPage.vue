@@ -679,7 +679,7 @@ onUnmounted(() => {
 
     <template v-else>
       <!-- 顶部工具栏：左侧收起按钮，居中写真切换或歌曲信息 -->
-      <div class="lyric-page-toolbar no-drag">
+      <div v-if="props.yieldLyricsToPlugin !== true" class="lyric-page-toolbar no-drag">
         <!-- 左侧：展开/折叠按钮 -->
         <div class="toolbar-left">
           <Button
@@ -756,8 +756,8 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 主内容区域 -->
-      <div class="lyric-page-body">
+      <!-- 主内容区域：插件接管歌词时整块卸载，宿主不再逐帧算遮罩（AMLL 那套很吃主线程） -->
+      <div v-if="props.yieldLyricsToPlugin !== true" class="lyric-page-body">
         <div
           class="lyric-page-content"
           @mouseenter="handleContentEnter"
@@ -1193,12 +1193,9 @@ onUnmounted(() => {
   flex-direction: column;
 }
 
-/* 插件在壁纸里接管歌词：宿主只让出内置歌词表面，插件内容（.plugin-lyrics-content）不受影响。
-   旧写法在壁纸页用 body 类名整页 visibility: hidden，连插件页一起藏掉了。 */
-.lyric-page.is-plugin-lyrics .lyric-page-toolbar,
-.lyric-page.is-plugin-lyrics .lyric-page-body {
-  visibility: hidden;
-}
+/* 插件在壁纸里接管歌词：内置歌词工具栏与主体由模板 v-if 直接卸载，不再靠 visibility 藏。
+   旧写法用 visibility: hidden，元素仍在文档里，AMLL 每帧还在算逐字遮罩，壁纸里那套 3D
+   就被主线程拖成十几帧。插件内容（.plugin-lyrics-content）不受影响。 */
 
 .lyric-page-content {
   flex: 1;
