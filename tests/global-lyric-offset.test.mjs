@@ -248,9 +248,11 @@ test('paused global calibration reaches now-playing/taskbar, Mini and desktop sn
     './store': { useDesktopLyricStore: () => desktop },
     '@/utils/shortcuts': {},
     '@/utils/lruMap': lruMap,
+    '@/views/lyric/portraitCollapseState': { portraitLyricCollapsed: { value: false } },
     '@/utils/playbackQueuePresentation': { getPlaybackQueuePresentation: () => ({ title: '' }) },
     '@/stores/playlist/helpers': { resolveFavoriteSongKey: () => 'a' },
     '../../shared/nowPlaying': nowPlaying,
+    '../../shared/lyricOffset': offset,
     '../../shared/lyrics': lyrics,
     '../../shared/desktopLyric': desktopLyric,
     '../../shared/miniPlayer': miniPlayer,
@@ -267,8 +269,12 @@ test('paused global calibration reaches now-playing/taskbar, Mini and desktop sn
     const dispose = await api[init]();
     t.after(dispose);
   }
-  const verify = (expected, expectedTrackOffset) => {
-    assert.equal(patches.nowPlaying.filter((p) => p.lyric).at(-1).lyric.timeOffset, expected);
+  const verify = (expected, expectedTrackOffset, expectedGlobal) => {
+    const nowPlayingLyric = patches.nowPlaying.filter((p) => p.lyric).at(-1).lyric;
+    assert.equal(nowPlayingLyric.timeOffset, expected);
+    // 镜像窗口靠这两个字段各存两份偏移，只送合计值它就得反推、会算错。
+    assert.equal(nowPlayingLyric.trackTimeOffset, expectedTrackOffset);
+    assert.equal(nowPlayingLyric.globalTimeOffset, expectedGlobal);
     assert.equal(patches.miniPlayer.filter((p) => p.lyric).at(-1).lyric.timeOffset, expected);
     const desktopPatch = patches.desktopLyric.filter((p) => 'lyricTimeOffset' in p).at(-1);
     assert.equal(desktopPatch.lyricTimeOffset, expected);
@@ -279,15 +285,15 @@ test('paused global calibration reaches now-playing/taskbar, Mini and desktop sn
   lyric.setGlobalTimeOffset(400);
   await vue.nextTick();
   await new Promise((resolve) => setTimeout(resolve, 120));
-  verify(500, 100);
+  verify(500, 100, 400);
   commands.nowPlaying('lyricOffsetReset');
   await vue.nextTick();
   await new Promise((resolve) => setTimeout(resolve, 120));
-  verify(400, 0);
+  verify(400, 0, 400);
   lyric.setGlobalTimeOffset(-300);
   await vue.nextTick();
   await new Promise((resolve) => setTimeout(resolve, 120));
-  verify(-300, 0);
+  verify(-300, 0, -300);
 });
 
 test('old profiles default to zero; global calibration persists across track changes and lyric clearing', () => {
@@ -402,6 +408,7 @@ test('SQLite persistence saves both scopes and restores them in a new store', as
       vue: vueForPersist,
       '../../shared/storePersistence': persistence,
       '@/utils/logger': { warn() {} },
+      '@/utils/windowSurface': { isWallpaperSurface: () => false },
     },
     window,
   );

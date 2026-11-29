@@ -1,10 +1,49 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import {
-  createPluginGraphicsApi,
-  configurePluginHdrCanvas,
-  mapPluginSdrPeak,
-} from '../src/renderer/plugins/runtime/graphics.ts';
+import { readFileSync } from 'node:fs';
+import { transformSync } from 'esbuild';
+
+// graphics.ts 引用壁纸帧率契约与帧预算（两者内部还有相对导入，Node 的 strip-types
+// 解析不了无扩展名的相对路径），所以这里按仓库既有做法用 esbuild 转成 CJS 再注入替身。
+// 替身保持主窗口的语义：不冻结、预算为 0，等价于每帧直接要一次 rAF。
+const loadGraphics = (): typeof import('../src/renderer/plugins/runtime/graphics.ts') => {
+  const source = transformSync(
+    readFileSync(new URL('../src/renderer/plugins/runtime/graphics.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  ).code;
+  const module: { exports: Record<string, unknown> } = { exports: {} };
+  const mocks: Record<string, unknown> = {
+    '../../wallpaper/frameContract': {
+      readWallpaperFrameMode: () => ({ fps: 60, frozen: false }),
+      onWallpaperFrameModeChange: () => () => {},
+    },
+    '../../utils/frameBudget': {
+      scheduleDrawFrame: (_key: string, draw: (now: number) => void) => {
+        const handle: { raf: number | null; timer: ReturnType<typeof setTimeout> | null } = {
+          raf: null,
+          timer: null,
+        };
+        const win = (globalThis as { window?: Window }).window;
+        handle.raf = win!.requestAnimationFrame((now) => {
+          handle.raf = null;
+          draw(now);
+        });
+        return handle;
+      },
+      cancelScheduledFrame: (handle?: { raf: number | null } | null) => {
+        if (handle?.raf == null) return;
+        (globalThis as { window?: Window }).window!.cancelAnimationFrame(handle.raf);
+      },
+    },
+  };
+  new Function('module', 'exports', 'require', source)(module, module.exports, (id: string) => {
+    if (!(id in mocks)) throw new Error('Unexpected dependency: ' + id);
+    return mocks[id];
+  });
+  return module.exports as typeof import('../src/renderer/plugins/runtime/graphics.ts');
+};
+
+const { createPluginGraphicsApi, configurePluginHdrCanvas, mapPluginSdrPeak } = loadGraphics();
 
 const originals = new Map<string, PropertyDescriptor | undefined>();
 function globalValue(name: string, value: unknown) {

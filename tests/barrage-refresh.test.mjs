@@ -34,6 +34,7 @@ function setup(getBarrage) {
     const pendingOwn = { value: [] }, recentOwn = new Map();
     const enabled = { value: true }, active = { value: true };
     const normalizeBarrageItems = value => value;
+    const isWallpaperSurface = () => false;
     ${code}
     return { load, cursor: () => cursor, advance: () => cursor++ };
   `,

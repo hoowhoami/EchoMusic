@@ -14,6 +14,7 @@ import {
   type BarrageItem,
 } from '@/utils/barrage';
 import { getBarrage } from '@/api/comment';
+import { isWallpaperSurface } from '@/utils/windowSurface';
 // 在节点插入后测量一次真实宽度（含字体、内边距和边框），不逐帧读取布局。
 // 起点、距离与时长使用同一次测量，窗口变化也不会让正在飞行的弹幕突然加速。
 const vFlightMotion: Directive<HTMLElement, number> = {
@@ -68,6 +69,9 @@ const running = computed(
     (items.value.length > 0 || pendingOwn.value.length > 0 || flights.value.length > 0),
 );
 async function load(preservePlayback = false) {
+  // 壁纸窗口是只读镜像：弹幕由宿主窗口负责，镜像自己再打一次接口既多一次请求，
+  // 失败后也没有重发通道（快照里不带弹幕），会一直停在「弹幕加载失败」。
+  if (isWallpaperSurface()) return;
   if (preservePlayback && (!enabled.value || !active.value || !props.hash)) return;
   const token = ++generation;
   if (!preservePlayback) {

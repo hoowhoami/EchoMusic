@@ -1,0 +1,96 @@
+# 壁纸帧率契约
+
+壁纸窗口的帧率不是固定值：每块屏各配一档（30–240 帧，上限由屏幕刷新率压住），桌面被别的窗口挡住时按设定的 20% 省电跑，整页看不见时完全冻结。这些限制原先只作用在宿主自己的绘制循环（`src/renderer/utils/frameBudget.ts` 的 `scheduleDrawFrame`）上，插件自绘的画面走自己的循环，宿主碰不到。
+
+从 2.3.3 起宿主把这份设定公开成契约，由插件自己遵守。
+
+## 形态
+
+```ts
+interface WallpaperFrameMode {
+  /** 目标帧率；0 表示不限（主窗口，或壁纸没设帧率）。 */
+  fps: number;
+  /** true 表示壁纸现在看不见，应当完全停止出帧。 */
+  frozen: boolean;
+}
+```
+
+- `fps` 是**上限**，不是保证值：屏幕刷新率更低时以刷新率为准，宿主也不会为插件补帧。
+- `fps: 0` 与 `fps: 30` 含义不同，前者是「不限」，后者是「最多 30 帧」，不要用 0 表示暂停（暂停看 `frozen`）。
+- 主窗口里的插件同样能读，拿到的是 `{ fps: 0, frozen: false }`。
+
+## 读取方式
+
+### 1. 歌词页插件上下文（推荐）
+
+歌词页插件拿到的 `page` 上下文里带一份响应式设定：
+
+```ts
+const fps = computed(() => props.page.state.value.view.frame.fps);
+const frozen = computed(() => props.page.state.value.view.frame.frozen);
+```
+
+`view.wallpaper`（是不是壁纸窗口）与 `view.clearBackground`（是不是仅歌词）也在同一处，可以一起判断。
+
+### 2. window 事件（自绘循环、非歌词页插件）
+
+```ts
+const MODE_EVENT = 'echomusic:wallpaper-frame';
+
+let mode = { fps: 0, frozen: false };
+window.addEventListener(MODE_EVENT, (event) => {
+  mode = (event as CustomEvent<typeof mode>).detail;
+  // 冻结解除后要主动续上循环：这里就是恢复时机
+});
+
+function tick(now: number) {
+  if (mode.frozen) return resumeLater(); // 冻结：彻底停住，等事件唤醒
+  draw(now);
+  const wait = mode.fps > 0 ? Math.max(0, 1000 / mode.fps - (performance.now() - now)) : 0;
+  wait > 0 ? setTimeout(() => requestAnimationFrame(tick), wait) : requestAnimationFrame(tick);
+}
+```
+
+### 3. `ctx.graphics` 动画循环
+
+用 `ctx.graphics.createCanvas()` 拿到画布并调用 `start(draw)` 的插件**不需要做任何事**：宿主的托管循环已经按契约排帧（冻结时停住，解除后自动续上，`fps > 0` 时按目标帧率排队）。
+
+## 注意事项
+
+- 事件只在设定**真正变化**时派发，不要指望它每帧都来；首帧之前先按 `{ fps: 0, frozen: false }` 处理。
+- 冻结期间宿主仍会让 `html` 带上 `wallpaper-frozen` 类（CSS 动画会停），但 Canvas / WebGL / Web Animations 不会自己停，必须按契约处理。
+- 插件如果把画面放进 iframe（例如自带前端应用的皮肤），父窗口收到事件后需要自己 `postMessage` 转进去，跨窗口事件不会自动送达。
+- 省电档是 20%，例如设定 144 帧时被挡住按 29 帧跑；插件按收到的 `fps` 执行即可，不必自己再算比例。
+- 「暂停时把画面留在桌面上」这种冻结，在**插件还没画出过画面**时（冷启动就处于暂停）会按退避补几次短暂唤醒（`frozen: false`，各约 1 秒，累计约 11 秒）再冻住：引擎与素材还没就绪，头一次放开画出来的常常是空场景，最后一次冻住的才是带内容的那一帧。整轮唤醒期间（含中间的间隔）宿主把插件画面藏起来（`body.wallpaper-warming iframe { opacity: 0 }`），插件照常排帧但用户看不到，露出来的直接是冻住的那一帧；这期间插件若声明接管歌词，也只记下来，等这一轮结束再让位，免得中途露出空白。播过一次之后暂停不再预热，画面立即停在最后一帧。插件不需要为此做特殊处理。
+
+## 歌词接管契约
+
+壁纸窗口里的歌词有两种来源：宿主自己的歌词页，或者皮肤插件自己画的歌词。宿主默认**不隐藏**自己的歌词页，只有插件明确声明「这一屏我能画歌词」才让位，避免出现「插件没画、宿主也藏了」的空白桌面。
+
+### 1. 宿主问：`echomusic:wallpaper-mode`
+
+```ts
+window.addEventListener('echomusic:wallpaper-mode', (event) => {
+  const { mode } = (event as CustomEvent<{ mode: 'follow' | 'lyric' }>).detail;
+  // 'follow'：内容跟随主界面歌词页；'lyric'：只把歌词铺在桌面上
+});
+```
+
+宿主在三种时机发问：壁纸页挂载后、内容模式切换后、插件运行时被重建或停用后（旧答复作废，需要重新应答）。插件就绪通常晚于挂载那一刻，所以一次问不到不会就此作罢：超时或答 `available: false` 后，宿主每秒再问一次，最多 30 次，直到插件接管。
+
+### 2. 插件答：`echomusic:wallpaper-lyrics`
+
+```ts
+window.dispatchEvent(
+  new CustomEvent('echomusic:wallpaper-lyrics', { detail: { available: true } }),
+);
+```
+
+- 只有 `available === true` 才会接管；`false`、缺字段或不回话都按「插件不画歌词」处理。
+- 宿主每轮等 3 秒；超时就先用自己的歌词页，并在之后每秒重问（最多 30 次）。插件在任意一轮答 `available: true` 都能立刻接管，不需要额外触发；唯一例外是冷启动预热那一轮——那时插件画面还藏着，接管会推迟到预热结束（见「注意事项」第 5 条）。
+- 接管后宿主**卸载**内置版式（工具栏与歌词主体整块 `v-if` 掉），不隐藏整个歌词页——插件页就挂在歌词页内部，整页隐藏会把它一起藏掉。这里必须卸载而不是 `visibility: hidden`：内置歌词用 AMLL 那套逐字遮罩，元素留在文档里就会继续每帧算遮罩、改样式，占掉主线程近三成 CPU（实测壁纸窗口只有 16 帧、画面一顿一顿的），插件自绘的画面再快也被拖住。
+- 接管期间 `body` 会带上 `wallpaper-plugin-lyrics` 类，插件可以用它调整自己的样式（例如去掉重复的留白）；这个类名只表示「歌词归插件画」，不表示宿主该不该显示页面。
+
+### 3. 与只读镜像的关系
+
+壁纸窗口是主窗口画面的只读副本：歌词、播放进度、外观全部来自快照，它自己不会再发歌词请求，也不会写回持久化状态。插件在壁纸窗口里不要依赖「写设置立即生效」这类副作用，那类写入在镜像窗口里会被丢掉。

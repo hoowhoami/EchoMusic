@@ -3,6 +3,7 @@ import type { PlaylistMeta } from '@/models/playlist';
 import logger from '@/utils/logger';
 import { mapPlaylistMeta } from '@/utils/mappers';
 import {
+  canRemoveSongsFromPlaylist,
   getPlaylistIdentityValues,
   includesPlaylistIdentity,
   matchesFavoriteEntry,
@@ -44,6 +45,16 @@ export const userActions = {
     if (!currentUserId) return false;
     const matched = this.findPlaylistByIdentity(listId);
     return !!matched && matched.listCreateUserid === currentUserId && matched.source !== 2;
+  },
+  /**
+   * 这个歌单里的歌能不能删（与「能不能改歌单信息」分开判定，见 helpers.canRemoveSongsFromPlaylist）。
+   */
+  canManagePlaylistSongs(
+    this: UserActionsStoreShape,
+    listId: string | number | null | undefined,
+    currentUserId?: number,
+  ) {
+    return canRemoveSongsFromPlaylist(this.findPlaylistByIdentity(listId), currentUserId);
   },
   getCreatedPlaylists(this: UserActionsStoreShape, currentUserId?: number) {
     if (!currentUserId) return [] as PlaylistMeta[];
