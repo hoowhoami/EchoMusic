@@ -17,6 +17,9 @@ export function connectWallpaperSync(): () => void {
   const lyricStore = useLyricStore();
   const settingStore = useSettingStore();
   let disposed = false;
+  // 上一次写进 store 的歌词行对应的快照版本与曲目，用来判断行数组是否需要重建。
+  let lastLineRevision = -1;
+  let lastLineTrackId = '';
 
   // 皮肤与视图模式跟主窗口保持一致，主窗口一换肤桌面壁纸立即跟着变。
   const applyAppearance = (appearance: NowPlayingAppearancePayload) => {
@@ -28,15 +31,24 @@ export function connectWallpaperSync(): () => void {
   };
 
   /**
-   * 快照走到这里已经是「合并后的完整态」：preload 把增量 patch 合进上一条，未变化的行数组沿用旧值。
-   * 行数组与标量是两条独立的更新线——主窗口改歌词偏移、切译文时只发标量，revision 不动。
-   * 所以这里逐字段覆盖，不按 revision 去重整包；去重会让壁纸里的偏移与译文滞后到下一次歌词刷新。
-   * 写入同值不会触发响应式更新，重复覆盖没有代价。
+   * 快照走到这里已经是「合并后的完整态」：主进程把增量 patch 合进上一条，未变化的行数组沿用旧值。
+   * 标量与行数组分开处理：标量逐字段覆盖（写入同值不会触发响应式更新，重复覆盖没有代价），
+   * 只有行数组要按 revision 去重——它每次都是新数组，见下面的说明。
    */
   const applyLyric = (lyric: NowPlayingSnapshot['lyric']) => {
-    const lines = lyricLinesFromPayload(lyric.lines ?? []);
-    lyricStore.lines = lines;
-    lyricStore.displayLines = lines;
+    // 行数组隔着 IPC 传过来，每次都是新建的（结构化克隆不保留引用身份），
+    // 所以「主窗口有没有改歌词」只能看 revision：主窗口只在歌词本身变化时抬它，
+    // 播放进度快照带的 lyric 不会抬。若照旧每次整份覆盖，displayLines 每秒会被
+    // 换成 1~4 个新数组，下游 AMLL 就把整首歌词行重建同样多次——长歌词在壁纸里
+    // 直接掉到个位数帧率。标量仍逐字段覆盖（同值写入不会触发更新）。
+    const trackId = lyric.trackId ?? '';
+    if (lyric.revision !== lastLineRevision || trackId !== lastLineTrackId) {
+      const lines = lyricLinesFromPayload(lyric.lines ?? []);
+      lyricStore.lines = lines;
+      lyricStore.displayLines = lines;
+      lastLineRevision = lyric.revision;
+      lastLineTrackId = trackId;
+    }
     lyricStore.loadedHash = lyric.trackId ?? '';
     lyricStore.hasTranslation = Boolean(lyric.hasTranslation);
     lyricStore.hasRomanization = Boolean(lyric.hasRomanization);
