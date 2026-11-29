@@ -2,6 +2,9 @@ export type PlayMode = 'sequential' | 'list' | 'random' | 'single';
 
 export type PlaybackProgressBusyReason = 'seek' | 'buffering' | null;
 
+/** 播放展示态：供跨窗口 payload（Mini 等）与 UI 判定错误/加载/播放/暂停。 */
+export type PlaybackDisplayState = 'loading' | 'playing' | 'paused' | 'error';
+
 /** User volume percentage. 100 is the source level; values above 100 are not used by the UI. */
 export const DEFAULT_PLAYER_VOLUME = 50;
 export const MIN_PLAYER_VOLUME = 0;

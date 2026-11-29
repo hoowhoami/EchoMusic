@@ -52,7 +52,8 @@ export type PlaybackDiagnostics = {
   graph: (PlayerAudioGraphSnapshot & { updatedAt: number }) | null;
 };
 
-export type PlaybackDisplayState = 'loading' | 'playing' | 'paused' | 'error';
+// 已上移 shared/playback 供跨窗口 payload 复用；此处保留再导出维持既有引用路径。
+export type { PlaybackDisplayState } from '../../../shared/playback';
 
 export type ResolvedAudioSource = {
   url: string;

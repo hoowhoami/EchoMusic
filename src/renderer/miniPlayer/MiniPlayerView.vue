@@ -8,6 +8,7 @@ import SliderRoot from '@/components/ui/SliderRoot.vue';
 import Cover from '@/components/ui/Cover.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
+import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import MiniLyricPanel from './MiniLyricPanel.vue';
 import { useVirtualList } from '@/composables/useVirtualList';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
@@ -64,6 +65,9 @@ const { isBusy: isProgressBusy, ariaLabel: progressAriaLabel } = usePlaybackProg
     playback.value?.progressBusyReason ??
     (playback.value?.isProgressBusy === true ? 'buffering' : null),
 );
+// 直播流：无时长、不可 seek，进度条换成 LIVE 徽标（数据由主窗口 payload 驱动）
+const isLiveStream = computed(() => Boolean(playback.value?.isLiveStream));
+const playbackDisplayState = computed(() => playback.value?.displayState ?? 'paused');
 const appearance = ref<MiniPlayerAppearancePayload | null>(null);
 let lastAppearanceKey = '';
 const queue = ref<MiniPlayerQueuePayload | null>(null);
@@ -1041,7 +1045,16 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <!-- 直播流：无时长、不可 seek，进度条换成 LIVE 徽标（红=异常 黄=缓冲 绿=正常） -->
+        <div v-if="isLiveStream" class="mini-live-row">
+          <LiveStatusDot
+            :display-state="playbackDisplayState"
+            :busy-reason="playback?.progressBusyReason ?? null"
+            :is-playing="Boolean(playback?.isPlaying)"
+          />
+        </div>
         <SliderRoot
+          v-else
           class="mini-progress echo-slider echo-slider-progress no-drag"
           :model-value="progressValue"
           :max="playback?.duration || 100"
@@ -1519,6 +1532,18 @@ button:disabled {
   cursor: pointer;
   display: flex;
   align-items: center;
+}
+
+/* 直播流的 LIVE 徽标占位与 mini-progress 同一足迹，整组居中 */
+.mini-live-row {
+  position: absolute;
+  left: 91px;
+  right: 16px;
+  bottom: 5px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .mini-queue {

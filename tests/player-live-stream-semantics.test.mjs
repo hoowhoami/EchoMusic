@@ -376,3 +376,35 @@ test('beginNativeTrackLoad 重置直播标记，等待新 capabilities 落定', 
   assert.equal(state.awaitingTrackLoad, true);
   assert.equal(state.nativeTrackSeq, null);
 });
+
+// ── store fileLoaded 处理器：gapless 分支必须消费能力上报 ──
+// 回归保护（2026-11-29 review P2-1）：store 的 fileLoaded 曾出现两次
+// activateGaplessPreparedTransition 调用，首次 early-return 使 gapless 分支的能力
+// 采纳成为死代码，直播流经 gapless 切入后 isLiveStream 保持上一首的 false。
+// player.ts 的编译需要完整 pinia/bridge mock 网，这里按源码切片断言处理器结构：
+// 恰好一次激活调用，且能力采纳（isCurrentSourceEvent→isLiveStream）出现在其后的
+// gapless 分支内、而非仅存在于 bind-fail 分支。
+test('fileLoaded 处理器只保留一个 gapless 激活调用且其分支消费能力上报', () => {
+  const playerStoreSource = readFileSync(
+    new URL('../src/renderer/stores/player.ts', import.meta.url),
+    'utf8',
+  );
+  const start = playerStoreSource.indexOf('fileLoaded: (payload) => {');
+  const end = playerStoreSource.indexOf('ended: (payload) => {', start);
+  assert.ok(start > 0 && end > start, 'fileLoaded 处理器锚点存在');
+  const handler = playerStoreSource.slice(start, end);
+  assert.equal(
+    handler.split('activateGaplessPreparedTransition(').length - 1,
+    1,
+    'activateGaplessPreparedTransition 必须恰好调用一次：重复调用会 early-return 吞掉后续能力采纳',
+  );
+  const gaplessCall = handler.indexOf('activateGaplessPreparedTransition(');
+  const gaplessBranchAdoption = handler.indexOf(
+    'isCurrentSourceEvent()) state.isLiveStream',
+    gaplessCall,
+  );
+  assert.ok(
+    gaplessBranchAdoption > gaplessCall,
+    'gapless 分支内必须紧跟能力采纳（gapless 提交不经过 bindNativeTrackLoad）',
+  );
+});

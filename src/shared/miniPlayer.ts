@@ -1,6 +1,10 @@
 import type { LyricLinePayload } from './lyrics';
 import type { LyricTextConversionMode } from './opencc';
-import type { PlaybackClockSnapshot, PlaybackProgressBusyReason } from './playback';
+import type {
+  PlaybackClockSnapshot,
+  PlaybackDisplayState,
+  PlaybackProgressBusyReason,
+} from './playback';
 
 export type MiniPlayerExpandDirection = 'down' | 'up';
 
@@ -47,6 +51,10 @@ export interface MiniPlayerPlaybackPayload {
   isPlaying: boolean;
   isProgressBusy?: boolean;
   progressBusyReason?: PlaybackProgressBusyReason;
+  /** 当前源是否为直播流（无时长、不可 seek）：Mini 进度条换 LIVE 徽标。 */
+  isLiveStream?: boolean;
+  /** 播放展示态，供 Mini 的直播徽标判定（红=异常 黄=缓冲 绿=正常）。 */
+  displayState?: PlaybackDisplayState;
   isFavorite: boolean;
   lyricsLabel?: string;
   volume?: number;

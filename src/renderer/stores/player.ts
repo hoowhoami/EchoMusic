@@ -1432,14 +1432,6 @@ export const usePlayerStore = defineStore(
             typeof payload?.startTime === 'number' && Number.isFinite(payload.startTime)
               ? Math.max(0, payload.startTime)
               : 0;
-          if (
-            playbackManager.activateGaplessPreparedTransition(
-              payloadSeq,
-              payloadStartTime,
-              payload?.transition,
-            )
-          )
-            return;
           const expectedPath =
             state.currentPlaybackSource?.url ?? state.currentAudioUrl ?? undefined;
           // 引擎能力上报独立于绑定语义：file-loaded 的 capabilities 是引擎对当前实际

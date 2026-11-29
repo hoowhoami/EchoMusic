@@ -4,21 +4,39 @@
 // 暂停中的直播（恢复即重新加入语义）无缓冲无异常，徽标整体静默变暗表示未在播放。
 import { computed } from 'vue';
 import { usePlayerStore } from '@/stores/player';
+import type { PlaybackDisplayState, PlaybackProgressBusyReason } from '../../../shared/playback';
 
-const player = usePlayerStore();
+const props = defineProps<{
+  /**
+   * 覆盖本地 store 的数据源：Mini 窗口由主窗口 payload 驱动，本地 store 不携带
+   * 直播语义。传入任一 prop 即走 props 通道，不实例化 player store（避免辅助窗口
+   * 的 store 副作用）；均未传入时回退本地 store（主窗口用法）。
+   */
+  displayState?: PlaybackDisplayState;
+  busyReason?: PlaybackProgressBusyReason;
+  isPlaying?: boolean;
+}>();
+
+const playerStore =
+  props.displayState === undefined &&
+  props.busyReason === undefined &&
+  props.isPlaying === undefined
+    ? usePlayerStore()
+    : null;
 
 type LiveDotStatus = 'error' | 'buffering' | 'normal';
 
 const status = computed<LiveDotStatus>(() => {
-  if (player.playbackDisplayState === 'error') return 'error';
-  if (
-    player.playbackDisplayState === 'loading' ||
-    player.playbackProgressBusyReason === 'buffering'
-  ) {
+  const displayState = props.displayState ?? playerStore?.playbackDisplayState;
+  const busyReason = props.busyReason ?? playerStore?.playbackProgressBusyReason;
+  if (displayState === 'error') return 'error';
+  if (displayState === 'loading' || busyReason === 'buffering') {
     return 'buffering';
   }
   return 'normal';
 });
+
+const isPlaying = computed(() => props.isPlaying ?? playerStore?.isPlaying ?? false);
 
 const STATUS_META = {
   error: { label: '播放异常', className: 'live-dot-error' },
@@ -32,7 +50,7 @@ const meta = computed(() => STATUS_META[status.value]);
 <template>
   <span
     class="live-status"
-    :class="{ 'live-status-idle': status === 'normal' && !player.isPlaying }"
+    :class="{ 'live-status-idle': status === 'normal' && !isPlaying }"
     role="status"
     :aria-label="`直播状态：${meta.label}`"
     :title="`直播 · ${meta.label}`"
