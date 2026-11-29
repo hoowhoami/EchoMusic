@@ -14,6 +14,7 @@ import SliderRoot from '@/components/ui/SliderRoot.vue';
 import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
+import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import { useSettingStore } from '@/stores/setting';
 import { useDesktopLyricStore } from '@/desktopLyric/store';
 import { useToastStore } from '@/stores/toast';
@@ -494,7 +495,12 @@ useResizeObserver(
   <footer ref="lyricBarRef" class="lyric-bar" data-toast-anchor="lyric-player">
     <!-- 进度条：横跨控制栏顶部，左右贴边 -->
     <div class="bar-progress-top">
+      <!-- 直播流：无时长、不可 seek，进度条换成 live 状态点（红=异常 黄=缓冲 绿=正常） -->
+      <div v-if="playerStore.isLiveStream" class="bar-live-dot-wrap">
+        <LiveStatusDot />
+      </div>
       <SliderRoot
+        v-else
         :model-value="progressValue"
         :max="playerStore.duration || 100"
         :step="0.1"
@@ -752,6 +758,13 @@ useResizeObserver(
   position: relative;
   overflow: visible;
   z-index: 10;
+}
+
+.bar-live-dot-wrap {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .bar-progress-tooltip {

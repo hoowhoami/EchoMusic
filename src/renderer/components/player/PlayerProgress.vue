@@ -10,6 +10,7 @@ import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
+import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 
 const player = usePlayerStore();
 
@@ -50,53 +51,63 @@ const displayTime = computed(() =>
 <template>
   <!-- 进度条系统 - 动态伸缩至最大值 -->
   <div class="w-full max-w-120 flex items-center gap-3 px-1 h-3.5 min-w-0">
-    <span
-      class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-right tabular-nums"
-      >{{ displayTime }}</span
-    >
-    <SliderRoot
-      :model-value="progressValue"
-      :max="player.duration || 100"
-      :step="0.1"
-      :aria-busy="isProgressBusy"
-      :aria-label="progressAriaLabel"
-      class="echo-slider echo-slider-progress relative flex items-center flex-1 min-w-0 h-4 group/progress"
-      :data-dragging="isDraggingSeek"
-      @update:model-value="handleSeek"
-      @pointerdown.capture="handleSeekStart"
-      @value-commit="handleSeekCommit"
-      @pointerup="handleSeekEnd"
-      @pointercancel="handleSeekCancel"
-    >
-      <SliderTrack class="echo-slider-track">
-        <div class="climax-mark-layer">
-          <template v-for="(mark, index) in player.climaxMarks" :key="`${mark.start}-${index}`">
-            <span
-              class="climax-tick"
-              :style="{ left: `calc(${(mark.start * 100).toFixed(3)}% - 1px)` }"
-            >
-            </span>
-            <span
-              v-if="mark.end > mark.start"
-              class="climax-tick"
-              :style="{ left: `calc(${(mark.end * 100).toFixed(3)}% - 1px)` }"
-            >
-            </span>
-          </template>
-        </div>
-        <SliderRange class="echo-slider-range">
-          <ProgressBusyOverlay v-if="isProgressBusy" />
-        </SliderRange>
-      </SliderTrack>
-      <SliderThumb
-        class="echo-slider-thumb"
+    <!-- 直播流：无时长、不可 seek，时间紧贴 LIVE 徽标，整组居中于播放按钮下方（红=异常 黄=缓冲 绿=正常） -->
+    <div v-if="player.isLiveStream" class="flex-1 flex items-center justify-center gap-2 min-w-0">
+      <span class="text-[10px] font-medium text-text-secondary shrink-0 tabular-nums">{{
+        displayTime
+      }}</span>
+      <LiveStatusDot />
+    </div>
+    <template v-else>
+      <span
+        class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-right tabular-nums"
+        >{{ displayTime }}</span
+      >
+      <SliderRoot
+        :model-value="progressValue"
+        :max="player.duration || 100"
+        :step="0.1"
+        :aria-busy="isProgressBusy"
         :aria-label="progressAriaLabel"
-        :aria-valuetext="displayTime"
-      />
-    </SliderRoot>
-    <span class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums">{{
-      formatTime(player.duration)
-    }}</span>
+        class="echo-slider echo-slider-progress relative flex items-center flex-1 min-w-0 h-4 group/progress"
+        :data-dragging="isDraggingSeek"
+        @update:model-value="handleSeek"
+        @pointerdown.capture="handleSeekStart"
+        @value-commit="handleSeekCommit"
+        @pointerup="handleSeekEnd"
+        @pointercancel="handleSeekCancel"
+      >
+        <SliderTrack class="echo-slider-track">
+          <div class="climax-mark-layer">
+            <template v-for="(mark, index) in player.climaxMarks" :key="`${mark.start}-${index}`">
+              <span
+                class="climax-tick"
+                :style="{ left: `calc(${(mark.start * 100).toFixed(3)}% - 1px)` }"
+              >
+              </span>
+              <span
+                v-if="mark.end > mark.start"
+                class="climax-tick"
+                :style="{ left: `calc(${(mark.end * 100).toFixed(3)}% - 1px)` }"
+              >
+              </span>
+            </template>
+          </div>
+          <SliderRange class="echo-slider-range">
+            <ProgressBusyOverlay v-if="isProgressBusy" />
+          </SliderRange>
+        </SliderTrack>
+        <SliderThumb
+          class="echo-slider-thumb"
+          :aria-label="progressAriaLabel"
+          :aria-valuetext="displayTime"
+        />
+      </SliderRoot>
+      <span
+        class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums"
+        >{{ formatTime(player.duration) }}</span
+      >
+    </template>
   </div>
 </template>
 

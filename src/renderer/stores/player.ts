@@ -1432,16 +1432,27 @@ export const usePlayerStore = defineStore(
             typeof payload?.startTime === 'number' && Number.isFinite(payload.startTime)
               ? Math.max(0, payload.startTime)
               : 0;
+          const expectedPath =
+            state.currentPlaybackSource?.url ?? state.currentAudioUrl ?? undefined;
+          // 引擎能力上报独立于绑定语义：file-loaded 的 capabilities 是引擎对当前实际
+          // 加载源的事实，任何采纳路径都必须消费，否则直播流会被误判为普通进度。
+          const liveFromPayload = () => payload?.capabilities?.timelineKind === 'live';
+          const isCurrentSourceEvent = () =>
+            payloadSeq != null &&
+            Number(payloadSeq) === Number(state.nativeTrackSeq) &&
+            !!expectedPath &&
+            (!payload?.path || payload.path === expectedPath);
           if (
             playbackManager.activateGaplessPreparedTransition(
               payloadSeq,
               payloadStartTime,
               payload?.transition,
             )
-          )
+          ) {
+            // gapless commit 不经过 bindNativeTrackLoad，能力上报在此补消费
+            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
             return;
-          const expectedPath =
-            state.currentPlaybackSource?.url ?? state.currentAudioUrl ?? undefined;
+          }
           if (
             state.awaitingTrackLoad &&
             (!expectedPath || (payload?.path && payload.path !== expectedPath))
@@ -1449,7 +1460,14 @@ export const usePlayerStore = defineStore(
             return;
           }
           // 新文件真正加载完成，解除切歌加载护栏，放行后续进度回报
-          if (!bindNativeTrackLoad(state, payloadSeq)) return;
+          if (!bindNativeTrackLoad(state, payloadSeq)) {
+            // 命令 ack 已完成绑定后到达的同源补充上报（如引擎迟到的真实事件）：
+            // 采信其能力上报；异源迟到事件仍按原样忽略。
+            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
+            return;
+          }
+          // 直播流时间轴（HLS live）：无时长、不可 seek，恢复播放需重新解析
+          state.isLiveStream = liveFromPayload();
           void playbackManager.completeEmbeddedMetadata();
           state.playbackEnded = false;
           setEnginePlaybackStatus(state, 'loading');
