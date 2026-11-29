@@ -10,6 +10,7 @@ import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
+import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 
 const player = usePlayerStore();
 
@@ -54,7 +55,12 @@ const displayTime = computed(() =>
       class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-right tabular-nums"
       >{{ displayTime }}</span
     >
+    <!-- 直播流：无时长、不可 seek，进度条换成 live 状态点（红=异常 黄=缓冲 绿=正常） -->
+    <div v-if="player.isLiveStream" class="flex-1 flex items-center justify-center min-w-0">
+      <LiveStatusDot />
+    </div>
     <SliderRoot
+      v-else
       :model-value="progressValue"
       :max="player.duration || 100"
       :step="0.1"
@@ -94,9 +100,11 @@ const displayTime = computed(() =>
         :aria-valuetext="displayTime"
       />
     </SliderRoot>
-    <span class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums">{{
-      formatTime(player.duration)
-    }}</span>
+    <span
+      v-if="!player.isLiveStream"
+      class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums"
+      >{{ formatTime(player.duration) }}</span
+    >
   </div>
 </template>
 

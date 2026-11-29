@@ -207,6 +207,13 @@ export class PlayerEngine {
   private lastTimeValue = -1;
   /** 当前源的时间轴能力（live/finite/unknown），由 file-loaded 事件更新 */
   private capabilitiesValue?: MediaCapabilitiesInfo;
+  /**
+   * 命令 ack 前到达的 file-loaded 事件携带的时间轴能力。native 事件常先于 load 命令
+   * 的 AsyncTask resolve 到达，此时事件被 sourcePending 门禁丢弃，但能力上报是引擎
+   * 对实际加载源的事实，loadSource 的合成 fileLoaded 必须把它带回，否则直播流
+   * （capabilities.timelineKind==='live'）会被误判为普通进度。
+   */
+  private pendingSourceCapabilities?: MediaCapabilitiesInfo;
   private normalizationEnabled = false;
   private normalizationGain = 1.0;
   private referenceLufs = DEFAULT_REFERENCE_LUFS;
@@ -311,7 +318,12 @@ export class PlayerEngine {
       ) => {
         // Explicit loads are bound by their command acknowledgement, never a late event
         // from a source that was superseded while the URL resolver was running.
-        if (this.sourcePending) return;
+        if (this.sourcePending) {
+          // 事件先于命令 ack 到达：能力上报仍是对本次加载源的事实，缓存后由
+          // loadSource 的合成 fileLoaded 带回，不能直接丢弃。
+          if (payload?.capabilities) this.pendingSourceCapabilities = payload.capabilities;
+          return;
+        }
         this.clearSeekPending();
         this.lastTimeValue = -1;
         this.lastTimeUpdateMs = 0;
@@ -439,6 +451,8 @@ export class PlayerEngine {
     ++this.sourceRevision;
     this.sourcePending = true;
     this.sourceUrl = '';
+    // 新源开始加载：上一源的能力缓存（可能来自被取代的加载）一律失效
+    this.pendingSourceCapabilities = undefined;
     this.clearSeekPending();
     this.lastTimeValue = -1;
     this.lastTimeUpdateMs = 0;
@@ -468,7 +482,14 @@ export class PlayerEngine {
       this.lastTimeUpdateMs = 0;
       this.durationValue = result.duration;
       this.events.durationChange?.(result.duration);
-      this.events.fileLoaded?.({ path: source.url, seq: result.seq, trackSeq: result.seq });
+      this.capabilitiesValue = this.pendingSourceCapabilities ?? this.capabilitiesValue;
+      this.events.fileLoaded?.({
+        path: source.url,
+        seq: result.seq,
+        trackSeq: result.seq,
+        capabilities: this.pendingSourceCapabilities,
+      });
+      this.pendingSourceCapabilities = undefined;
     })();
     this.sourceLoadPromise = loadTask;
     await loadTask;
