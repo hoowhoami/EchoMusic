@@ -371,12 +371,19 @@ const resolvedTextColor = computed(
     ),
 );
 // 歌词字体继承与颜色 CSS 变量的组装规则见 amll/hostStyle.ts。
-// 深色档保持 core 白字默认（未配置时不下发变量）；浅色档必须显式下发深色文字，
-// 并下发深色 hover 高亮（core 默认白色 6% hover 在浅底不可见）。
+// 深色档皮肤没配文字色时不下发变量（保持 core 白字默认）；但壁纸配色带了歌词色时
+// 即使皮肤没配也要下发，否则深色档会落到 core 默认白，换哪套配色字都是白的。
+// 浅色档必须显式下发深色文字，并下发深色 hover 高亮（core 默认白色 6% hover 在浅底不可见）。
+const hostTextColor = computed(
+  () =>
+    textColorOverride.value ||
+    settings.value.textColor ||
+    (lyricIsDark.value ? '' : AMLL_TEXT_COLOR_FALLBACK_LIGHT),
+);
 const playerAreaStyle = computed(() => ({
   ...buildAmllHostStyle(
     settingStore.buildLyricFontFamily(),
-    settings.value.textColor || (lyricIsDark.value ? '' : AMLL_TEXT_COLOR_FALLBACK_LIGHT),
+    hostTextColor.value,
     resolvedTextColor.value,
   ),
   ...(lyricIsDark.value ? {} : { '--amll-lp-hover-bg-color': 'rgba(0, 0, 0, 0.06)' }),
