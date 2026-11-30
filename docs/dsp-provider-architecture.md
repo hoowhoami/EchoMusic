@@ -152,6 +152,17 @@ successful configuration, the Host refreshes this value for both graph delay com
 the descriptor. Missing/invalid values retain the previous delay for backward compatibility;
 zero is a valid update. This JSON extension does not change the ABI v2 structure layout.
 
+The optional top-level `initialPaddingFrames` declares a non-source startup prefix in the
+negotiated Provider sample rate (uint32, at most the current latency). The Host discards exactly
+that many frames once per create/reset/preset change and subtracts them from presentation
+latency; same-preset controls keep stream history. EOF and same-generation preset retirement
+flush pending source before destroying the old graph. Source time is credited after final
+tempo/output resampling, and effect-only tails do not advance it. Missing/invalid/zero preserves
+legacy behavior. Different preset IDs adopt the asynchronously prepared graph instead of
+initializing it again on the filter worker; same-preset controls still configure in place.
+The finite drain guard allows at least 64 blocks and scales to six seconds at the negotiated
+sample rate, so high-rate lookahead/tails fit without allowing unbounded Provider output.
+
 ## Loading Rules
 
 - Load only an explicit user-selected native provider path.

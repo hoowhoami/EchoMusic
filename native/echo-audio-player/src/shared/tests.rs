@@ -1614,3 +1614,73 @@ fn output_restart_prerolls_when_new_device_has_a_larger_buffer() {
     assert_eq!(output, [0.5; 8]);
     assert!(!shared.ao_state.is_buffering());
 }
+
+#[test]
+#[ignore = "requires ECHOMUSIC_TEST_DSP_PROVIDER to point to a built Provider library"]
+fn seek_during_plus_retirement_keeps_filter_worker_alive() {
+    let provider_path = std::env::var("ECHOMUSIC_TEST_DSP_PROVIDER").expect("built Provider");
+    let format = MixFormat::stereo_f32(44_100);
+    let settings = DspSettings {
+        provider_path: Some(provider_path),
+        provider_preset_json: Some(r#"{"presetId":"kugou-3d-liyin-plus"}"#.into()),
+        ..DspSettings::default()
+    };
+    let (settings, graph) = crate::audio_graph::prepare_filter_graph(format, settings).unwrap();
+    let shared = Arc::new(SharedAudio::new(format, 0.05, 8.0, &settings));
+    shared.paused.store(false, Ordering::Release);
+    let _worker = crate::filter::TestFilterWorker::start_with_graph(shared.clone(), graph);
+    let chunk = |frames, value| {
+        DecodedAudioChunk::new(
+            DecodedAudioFormat {
+                sample_rate: 44_100,
+                sample_format: AudioSampleFormat::F32,
+                channels: 2,
+            },
+            frames,
+            None,
+            DecodedAudioData::F32(vec![value; frames * 2]),
+        )
+    };
+    assert!(shared
+        .push_decoded_chunk_for_generation(chunk(4096, 0.05), shared.current_decode_generation()));
+    // A deck request is queued after the source chunk. Its reply is a worker
+    // barrier, so staging cannot race the old chunk's settings snapshot.
+    assert!(shared
+        .process_transition_deck(
+            7,
+            shared.current_decode_generation(),
+            1.0,
+            crate::transition_filter::DeckFilterOperation::Preroll,
+        )
+        .unwrap()
+        .is_empty());
+    let basic = DspSettings::default();
+    let graph = crate::audio_graph::AudioFilterGraph::new(format, &basic).unwrap();
+    shared.stage_audio_effect_graph(&basic, graph, false);
+    for _ in 0..400 {
+        if shared.realtime_output.buffered_samples() >= shared.output_buffer_target_samples() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        shared.realtime_output.buffered_samples() >= shared.output_buffer_target_samples(),
+        "retiring Plus must be blocked publishing its pending source"
+    );
+    let generation = shared.reset_for_decode_resume(5.0, &basic);
+    assert!(shared.push_decoded_chunk_for_generation(chunk(4096, 0.125), generation));
+    let mut output = [0.0; 128];
+    let mut received = false;
+    for _ in 0..400 {
+        if shared.pop_into(&mut output) > 0 {
+            received = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        received,
+        "a seek cancelling the old retirement must not stop the filter worker"
+    );
+    assert!(output.iter().all(|sample| (*sample - 0.125).abs() < 1e-6));
+}

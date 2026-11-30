@@ -335,10 +335,31 @@ impl DspChain {
             .provider
             .as_ref()
             .map(|provider| {
-                f64::from(provider.info().latency_frames) / f64::from(self.eq.sample_rate.max(1))
+                f64::from(provider.presentation_latency_frames())
+                    / f64::from(self.eq.sample_rate.max(1))
             })
             .unwrap_or_default();
         provider_latency.max(self.spatial_latency_secs())
+    }
+
+    pub fn trim_provider_output_padding(&mut self, samples: &mut Vec<f32>) {
+        if let Some(provider) = self.provider.as_mut() {
+            provider.trim_output_padding(samples, self.channels);
+        }
+    }
+
+    pub fn provider_source_frame_accounting(&self) -> Option<(u64, u64)> {
+        self.provider
+            .as_ref()
+            .and_then(NativeDspProvider::source_frame_accounting)
+    }
+
+    pub fn drain_pending_provider_source(&mut self, output: &mut Vec<f32>) -> Result<(), String> {
+        if let Some(provider) = self.provider.as_mut() {
+            provider.drain_pending_source(output, self.channels)?;
+            sanitize_samples(output);
+        }
+        Ok(())
     }
 
     pub fn spatial_latency_secs(&self) -> f64 {

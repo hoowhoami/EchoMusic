@@ -20,6 +20,9 @@ pub struct AudioFilterGraph {
     converted_output: Vec<f32>,
     processed_output: Vec<f32>,
     mapped_output: Vec<f32>,
+    source_frame_epoch: Option<u64>,
+    source_frames_credited: u64,
+    source_frame_fraction: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,7 +173,8 @@ pub fn snapshot_filter_graph_with_device_output(
     });
     let effect_latency_secs = running_provider
         .map(|provider| {
-            f64::from(provider.latency_frames) / f64::from(process_format.sample_rate.max(1))
+            f64::from(provider.presentation_latency_frames())
+                / f64::from(process_format.sample_rate.max(1))
         })
         .or_else(|| builtin_effects.as_ref().map(DspChain::latency_secs))
         .unwrap_or_default();
@@ -415,6 +419,9 @@ impl AudioFilterGraph {
             converted_output: Vec::new(),
             processed_output: Vec::new(),
             mapped_output: Vec::new(),
+            source_frame_epoch: None,
+            source_frames_credited: 0,
+            source_frame_fraction: 0.0,
         })
     }
 
@@ -485,12 +492,40 @@ impl AudioFilterGraph {
     }
 
     pub fn finish(&mut self, settings: &DspSettings, output: &mut Vec<f32>) -> Result<u64, String> {
+        self.effects.update_settings(settings)?;
+        self.finish_current(output, false)
+    }
+
+    /// Retire decoded source still buffered by a lookahead Provider before a
+    /// preset swap. Do not append its unrelated reverb tail to the new preset.
+    pub fn retire_provider_source(&mut self, output: &mut Vec<f32>) -> Result<u64, String> {
+        output.clear();
+        if self.effects.provider_source_frame_accounting().is_none() {
+            return Ok(0);
+        }
+        let frames = self.finish_current(output, true)?;
+        output.truncate(self.source_output_samples(frames, output.len()));
+        Ok(frames)
+    }
+
+    /// Source-bearing PCM precedes the effect-only tail. Keeping the boundary
+    /// lets the output clock advance over delayed music, not over reverb.
+    pub fn source_output_samples(&self, source_frames: u64, output_samples: usize) -> usize {
+        if self.effects.provider_source_frame_accounting().is_none() {
+            return output_samples;
+        }
+        let frames = (source_frames as f64 / f64::from(self.tempo.speed())).round() as usize;
+        frames
+            .saturating_mul(self.output_format.channels)
+            .min(output_samples)
+    }
+
+    fn finish_current(&mut self, output: &mut Vec<f32>, retiring: bool) -> Result<u64, String> {
         output.clear();
         let mut source_frames = 0u64;
         self.converted_output.clear();
         self.converter.finish(&mut self.converted_output)?;
         if !self.converted_output.is_empty() {
-            self.effects.update_settings(settings)?;
             self.effects
                 .process_interleaved(&mut self.converted_output)?;
             output.extend_from_slice(&self.converted_output);
@@ -498,12 +533,20 @@ impl AudioFilterGraph {
         }
 
         self.converted_output.clear();
-        self.effects.drain(&mut self.converted_output)?;
+        if retiring {
+            self.effects
+                .drain_pending_provider_source(&mut self.converted_output)?;
+        } else {
+            self.effects.drain(&mut self.converted_output)?;
+        }
         if !self.converted_output.is_empty() {
             let mut effect_tail = std::mem::take(&mut self.converted_output);
-            // A drained tail has no new source frames, but it must still pass through tempo and
-            // final peak protection before it reaches the output queue.
-            self.process_graph_output(&mut effect_tail)?;
+            // Declared startup padding delays genuine source audio into the
+            // drain. Credit that prefix; only the subsequent reverb is source-free.
+            let tail_frames = self.process_graph_output(&mut effect_tail)?;
+            if self.effects.provider_source_frame_accounting().is_some() {
+                source_frames = source_frames.saturating_add(tail_frames);
+            }
             output.extend_from_slice(&effect_tail);
         }
 
@@ -511,12 +554,13 @@ impl AudioFilterGraph {
         self.tempo.finish_into(&mut self.processed_output)?;
         if !self.processed_output.is_empty() {
             soft_limit_interleaved(&mut self.processed_output);
-            source_frames = source_frames.saturating_add(tempo_source_frames(
+            let frames = tempo_source_frames(
                 self.processed_output.len(),
                 self.tempo.speed(),
                 self.process_format,
                 self.output_format,
-            ));
+            );
+            let output_start = output.len();
             self.output_converter.process(
                 self.process_format,
                 self.output_format,
@@ -524,9 +568,19 @@ impl AudioFilterGraph {
                 &mut self.mapped_output,
                 output,
             )?;
+            source_frames = source_frames.saturating_add(self.account_output_frames(
+                output.len() - output_start,
+                self.tempo.speed(),
+                frames,
+            ));
         }
         self.mapped_output.clear();
         self.output_converter.finish(&mut self.mapped_output)?;
+        source_frames = source_frames.saturating_add(self.account_output_frames(
+            self.mapped_output.len(),
+            self.tempo.speed(),
+            0,
+        ));
         output.extend_from_slice(&self.mapped_output);
         Ok(source_frames)
     }
@@ -562,6 +616,9 @@ impl AudioFilterGraph {
     }
 
     fn process_graph_output(&mut self, output: &mut Vec<f32>) -> Result<u64, String> {
+        // The decoder can feed lookahead faster than real time. Do not queue a
+        // model's explicitly declared startup padding as audible silence.
+        self.effects.trim_provider_output_padding(output);
         if output.is_empty() {
             return Ok(0);
         }
@@ -577,7 +634,7 @@ impl AudioFilterGraph {
         self.tempo
             .process_into(output, &mut self.processed_output)?;
         soft_limit_interleaved(&mut self.processed_output);
-        let source_frames = tempo_source_frames(
+        let frames = tempo_source_frames(
             self.processed_output.len(),
             speed,
             self.process_format,
@@ -591,7 +648,44 @@ impl AudioFilterGraph {
             &mut self.mapped_output,
             output,
         )?;
+        let source_frames = self.account_output_frames(output.len(), speed, frames);
         Ok(source_frames)
+    }
+
+    fn account_output_frames(&mut self, samples: usize, speed: f32, legacy_frames: u64) -> u64 {
+        if self.effects.provider_source_frame_accounting().is_none() {
+            return legacy_frames;
+        }
+        // Output resampling can retain frames between calls. Credit final PCM,
+        // including its flush, rather than crediting samples still inside SWR.
+        let epoch = self
+            .effects
+            .provider_source_frame_accounting()
+            .map(|(epoch, _)| epoch);
+        if self.source_frame_epoch != epoch {
+            self.source_frame_fraction = 0.0;
+        }
+        let exact = samples as f64 / self.output_format.channels.max(1) as f64 * f64::from(speed)
+            + self.source_frame_fraction;
+        let frames = exact.round() as u64;
+        self.source_frame_fraction = exact - frames as f64;
+        self.account_source_frames(frames)
+    }
+
+    fn account_source_frames(&mut self, frames: u64) -> u64 {
+        let Some((epoch, input_frames)) = self.effects.provider_source_frame_accounting() else {
+            return frames;
+        };
+        if self.source_frame_epoch != Some(epoch) {
+            self.source_frame_epoch = Some(epoch);
+            self.source_frames_credited = 0;
+        }
+        let total = (input_frames as f64 * f64::from(self.output_format.sample_rate.max(1))
+            / f64::from(self.process_format.sample_rate.max(1)))
+        .round() as u64;
+        let credit = frames.min(total.saturating_sub(self.source_frames_credited));
+        self.source_frames_credited = self.source_frames_credited.saturating_add(credit);
+        credit
     }
 }
 
@@ -1160,6 +1254,91 @@ mod tests {
             .skip(MIX_CHANNELS * 64)
             .take(MIX_CHANNELS * 256)
             .all(|sample| (*sample - 0.25).abs() < 0.001));
+    }
+
+    #[test]
+    #[ignore = "requires ECHOMUSIC_TEST_DSP_PROVIDER to point to a built Provider library"]
+    fn real_plus_padding_is_not_audible_and_pending_source_survives_eof_and_preset_retirement() {
+        let provider_path =
+            std::env::var("ECHOMUSIC_TEST_DSP_PROVIDER").expect("built Provider path");
+        for rate in [44_100u32, 48_000, 96_000, 192_000] {
+            for (input_frames, retiring, speed) in [
+                (1_024usize, false, 1.0),
+                (rate as usize * 2, false, 1.0),
+                (rate as usize * 2, true, 1.0),
+                (rate as usize * 2, false, 1.25),
+                (rate as usize * 2, true, 1.25),
+            ] {
+                let settings = DspSettings {
+                    speed,
+                    provider_path: Some(provider_path.clone()),
+                    provider_preset_json: Some(r#"{"presetId":"kugou-3d-liyin-plus"}"#.into()),
+                    ..DspSettings::default()
+                };
+                let format = MixFormat::stereo_f32(rate);
+                let (settings, mut graph) =
+                    prepare_filter_graph(format, settings).expect("Plus graph");
+                let descriptor = graph.provider_descriptor().unwrap();
+                assert!(descriptor.latency_frames > 32_000);
+                assert_eq!(descriptor.presentation_latency_frames(), 0);
+                assert!(graph.latency_secs() < if speed == 1.0 { 0.02 } else { 0.5 });
+                let mut output = Vec::new();
+                let mut rendered = Vec::new();
+                let mut source_frames = 0;
+                for offset in (0..input_frames).step_by(733) {
+                    let frames = (input_frames - offset).min(733);
+                    let samples = (offset..offset + frames)
+                        .flat_map(|frame| {
+                            let phase = frame as f32 * std::f32::consts::TAU / rate as f32;
+                            [0.05 * (phase * 440.0).sin(), 0.04 * (phase * 660.0).sin()]
+                        })
+                        .collect();
+                    let chunk = DecodedAudioChunk::new(
+                        DecodedAudioFormat {
+                            sample_rate: rate,
+                            sample_format: AudioSampleFormat::F32,
+                            channels: 2,
+                        },
+                        frames,
+                        None,
+                        DecodedAudioData::F32(samples),
+                    );
+                    source_frames += graph
+                        .process_decoded(&chunk, &settings, &mut output)
+                        .unwrap();
+                    rendered.extend_from_slice(&output);
+                }
+                let tail_source = if retiring {
+                    graph.retire_provider_source(&mut output).unwrap()
+                } else {
+                    graph.finish(&settings, &mut output).unwrap()
+                };
+                let source_samples = graph.source_output_samples(tail_source, output.len());
+                if retiring {
+                    assert_eq!(source_samples, output.len());
+                }
+                source_frames += tail_source;
+                rendered.extend_from_slice(&output);
+                assert_eq!(
+                    source_frames, input_frames as u64,
+                    "rate={rate}, retire={retiring}"
+                );
+                assert!(rendered.iter().all(|x| x.is_finite()));
+                let first = rendered
+                    .chunks_exact(2)
+                    .position(|f| f.iter().any(|x| x.abs() > 1e-5))
+                    .expect("audible source");
+                assert!(
+                    first < rate as usize / 100 || speed != 1.0,
+                    "startup silence at frame {first}, rate={rate}"
+                );
+                let expected_output = (input_frames as f64 / f64::from(speed)).round() as usize;
+                assert!(rendered.len() / 2 + 2 >= expected_output, "rate={rate}, speed={speed}, retire={retiring}, output={}, expected={expected_output}",rendered.len()/2);
+                if retiring {
+                    assert!((rendered.len() / 2).abs_diff(expected_output) <= 2);
+                }
+            }
+        }
     }
 
     #[test]

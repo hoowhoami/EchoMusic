@@ -281,10 +281,35 @@ fn can_reconfigure_provider_in_place(
         && current.provider_resource_json == candidate.provider_resource_json
         && process_format_for_output(mix_format, current)
             == process_format_for_output(mix_format, candidate)
+        // Different presets may construct a model or FFT graph. Adopt the
+        // candidate already prepared off-thread instead of rebuilding it on
+        // the filter worker. Live controls for the same preset keep history.
+        && same_provider_preset(
+            current.provider_preset_json.as_deref(),
+            candidate.provider_preset_json.as_deref(),
+        )
         // `configure()` has no reset-to-default command. Clearing a selected preset must adopt
         // the freshly created candidate; otherwise the active Provider keeps processing with its
         // previous preset even though settings already say None.
         && !(current.provider_preset_json.is_some() && candidate.provider_preset_json.is_none())
+}
+
+fn same_provider_preset(current: Option<&str>, candidate: Option<&str>) -> bool {
+    if current == candidate {
+        return true;
+    }
+    let preset_id = |json: Option<&str>| {
+        serde_json::from_str::<serde_json::Value>(json?)
+            .ok()?
+            .get("presetId")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    };
+    match (preset_id(current), preset_id(candidate)) {
+        (Some(current), Some(candidate)) => current == candidate,
+        _ => false,
+    }
 }
 
 fn parse_audio_effect_payload(
@@ -440,11 +465,23 @@ mod tests {
 
         let mut next_preset = candidate;
         next_preset.provider_preset_json = Some(r#"{"presetId":"vocal"}"#.to_string());
-        assert!(can_reconfigure_provider_in_place(
+        assert!(!can_reconfigure_provider_in_place(
             true,
             MixFormat::stereo_f32(48_000),
             &current,
             &next_preset,
+        ));
+        next_preset.provider_preset_json =
+            Some(r#"{"presetId":"bass","controls":{"gain":{"value":2}}}"#.to_string());
+        assert!(can_reconfigure_provider_in_place(
+            true,
+            MixFormat::stereo_f32(48_000),
+            &current,
+            &next_preset
+        ));
+        assert!(!same_provider_preset(
+            Some(r#"{"opaque":1}"#),
+            Some(r#"{"opaque":2}"#)
         ));
     }
 }

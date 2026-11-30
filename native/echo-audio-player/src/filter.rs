@@ -18,6 +18,12 @@ impl TestFilterWorker {
         let worker = spawn_filter_thread(shared.clone());
         Self(shared, Some(worker))
     }
+
+    pub(crate) fn start_with_graph(shared: Arc<SharedAudio>, graph: AudioFilterGraph) -> Self {
+        let worker = spawn_filter_thread_with_graph(shared.clone(), Some(graph))
+            .expect("prepared filter test worker should spawn");
+        Self(shared, Some(worker))
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +129,28 @@ fn run_filter(shared: Arc<SharedAudio>, initial_graph: Option<AudioFilterGraph>)
             generation = current_filter_gen;
 
             if let Some((prepared, prefer_in_place)) = staged_graph {
+                if !prefer_in_place && current_decode_gen == decode_before_update {
+                    match graph.retire_provider_source(&mut output) {
+                        Ok(source_frames) => {
+                            if !push_filter_output(
+                                &shared,
+                                &output,
+                                source_frames,
+                                decode_generation,
+                            ) {
+                                // A seek cancels old PCM publication, not the worker.
+                                continue;
+                            }
+                        }
+                        Err(err) => crate::emit_shared_event(
+                            &shared,
+                            crate::events::PlayerEvent::log(
+                                "warn",
+                                format!("previous DSP buffered source drain failed: {err}"),
+                            ),
+                        ),
+                    }
+                }
                 let (swapped, in_place_error) = match adopt_staged_graph(
                     &mut graph,
                     prepared,
@@ -233,7 +261,14 @@ fn run_filter(shared: Arc<SharedAudio>, initial_graph: Option<AudioFilterGraph>)
                     }
                 };
                 shared.set_filter_latency_secs(graph.latency_secs());
-                push_filter_output(&shared, &mut output, source_frames, decode_generation);
+                let source_samples = graph.source_output_samples(source_frames, output.len());
+                push_filter_output(
+                    &shared,
+                    &output[..source_samples],
+                    source_frames,
+                    decode_generation,
+                );
+                push_filter_output(&shared, &output[source_samples..], 0, decode_generation);
                 if shared.is_filter_generation_current(generation) {
                     shared.mark_eof();
                 }
@@ -271,7 +306,7 @@ fn adopt_staged_graph<T>(
 
 fn push_filter_output(
     shared: &SharedAudio,
-    output: &mut Vec<f32>,
+    output: &[f32],
     source_frames: u64,
     decode_generation: u64,
 ) -> bool {
