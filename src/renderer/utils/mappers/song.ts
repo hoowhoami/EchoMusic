@@ -682,6 +682,11 @@ export const mapSearchSong = (json: unknown): Song => {
 
   const albumName = normalizeText(readString(pickValue(record.AlbumName, '')));
   const cover = formatPic(readString(pickValue(record.Image, ''), ''));
+  // 上游传 tag=em 时 Auxiliary 会带 <em> 高亮标签，按纯文本展示需剥离。
+  const auxiliary = readString(pickValue(record.Auxiliary, ''))
+    .replace(/<[^>]*>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 
   return {
     id: readString(
@@ -698,6 +703,7 @@ export const mapSearchSong = (json: unknown): Song => {
     singers: artists,
     album: albumName,
     albumName,
+    auxiliary: auxiliary || undefined,
     albumId: readString(pickValue(record.AlbumID, record.AlbumId, record.albumid, '')),
     duration: parseIntSafe(pickValue(record.Duration, 0)),
     coverUrl: normalizeCoverUrl(cover, 400),

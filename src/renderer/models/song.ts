@@ -45,6 +45,8 @@ export interface Song {
   singers?: SongArtist[];
   album?: string;
   albumId?: string | number;
+  /** 搜索结果展示副标题（如「译名 : 寂静之声」或曲目说明）；按版本异动，不参与歌曲匹配。 */
+  auxiliary?: string;
   duration: number;
   coverUrl: string;
   cover?: string;
