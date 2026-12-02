@@ -2,10 +2,17 @@ import request from '@/utils/request';
 
 /**
  * 搜索
+ * @param options.tag 传 `em` 时上游会将命中关键词用 <em> 包裹返回，供界面按服务端标记高亮
  */
-export function search(keywords: string, type = 'song', page = 1, pagesize = 30) {
+export function search(
+  keywords: string,
+  type = 'song',
+  page = 1,
+  pagesize = 30,
+  options?: { tag?: string },
+) {
   return request.get('/search', {
-    params: { keywords, type, page, pagesize },
+    params: { keywords, type, page, pagesize, ...(options?.tag ? { tag: options.tag } : {}) },
   });
 }
 

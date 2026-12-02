@@ -641,6 +641,11 @@ export const mapRankSong = (json: unknown): Song => {
   };
 };
 
+// 单曲搜索带 tag=em 时，命中的标题/歌手/专辑等字段会被 <em> 包裹：纯文本字段剥离标签，
+// Auxiliary 等展示字段保留标记交给界面按服务端高亮渲染。
+const stripEmphasisTags = (value: string): string => value.replace(/<[^>]*>/g, '');
+const hasEmphasisMark = (value: string): boolean => /<em(?:\s[^>]*)?>/i.test(value);
+
 export const mapSearchSong = (json: unknown): Song => {
   const record = toRecord(json);
   const hq = getRecord(record, 'HQ') ?? EMPTY_RECORD;
@@ -662,15 +667,17 @@ export const mapSearchSong = (json: unknown): Song => {
         ),
         '',
       ),
-      name: readString(
-        pickValue(
-          (item as UnknownRecord).name,
-          (item as UnknownRecord).AuthorName,
-          (item as UnknownRecord).author_name,
-          (item as UnknownRecord).singername,
+      name: stripEmphasisTags(
+        readString(
+          pickValue(
+            (item as UnknownRecord).name,
+            (item as UnknownRecord).AuthorName,
+            (item as UnknownRecord).author_name,
+            (item as UnknownRecord).singername,
+            '',
+          ),
           '',
         ),
-        '',
       ),
     }))
     .filter((item) => item.name.length > 0);
@@ -680,30 +687,33 @@ export const mapSearchSong = (json: unknown): Song => {
   if (sq.Hash) relateGoods.push({ hash: readString(sq.Hash, ''), quality: 'flac' });
   if (hiRes.Hash) relateGoods.push({ hash: readString(hiRes.Hash, ''), quality: 'high' });
 
-  const albumName = normalizeText(readString(pickValue(record.AlbumName, '')));
+  const albumMarkup = readString(pickValue(record.AlbumName, '')).replace(/\s+/g, ' ').trim();
+  const albumName = normalizeText(stripEmphasisTags(albumMarkup));
   const cover = formatPic(readString(pickValue(record.Image, ''), ''));
-  // 上游传 tag=em 时 Auxiliary 会带 <em> 高亮标签，按纯文本展示需剥离。
-  const auxiliary = readString(pickValue(record.Auxiliary, ''))
-    .replace(/<[^>]*>/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  // Auxiliary 是纯展示文案（译名/曲目说明等任意形态），保留上游 <em> 标记，统一按服务端高亮展示。
+  const auxiliary = readString(pickValue(record.Auxiliary, '')).replace(/\s+/g, ' ').trim();
+
+  const rawTitle = stripEmphasisTags(
+    readString(pickValue(record.SongName, record.FileName, '未知歌曲')),
+  );
 
   return {
     id: readString(
       pickValue(record.MixSongID, record.Auditoid, record.Audioid, record.FileHash, ''),
     ),
-    title: readString(pickValue(record.SongName, record.FileName, '未知歌曲')),
-    name: processSongTitle(readString(pickValue(record.SongName, record.FileName, '未知歌曲'))),
+    title: rawTitle,
+    name: processSongTitle(rawTitle),
     artist: normalizeText(
       artists.length > 0
         ? artists.map((item) => item.name).join(', ')
-        : readString(pickValue(record.SingerName, '未知歌手')),
+        : stripEmphasisTags(readString(pickValue(record.SingerName, '未知歌手'))),
     ),
     artists,
     singers: artists,
     album: albumName,
     albumName,
     auxiliary: auxiliary || undefined,
+    highlights: hasEmphasisMark(albumMarkup) ? { album: albumMarkup } : undefined,
     albumId: readString(pickValue(record.AlbumID, record.AlbumId, record.albumid, '')),
     duration: parseIntSafe(pickValue(record.Duration, 0)),
     coverUrl: normalizeCoverUrl(cover, 400),

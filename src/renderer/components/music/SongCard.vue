@@ -10,6 +10,7 @@ import { usePlaylistStore } from '@/stores/playlist';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingStore } from '@/stores/setting';
 import Button from '@/components/ui/Button.vue';
+import HighlightedText from '@/components/ui/HighlightedText.vue';
 import {
   iconMessageCircle,
   iconHeart,
@@ -91,11 +92,6 @@ const songAlbumAudioId = computed(
 );
 const songIsOriginal = computed(() => Boolean(songPayload.value.isOriginal));
 const songAuxiliary = computed(() => songPayload.value.auxiliary?.trim() ?? '');
-// 搜索接口的展示副标题形如「译名 : 寂静之声」；仅该形态拆出值做主题色高亮，其余（曲目说明等）原样展示。
-const auxiliaryTranslation = computed(() => {
-  const match = /^译名\s*[:：]\s*(.+)$/.exec(songAuxiliary.value);
-  return match?.[1]?.trim() ?? '';
-});
 
 const derivedState = computed(() => getSongDerivedState(songPayload.value));
 // const isVip = computed(() => derivedState.value.isVip);
@@ -384,11 +380,7 @@ const handleFavorite = () => {
         </Button>
       </div>
       <div v-if="songAuxiliary" class="song-auxiliary text-[10px] leading-[14px] truncate">
-        <template v-if="auxiliaryTranslation">
-          <span>译名：</span>
-          <span class="song-auxiliary-value">{{ auxiliaryTranslation }}</span>
-        </template>
-        <template v-else>{{ songAuxiliary }}</template>
+        <HighlightedText :text="songAuxiliary" />
       </div>
     </div>
 
@@ -552,10 +544,6 @@ const handleFavorite = () => {
 .song-auxiliary {
   color: var(--color-text-secondary);
   font-weight: 500;
-}
-
-.song-auxiliary-value {
-  color: var(--color-primary-text);
 }
 
 .song-content {

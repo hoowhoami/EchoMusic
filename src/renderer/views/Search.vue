@@ -335,7 +335,14 @@ const applyPaginationState = (
 };
 
 const fetchSearchPage = async (keywords: string, type: SearchTabType, page = 1) => {
-  const response = await search(keywords, type, page, SEARCH_PAGE_SIZE);
+  // 单曲页要点命中词的 <em> 高亮标记，用于标题/歌手/专辑/副标题的服务端高亮；其余 tab 不支持该参数。
+  const response = await search(
+    keywords,
+    type,
+    page,
+    SEARCH_PAGE_SIZE,
+    type === 'song' ? { tag: 'em' } : undefined,
+  );
   const lists = extractSearchLists(response);
   const total = extractSearchTotal(response);
   return { lists, total };

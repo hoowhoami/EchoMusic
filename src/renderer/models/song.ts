@@ -45,8 +45,12 @@ export interface Song {
   singers?: SongArtist[];
   album?: string;
   albumId?: string | number;
-  /** 搜索结果展示副标题（如「译名 : 寂静之声」或曲目说明）；按版本异动，不参与歌曲匹配。 */
+  /** 搜索结果展示副标题（译名/曲目说明等，任意形态）；可能含服务端 <em> 高亮标记，仅用于展示，不参与歌曲匹配。 */
   auxiliary?: string;
+  /** 搜索接口 tag=em 返回的带 <em> 高亮标记文本（键为展示字段），仅用于高亮渲染。 */
+  highlights?: {
+    album?: string;
+  };
   duration: number;
   coverUrl: string;
   cover?: string;
