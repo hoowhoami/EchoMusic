@@ -21,6 +21,7 @@ import {
   addSongToPlayLast,
 } from '@/utils/playback';
 import Button from '@/components/ui/Button.vue';
+import HighlightedText from '@/components/ui/HighlightedText.vue';
 import AddToPlaylistDialog from '@/components/music/AddToPlaylistDialog.vue';
 import { useUserStore } from '@/stores/user';
 import { useScrollContainer } from '@/composables/usePageScroll';
@@ -264,6 +265,8 @@ const isAlbumClickable = (song: Song) => {
   const albumId = resolveNumericId(song.albumId);
   return Boolean(albumId && (song.album ?? '').trim());
 };
+
+const albumMarkup = (song: Song) => song.highlights?.album ?? (song.album || '未知专辑');
 
 const openAlbumDetail = (song: Song) => {
   const albumId = resolveNumericId(song.albumId);
@@ -972,7 +975,7 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
               :disabled="!isAlbumClickable(entry.data)"
               @click.stop="openAlbumDetail(entry.data)"
             >
-              {{ entry.data.album || '未知专辑' }}
+              <HighlightedText :text="albumMarkup(entry.data)" />
             </Button>
 
             <div
