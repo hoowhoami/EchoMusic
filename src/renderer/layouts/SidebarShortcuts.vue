@@ -4,7 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router';
 import Sortable from 'sortablejs';
 import { Icon } from '@iconify/vue';
-import { iconPlus, iconMinus, iconX } from '@/icons';
+import { iconChevronDown, iconPlus, iconMinus, iconX } from '@/icons';
 import PluginIcon from '@/plugins/PluginIcon.vue';
 import {
   getSidebarFunctionEntries,
@@ -48,6 +48,14 @@ void playlistCovers.hydrate();
 const open = ref(false),
   historyLoading = ref(false),
   container = ref<HTMLElement | null>(null);
+// 快捷分组折叠状态与其他侧边栏分组共用同一份持久化配置
+const shortcutsCollapsed = computed(() => settings.sidebarSectionCollapsed['shortcuts'] ?? false);
+const toggleShortcutsCollapsed = () => {
+  settings.sidebarSectionCollapsed = {
+    ...settings.sidebarSectionCollapsed,
+    shortcuts: !shortcutsCollapsed.value,
+  };
+};
 const pickerPosition = ref({ left: '250px', width: '520px' });
 let sidebarObserver: ResizeObserver | null = null;
 function positionPicker() {
@@ -255,7 +263,42 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="sidebar-shortcuts" :class="{ 'is-collapsed': collapsed }">
-    <div ref="container" class="shortcut-list" aria-label="常用功能">
+    <div v-if="!collapsed" class="shortcut-header">
+      <button
+        type="button"
+        class="shortcut-header-toggle"
+        :aria-expanded="!shortcutsCollapsed"
+        aria-controls="sidebar-shortcut-list"
+        @click="toggleShortcutsCollapsed"
+      >
+        <span>常用功能</span>
+        <Icon
+          :icon="iconChevronDown"
+          :width="10"
+          :height="10"
+          class="shortcut-collapse-arrow"
+          :class="{ '-rotate-90': shortcutsCollapsed }"
+        />
+      </button>
+      <button
+        v-tooltip="'添加快捷入口'"
+        type="button"
+        class="shortcut-add-btn action-icon"
+        aria-label="添加快捷入口"
+        aria-haspopup="dialog"
+        :aria-expanded="open"
+        @click="open = !open"
+      >
+        <Icon :icon="iconPlus" :width="12" :height="12" />
+      </button>
+    </div>
+    <div
+      id="sidebar-shortcut-list"
+      ref="container"
+      class="shortcut-list"
+      :class="{ 'is-hidden': !collapsed && shortcutsCollapsed }"
+      aria-label="常用功能"
+    >
       <div
         v-tooltip="
           collapsed
@@ -325,6 +368,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <button
+        v-if="collapsed"
         type="button"
         class="shortcut-add"
         aria-label="添加快捷入口"
@@ -334,43 +378,106 @@ onBeforeUnmount(() => {
         @focusin.stop
         @click="open = !open"
       >
-        <Icon :icon="iconPlus" :width="16" :height="16" /><span>添加快捷入口</span>
+        <Icon :icon="iconPlus" :width="16" :height="16" />
       </button>
-      <Dialog
-        v-model:open="open"
-        title="添加快捷入口"
-        show-close
-        :modal="false"
-        content-class="shortcut-picker"
-        :content-style="pickerPosition"
-      >
-        <div class="shortcut-functions-heading">
-          <h3>常用功能</h3>
-          <button
-            type="button"
-            class="shortcut-reset soft-secondary-action app-focus-ring-soft echo-button-sized echo-button-standard"
-            @click="save([...DEFAULT_SHORTCUT_KEYS])"
+    </div>
+    <Dialog
+      v-model:open="open"
+      title="添加快捷入口"
+      show-close
+      :modal="false"
+      content-class="shortcut-picker"
+      :content-style="pickerPosition"
+    >
+      <div class="shortcut-functions-heading">
+        <h3>常用功能</h3>
+        <button
+          type="button"
+          class="shortcut-reset soft-secondary-action app-focus-ring-soft echo-button-sized echo-button-standard"
+          @click="save([...DEFAULT_SHORTCUT_KEYS])"
+        >
+          恢复默认
+        </button>
+      </div>
+      <div class="shortcut-candidates">
+        <button
+          v-for="entry in functions"
+          :key="entry.key"
+          type="button"
+          :disabled="
+            (keys.includes(entry.key) && !canRemove(entry)) ||
+            (entry.disabled && !keys.includes(entry.key))
+          "
+          :aria-label="`${keys.includes(entry.key) && !canRemove(entry) ? '至少保留一个入口：' : keys.includes(entry.key) ? '移除' : '添加'}${entry.title}`"
+          :aria-pressed="keys.includes(entry.key)"
+          @click="toggle(entry)"
+        >
+          <PluginIcon :icon="entry.icon" :width="23" :height="23" />
+          <span
+            >{{ entry.title }}<small v-if="entry.source">{{ entry.source }}</small></span
           >
-            恢复默认
-          </button>
-        </div>
-        <div class="shortcut-candidates">
+          <Icon :icon="keys.includes(entry.key) ? iconMinus : iconPlus" :width="18" :height="18" />
+        </button>
+      </div>
+      <section class="shortcut-picker-section" aria-labelledby="shortcut-artists-heading">
+        <h3 id="shortcut-artists-heading">常听艺人</h3>
+        <div v-if="artistCandidates.length" class="shortcut-artists">
           <button
-            v-for="entry in functions"
+            v-for="entry in artistCandidates"
             :key="entry.key"
             type="button"
-            :disabled="
-              (keys.includes(entry.key) && !canRemove(entry)) ||
-              (entry.disabled && !keys.includes(entry.key))
-            "
-            :aria-label="`${keys.includes(entry.key) && !canRemove(entry) ? '至少保留一个入口：' : keys.includes(entry.key) ? '移除' : '添加'}${entry.title}`"
+            :disabled="keys.includes(entry.key) && !canRemove(entry)"
+            :aria-label="`${keys.includes(entry.key) ? '移除' : '添加'}艺人${entry.title}`"
             :aria-pressed="keys.includes(entry.key)"
             @click="toggle(entry)"
           >
-            <PluginIcon :icon="entry.icon" :width="23" :height="23" />
-            <span
-              >{{ entry.title }}<small v-if="entry.source">{{ entry.source }}</small></span
-            >
+            <Icon
+              class="shortcut-resource-action"
+              :icon="keys.includes(entry.key) ? iconMinus : iconPlus"
+              :width="18"
+              :height="18"
+            />
+            <Avatar
+              :src="entry.resource?.image"
+              :alt="entry.title"
+              :size="64"
+              :show-skeleton="false"
+              error-class="!opacity-50"
+              class="shortcut-artist-avatar rounded-full"
+            />
+            <span class="shortcut-resource-label">{{ entry.title }}</span>
+          </button>
+        </div>
+        <p v-else class="shortcut-picker-empty">
+          {{
+            historyLoading
+              ? '正在加载播放记录…'
+              : history.hydrated
+                ? '播放歌曲后，常听艺人会出现在这里'
+                : '暂时无法加载播放记录，请稍后重试'
+          }}
+        </p>
+      </section>
+      <section class="shortcut-picker-section" aria-labelledby="shortcut-playlists-heading">
+        <h3 id="shortcut-playlists-heading">最近常听</h3>
+        <div v-if="playlistCandidates.length" class="shortcut-playlists">
+          <button
+            v-for="entry in playlistCandidates"
+            :key="entry.key"
+            type="button"
+            :disabled="keys.includes(entry.key) && !canRemove(entry)"
+            :aria-label="`${keys.includes(entry.key) ? '移除' : '添加'}歌单${entry.title}`"
+            :aria-pressed="keys.includes(entry.key)"
+            @click="toggle(entry)"
+          >
+            <Cover
+              :url="entry.resource?.image"
+              :alt="entry.title"
+              :width="36"
+              :height="36"
+              :border-radius="5"
+            />
+            <span>{{ entry.title }}</span>
             <Icon
               :icon="keys.includes(entry.key) ? iconMinus : iconPlus"
               :width="18"
@@ -378,76 +485,9 @@ onBeforeUnmount(() => {
             />
           </button>
         </div>
-        <section class="shortcut-picker-section" aria-labelledby="shortcut-artists-heading">
-          <h3 id="shortcut-artists-heading">常听艺人</h3>
-          <div v-if="artistCandidates.length" class="shortcut-artists">
-            <button
-              v-for="entry in artistCandidates"
-              :key="entry.key"
-              type="button"
-              :disabled="keys.includes(entry.key) && !canRemove(entry)"
-              :aria-label="`${keys.includes(entry.key) ? '移除' : '添加'}艺人${entry.title}`"
-              :aria-pressed="keys.includes(entry.key)"
-              @click="toggle(entry)"
-            >
-              <Icon
-                class="shortcut-resource-action"
-                :icon="keys.includes(entry.key) ? iconMinus : iconPlus"
-                :width="18"
-                :height="18"
-              />
-              <Avatar
-                :src="entry.resource?.image"
-                :alt="entry.title"
-                :size="64"
-                :show-skeleton="false"
-                error-class="!opacity-50"
-                class="shortcut-artist-avatar rounded-full"
-              />
-              <span class="shortcut-resource-label">{{ entry.title }}</span>
-            </button>
-          </div>
-          <p v-else class="shortcut-picker-empty">
-            {{
-              historyLoading
-                ? '正在加载播放记录…'
-                : history.hydrated
-                  ? '播放歌曲后，常听艺人会出现在这里'
-                  : '暂时无法加载播放记录，请稍后重试'
-            }}
-          </p>
-        </section>
-        <section class="shortcut-picker-section" aria-labelledby="shortcut-playlists-heading">
-          <h3 id="shortcut-playlists-heading">最近常听</h3>
-          <div v-if="playlistCandidates.length" class="shortcut-playlists">
-            <button
-              v-for="entry in playlistCandidates"
-              :key="entry.key"
-              type="button"
-              :disabled="keys.includes(entry.key) && !canRemove(entry)"
-              :aria-label="`${keys.includes(entry.key) ? '移除' : '添加'}歌单${entry.title}`"
-              :aria-pressed="keys.includes(entry.key)"
-              @click="toggle(entry)"
-            >
-              <Cover
-                :url="entry.resource?.image"
-                :alt="entry.title"
-                :width="36"
-                :height="36"
-                :border-radius="5"
-              />
-              <span>{{ entry.title }}</span>
-              <Icon
-                :icon="keys.includes(entry.key) ? iconMinus : iconPlus"
-                :width="18"
-                :height="18"
-              />
-            </button>
-          </div>
-          <p v-else class="shortcut-picker-empty">播放过的歌单会出现在这里</p>
-        </section>
-      </Dialog>
-    </div>
+        <p v-else class="shortcut-picker-empty">播放过的歌单会出现在这里</p>
+      </section>
+    </Dialog>
   </div>
 </template>
 <style scoped>
@@ -455,10 +495,73 @@ onBeforeUnmount(() => {
   padding: 0 16px;
   flex-shrink: 0;
 }
+.shortcut-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+  margin-bottom: 6px;
+  padding: 0 14px;
+  user-select: none;
+}
+.shortcut-header-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.shortcut-header-toggle:hover {
+  color: var(--text-main);
+}
+.shortcut-collapse-arrow {
+  opacity: 0.5;
+  transition: transform 0.2s ease;
+}
+.shortcut-add-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--icon-main);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.shortcut-add-btn:hover {
+  background: var(--control-hover-bg);
+  color: var(--text-main);
+}
 .shortcut-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  max-height: 1600px;
+  overflow: hidden;
+  opacity: 1;
+  transition:
+    max-height 0.25s ease,
+    opacity 0.2s ease;
+}
+.shortcut-list.is-hidden {
+  max-height: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 .shortcut-card,
 .shortcut-add {
@@ -554,19 +657,17 @@ onBeforeUnmount(() => {
   background: var(--control-active-bg);
   color: var(--text-main);
 }
+/* 折叠态（rail）保留 38px 图标式添加入口 */
 .shortcut-add {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  min-height: 34px;
-  margin-top: 4px;
-  padding: 6px 14px;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  padding: 0;
   border: 1px dashed var(--border-strong);
   background: transparent;
   color: var(--text-secondary);
-  font-size: 13px;
-  text-align: left;
   cursor: pointer;
   transition:
     background-color var(--motion-duration-fast) var(--motion-ease-standard),
@@ -606,23 +707,15 @@ onBeforeUnmount(() => {
 .is-collapsed .shortcut-label {
   display: none;
 }
-.is-collapsed .shortcut-add {
-  width: 38px;
-  height: 38px;
-  min-height: 0;
-  margin-top: 0;
-  padding: 0;
-  justify-content: center;
-  gap: 0;
-}
-.is-collapsed .shortcut-add span {
-  display: none;
-}
 @media (prefers-reduced-motion: reduce) {
   .shortcut-card,
   .shortcut-icon,
   .shortcut-remove,
-  .shortcut-add {
+  .shortcut-add,
+  .shortcut-list,
+  .shortcut-collapse-arrow,
+  .shortcut-add-btn,
+  .shortcut-header-toggle {
     transition: none;
   }
 }
