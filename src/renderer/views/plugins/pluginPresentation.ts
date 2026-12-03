@@ -9,6 +9,7 @@ export const getPluginFeatureTags = (manifest: EchoPluginManifest) => {
   if (manifest.capabilities?.lyrics) tags.push('歌词解析');
   if (manifest.capabilities?.lyricsPage) tags.push('歌词页界面');
   if (manifest.capabilities?.audioSource) tags.push('音源解析');
+  if (manifest.capabilities?.favorites) tags.push('自定义收藏');
   if (manifest.capabilities?.audioSpectrum) tags.push('音频频谱');
   if (manifest.capabilities?.backups) tags.push('备份与恢复');
   if (manifest.capabilities?.kugouApi) tags.push('酷狗 API');

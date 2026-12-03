@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 插件自定义曲目可接入宿主红心收藏：支持播放栏、歌词页、Mini 与任务栏状态同步、异步取消和失败反馈（`favorites` 能力 + `ctx.player.favorites.registerProvider`）
 - 空格键暂停/播放当前歌曲
 - 新增音效市场搜索功能
 - 应用菜单「窗口」新增「关闭窗口」项，快捷键 ⌘W（Windows / Linux 为 Ctrl+W）

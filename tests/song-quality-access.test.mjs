@@ -628,6 +628,18 @@ const controlsFixture = (t, api, user) => {
     '@/utils/format': { formatCompactBytes: () => '' },
     '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
     '@/icons': {},
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      resolveTrackFavoriteView: (song, catalogFavorite) => ({
+        available: true,
+        known: true,
+        favorite: song && typeof catalogFavorite === 'function' ? catalogFavorite(song) : false,
+        loading: false,
+        busy: false,
+        error: '',
+      }),
+      togglePluginFavoriteForSong: () => {},
+    },
   });
   return { ...f, player, settings, selections, controls: controlsModule.usePlayerControls() };
 };

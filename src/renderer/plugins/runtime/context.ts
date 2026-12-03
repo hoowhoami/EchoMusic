@@ -262,7 +262,7 @@ export const createPluginContext = (
     },
     player: createPlayerApi(descriptor, apiDeps, host.pinia),
     audio: createAudioApi(descriptor, apiDeps),
-    playlist: createPlaylistApi(host.pinia),
+    playlist: createPlaylistApi(descriptor.id, host.pinia),
     lyric: lyricStore,
     lyrics: createLyricsApi(descriptor, apiDeps),
     lyricEffects: createLyricEffectsApi(descriptor, apiDeps),

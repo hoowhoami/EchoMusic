@@ -10,6 +10,11 @@ import { executeShortcutCommand } from '@/utils/shortcuts';
 import { setWithLimit } from '@/utils/lruMap';
 import type { Song } from '@/models/song';
 import { resolveFavoriteSongKey } from '@/stores/playlist/helpers';
+import {
+  favoriteExtensionsRevision,
+  isPluginCustomSong,
+  pluginFavoriteStateForSong,
+} from '@/plugins/favorites';
 import type {
   NowPlayingCommand,
   NowPlayingPlaybackPayload,
@@ -81,6 +86,8 @@ const isCurrentTrackFromFavoritesQueue = (track: Song) => {
 const resolveFavoriteState = (track: Song): boolean => {
   const playerStore = usePlayerStore();
   const playlistStore = usePlaylistStore();
+  // 插件自定义曲目的收藏由插件提供方维护，不进入酷狗收藏缓存。
+  if (isPluginCustomSong(track)) return pluginFavoriteStateForSong(track).favorite;
   const cacheKey = resolveFavoriteCacheKey(track, playerStore.currentTrackId);
 
   if (playlistStore.isFavoriteSong(track)) {
@@ -345,6 +352,7 @@ export const initNowPlayingSync = async () => {
         seekTimestamp,
         favorites,
         favoritesLoaded,
+        favoriteExtensionsRevision,
         () => resolveCurrentPlaybackQueue()?.songs?.length ?? 0,
       ],
       scheduleProgressSync,

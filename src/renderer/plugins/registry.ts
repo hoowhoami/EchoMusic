@@ -14,6 +14,7 @@ import {
   type CoverFallbackResolver,
 } from './coverFallback';
 import { removeAudioSourceResolversByPlugin } from './audioSource';
+import { removePluginFavoriteProvidersByPlugin } from './favorites';
 import { removeLyricResolversByPlugin } from './lyrics';
 import { removeLyricEffectsByPlugin } from './lyricEffects';
 
@@ -201,6 +202,7 @@ export const removePluginContributions = (pluginId: string) => {
   removeAudioSourceResolversByPlugin(pluginId);
   removeLyricResolversByPlugin(pluginId);
   removeLyricEffectsByPlugin(pluginId);
+  removePluginFavoriteProvidersByPlugin(pluginId);
 };
 
 export const createPluginUiApi = (

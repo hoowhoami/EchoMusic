@@ -547,12 +547,22 @@ export const queueActions = {
     this.syncLegacyPlaybackState();
     this.persistQueueMetaToStorage(targetQueue);
   },
-  removeFromQueue(this: QueueStoreShape, songId: string | number, queueId?: string | number) {
+  removeFromQueue(
+    this: QueueStoreShape,
+    songId: string | number,
+    queueId?: string | number,
+    pluginSource?: string,
+  ) {
     const id = String(songId ?? '');
+    // 插件曲目 id 是插件内局部值：提供命名空间时精确移除，避免误删其它插件的同 id 曲目。
+    const namespace = typeof pluginSource === 'string' ? pluginSource.trim() : '';
+    const isTarget = (song: Song) =>
+      String(song.id) === id &&
+      (!namespace || String(song.pluginSource ?? '').trim() === namespace);
     const targetQueue = this.ensurePlaybackQueue(queueId != null ? String(queueId) : undefined);
     const previousSongCount = targetQueue.songs.length;
     const previousQueuedCount = targetQueue.queuedNextTrackIds.length;
-    targetQueue.songs = toRawSongList(targetQueue.songs.filter((song) => String(song.id) !== id));
+    targetQueue.songs = toRawSongList(targetQueue.songs.filter((song) => !isTarget(song)));
     targetQueue.songCount = targetQueue.songs.length;
     targetQueue.queuedNextTrackIds = targetQueue.queuedNextTrackIds.filter((item) => item !== id);
     if (targetQueue.currentTrackId === id) {

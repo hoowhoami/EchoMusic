@@ -113,9 +113,16 @@ export const findLikedPlaylist = (playlists: PlaylistMeta[]): PlaylistMeta | und
 };
 
 export const resolveSongQueueKey = (song: Song): string => {
-  if (String(song.mixSongId ?? '0') !== '0') return `mx:${String(song.mixSongId)}`;
-  if (song.hash) return `hash:${song.hash.toLowerCase()}`;
-  return `id:${String(song.id)}`;
+  const base =
+    String(song.mixSongId ?? '0') !== '0'
+      ? `mx:${String(song.mixSongId)}`
+      : song.hash
+        ? `hash:${song.hash.toLowerCase()}`
+        : `id:${String(song.id)}`;
+  // 插件自定义曲目的 id/hash 是插件内局部值：队列身份必须带宿主命名空间，
+  // 否则不同插件的同 id/hash 曲目会互相顶掉（后入队者被静默丢弃）。
+  const namespace = String(song.pluginSource ?? '').trim();
+  return namespace ? `pl:${namespace}\u001f${base}` : base;
 };
 
 export const dedupeSongs = (songs: Song[]): Song[] => {

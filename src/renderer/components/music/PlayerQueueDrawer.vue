@@ -474,13 +474,18 @@ const handleRemove = async (song: Song) => {
   const queue = previewQueue.value;
   if (!queue) return;
   const targetId = String(song.id);
+  const namespace = String(song.pluginSource ?? '').trim();
+  // 插件曲目 id 是插件内局部值，移除时按命名空间精确匹配。
+  const isTarget = (item: Song) =>
+    String(item.id) === targetId &&
+    (!namespace || String(item.pluginSource ?? '').trim() === namespace);
   const list = queue.songs;
-  const index = list.findIndex((item) => String(item.id) === targetId);
+  const index = list.findIndex((item) => isTarget(item));
   if (index === -1) return;
 
   const wasPlaying = playerStore.isPlaying;
-  const nextList = list.filter((item) => String(item.id) !== targetId);
-  playlistStore.removeFromQueue(targetId, queue.id);
+  const nextList = list.filter((item) => !isTarget(item));
+  playlistStore.removeFromQueue(targetId, queue.id, namespace);
 
   if (
     queue.id !== currentPlaybackQueue.value?.id ||

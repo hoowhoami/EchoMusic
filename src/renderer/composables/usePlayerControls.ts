@@ -28,6 +28,11 @@ import {
   iconVolume1,
   iconVolumeX,
 } from '@/icons';
+import {
+  isPluginCustomSong,
+  resolveTrackFavoriteView,
+  togglePluginFavoriteForSong,
+} from '@/plugins/favorites';
 
 export const playModeOptions = [
   { value: 'sequential', label: '顺序播放', icon: iconRepeatOff },
@@ -70,16 +75,42 @@ export function usePlayerControls() {
   });
 
   // ── 收藏 ──
-  const isFavorite = computed(() =>
-    currentTrack.value ? playlist.isFavoriteSong(currentTrack.value as Song) : false,
+  // 插件自定义曲目走收藏注册表（provider 异步读写），其余曲目沿用酷狗收藏。
+  const favoriteView = computed(() =>
+    resolveTrackFavoriteView(
+      currentTrack.value ?? null,
+      (song) => playlist.isFavoriteSong(song),
+      playlist.favoritesLoaded,
+    ),
   );
+  const isFavorite = computed(() => favoriteView.value.favorite);
+  const favoriteAvailable = computed(() => favoriteView.value.available);
+  const favoriteKnown = computed(() => favoriteView.value.known);
+  const favoriteLoading = computed(() => favoriteView.value.loading);
+  const favoriteBusy = computed(() => favoriteView.value.busy);
+  const favoriteError = computed(() => favoriteView.value.error);
+  const favoriteText = computed(() => {
+    if (!currentTrack.value) return '收藏';
+    if (!favoriteView.value.available) return '此曲目不支持收藏';
+    if (favoriteView.value.loading) return '正在读取收藏状态';
+    if (favoriteView.value.busy) return '正在保存收藏状态';
+    if (isPluginCustomSong(currentTrack.value) && favoriteView.value.error) {
+      return favoriteView.value.error;
+    }
+    return favoriteView.value.favorite ? '取消收藏' : '收藏';
+  });
 
   const toggleFavorite = () => {
-    if (!currentTrack.value) return;
+    const track = currentTrack.value;
+    if (!track) return;
+    if (isPluginCustomSong(track)) {
+      togglePluginFavoriteForSong(track, true);
+      return;
+    }
     if (isFavorite.value) {
-      return playlist.removeFavoriteSong(currentTrack.value);
+      return playlist.removeFavoriteSong(track);
     } else {
-      return playlist.addToFavorites(currentTrack.value);
+      return playlist.addToFavorites(track);
     }
   };
 
@@ -556,6 +587,12 @@ export function usePlayerControls() {
     currentPlaybackQueue,
     // 收藏
     isFavorite,
+    favoriteAvailable,
+    favoriteKnown,
+    favoriteLoading,
+    favoriteBusy,
+    favoriteError,
+    favoriteText,
     toggleFavorite,
     // 播放模式
     playModeLabel,
