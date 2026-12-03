@@ -1,6 +1,7 @@
 import { usePlayerStore } from '@/stores/player';
 import { usePlaylistStore } from '@/stores/playlist';
 import { useSettingStore } from '@/stores/setting';
+import { isPluginCustomSong, togglePluginFavoriteForSong } from '@/plugins/favorites';
 import { useDesktopLyricStore } from '@/desktopLyric/store';
 import { useLyricStore } from '@/stores/lyric';
 import { useToastStore } from '@/stores/toast';
@@ -479,6 +480,10 @@ export const executeShortcutCommand = (command: ShortcutCommand) => {
       playlistStore.favorites.find((s) => s.id === playerStore.currentTrackId) ||
       playerStore.currentTrackSnapshot;
     if (!track) return;
+    if (isPluginCustomSong(track)) {
+      togglePluginFavoriteForSong(track, true);
+      return;
+    }
     const exists = playlistStore.favorites.some((s) => s.id === track.id);
     if (exists) playlistStore.removeFromFavorites(track.id);
     else playlistStore.addToFavorites(track);

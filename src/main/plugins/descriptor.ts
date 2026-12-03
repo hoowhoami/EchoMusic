@@ -251,6 +251,9 @@ const validateManifestCapabilities = (manifest: EchoPluginManifest) => {
   if (capabilities.downloads !== undefined && typeof capabilities.downloads !== 'boolean') {
     return 'manifest.capabilities.downloads 必须是布尔值';
   }
+  if (capabilities.favorites !== undefined && typeof capabilities.favorites !== 'boolean') {
+    return 'manifest.capabilities.favorites 必须是布尔值';
+  }
   if (capabilities.lyricEffects !== undefined && typeof capabilities.lyricEffects !== 'boolean') {
     return 'manifest.capabilities.lyricEffects 必须是布尔值';
   }

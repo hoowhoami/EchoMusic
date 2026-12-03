@@ -36,6 +36,12 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
   const controls = {
     player: vue.reactive({ playMode: 'sequential' }),
     isFavorite: vue.ref(false),
+    favoriteAvailable: vue.ref(true),
+    favoriteKnown: vue.ref(true),
+    favoriteLoading: vue.ref(false),
+    favoriteBusy: vue.ref(false),
+    favoriteError: vue.ref(''),
+    favoriteText: vue.ref('收藏'),
     toggleFavorite: () => {
       controls.isFavorite.value = !controls.isFavorite.value;
     },
@@ -49,6 +55,8 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
   };
   controls.settingStore = settings;
   controls.desktopLyricStore = { settings: { enabled: false } };
+  // favoriteText 跟随收藏态，与真实 composable 的派生文案保持一致
+  controls.favoriteText = vue.computed(() => (controls.isFavorite.value ? '取消收藏' : '收藏'));
   const component = evaluate(surface === 'main' ? mainSource : source, {
     vue: { ...vue, useSlots: () => slots, onMounted() {}, onUnmounted() {} },
     'vue-router': { useRouter: () => ({}) },

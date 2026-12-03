@@ -80,6 +80,17 @@ export interface Song {
   cloudSortOrder?: number;
   cloudAudioSource?: CloudAudioSource;
   source?: string;
+  /**
+   * 插件自定义曲目的来源命名空间（由插件提供，例如 `station/demo`）。
+   * 入队时宿主会与插件 ID 拼接为 `pluginSource` 并回填限定值。
+   */
+  sourceId?: string;
+  /**
+   * 插件自定义曲目的宿主限定来源命名空间（`<插件ID>/<sourceId>`）。
+   * 仅在插件通过播放/队列 API 入队时由宿主盖章，随队列持久化；
+   * 插件不得信任或自行伪造该字段（非本插件前缀会被宿主重写）。
+   */
+  pluginSource?: string;
   lyric?: string;
   /** Current reader tags for lyric selection; runtime only, excluded from queues/history. */
   embeddedMetadata?: { title?: string; artist?: string; lyric?: string };

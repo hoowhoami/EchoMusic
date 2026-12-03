@@ -39,6 +39,14 @@ import {
   registerPluginAudioSourceResolver,
   type PluginAudioSourceResolverContribution,
 } from '../audioSource';
+import {
+  isPluginCustomSong,
+  registerPluginFavoriteProvider,
+  resolveTrackFavoriteView,
+  stampPluginSongs,
+  togglePluginFavoriteForSong,
+  type PluginFavoriteProviderDefinition,
+} from '../favorites';
 import { registerPluginLyricResolver, type PluginLyricResolverContribution } from '../lyrics';
 import { registerPluginLyricEffect, type PluginLyricEffectContribution } from '../lyricEffects';
 import {
@@ -210,6 +218,14 @@ export const createPlayerApi = (
     playlistStore ??= usePlaylistStore(pinia);
     return playlistStore;
   };
+  // 插件入队的曲目统一由宿主盖章来源命名空间；克隆后再写入，避免修改插件侧对象。
+  const stampSongs = (songs: Song[]) => stampPluginSongs(descriptor.id, songs);
+  const stampSong = (song: Song) => stampSongs([song])[0];
+  const favoriteState = computed(() =>
+    resolveTrackFavoriteView(getPlayer().currentTrackSnapshot, (song) =>
+      getPlaylist().isFavoriteSong(song),
+    ),
+  );
 
   return {
     get store() {
@@ -239,10 +255,14 @@ export const createPlayerApi = (
       const player = getPlayer();
       const resolvedTrackId = String(trackId ?? '').trim();
       if (resolvedTrackId) {
-        return player.playTrack(resolvedTrackId, options?.playlist, {
-          autoPlay: options?.autoPlay,
-          sourceQueueId: options?.sourceQueueId,
-        });
+        return player.playTrack(
+          resolvedTrackId,
+          options?.playlist ? stampSongs(options.playlist) : options?.playlist,
+          {
+            autoPlay: options?.autoPlay,
+            sourceQueueId: options?.sourceQueueId,
+          },
+        );
       }
       if (!player.isPlaying) return player.togglePlay();
       return undefined;
@@ -254,23 +274,27 @@ export const createPlayerApi = (
     toggle: () => getPlayer().togglePlay(),
     stop: () => getPlayer().stop(),
     playTrack: (trackId: string | number, options?: PluginPlayTrackOptions) =>
-      getPlayer().playTrack(String(trackId), options?.playlist, {
-        autoPlay: options?.autoPlay,
-        sourceQueueId: options?.sourceQueueId,
-      }),
+      getPlayer().playTrack(
+        String(trackId),
+        options?.playlist ? stampSongs(options.playlist) : options?.playlist,
+        {
+          autoPlay: options?.autoPlay,
+          sourceQueueId: options?.sourceQueueId,
+        },
+      ),
     playSong: (song: Song, options?: SetPlaybackQueueOptions) =>
-      queueAndPlaySong(getPlaylist(), getPlayer(), song, options),
+      queueAndPlaySong(getPlaylist(), getPlayer(), stampSong(song), options),
     playNext: (song: Song, options?: SetPlaybackQueueOptions) =>
-      addSongToPlayNext(getPlaylist(), getPlayer(), song, options),
+      addSongToPlayNext(getPlaylist(), getPlayer(), stampSong(song), options),
     playLast: (song: Song, options?: SetPlaybackQueueOptions) =>
-      addSongToPlayLast(getPlaylist(), getPlayer(), song, options),
+      addSongToPlayLast(getPlaylist(), getPlayer(), stampSong(song), options),
     replaceQueueAndPlay: (songs: Song[], options: PluginPlaybackQueueOptions = {}) =>
       replaceQueueAndPlay(
         getPlaylist(),
         getPlayer(),
-        songs,
+        stampSongs(songs),
         options.filteredInvalidCount,
-        options.requestedSong,
+        options.requestedSong ? stampSong(options.requestedSong) : options.requestedSong,
         options,
       ),
     next: () => getPlayer().next(),
@@ -284,6 +308,20 @@ export const createPlayerApi = (
       getPlayer().setCurrentAudioQualityOverride(quality, options),
     setAudioEffect: (effect: AudioEffectValue) => getPlayer().setAudioEffect(effect),
     toggleLyricView: (open?: boolean) => getPlayer().toggleLyricView(open),
+    favoriteState,
+    isFavorite: computed(() => favoriteState.value.favorite),
+    toggleFavorite: () => {
+      const track = getPlayer().currentTrackSnapshot;
+      if (!track) return;
+      if (isPluginCustomSong(track)) {
+        togglePluginFavoriteForSong(track, true);
+        return;
+      }
+      const playlist = getPlaylist();
+      return playlist.isFavoriteSong(track)
+        ? playlist.removeFavoriteSong(track)
+        : playlist.addToFavorites(track);
+    },
     audioSource: {
       register: (contribution: PluginAudioSourceResolverContribution) => {
         if (descriptor.manifest.capabilities?.audioSource !== true) {
@@ -294,6 +332,26 @@ export const createPlayerApi = (
             void deps.reportPluginRuntimeError(descriptor.id, error, source);
           }),
         );
+      },
+    },
+    favorites: {
+      registerProvider: (id: string, definition: PluginFavoriteProviderDefinition) => {
+        if (
+          descriptor.manifest.capabilities?.favorites !== true ||
+          descriptor.manifest.capabilities?.audioSource !== true
+        ) {
+          throw new Error('插件未声明收藏接入能力');
+        }
+        const handle = registerPluginFavoriteProvider(
+          descriptor.id,
+          id,
+          definition,
+          (source, error) => {
+            void deps.reportPluginRuntimeError(descriptor.id, error, source);
+          },
+        );
+        if (handle) deps.addDisposable(() => handle.dispose());
+        return handle;
       },
     },
   };
@@ -500,7 +558,7 @@ export const createCoverApi = (getSourceColor: () => string): PluginCoverApi => 
   },
 });
 
-export const createPlaylistApi = (pinia?: Pinia) => {
+export const createPlaylistApi = (pluginId: string, pinia?: Pinia) => {
   let playlistStore: ReturnType<typeof usePlaylistStore> | null = null;
   let playerStore: ReturnType<typeof usePlayerStore> | null = null;
   const getPlaylist = () => {
@@ -511,6 +569,9 @@ export const createPlaylistApi = (pinia?: Pinia) => {
     playerStore ??= usePlayerStore(pinia);
     return playerStore;
   };
+  // 与 ctx.player 入队一致：插件提交的曲目由宿主盖章来源命名空间。
+  const stampSongs = (songs: Song[]) => stampPluginSongs(pluginId, songs);
+  const stampSong = (song: Song) => stampSongs([song])[0];
 
   return {
     get store() {
@@ -526,33 +587,38 @@ export const createPlaylistApi = (pinia?: Pinia) => {
         : getPlaylist().getPlaybackQueueSongs(queueId),
     setActiveQueue: (queueId: string | number) => getPlaylist().setActiveQueue(queueId),
     setPlaybackQueue: (songs: Song[], filteredInvalidCount = 0) =>
-      getPlaylist().setPlaybackQueue(songs, filteredInvalidCount),
+      getPlaylist().setPlaybackQueue(stampSongs(songs), filteredInvalidCount),
     setPlaybackQueueWithOptions: (
       songs: Song[],
       filteredInvalidCount = 0,
       options?: SetPlaybackQueueOptions,
-    ) => getPlaylist().setPlaybackQueueWithOptions(songs, filteredInvalidCount, options),
+    ) =>
+      getPlaylist().setPlaybackQueueWithOptions(stampSongs(songs), filteredInvalidCount, options),
     replace: (songs: Song[], options: PluginPlaybackQueueOptions = {}) =>
-      getPlaylist().setPlaybackQueueWithOptions(songs, options.filteredInvalidCount, options),
+      getPlaylist().setPlaybackQueueWithOptions(
+        stampSongs(songs),
+        options.filteredInvalidCount,
+        options,
+      ),
     replaceAndPlay: (songs: Song[], options: PluginPlaybackQueueOptions = {}) =>
       replaceQueueAndPlay(
         getPlaylist(),
         getPlayer(),
-        songs,
+        stampSongs(songs),
         options.filteredInvalidCount,
-        options.requestedSong,
+        options.requestedSong ? stampSong(options.requestedSong) : options.requestedSong,
         options,
       ),
     append: (songs: Song[], options?: SetPlaybackQueueOptions) =>
-      getPlaylist().appendToPlaybackQueue(songs, options),
+      getPlaylist().appendToPlaybackQueue(stampSongs(songs), options),
     appendToPlaybackQueue: (songs: Song[], options?: SetPlaybackQueueOptions) =>
-      getPlaylist().appendToPlaybackQueue(songs, options),
+      getPlaylist().appendToPlaybackQueue(stampSongs(songs), options),
     playSong: (song: Song, options?: SetPlaybackQueueOptions) =>
-      queueAndPlaySong(getPlaylist(), getPlayer(), song, options),
+      queueAndPlaySong(getPlaylist(), getPlayer(), stampSong(song), options),
     playNext: (song: Song, options?: SetPlaybackQueueOptions) =>
-      addSongToPlayNext(getPlaylist(), getPlayer(), song, options),
+      addSongToPlayNext(getPlaylist(), getPlayer(), stampSong(song), options),
     playLast: (song: Song, options?: SetPlaybackQueueOptions) =>
-      addSongToPlayLast(getPlaylist(), getPlayer(), song, options),
+      addSongToPlayLast(getPlaylist(), getPlayer(), stampSong(song), options),
     enqueuePlayNext: (songId: string | number) => getPlaylist().enqueuePlayNext(songId),
     enqueuePlayNextSequential: (songId: string | number) =>
       getPlaylist().enqueuePlayNextSequential(songId),

@@ -44,6 +44,13 @@ import {
   type PlayerEventName,
   type PlayerEventPayload,
 } from './player/events';
+import {
+  favoriteExtensionsRevision,
+  resetPluginFavoriteExtensions,
+  resolveTrackFavoriteView,
+  setPluginFavoriteCurrentTrack,
+  setPluginFavoriteNoticeHandler,
+} from '@/plugins/favorites';
 import type { PlaybackSource, ResolvedAudioSource } from './player/types';
 import {
   buildMediaMeta,
@@ -80,7 +87,13 @@ export const usePlayerStore = defineStore(
     const settingStore = useSettingStore();
     const lyricStore = useLyricStore();
     const toastStore = useToastStore();
+    const userStore = useUserStore();
     watchPlaybackNoticeToasts(state, toastStore);
+    // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
+    setPluginFavoriteNoticeHandler((message, warning) => {
+      if (warning) toastStore.warning(message);
+      else toastStore.info(message);
+    });
     let disposeRuntimeSessionSync: (() => void) | null = null;
     onScopeDispose(() => disposeRuntimeSessionSync?.());
     let resolveInitialization!: () => void;
@@ -245,6 +258,52 @@ export const usePlayerStore = defineStore(
       () => state.currentTrackId,
       () => emitPlayerEvent('trackchange'),
     );
+    // 插件收藏注册表跟随当前曲目：切歌取消旧曲目的在途读取并预读新曲目。
+    watch(
+      () => state.currentTrackSnapshot,
+      (track) => setPluginFavoriteCurrentTrack(track ?? null),
+    );
+    // 账号切换只作废在途操作与旧账号缓存，插件提供方注册本身保留。
+    watch(
+      () => userStore.accountRevision,
+      () => resetPluginFavoriteExtensions(),
+    );
+    {
+      let lastFavoriteViewKey: string | null = null;
+      const emitFavoriteChangeIfNeeded = () => {
+        const view = resolveTrackFavoriteView(state.currentTrackSnapshot ?? null, (song) =>
+          playlistStore.isFavoriteSong(song),
+        );
+        const key = [
+          view.available,
+          view.known,
+          view.favorite,
+          view.loading,
+          view.busy,
+          view.error,
+        ].join('\u001f');
+        if (key === lastFavoriteViewKey) return;
+        lastFavoriteViewKey = key;
+        emitPlayerEvent('favoritechange', {
+          favorite: view.favorite,
+          favoriteAvailable: view.available,
+          favoriteKnown: view.known,
+          favoriteLoading: view.loading,
+          favoriteBusy: view.loading || view.busy,
+          favoriteError: view.error,
+        });
+      };
+      watch(
+        [
+          () => state.currentTrackId,
+          () => state.currentTrackSnapshot,
+          favoriteExtensionsRevision,
+          () => playlistStore.favorites,
+          () => playlistStore.favoritesLoaded,
+        ],
+        emitFavoriteChangeIfNeeded,
+      );
+    }
     watch(
       () => state.seekTimestamp,
       (next, prev) => {

@@ -40,6 +40,18 @@ function makeControls(player, playlist = {}, router = {}) {
     '@/utils/format': { formatCompactBytes: () => '' },
     '@/services/cloudAudioIndex': {},
     '@/icons': {},
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      resolveTrackFavoriteView: (song, catalogFavorite) => ({
+        available: true,
+        known: true,
+        favorite: song && typeof catalogFavorite === 'function' ? catalogFavorite(song) : false,
+        loading: false,
+        busy: false,
+        error: '',
+      }),
+      togglePluginFavoriteForSong: () => {},
+    },
   };
   const module = { exports: {} };
   new Function('require', 'module', 'exports', source)(

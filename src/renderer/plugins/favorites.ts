@@ -1,0 +1,576 @@
+import { ref, type Ref } from 'vue';
+import type { Song } from '@/models/song';
+
+/**
+ * 插件自定义曲目收藏注册表。
+ *
+ * 曲目身份：插件通过播放/队列 API 入队歌曲时，宿主在 Song.pluginSource 上盖章
+ * `<插件ID>/<sourceId>`（sourceId 由插件在歌曲上预先提供，可省略）。收藏数据与
+ * 持久化仍由插件拥有；宿主只缓存有界的状态投影并负责播放栏、歌词页、Mini、
+ * 任务栏等入口的状态与操作。带曲库 hash 的歌曲始终走宿主酷狗“我喜欢”流程。
+ *
+ * 线程/宿主约束：本模块只运行在渲染进程；provider 回调在渲染进程内异步调用，
+ * 取消通过 AbortSignal 表达（与 ctx.net / ctx.tcp 的取消语义一致）。
+ */
+
+/** 每次 provider 调用（读取或保存）的最长等待时间。 */
+const DEFAULT_CALL_TIMEOUT_MS = 5000;
+/** 提供方容量与状态缓存上限，与 next 版宿主保持一致。 */
+const MAX_PROVIDERS = 128;
+const MAX_ENTRIES = 128;
+const ENTRY_BUDGET_BYTES = 8 * 1024 * 1024;
+
+const SOURCE_PREFIX_PATTERN = /^[a-zA-Z0-9_.:/-]{1,256}$/;
+/** 曲库歌曲 hash（32 位十六进制），与 shared/share 的 isSongShareId 同义；此处内联以保持本模块无运行时依赖。 */
+const CATALOG_HASH_PATTERN = /^[a-f0-9]{32}$/i;
+
+/** 回调上下文中的曲目是队列曲目的拷贝，sourceId 为宿主限定后的命名空间。 */
+export type PluginFavoriteTrack = Song & { sourceId: string };
+
+export interface PluginFavoriteCallbackContext {
+  track: PluginFavoriteTrack;
+  request: { signal: AbortSignal };
+}
+
+export interface PluginFavoriteStateResult {
+  favorite: boolean;
+}
+
+export interface PluginFavoriteProviderDefinition {
+  sourcePrefix: string;
+  getState: (
+    context: PluginFavoriteCallbackContext,
+  ) => PluginFavoriteStateResult | Promise<PluginFavoriteStateResult>;
+  setState: (
+    context: PluginFavoriteCallbackContext & { favorite: boolean },
+  ) => PluginFavoriteStateResult | Promise<PluginFavoriteStateResult>;
+}
+
+export interface PluginFavoriteProviderHandle {
+  readonly active: boolean;
+  readonly key: string;
+  readonly revision: string;
+  invalidate: (sourceId?: string) => boolean;
+  dispose: () => void;
+}
+
+export interface PluginFavoriteViewState {
+  available: boolean;
+  known: boolean;
+  favorite: boolean;
+  loading: boolean;
+  busy: boolean;
+  error: string;
+}
+
+const emptyView = (): PluginFavoriteViewState => ({
+  available: false,
+  known: false,
+  favorite: false,
+  loading: false,
+  busy: false,
+  error: '',
+});
+
+interface RegisteredProvider {
+  key: string;
+  pluginId: string;
+  id: string;
+  revision: string;
+  sourcePrefix: string;
+  definition: PluginFavoriteProviderDefinition;
+  reportError: (source: string, error: unknown) => void;
+  alive: boolean;
+}
+
+interface FavoriteEntry {
+  key: string;
+  /** 宿主限定后的来源命名空间（即 Song.pluginSource）。 */
+  sourceId: string;
+  providerKey: string;
+  providerRevision: string;
+  track: PluginFavoriteTrack;
+  state: PluginFavoriteViewState;
+  abort: AbortController | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  generation: number;
+  used: number;
+  cost: number;
+  currentScoped: boolean;
+  dirty: boolean;
+  toggleAfterRead: boolean;
+}
+
+export interface PluginFavoriteExtensionsOptions {
+  timeoutMs?: number;
+}
+
+export interface PluginFavoriteExtensions {
+  readonly revision: Ref<number>;
+  registerProvider: (
+    pluginId: string,
+    id: string,
+    definition: PluginFavoriteProviderDefinition,
+    reportError: (source: string, error: unknown) => void,
+  ) => PluginFavoriteProviderHandle | null;
+  removeProvidersByPlugin: (pluginId: string) => void;
+  setCurrent: (song: Song | null | undefined) => void;
+  stateForSong: (song: Song) => PluginFavoriteViewState;
+  toggle: (song: Song, requireCurrent?: boolean) => void;
+  reset: () => void;
+}
+
+const stampSingle = (pluginId: string, song: Song): Song => {
+  const prefix = `${pluginId}/`;
+  // 插件以 sourceId 声明每首曲目的命名空间；已带本插件前缀时保持原样，
+  // 其它插件前缀一律重写，避免跨插件冒充来源。
+  const declared =
+    typeof song.sourceId === 'string' && song.sourceId.trim()
+      ? song.sourceId.trim()
+      : typeof song.pluginSource === 'string'
+        ? song.pluginSource.trim()
+        : '';
+  const pluginSource = declared.startsWith(prefix) ? declared : prefix + declared;
+  return { ...song, pluginSource };
+};
+
+/** 插件入队曲目时由宿主盖章来源命名空间；非本插件前缀一律重写，防止跨插件冒充。 */
+export const stampPluginSongs = (pluginId: string, songs: Song[]): Song[] =>
+  songs.map((song) => stampSingle(pluginId, song));
+
+/** 插件自定义曲目：宿主已盖章且 hash 不是曲库 hash（曲库歌始终走宿主收藏）。 */
+export const isPluginCustomSong = (song: Song | null | undefined): boolean =>
+  (!!song &&
+    typeof song.pluginSource === 'string' &&
+    song.pluginSource.length > 0 &&
+    !CATALOG_HASH_PATTERN.test(String(song.hash ?? ''))) ||
+  false;
+
+const identityOf = (song: Song): string =>
+  `${String(song.pluginSource ?? '')}\n${String(song.id ?? '')}`;
+
+const projectTrack = (song: Song): PluginFavoriteTrack =>
+  ({ ...song, sourceId: String(song.pluginSource ?? '') }) as PluginFavoriteTrack;
+
+const readErrorMessage = (error: unknown): string => {
+  if (error instanceof Error && error.message) return error.message;
+  const text = String(error ?? '').trim();
+  return text;
+};
+
+const readResultFavorite = (result: unknown): boolean | null => {
+  if (!result || typeof result !== 'object') return null;
+  const value = (result as { favorite?: unknown }).favorite;
+  return typeof value === 'boolean' ? value : null;
+};
+
+let noticeHandler: ((message: string, warning: boolean) => void) | null = null;
+
+/** UI 层注册一次性提示出口（toast）；注册表自身不依赖任何 store。 */
+export const setPluginFavoriteNoticeHandler = (
+  handler: ((message: string, warning: boolean) => void) | null,
+): void => {
+  noticeHandler = handler;
+};
+
+export const createPluginFavoriteExtensions = (
+  options: PluginFavoriteExtensionsOptions = {},
+): PluginFavoriteExtensions => {
+  const timeoutMs = Math.max(100, Number(options.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS));
+  const revision = ref(0);
+  const providers: RegisteredProvider[] = [];
+  const entries = new Map<string, FavoriteEntry>();
+  let currentKey = '';
+  let revisionSeq = 0;
+  let usedSeq = 0;
+  let totalCost = 0;
+
+  const bump = () => {
+    revision.value += 1;
+  };
+  const notify = (message: string, warning: boolean) => {
+    try {
+      noticeHandler?.(message, warning);
+    } catch {
+      // 通知失败不影响收藏状态机
+    }
+  };
+
+  const providerFor = (sourceId: string): RegisteredProvider | null => {
+    for (const provider of providers) {
+      if (provider.alive && sourceId.startsWith(provider.sourcePrefix)) return provider;
+    }
+    return null;
+  };
+
+  const providerByKey = (key: string, revisionValue: string): RegisteredProvider | null => {
+    for (const provider of providers) {
+      if (provider.alive && provider.key === key && provider.revision === revisionValue) {
+        return provider;
+      }
+    }
+    return null;
+  };
+
+  const cancel = (entry: FavoriteEntry) => {
+    entry.generation += 1;
+    if (entry.abort) {
+      entry.abort.abort();
+      entry.abort = null;
+    }
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.state.loading = false;
+    entry.state.busy = false;
+    entry.toggleAfterRead = false;
+    entry.dirty = false;
+  };
+
+  const dropEntry = (entry: FavoriteEntry) => {
+    if (entries.get(entry.key) !== entry) return;
+    cancel(entry);
+    totalCost -= entry.cost;
+    entries.delete(entry.key);
+  };
+
+  const request = (entry: FavoriteEntry, write: boolean, favorite = false): void => {
+    const provider = providerFor(entry.sourceId);
+    if (
+      !provider ||
+      provider.key !== entry.providerKey ||
+      provider.revision !== entry.providerRevision
+    ) {
+      return;
+    }
+    if (entry.abort) entry.abort.abort();
+    if (entry.timer !== null) clearTimeout(entry.timer);
+    const generation = ++entry.generation;
+    const controller = new AbortController();
+    entry.abort = controller;
+    entry.state.loading = !write;
+    entry.state.busy = write;
+    entry.state.error = '';
+    const settle = (success: boolean, result: unknown, error: string) => {
+      if (entry.generation !== generation) return;
+      // 结算即作废本次请求的迟到回调（超时后插件才完成也会被丢弃）。
+      entry.generation += 1;
+      entry.abort = null;
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      entry.state.loading = false;
+      entry.state.busy = false;
+      const saved = success ? readResultFavorite(result) : null;
+      if (saved !== null) {
+        entry.state.known = true;
+        entry.state.favorite = saved;
+        entry.state.error = '';
+      } else {
+        entry.state.error = error || '读取或保存收藏状态失败';
+        if (write || entry.toggleAfterRead) notify(entry.state.error, true);
+      }
+      const toggle = entry.toggleAfterRead;
+      const dirty = entry.dirty;
+      entry.toggleAfterRead = false;
+      entry.dirty = false;
+      if (saved !== null && toggle) request(entry, true, !entry.state.favorite);
+      else if (dirty) request(entry, false);
+      bump();
+    };
+    // 与 QML 宿主一致：不在属性读取的同步路径里调用插件代码。
+    setTimeout(() => {
+      if (entry.generation !== generation) return;
+      entry.timer = setTimeout(() => {
+        controller.abort();
+        settle(false, null, '收藏操作超时，请重试');
+      }, timeoutMs);
+      const context: PluginFavoriteCallbackContext = {
+        // 回调拿到队列曲目的拷贝，插件修改不会污染宿主缓存。
+        track: { ...entry.track },
+        request: { signal: controller.signal },
+      };
+      let invoke: PluginFavoriteStateResult | Promise<PluginFavoriteStateResult>;
+      try {
+        invoke = write
+          ? provider.definition.setState({ ...context, favorite })
+          : provider.definition.getState(context);
+      } catch (error) {
+        provider.reportError(write ? '收藏: 保存状态' : '收藏: 读取状态', error);
+        settle(false, null, readErrorMessage(error));
+        return;
+      }
+      Promise.resolve(invoke).then(
+        (result) => settle(true, result, ''),
+        (error) => {
+          if (controller.signal.aborted) return;
+          provider.reportError(write ? '收藏: 保存状态' : '收藏: 读取状态', error);
+          settle(false, null, readErrorMessage(error));
+        },
+      );
+    }, 0);
+  };
+
+  const evictUntilFits = (cost: number): boolean => {
+    while (entries.size >= MAX_ENTRIES || totalCost + cost > ENTRY_BUDGET_BYTES) {
+      let oldest: FavoriteEntry | null = null;
+      for (const candidate of entries.values()) {
+        if (candidate.state.busy || candidate.key === currentKey) continue;
+        if (!oldest || candidate.used < oldest.used) oldest = candidate;
+      }
+      if (!oldest) return false;
+      dropEntry(oldest);
+    }
+    return true;
+  };
+
+  const ensure = (song: Song): FavoriteEntry | null => {
+    if (!isPluginCustomSong(song)) return null;
+    const sourceId = String(song.pluginSource ?? '');
+    const provider = providerFor(sourceId);
+    if (!provider) return null;
+    const key = identityOf(song);
+    const existing = entries.get(key);
+    if (existing) {
+      existing.used = ++usedSeq;
+      if (
+        !existing.state.known &&
+        !existing.state.loading &&
+        !existing.state.busy &&
+        existing.state.error === ''
+      ) {
+        existing.currentScoped = key === currentKey;
+        request(existing, false);
+      }
+      return existing;
+    }
+    const track = projectTrack(song);
+    const cost = JSON.stringify(track).length;
+    if (cost > ENTRY_BUDGET_BYTES) return null;
+    if (!evictUntilFits(cost)) return null;
+    const entry: FavoriteEntry = {
+      key,
+      sourceId,
+      providerKey: provider.key,
+      providerRevision: provider.revision,
+      track,
+      state: { ...emptyView(), available: true },
+      abort: null,
+      timer: null,
+      generation: 0,
+      used: ++usedSeq,
+      cost,
+      currentScoped: key === currentKey,
+      dirty: false,
+      toggleAfterRead: false,
+    };
+    totalCost += cost;
+    entries.set(key, entry);
+    request(entry, false);
+    return entry;
+  };
+
+  const stateForSong = (song: Song): PluginFavoriteViewState => {
+    // 读取 revision 以让调用方的 computed 跟踪状态变化。
+    void revision.value;
+    if (!isPluginCustomSong(song)) return emptyView();
+    const entry = ensure(song);
+    // 返回快照副本：调用方 computed 依赖返回值引用变化传播，
+    // 直接共享可变的 entry.state 会让下游 computed 收不到更新。
+    if (entry) return { ...entry.state };
+    return providerFor(String(song.pluginSource ?? ''))
+      ? { ...emptyView(), available: true }
+      : emptyView();
+  };
+
+  const toggle = (song: Song, requireCurrent = true): void => {
+    const entry = ensure(song);
+    if (!entry) {
+      notify('此曲目不支持收藏', true);
+      return;
+    }
+    if (entry.state.busy) return;
+    entry.currentScoped = requireCurrent;
+    if (entry.state.loading) {
+      entry.toggleAfterRead = true;
+      bump();
+      return;
+    }
+    if (!entry.state.known) {
+      entry.toggleAfterRead = true;
+      request(entry, false);
+    } else {
+      request(entry, true, !entry.state.favorite);
+    }
+    bump();
+  };
+
+  const invalidate = (key: string, revisionValue: string, sourceId = ''): boolean => {
+    const provider = providerByKey(key, revisionValue);
+    if (!provider) return false;
+    if (sourceId && !sourceId.startsWith(provider.sourcePrefix)) return false;
+    for (const entry of Array.from(entries.values())) {
+      if (entry.providerKey !== key || entry.providerRevision !== revisionValue) continue;
+      if (sourceId && entry.sourceId !== sourceId) continue;
+      if (entry.state.busy) {
+        entry.dirty = true;
+        continue;
+      }
+      cancel(entry);
+      entry.currentScoped = entry.key === currentKey;
+      request(entry, false);
+    }
+    bump();
+    return true;
+  };
+
+  const removeProvider = (key: string, revisionValue?: string) => {
+    for (let index = providers.length - 1; index >= 0; index -= 1) {
+      const provider = providers[index];
+      if (provider.key !== key) continue;
+      if (revisionValue !== undefined && provider.revision !== revisionValue) continue;
+      provider.alive = false;
+      providers.splice(index, 1);
+      for (const entry of Array.from(entries.values())) {
+        if (entry.providerKey === key && entry.providerRevision === provider.revision) {
+          dropEntry(entry);
+        }
+      }
+    }
+  };
+
+  const registerProvider = (
+    pluginId: string,
+    id: string,
+    definition: PluginFavoriteProviderDefinition,
+    reportError: (source: string, error: unknown) => void,
+  ): PluginFavoriteProviderHandle | null => {
+    if (!pluginId || !definition || typeof definition !== 'object' || Array.isArray(definition)) {
+      return null;
+    }
+    for (const field of Object.keys(definition)) {
+      if (field !== 'sourcePrefix' && field !== 'getState' && field !== 'setState') return null;
+    }
+    const sourcePrefix = String(definition.sourcePrefix ?? '');
+    if (
+      !sourcePrefix.startsWith(`${pluginId}/`) ||
+      !SOURCE_PREFIX_PATTERN.test(sourcePrefix) ||
+      typeof definition.getState !== 'function' ||
+      typeof definition.setState !== 'function'
+    ) {
+      return null;
+    }
+    const entryId = String(id || 'default').trim() || 'default';
+    const key = `${pluginId}:${entryId}`;
+    // 同 ID 注册替换旧租约；不同 ID 之间不允许前缀互相覆盖。
+    removeProvider(key);
+    if (providers.length >= MAX_PROVIDERS) return null;
+    for (const provider of providers) {
+      if (
+        provider.sourcePrefix.startsWith(sourcePrefix) ||
+        sourcePrefix.startsWith(provider.sourcePrefix)
+      ) {
+        return null;
+      }
+    }
+    const revisionValue = String(++revisionSeq);
+    providers.push({
+      key,
+      pluginId,
+      id: entryId,
+      revision: revisionValue,
+      sourcePrefix,
+      definition,
+      reportError,
+      alive: true,
+    });
+    bump();
+    return {
+      get active() {
+        return providerByKey(key, revisionValue) !== null;
+      },
+      key,
+      revision: revisionValue,
+      invalidate: (sourceId?: string) => invalidate(key, revisionValue, sourceId ?? ''),
+      dispose: () => {
+        removeProvider(key, revisionValue);
+        bump();
+      },
+    };
+  };
+
+  const removeProvidersByPlugin = (pluginId: string) => {
+    const removed = providers.filter((provider) => provider.pluginId === pluginId);
+    if (removed.length === 0) return;
+    for (const provider of removed) removeProvider(provider.key, provider.revision);
+    bump();
+  };
+
+  const reset = () => {
+    for (const entry of Array.from(entries.values())) dropEntry(entry);
+    totalCost = 0;
+    // provider 是激活租约：账号切换只作废在途操作与旧账号状态，
+    // 不复活其它账号的缓存，也不注销注册本身。
+    bump();
+  };
+
+  const setCurrent = (song: Song | null | undefined) => {
+    const key = song && isPluginCustomSong(song) ? identityOf(song) : '';
+    if (key === currentKey) return;
+    currentKey = key;
+    for (const entry of Array.from(entries.values())) {
+      if (entry.currentScoped && entry.key !== key) {
+        cancel(entry);
+        entry.state.known = false;
+      }
+    }
+    if (song && key) ensure(song);
+  };
+
+  return {
+    revision,
+    registerProvider,
+    removeProvidersByPlugin,
+    setCurrent,
+    stateForSong,
+    toggle,
+    reset,
+  };
+};
+
+const extensions = createPluginFavoriteExtensions();
+
+/** 模块级单例；测试使用 createPluginFavoriteExtensions 构造独立实例。 */
+export const favoriteExtensionsRevision = extensions.revision;
+export const registerPluginFavoriteProvider = extensions.registerProvider;
+export const removePluginFavoriteProvidersByPlugin = extensions.removeProvidersByPlugin;
+export const setPluginFavoriteCurrentTrack = extensions.setCurrent;
+export const resetPluginFavoriteExtensions = extensions.reset;
+
+export const pluginFavoriteStateForSong = (song: Song): PluginFavoriteViewState =>
+  extensions.stateForSong(song);
+
+export const togglePluginFavoriteForSong = (song: Song, requireCurrent = true): void =>
+  extensions.toggle(song, requireCurrent);
+
+/**
+ * 统一收藏视图：插件自定义曲目走注册表，其余曲目沿用宿主的酷狗收藏判断。
+ * 调用方传入的 catalogFavorite 用于避免本模块依赖 Pinia store。
+ */
+export const resolveTrackFavoriteView = (
+  song: Song | null | undefined,
+  catalogFavorite: (song: Song) => boolean,
+): PluginFavoriteViewState => {
+  if (!song) return emptyView();
+  if (isPluginCustomSong(song)) return pluginFavoriteStateForSong(song);
+  return {
+    available: true,
+    known: true,
+    favorite: catalogFavorite(song),
+    loading: false,
+    busy: false,
+    error: '',
+  };
+};
