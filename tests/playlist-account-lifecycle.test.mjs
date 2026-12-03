@@ -110,6 +110,11 @@ function setup(overrides = {}) {
       usePlaylistCoversStore: () => ({ updateFromPages: async () => {} }),
     },
     '@/utils/song': songUtils,
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      pluginFavoriteStateForSong: () => ({ favorite: false }),
+      setPluginFavoriteForSong: async () => false,
+    },
     './constants': constants,
   });
   const { userActions } = compile('../src/renderer/stores/playlist/userActions.ts', dependencies);

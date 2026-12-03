@@ -12,6 +12,7 @@ EchoMusic 支持在线插件源和本地插件。插件可以注册页面、侧�
 - 超时与错误：单次回调最长 5 秒；超时或失败会保留最近一次已确认值，显式操作提示错误、不自动重放写入。状态缓存最多 128 项 / 约 8MB，按需读取，不轮询。
 - 句柄：`active/key/revision` 标识租约；`invalidate(sourceId?)` 让宿主重读指定来源（可传原始 `sourceId` 或完整 `pluginSource`，省略表示全部；写入期间到达的失效会在写入结束后重读）；`dispose()` 撤销注册。
 - 状态与事件：`ctx.player.favoriteState` 提供 `available/known/favorite/loading/busy/error`（曲库收藏尚未加载完成时 `known` 为 false），`ctx.player.isFavorite`、`ctx.player.toggleFavorite()` 与宿主红心行为一致；`ctx.events.on('favoritechange', payload)` 在收藏值或可用、已知、加载、忙碌、错误状态变化以及当前曲目切换时派发完整播放器快照。
+- 宿主收藏动作：宿主歌单 store 的 `isFavoriteSong`、`addToFavorites`、`removeFavoriteSong` 对插件自定义曲目统一路由到对应提供方，不会写入酷狗「我喜欢」；两个写入动作等待提供方结算后返回最终是否处于目标状态，随后同步读取 `isFavoriteSong` 即可拿到新值。直接使用这些动作的插件因此与宿主红心保持同一语义。
 
 ```js
 const provider = ctx.player.favorites.registerProvider('stations', {

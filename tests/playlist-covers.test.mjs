@@ -249,6 +249,11 @@ test('favorites refresh updates the shared cover from the same complete song pag
     },
     '@/utils/PagedSongLoader': loader,
     '@/utils/song': {},
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      pluginFavoriteStateForSong: () => ({ favorite: false }),
+      setPluginFavoriteForSong: async () => false,
+    },
     '@/utils/playlistOrder': order,
     '@/utils/logger': logger,
     '@/stores/user': { useUserStore: () => ({ info: { userid: 7 } }) },

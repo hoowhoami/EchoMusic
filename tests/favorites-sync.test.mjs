@@ -1,5 +1,6 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
 import * as searchHighlight from '../src/shared/searchHighlight.ts';
+import * as pluginFavorites from '../src/renderer/plugins/favorites.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -84,6 +85,7 @@ function setup(
     },
     '@/utils/song': songUtils,
     '@/utils/logger': logger,
+    '@/plugins/favorites': pluginFavorites,
     './constants': constants,
     './helpers': helpers,
   });
@@ -611,4 +613,63 @@ test('waiters follow a forced replacement refresh instead of returning the abort
     store.favorites.map((song) => song.id),
     ['2'],
   );
+});
+
+test('插件自定义曲目的收藏动作路由到插件提供方，不写酷狗“我喜欢”', async () => {
+  const calls = [];
+  const store = setup({
+    addPlaylistTrack: async (...args) => {
+      calls.push(['add', ...args]);
+      return { status: 1 };
+    },
+    deletePlaylistTrack: async (...args) => {
+      calls.push(['remove', ...args]);
+      return { status: 1 };
+    },
+  });
+  let saved = false;
+  const handle = pluginFavorites.registerPluginFavoriteProvider(
+    'radio',
+    'sync',
+    {
+      sourcePrefix: 'radio/station/',
+      getState: () => ({ favorite: saved }),
+      setState: ({ favorite }) => {
+        saved = favorite;
+        return { favorite: saved };
+      },
+    },
+    () => {},
+  );
+  const custom = {
+    id: 'radio:station/one',
+    sourceId: 'station/one',
+    pluginSource: 'radio/station/one',
+    name: '插件电台',
+    hash: 'radio-one',
+    mixSongId: 0,
+  };
+  try {
+    // 写入与读取都走插件提供方，返回结果与插件状态一致
+    assert.equal(await store.addToFavorites(custom), true);
+    assert.equal(saved, true);
+    assert.equal(store.isFavoriteSong(custom), true);
+    assert.equal(await store.removeFavoriteSong(custom), true);
+    assert.equal(saved, false);
+    assert.equal(store.isFavoriteSong(custom), false);
+    // 全程没有落入酷狗“我喜欢”接口
+    assert.deepEqual(calls, []);
+
+    // 没有提供方时不能退回酷狗收藏流程（插件曲目没有曲库身份）
+    const orphan = {
+      ...custom,
+      id: 'radio:other/one',
+      sourceId: 'other/one',
+      pluginSource: 'radio/other/one',
+    };
+    assert.equal(await store.addToFavorites(orphan), false);
+    assert.deepEqual(calls, []);
+  } finally {
+    handle.dispose();
+  }
 });
