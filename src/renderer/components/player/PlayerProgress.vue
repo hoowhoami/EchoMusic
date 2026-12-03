@@ -3,13 +3,15 @@
 // PlayerBar 根组件模板中，会让整个常驻 PlayerBar（三组按钮条 + 多个 Popover +
 // 底部抽屉）跟着做全量 render + VNode diff。把进度相关状态全部收敛到本组件内，
 // 高频更新只重渲染本组件。
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
 import SliderRoot from '@/components/ui/SliderRoot.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
+import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
+import { useProgressPreview } from '@/composables/useProgressPreview';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 
 const player = usePlayerStore();
@@ -46,6 +48,24 @@ const displayTime = computed(() =>
       : player.currentTime,
   ),
 );
+
+// hover 预览：指针位置实时换算时间与歌词
+const progressSliderRef = ref<InstanceType<typeof SliderRoot> | null>(null);
+const {
+  anchorEl: progressPreviewAnchor,
+  hoverClientX: progressPreviewPointerX,
+  visible: isProgressPreviewVisible,
+  previewTime: progressPreviewTime,
+  previewPercent: progressPreviewPercent,
+  handlePointerEnter: handleProgressPointerEnter,
+  handlePointerMove: handleProgressPointerMove,
+  handlePointerLeave: handleProgressPointerLeave,
+} = useProgressPreview({
+  anchorSource: progressSliderRef,
+  getDuration: () => player.duration,
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
+});
 </script>
 
 <template>
@@ -64,6 +84,7 @@ const displayTime = computed(() =>
         >{{ displayTime }}</span
       >
       <SliderRoot
+        ref="progressSliderRef"
         :model-value="progressValue"
         :max="player.duration || 100"
         :step="0.1"
@@ -76,6 +97,9 @@ const displayTime = computed(() =>
         @value-commit="handleSeekCommit"
         @pointerup="handleSeekEnd"
         @pointercancel="handleSeekCancel"
+        @pointerenter="handleProgressPointerEnter"
+        @pointermove="handleProgressPointerMove"
+        @pointerleave="handleProgressPointerLeave"
       >
         <SliderTrack class="echo-slider-track">
           <div class="climax-mark-layer">
@@ -108,6 +132,15 @@ const displayTime = computed(() =>
         >{{ formatTime(player.duration) }}</span
       >
     </template>
+    <!-- hover 预览：时间 + 命中的歌词行 -->
+    <ProgressPreviewTooltip
+      :visible="isProgressPreviewVisible && !player.isLiveStream"
+      :anchor="progressPreviewAnchor"
+      :percent="progressPreviewPercent"
+      :pointer-x="progressPreviewPointerX"
+      :time="progressPreviewTime"
+      :duration="player.duration"
+    />
   </div>
 </template>
 

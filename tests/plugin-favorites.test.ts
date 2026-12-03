@@ -576,3 +576,59 @@ test('提供方移除后曲目回退为不可收藏', async () => {
   registry.toggle(target);
   assert.ok(notices.some((message) => message.includes('不支持收藏')));
 });
+
+test('setFavorite 以目标值写入并等待提供方结算', async () => {
+  const registry = createPluginFavoriteExtensions();
+  let saved = false;
+  const writes: boolean[] = [];
+  registry.registerProvider(
+    'radio',
+    'a',
+    provider({
+      getState: () => ({ favorite: saved }),
+      setState: ({ favorite }) => {
+        writes.push(favorite);
+        saved = favorite;
+        return { favorite: saved };
+      },
+    }),
+    () => {},
+  );
+  const target = song();
+  // 首次调用时 entry 仍在读取，setFavorite 直接按目标值写入并等待结算
+  assert.equal(await registry.setFavorite(target, true), true);
+  assert.deepEqual(writes, [true]);
+  assert.equal(registry.stateForSong(target).favorite, true);
+  // 已确认处于目标值：短路返回，不再调用插件
+  assert.equal(await registry.setFavorite(target, true), true);
+  assert.deepEqual(writes, [true]);
+  assert.equal(await registry.setFavorite(target, false), true);
+  assert.deepEqual(writes, [true, false]);
+  assert.equal(registry.stateForSong(target).favorite, false);
+});
+
+test('setFavorite 在无提供方、写入失败与超时时返回 false', async () => {
+  const registry = createPluginFavoriteExtensions({ timeoutMs: 120 });
+  // 没有提供方：不进入任何收藏流程
+  assert.equal(await registry.setFavorite(song(), true), false);
+
+  let mode: 'reject' | 'timeout' = 'reject';
+  registry.registerProvider(
+    'radio',
+    'a',
+    provider({
+      getState: () => ({ favorite: false }),
+      setState: () => {
+        if (mode === 'reject') throw new Error('storage refused');
+        return new Promise(() => {});
+      },
+    }),
+    () => {},
+  );
+  const target = song();
+  assert.equal(await registry.setFavorite(target, true), false);
+  assert.equal(registry.stateForSong(target).favorite, false);
+  mode = 'timeout';
+  assert.equal(await registry.setFavorite(target, true), false);
+  assert.ok(registry.stateForSong(target).error.includes('超时'));
+});

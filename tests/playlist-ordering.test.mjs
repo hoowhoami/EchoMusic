@@ -156,6 +156,11 @@ test('favorites sort by position and forced refresh ignores the previous respons
       }),
     },
     '@/utils/song': {},
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      pluginFavoriteStateForSong: () => ({ favorite: false }),
+      setPluginFavoriteForSong: async () => false,
+    },
     '@/utils/playlistOrder': { orderByPlaylistPosition, orderByCollectTime },
     '@/utils/logger': silentLogger,
     './constants': { FAVORITES_PAGE_SIZE: 300 },
@@ -487,6 +492,11 @@ test('favorites publish the first page while remaining pages load, without marki
       }),
     },
     '@/utils/song': {},
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      pluginFavoriteStateForSong: () => ({ favorite: false }),
+      setPluginFavoriteForSong: async () => false,
+    },
     '@/utils/playlistOrder': { orderByPlaylistPosition, orderByCollectTime },
     '@/utils/logger': silentLogger,
     './constants': { FAVORITES_PAGE_SIZE: 300 },

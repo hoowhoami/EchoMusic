@@ -15,6 +15,10 @@ import type { Song } from '@/models/song';
  * 自定义曲目判定使用显式信号：宿主已盖章来源（pluginSource）且插件声明了
  * sourceId；不再按 hash 格式推断归属，避免本地文件 MD5 曲目被误判为曲库歌曲。
  *
+ * 宿主歌单 store 的 isFavoriteSong/addToFavorites/removeFavoriteSong 同样经由
+ * 本注册表路由（插件常直接调用这些动作），setFavorite 负责以目标值写入并等待
+ * 提供方结算，保证写入后的同步读取能拿到新状态。
+ *
  * 线程/宿主约束：本模块只运行在渲染进程；provider 回调在渲染进程内异步调用，
  * 取消通过 AbortSignal 表达（与 ctx.net / ctx.tcp 的取消语义一致）。
  */
@@ -110,6 +114,8 @@ interface FavoriteEntry {
   currentScoped: boolean;
   dirty: boolean;
   toggleAfterRead: boolean;
+  /** 等待下一次结算的调用方（setFavorite 的 Promise 返回值）。 */
+  waiters: Array<(favorite: boolean | null) => void>;
 }
 
 export interface PluginFavoriteExtensionsOptions {
@@ -128,6 +134,8 @@ export interface PluginFavoriteExtensions {
   setCurrent: (song: Song | null | undefined) => void;
   stateForSong: (song: Song) => PluginFavoriteViewState;
   toggle: (song: Song, requireCurrent?: boolean) => void;
+  /** 写入目标收藏值并等待插件结算；返回最终是否处于目标状态。 */
+  setFavorite: (song: Song, favorite: boolean, requireCurrent?: boolean) => Promise<boolean>;
   reset: () => void;
 }
 
@@ -248,6 +256,9 @@ export const createPluginFavoriteExtensions = (
     entry.state.busy = false;
     entry.toggleAfterRead = false;
     entry.dirty = false;
+    // 被取消的请求没有可信结果，等待方按失败处理。
+    const waiters = entry.waiters.splice(0);
+    for (const resolve of waiters) resolve(null);
   };
 
   const dropEntry = (entry: FavoriteEntry) => {
@@ -257,14 +268,14 @@ export const createPluginFavoriteExtensions = (
     entries.delete(entry.key);
   };
 
-  const request = (entry: FavoriteEntry, write: boolean, favorite = false): void => {
+  const request = (entry: FavoriteEntry, write: boolean, favorite = false): boolean => {
     const provider = providerFor(entry.sourceId);
     if (
       !provider ||
       provider.key !== entry.providerKey ||
       provider.revision !== entry.providerRevision
     ) {
-      return;
+      return false;
     }
     if (entry.abort) entry.abort.abort();
     if (entry.timer !== null) clearTimeout(entry.timer);
@@ -300,6 +311,9 @@ export const createPluginFavoriteExtensions = (
       entry.dirty = false;
       if (saved !== null && toggle) request(entry, true, !entry.state.favorite);
       else if (dirty) request(entry, false);
+      // 本轮请求的等待方只看本轮结果：后续补写/重读由新一轮结算负责。
+      const waiters = entry.waiters.splice(0);
+      for (const resolve of waiters) resolve(saved);
       bump();
     };
     // 与 QML 宿主一致：不在属性读取的同步路径里调用插件代码。
@@ -333,6 +347,7 @@ export const createPluginFavoriteExtensions = (
         },
       );
     }, 0);
+    return true;
   };
 
   const evictUntilFits = (cost: number): boolean => {
@@ -387,6 +402,7 @@ export const createPluginFavoriteExtensions = (
       currentScoped: key === currentKey,
       dirty: false,
       toggleAfterRead: false,
+      waiters: [],
     };
     totalCost += cost;
     entries.set(key, entry);
@@ -427,6 +443,31 @@ export const createPluginFavoriteExtensions = (
       request(entry, true, !entry.state.favorite);
     }
     bump();
+  };
+
+  /**
+   * 写入明确的收藏目标值并等待 provider 结算。
+   * 宿主 store 的 addToFavorites/removeFavoriteSong 使用目标值语义（不依赖先前读取），
+   * 返回最终是否处于目标状态；超时、取消或 provider 拒绝返回 false。
+   */
+  const setFavorite = (song: Song, favorite: boolean, requireCurrent = false): Promise<boolean> => {
+    const entry = ensure(song);
+    if (!entry) return Promise.resolve(false);
+    const target = favorite === true;
+    if (requireCurrent) entry.currentScoped = true;
+    // 已确认目标值且没有在途请求：直接返回，避免多余的插件调用。
+    if (!entry.state.loading && !entry.state.busy && entry.state.known) {
+      if (entry.state.favorite === target) return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const waiter = (value: boolean | null) => resolve(value === target);
+      entry.waiters.push(waiter);
+      if (!request(entry, true, target)) {
+        const index = entry.waiters.indexOf(waiter);
+        if (index >= 0) entry.waiters.splice(index, 1);
+        resolve(false);
+      }
+    });
   };
 
   const invalidate = (key: string, revisionValue: string, sourceId = ''): boolean => {
@@ -567,6 +608,7 @@ export const createPluginFavoriteExtensions = (
     setCurrent,
     stateForSong,
     toggle,
+    setFavorite,
     reset,
   };
 };
@@ -585,6 +627,16 @@ export const pluginFavoriteStateForSong = (song: Song): PluginFavoriteViewState 
 
 export const togglePluginFavoriteForSong = (song: Song, requireCurrent = true): void =>
   extensions.toggle(song, requireCurrent);
+
+/**
+ * 设定插件自定义曲目的收藏目标值并等待 provider 结算，供宿主收藏动作复用；
+ * 返回最终是否处于目标状态（超时、取消或 provider 拒绝为 false）。
+ */
+export const setPluginFavoriteForSong = (
+  song: Song,
+  favorite: boolean,
+  requireCurrent = false,
+): Promise<boolean> => extensions.setFavorite(song, favorite, requireCurrent);
 
 /**
  * 统一收藏视图：插件自定义曲目走注册表，其余曲目沿用宿主的酷狗收藏判断。

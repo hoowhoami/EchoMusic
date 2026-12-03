@@ -71,7 +71,34 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
     '@/plugins/playerbar': { playerbarItems: vue.ref([]) },
     '@/layouts/playerBarActions': actions,
     '@/composables/usePlayerControls': { usePlayerControls: () => controls },
-    '@/composables/useDeferredSeek': { useDeferredSeek: () => ({}) },
+    '@/composables/useDeferredSeek': {
+      useDeferredSeek: () => ({
+        pendingSeekTime: vue.ref(null),
+        isDragging: vue.ref(false),
+        progressValue: vue.ref([0]),
+        handleStart() {},
+        handleValueUpdate() {},
+        handleCommit() {},
+        handleEnd() {},
+        handleCancel() {},
+      }),
+    },
+    '@/composables/useProgressPreview': {
+      // 悬停预览只在模板里消费，fixture 不渲染模板，给最小可用桩即可
+      useProgressPreview: () => ({
+        anchorEl: vue.ref(null),
+        hoverClientX: vue.ref(null),
+        visible: vue.ref(false),
+        previewTime: vue.ref(0),
+        previewPercent: vue.ref(0),
+        handlePointerEnter() {},
+        handlePointerMove() {},
+        handlePointerLeave() {},
+      }),
+    },
+    '@/components/player/ProgressPreviewTooltip': {
+      default: { name: 'ProgressPreviewTooltipStub', render: () => null },
+    },
     '@/composables/usePlaybackProgressStatus': { usePlaybackProgressStatus: () => ({}) },
     '@/utils/kugouVerification': { kugouVerificationState: verification },
   }).default;
