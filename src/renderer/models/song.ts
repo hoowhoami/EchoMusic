@@ -45,6 +45,16 @@ export interface Song {
   singers?: SongArtist[];
   album?: string;
   albumId?: string | number;
+  /** 搜索结果展示副标题（译名/曲目说明等，任意形态）；纯文本，不参与歌曲匹配。 */
+  auxiliary?: string;
+  /**
+   * 搜索关键词命中标记（服务端 <em> 文本，键为展示字段），仅用于搜索界面高亮。
+   * 属于查询上下文而非歌曲属性：禁止随歌曲持久化（见 shared/searchHighlight）。
+   */
+  highlights?: {
+    album?: string;
+    auxiliary?: string;
+  };
   duration: number;
   coverUrl: string;
   cover?: string;

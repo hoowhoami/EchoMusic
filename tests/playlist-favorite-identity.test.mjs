@@ -1,4 +1,5 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -27,6 +28,7 @@ const constants = compile('../src/renderer/stores/playlist/constants.ts');
 const songUtils = compile('../src/renderer/utils/song.ts');
 const helpers = compile('../src/renderer/stores/playlist/helpers.ts', {
   '../../../shared/embeddedMetadata': embeddedTags,
+  '../../../shared/searchHighlight': searchHighlight,
   vue,
   '@/utils/song': songUtils,
   './constants': constants,

@@ -21,6 +21,7 @@ import {
   addSongToPlayLast,
 } from '@/utils/playback';
 import Button from '@/components/ui/Button.vue';
+import HighlightedText from '@/components/ui/HighlightedText.vue';
 import AddToPlaylistDialog from '@/components/music/AddToPlaylistDialog.vue';
 import { useUserStore } from '@/stores/user';
 import { useScrollContainer } from '@/composables/usePageScroll';
@@ -49,6 +50,8 @@ interface Props {
   queueOptions?: SetPlaybackQueueOptions;
   queueFilteredInvalidCount?: number;
   showLyricColumn?: boolean;
+  /** 是否在行内展示搜索副标题色块（仅搜索结果开启） */
+  showAuxiliary?: boolean;
   stickySelector?: string;
   disableInternalFilter?: boolean;
   /** 正在退场的歌曲 historyKey（播放历史页面两阶段动画） */
@@ -83,6 +86,7 @@ const props = withDefaults(defineProps<Props>(), {
   active: true,
   queueFilteredInvalidCount: 0,
   showLyricColumn: false,
+  showAuxiliary: false,
   stickySelector: '',
   contextSongs: undefined,
   disableInternalFilter: false,
@@ -264,6 +268,8 @@ const isAlbumClickable = (song: Song) => {
   const albumId = resolveNumericId(song.albumId);
   return Boolean(albumId && (song.album ?? '').trim());
 };
+
+const albumMarkup = (song: Song) => song.highlights?.album ?? (song.album || '未知专辑');
 
 const openAlbumDetail = (song: Song) => {
   const albumId = resolveNumericId(song.albumId);
@@ -952,6 +958,7 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
                 :showAlbum="false"
                 :showDuration="false"
                 :showMore="true"
+                :showAuxiliary="props.showAuxiliary"
                 :active="entry.isActive"
                 :queueContext="queueContextSongs"
                 :queueOptions="props.queueOptions"
@@ -972,7 +979,7 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
               :disabled="!isAlbumClickable(entry.data)"
               @click.stop="openAlbumDetail(entry.data)"
             >
-              {{ entry.data.album || '未知专辑' }}
+              <HighlightedText :text="albumMarkup(entry.data)" />
             </Button>
 
             <div

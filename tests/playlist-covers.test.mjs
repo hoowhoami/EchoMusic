@@ -33,7 +33,11 @@ const shared = compile('../src/renderer/utils/mappers/shared.ts', {
   '../cover': cover,
   '../../../shared/object': object,
 });
-const song = compile('../src/renderer/utils/mappers/song.ts', { './shared': shared });
+const highlight = compile('../src/renderer/utils/highlight.ts');
+const song = compile('../src/renderer/utils/mappers/song.ts', {
+  './shared': shared,
+  '../highlight': highlight,
+});
 const helpers = compile('../src/renderer/utils/playlistCover.ts', {
   '../../shared/object': object,
   './mappers/song': song,

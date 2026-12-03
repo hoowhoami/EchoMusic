@@ -1,4 +1,5 @@
 import * as embeddedTags from '../../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../../src/shared/searchHighlight.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
@@ -33,6 +34,7 @@ export const constants = load('../../src/renderer/stores/playlist/constants.ts')
 export const songUtils = load('../../src/renderer/utils/song.ts');
 export const helpers = load('../../src/renderer/stores/playlist/helpers.ts', {
   '../../../shared/embeddedMetadata': embeddedTags,
+  '../../../shared/searchHighlight': searchHighlight,
   vue,
   '@/utils/song': songUtils,
   './constants': constants,

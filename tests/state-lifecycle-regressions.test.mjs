@@ -1,4 +1,5 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import { userIdentity } from './helpers/user-identity.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -270,6 +271,7 @@ function historyFixture(completeSongMetadata = async (songs) => songs) {
     '../src/renderer/stores/historyStore.ts',
     {
       '../../shared/embeddedMetadata': embeddedTags,
+      '../../shared/searchHighlight': searchHighlight,
       '../../shared/historyStats': historyStatsModule,
       '@/utils/logger': logger,
       '@/services/songMetadata': { completeSongMetadata },

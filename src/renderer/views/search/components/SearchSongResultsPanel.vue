@@ -128,6 +128,7 @@ defineExpose({ scrollToActive });
         :disableInternalFilter="Boolean(enableSearchQuery)"
         :activeId="activeSongId"
         :showCover="true"
+        :showAuxiliary="true"
         :showLyricColumn="showLyricColumn"
         :enableDefaultDoubleTapPlay="true"
         rowPaddingClass="px-0"

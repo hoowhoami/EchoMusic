@@ -29,6 +29,7 @@ const shared = compile('../src/renderer/utils/mappers/shared.ts', {
 });
 const { mapPlaylistSong } = compile('../src/renderer/utils/mappers/song.ts', {
   './shared': shared,
+  '../highlight': compile('../src/renderer/utils/highlight.ts'),
 });
 const song = compile('../src/renderer/utils/song.ts');
 const utils = compile('../src/renderer/stores/player/utils.ts', {

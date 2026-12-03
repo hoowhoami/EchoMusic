@@ -27,7 +27,11 @@ const shared = compile('../src/renderer/utils/mappers/shared.ts', {
   '../cover': cover,
   '../../../shared/object': compile('../src/shared/object.ts'),
 });
-const song = compile('../src/renderer/utils/mappers/song.ts', { './shared': shared });
+const highlight = compile('../src/renderer/utils/highlight.ts');
+const song = compile('../src/renderer/utils/mappers/song.ts', {
+  './shared': shared,
+  '../highlight': highlight,
+});
 const { mapDiscoverItems, applyDiscoverMetadata, applyDiscoverQualities } = compile(
   '../src/renderer/utils/mappers/discover.ts',
   {

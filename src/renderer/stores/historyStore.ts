@@ -4,6 +4,7 @@ import type { Song } from '@/models/song';
 import type { StorageHistoryAddListenTimeResult, StorageHistoryEntry } from '../../shared/storage';
 import { resolveSongId } from '../../shared/historyStats';
 import { withoutEmbeddedMetadata } from '../../shared/embeddedMetadata';
+import { withoutSearchHighlights } from '../../shared/searchHighlight';
 import logger from '@/utils/logger';
 import { completeSongMetadata } from '@/services/songMetadata';
 import { needsSongMetadata } from '@/utils/mappers/songMetadata';
@@ -28,7 +29,8 @@ const EXIT_ANIM_MS = 250;
 
 const toLocalEntry = (entry: StorageHistoryEntry): LocalHistoryEntry => ({
   song: {
-    ...withoutEmbeddedMetadata(entry.song as Song),
+    // 兼容修复前已入库的数据：读取时同样丢弃查询态高亮
+    ...withoutSearchHighlights(withoutEmbeddedMetadata(entry.song as Song)),
     historyKey: entry.historyKey,
     lastPlayedAt: entry.lastPlayedAt,
     playCount: entry.playCount,
@@ -197,8 +199,9 @@ export const useHistoryStore = defineStore('history', () => {
 
   /** 记录一次播放，由 player 在 play 事件触发时调用 */
   const recordPlay = async (song: Song) => {
-    // 与 addListenTime 同理：先整树解除响应式 Proxy，避免 IPC 结构化克隆失败
-    song = withoutEmbeddedMetadata(deepToRaw(song));
+    // 与 addListenTime 同理：先整树解除响应式 Proxy，避免 IPC 结构化克隆失败；
+    // 搜索关键词高亮属于查询上下文，不能随历史落库
+    song = withoutSearchHighlights(withoutEmbeddedMetadata(deepToRaw(song)));
     const requestGeneration = generation;
     if (!hydrated.value) await hydrate();
     if (requestGeneration !== generation) return;
@@ -232,8 +235,8 @@ export const useHistoryStore = defineStore('history', () => {
     // snapshot 顶层与嵌套字段都可能带响应式 Proxy（内嵌元数据补全等路径会用普通字面量
     // 重建 snapshot，从 reactive state 读出即 Proxy，且 spread 时嵌套字段也被深度代理），
     // IPC 结构化克隆拒绝 Proxy（"An object could not be cloned"），异常被上层吞掉导致
-    // 时长静默丢失；整树解除包装后再落库
-    const plain = withoutEmbeddedMetadata(deepToRaw(song));
+    // 时长静默丢失；整树解除包装后再落库，同时剥离只属于搜索上下文的关键词高亮
+    const plain = withoutSearchHighlights(withoutEmbeddedMetadata(deepToRaw(song)));
     let result: StorageHistoryAddListenTimeResult | undefined;
     try {
       result = await window.electron?.storage?.addHistoryListenTime?.({

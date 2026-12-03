@@ -10,6 +10,7 @@ import { usePlaylistStore } from '@/stores/playlist';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingStore } from '@/stores/setting';
 import Button from '@/components/ui/Button.vue';
+import HighlightedText from '@/components/ui/HighlightedText.vue';
 import {
   iconMessageCircle,
   iconHeart,
@@ -42,6 +43,8 @@ interface Props {
   onRemovedFromPlaylist?: (song: Song) => void;
   enableDefaultDoubleTapPlay?: boolean;
   showCoverPlayButton?: boolean;
+  /** 是否展示搜索副标题色块（仅搜索结果开启，历史/队列等场景保持简洁） */
+  showAuxiliary?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -57,6 +60,7 @@ const props = withDefaults(defineProps<Props>(), {
   disableLinks: false,
   enableDefaultDoubleTapPlay: false,
   showCoverPlayButton: false,
+  showAuxiliary: false,
   queueFilteredInvalidCount: 0,
 });
 
@@ -90,6 +94,12 @@ const songAlbumAudioId = computed(
     resolveNumericId(songId.value),
 );
 const songIsOriginal = computed(() => Boolean(songPayload.value.isOriginal));
+const songAuxiliary = computed(() => {
+  if (!props.showAuxiliary) return '';
+  // 命中标记只在搜索结果里存在（查询上下文）；历史/队列即使残留旧数据也只显示纯文本
+  const payload = songPayload.value;
+  return (payload.highlights?.auxiliary ?? payload.auxiliary ?? '').trim();
+});
 
 const derivedState = computed(() => getSongDerivedState(songPayload.value));
 // const isVip = computed(() => derivedState.value.isVip);
@@ -366,6 +376,10 @@ const handleFavorite = () => {
             <span v-if="index < artistList.length - 1" class="mx-1">/</span>
           </span>
         </span>
+        <!-- 搜索结果副标题（译名/曲目说明等）在歌手后方以色块展示 -->
+        <span v-if="songAuxiliary" class="song-auxiliary-chip">
+          <HighlightedText :text="songAuxiliary" />
+        </span>
         <Button
           variant="unstyled"
           size="none"
@@ -536,6 +550,23 @@ const handleFavorite = () => {
   color: var(--color-primary-text);
 }
 
+/* 注释字段色块：主色淡底，紧随歌手名之后；空间不足时自身可省略截断 */
+.song-auxiliary-chip {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--control-active-bg);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
 .song-content {
   min-width: 0;
 }
@@ -556,7 +587,8 @@ const handleFavorite = () => {
 
 .song-artist-list {
   display: block;
-  flex: 1 1 auto;
+  /* 不抢占剩余空间：让注释色块紧贴歌手名，而不是被推到行尾 */
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;

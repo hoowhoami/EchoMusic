@@ -36,7 +36,11 @@ const shared = load('../src/renderer/utils/mappers/shared.ts', {
   '../cover': cover,
   '../../../shared/object': object,
 });
-const mapper = load('../src/renderer/utils/mappers/song.ts', { './shared': shared });
+const highlight = load('../src/renderer/utils/highlight.ts', {});
+const mapper = load('../src/renderer/utils/mappers/song.ts', {
+  './shared': shared,
+  '../highlight': highlight,
+});
 const utils = load('../src/renderer/utils/listenTogether.ts', {
   '@/utils/cover': cover,
   '@/utils/mappers/song': mapper,
