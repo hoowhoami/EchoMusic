@@ -84,11 +84,12 @@ export interface Song {
    * 插件自定义曲目的来源命名空间（由插件提供，例如 `station/demo`）。
    * 是宿主判定“自定义曲目”的显式信号：未提供 sourceId 的入队歌曲按宿主
    * 曲库歌曲处理；收藏回调中保留插件声明的原值，限定后的命名空间见 pluginSource。
+   * 声明 sourceId 后，宿主入队时会把 id 改写为全局唯一 id `<插件ID>:<sourceId>`。
    */
   sourceId?: string;
   /**
    * 插件自定义曲目的宿主限定来源命名空间（`<插件ID>/<sourceId>`）。
-   * 仅在插件通过播放/队列 API 入队时由宿主盖章，随队列持久化；
+   * 仅在插件通过播放/队列 API 入队且声明了 sourceId 时由宿主盖章，随队列持久化；
    * 插件不得信任或自行伪造该字段（非本插件前缀会被宿主重写）。
    */
   pluginSource?: string;

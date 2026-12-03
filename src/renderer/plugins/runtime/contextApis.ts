@@ -170,6 +170,37 @@ const clonePlaybackQueue = (queue: ReturnType<typeof usePlaylistStore>['activeQu
       }
     : null;
 
+/**
+ * 插件自定义曲目入队后由宿主分配全局唯一 id（`<插件ID>:<sourceId>`）。插件仍可能
+ * 按自己的原始 id/sourceId 调用 id 型 API，这里先在给定列表与各播放队列中解析出
+ * 宿主 id；目录曲目 id 原样返回，行为不变。
+ */
+const resolvePluginQueueTrackId = (
+  pluginId: string,
+  playlistStore: ReturnType<typeof usePlaylistStore>,
+  trackId: string | number,
+  extraList?: Song[] | null,
+): string => {
+  const raw = String(trackId ?? '').trim();
+  if (!raw) return '';
+  const pools: Song[][] = [];
+  if (extraList && extraList.length > 0) pools.push(extraList);
+  for (const queue of playlistStore.playbackQueues) pools.push(queue.songs);
+  for (const songs of pools) {
+    if (songs.some((song) => String(song.id) === raw)) return raw;
+  }
+  const ownPrefix = `${pluginId}/`;
+  for (const songs of pools) {
+    const match = songs.find(
+      (song) =>
+        String(song.pluginSource ?? '').startsWith(ownPrefix) &&
+        String(song.sourceId ?? '').trim() === raw,
+    );
+    if (match) return String(match.id);
+  }
+  return raw;
+};
+
 const createFallbackLyricSnapshot = (): NowPlayingLyricPayload => ({
   trackId: null,
   revision: 0,
@@ -255,16 +286,18 @@ export const createPlayerApi = (
     })),
     play: (trackId?: string | number, options?: PluginPlayTrackOptions) => {
       const player = getPlayer();
-      const resolvedTrackId = String(trackId ?? '').trim();
+      const stampedPlaylist = options?.playlist ? stampSongs(options.playlist) : options?.playlist;
+      const resolvedTrackId = resolvePluginQueueTrackId(
+        descriptor.id,
+        getPlaylist(),
+        trackId ?? '',
+        stampedPlaylist ?? null,
+      );
       if (resolvedTrackId) {
-        return player.playTrack(
-          resolvedTrackId,
-          options?.playlist ? stampSongs(options.playlist) : options?.playlist,
-          {
-            autoPlay: options?.autoPlay,
-            sourceQueueId: options?.sourceQueueId,
-          },
-        );
+        return player.playTrack(resolvedTrackId, stampedPlaylist, {
+          autoPlay: options?.autoPlay,
+          sourceQueueId: options?.sourceQueueId,
+        });
       }
       if (!player.isPlaying) return player.togglePlay();
       return undefined;
@@ -275,15 +308,17 @@ export const createPlayerApi = (
     },
     toggle: () => getPlayer().togglePlay(),
     stop: () => getPlayer().stop(),
-    playTrack: (trackId: string | number, options?: PluginPlayTrackOptions) =>
-      getPlayer().playTrack(
-        String(trackId),
-        options?.playlist ? stampSongs(options.playlist) : options?.playlist,
+    playTrack: (trackId: string | number, options?: PluginPlayTrackOptions) => {
+      const stampedPlaylist = options?.playlist ? stampSongs(options.playlist) : options?.playlist;
+      return getPlayer().playTrack(
+        resolvePluginQueueTrackId(descriptor.id, getPlaylist(), trackId, stampedPlaylist ?? null),
+        stampedPlaylist,
         {
           autoPlay: options?.autoPlay,
           sourceQueueId: options?.sourceQueueId,
         },
-      ),
+      );
+    },
     playSong: (song: Song, options?: SetPlaybackQueueOptions) =>
       queueAndPlaySong(getPlaylist(), getPlayer(), stampSong(song), options),
     playNext: (song: Song, options?: SetPlaybackQueueOptions) =>
@@ -621,12 +656,19 @@ export const createPlaylistApi = (pluginId: string, pinia?: Pinia) => {
       addSongToPlayNext(getPlaylist(), getPlayer(), stampSong(song), options),
     playLast: (song: Song, options?: SetPlaybackQueueOptions) =>
       addSongToPlayLast(getPlaylist(), getPlayer(), stampSong(song), options),
-    enqueuePlayNext: (songId: string | number) => getPlaylist().enqueuePlayNext(songId),
+    enqueuePlayNext: (songId: string | number) =>
+      getPlaylist().enqueuePlayNext(resolvePluginQueueTrackId(pluginId, getPlaylist(), songId)),
     enqueuePlayNextSequential: (songId: string | number) =>
-      getPlaylist().enqueuePlayNextSequential(songId),
+      getPlaylist().enqueuePlayNextSequential(
+        resolvePluginQueueTrackId(pluginId, getPlaylist(), songId),
+      ),
     clear: (queueId?: string | number) => getPlaylist().clearPlaybackQueue(queueId),
     remove: (songId: string | number, queueId?: string | number, pluginSource?: string) =>
-      getPlaylist().removeFromQueue(songId, queueId, pluginSource),
+      getPlaylist().removeFromQueue(
+        resolvePluginQueueTrackId(pluginId, getPlaylist(), songId),
+        queueId,
+        pluginSource,
+      ),
     reorder: (fromIndex: number, toIndex: number, queueId?: string | number) =>
       getPlaylist().reorderPlaybackQueue(fromIndex, toIndex, queueId),
   };

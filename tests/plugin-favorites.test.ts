@@ -50,13 +50,15 @@ const provider = (
   ...overrides,
 });
 
-test('插件入队歌曲由宿主盖章命名空间且不信任外来前缀', () => {
-  // 插件以 sourceId 声明命名空间（next 契约字段），宿主拼接插件 ID 前缀
-  assert.equal(
-    stampPluginSongs('radio', [song({ sourceId: 'station/one', pluginSource: undefined })])[0]
-      .pluginSource,
-    'radio/station/one',
-  );
+test('插件入队歌曲由宿主盖章命名空间并分配全局唯一 id', () => {
+  // 插件以 sourceId 声明命名空间（next 契约字段），宿主拼接插件 ID 前缀，
+  // 并把插件内局部 id 改写为宿主全局唯一 id。
+  const custom = stampPluginSongs('radio', [
+    song({ id: 'local-1', sourceId: 'station/one', pluginSource: undefined }),
+  ])[0];
+  assert.equal(custom.pluginSource, 'radio/station/one');
+  assert.equal(custom.id, 'radio:station/one');
+  assert.equal(custom.sourceId, 'station/one');
   assert.equal(
     stampPluginSongs('radio', [song({ sourceId: 'radio/station/one', pluginSource: undefined })])[0]
       .pluginSource,
@@ -68,22 +70,23 @@ test('插件入队歌曲由宿主盖章命名空间且不信任外来前缀', ()
       .pluginSource,
     'radio/other/station/one',
   );
-  // 未提供 sourceId 时仍记录插件级命名空间
-  assert.equal(
-    stampPluginSongs('radio', [song({ sourceId: undefined, pluginSource: undefined })])[0]
-      .pluginSource,
-    'radio/',
-  );
-  // 已盖章来源一律保留：转发/重入队不能改写其它插件的命名空间
-  assert.equal(
-    stampPluginSongs('a', [song({ sourceId: 'station/one', pluginSource: 'b/station/one' })])[0]
-      .pluginSource,
-    'b/station/one',
-  );
+  // 未提供 sourceId 的入队曲目按曲库歌曲处理：不盖章、不改写 id
+  const catalogEntry = stampPluginSongs('radio', [
+    song({ id: '123456', sourceId: undefined, pluginSource: undefined }),
+  ])[0];
+  assert.equal(catalogEntry.pluginSource, undefined);
+  assert.equal(catalogEntry.id, '123456');
+  // 已盖章来源与宿主 id 一律保留：转发/重入队不能改写其它插件的身份
+  const forwarded = stampPluginSongs('a', [
+    song({ id: 'b:station/one', sourceId: 'station/one', pluginSource: 'b/station/one' }),
+  ])[0];
+  assert.equal(forwarded.pluginSource, 'b/station/one');
+  assert.equal(forwarded.id, 'b:station/one');
   // 盖章使用浅拷贝，不修改插件侧传入的对象
   const original = song({ pluginSource: undefined });
   stampPluginSongs('radio', [original]);
   assert.equal(original.pluginSource, undefined);
+  assert.equal(original.id, 'radio:one');
 });
 
 test('自定义曲目判定使用显式 sourceId，不按 hash 格式推断', () => {
@@ -556,6 +559,10 @@ test('队列层跨插件同 id/hash 不再互相顶掉', () => {
   assert.equal(isSameSong(songA, songB), false);
   assert.equal(isSameSong(songA, { ...songA }), true);
   assert.equal(isSameSong(songA, { ...songA, pluginSource: undefined }), true);
+  // 旧版本给曲库歌曲留下的 pluginSource 没有 sourceId，不再参与命名空间隔离
+  const legacyStampedCatalog = { ...songA, sourceId: undefined, pluginSource: 'plugin-a/' };
+  const catalogCopy = { ...songA, sourceId: undefined, pluginSource: undefined };
+  assert.equal(isSameSong(legacyStampedCatalog, catalogCopy), true);
 });
 
 test('提供方移除后曲目回退为不可收藏', async () => {

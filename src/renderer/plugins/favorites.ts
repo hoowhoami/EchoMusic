@@ -4,10 +4,13 @@ import type { Song } from '@/models/song';
 /**
  * 插件自定义曲目收藏注册表。
  *
- * 曲目身份：插件通过播放/队列 API 入队歌曲时，宿主在 Song.pluginSource 上盖章
- * `<插件ID>/<sourceId>`（sourceId 由插件在歌曲上预先提供）。收藏数据与持久化
- * 仍由插件拥有；宿主只缓存有界的状态投影并负责播放栏、歌词页、Mini、任务栏等
- * 入口的状态与操作。带曲库 hash 的歌曲始终走宿主酷狗“我喜欢”流程。
+ * 曲目身份：插件通过播放/队列 API 入队自定义曲目时（歌曲带 sourceId），宿主
+ * 在 Song.pluginSource 上盖章 `<插件ID>/<sourceId>`，并把 Song.id 改写为宿主
+ * 全局唯一 id `<插件ID>:<sourceId>`——插件曲目 id 是插件内局部值，必须在入队
+ * 时命名空间化，播放定位、当前曲目、优先播放队列与队列移除等按 id 的既有链路
+ * 才能区分不同插件的同 id 曲目。未声明 sourceId 的入队曲目按宿主曲库歌曲处理，
+ * 不盖章也不改写 id。收藏数据与持久化仍由插件拥有；宿主只缓存有界的状态投影
+ * 并负责播放栏、歌词页、Mini、任务栏等入口的状态与操作。
  *
  * 自定义曲目判定使用显式信号：宿主已盖章来源（pluginSource）且插件声明了
  * sourceId；不再按 hash 格式推断归属，避免本地文件 MD5 曲目被误判为曲库歌曲。
@@ -135,9 +138,14 @@ const stampSingle = (pluginId: string, song: Song): Song => {
   if (existing) return { ...song };
   const prefix = `${pluginId}/`;
   const declared = typeof song.sourceId === 'string' ? song.sourceId.trim() : '';
+  // 未声明 sourceId 的入队曲目按宿主曲库歌曲处理：不盖章、不改写 id，
+  // 队列/收藏身份与宿主原曲一致（避免同一首歌出现两个身份）。
+  if (!declared) return { ...song };
   // 已带本插件前缀时保持原样；其它插件前缀会被当前插件前缀包住，防止冒充。
   const pluginSource = declared.startsWith(prefix) ? declared : prefix + declared;
-  return { ...song, pluginSource };
+  // id 是插件内局部值，入队时改写为宿主全局唯一 id，播放/当前曲目/优先队列/
+  // 移除等按 id 的链路因此天然区分命名空间；插件侧原始身份保留在 sourceId。
+  return { ...song, id: `${pluginId}:${declared}`, pluginSource };
 };
 
 /** 插件入队曲目时由宿主盖章来源命名空间；已盖章的来源保持不变。 */

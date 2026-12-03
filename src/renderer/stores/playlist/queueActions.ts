@@ -368,8 +368,8 @@ export const queueActions = {
         !isTransientPlaybackQueue(previousActiveQueueId) ||
         isTransientPlaybackQueue(targetQueue.id));
     if (targetQueue.songs.length === 0 && (targetQueue.songCount ?? 0) > 0) {
-      // incoming 自身去重：与下方入队分支一致，采用 isSameSong + id 兜底的键集语义，
-      // 避免 O(m²) 的 findIndex 双重扫描。
+      // incoming 自身去重：与下方入队分支一致，采用命名空间隔离的键集语义
+      // （曲库歌曲保留 isSameSong + id 兜底），避免 O(m²) 的 findIndex 双重扫描。
       const incoming: Song[] = [];
       const seenKeys = buildSongMatchKeySet([], true);
       for (const song of songs) {
@@ -408,7 +408,8 @@ export const queueActions = {
     const nextList = targetQueue.songs.slice();
     const addedSongs: Song[] = [];
     let addedCount = 0;
-    // 键集与 isSameSong + id 兜底的匹配语义一致；新入队歌曲的键同步加入，
+    // 键集对曲库歌曲保留 isSameSong + id 兜底语义；插件自定义曲目按命名空间
+    // 隔离，不同插件的同 id/hash 不会互相顶掉。新入队歌曲的键同步加入，
     // 保持原实现对 incoming 内部重复项同样去重的行为。
     const existingKeys = buildSongMatchKeySet(nextList, true);
     songs.forEach((song) => {
@@ -554,11 +555,15 @@ export const queueActions = {
     pluginSource?: string,
   ) {
     const id = String(songId ?? '');
-    // 插件曲目 id 是插件内局部值：提供命名空间时精确移除，避免误删其它插件的同 id 曲目。
+    // 插件自定义曲目的 id 在入队时已改写为宿主全局唯一 id，id 本身即可精确定位；
+    // pluginSource 参数保留用于兼容调用方，额外接受插件原始 sourceId（<插件ID>/ 前缀可省略）。
     const namespace = typeof pluginSource === 'string' ? pluginSource.trim() : '';
-    const isTarget = (song: Song) =>
-      String(song.id) === id &&
-      (!namespace || String(song.pluginSource ?? '').trim() === namespace);
+    const isTarget = (song: Song) => {
+      if (String(song.id) !== id) return false;
+      if (!namespace) return true;
+      const songNamespace = String(song.pluginSource ?? '').trim();
+      return songNamespace === namespace || songNamespace.endsWith(`/${namespace}`);
+    };
     const targetQueue = this.ensurePlaybackQueue(queueId != null ? String(queueId) : undefined);
     const previousSongCount = targetQueue.songs.length;
     const previousQueuedCount = targetQueue.queuedNextTrackIds.length;

@@ -6,9 +6,9 @@ EchoMusic 支持在线插件源和本地插件。插件可以注册页面、侧�
 
 **自定义曲目收藏契约**
 
-- 曲目身份：插件通过播放/队列 API 入队歌曲时，宿主给曲目盖章 `pluginSource = <插件ID>/<sourceId>`。提供 `sourceId` 的入队曲目按插件自定义曲目处理；未提供 `sourceId` 或属于曲库的歌曲（带曲库 hash）始终沿用宿主酷狗收藏流程。已盖章来源不会被改写，插件之间不能接管彼此的曲目。
+- 曲目身份：插件通过播放/队列 API 入队歌曲时，凡显式提供 `sourceId` 的曲目按插件自定义曲目处理：宿主盖章 `pluginSource = <插件ID>/<sourceId>`，并把 `id` 改写为宿主全局唯一 id `<插件ID>:<sourceId>`（插件侧原始身份保留在 `sourceId`）；播放定位、当前曲目、优先播放队列与队列移除都使用该宿主 id。未提供 `sourceId` 的入队曲目按宿主曲库歌曲处理，不盖章、不改写 `id`，始终沿用宿主酷狗收藏流程（即使 hash 是 32 位十六进制）。已盖章来源不会被改写，插件之间不能接管彼此的曲目；不同插件的自定义曲目即使原始 id/hash 相同也视为不同曲目。
 - 注册：`registerProvider(id, { sourcePrefix, getState, setState })`。`sourcePrefix` 必须位于本插件命名空间内（以 `<插件ID>/` 开头，字符集 `[a-zA-Z0-9_.:/-]`，最长 256），按路径段匹配且不能与其它提供方重叠；同一 `(插件ID, id)` 重注册会替换旧租约，失败的注册不会破坏已生效的提供方；最多 128 个提供方。
-- 回调：`getState({ track, request })` 与 `setState({ track, request, favorite })` 支持同步结果或 Promise，必须返回 `{ favorite: boolean }`。`track` 是队列曲目的快照拷贝（保留插件声明的原始 `sourceId`，`pluginSource` 为宿主限定命名空间），修改不会回写宿主；`request.signal` 为 AbortSignal，接入 `ctx.net`/`ctx.tcp` 等可取消 API 后，超时、切歌、账号切换或租约撤销会真正中止传输。
+- 回调：`getState({ track, request })` 与 `setState({ track, request, favorite })` 支持同步结果或 Promise，必须返回 `{ favorite: boolean }`。`track` 是队列曲目的快照拷贝（`sourceId` 保留插件声明的原始值，`id` 为宿主分配的全局唯一 id，`pluginSource` 为宿主限定命名空间），修改不会回写宿主；`request.signal` 为 AbortSignal，接入 `ctx.net`/`ctx.tcp` 等可取消 API 后，超时、切歌、账号切换或租约撤销会真正中止传输。
 - 超时与错误：单次回调最长 5 秒；超时或失败会保留最近一次已确认值，显式操作提示错误、不自动重放写入。状态缓存最多 128 项 / 约 8MB，按需读取，不轮询。
 - 句柄：`active/key/revision` 标识租约；`invalidate(sourceId?)` 让宿主重读指定来源（可传原始 `sourceId` 或完整 `pluginSource`，省略表示全部；写入期间到达的失效会在写入结束后重读）；`dispose()` 撤销注册。
 - 状态与事件：`ctx.player.favoriteState` 提供 `available/known/favorite/loading/busy/error`（曲库收藏尚未加载完成时 `known` 为 false），`ctx.player.isFavorite`、`ctx.player.toggleFavorite()` 与宿主红心行为一致；`ctx.events.on('favoritechange', payload)` 在收藏值或可用、已知、加载、忙碌、错误状态变化以及当前曲目切换时派发完整播放器快照。
