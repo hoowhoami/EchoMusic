@@ -66,7 +66,7 @@ export const getSidebarFunctionEntries = (): SidebarShortcutEntry[] => [
     })),
 ];
 
-/** 暂不可用的插件保留配置；没有任何可显示卡片时提供推荐页入口。 */
+/** 暂不可用的插件保留配置；没有任何可显示入口时提供推荐页入口。 */
 export function resolveSidebarShortcutEntries(
   keys: readonly string[] | undefined,
   catalogue: readonly SidebarShortcutEntry[],
