@@ -7,13 +7,15 @@ import '@/layouts/playerBarActionStrip.css';
  * 沉浸在页面底部，不浮动
  */
 import { markRaw, computed, ref, useSlots } from 'vue';
-import { useElementSize, useResizeObserver } from '@vueuse/core';
+import { useResizeObserver } from '@vueuse/core';
 import type { IconifyIcon } from '@iconify/types';
 import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
 import SliderRoot from '@/components/ui/SliderRoot.vue';
 import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
+import { useProgressPreview } from '@/composables/useProgressPreview';
+import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import { useSettingStore } from '@/stores/setting';
 import { useDesktopLyricStore } from '@/desktopLyric/store';
@@ -98,13 +100,6 @@ const {
   handleShareCurrentTrack,
 } = usePlayerControls();
 
-const isHoveringProgress = ref(false);
-const progressTooltipRef = ref<HTMLElement | null>(null);
-const { width: progressTooltipWidth } = useElementSize(
-  progressTooltipRef,
-  { width: 0, height: 0 },
-  { box: 'border-box' },
-);
 const lyricBarRef = ref<HTMLElement | null>(null);
 const leftActionsRef = ref<HTMLElement | null>(null);
 const centerAreaRef = ref<HTMLElement | null>(null);
@@ -132,32 +127,23 @@ const {
   seek: (time) => playerStore.seek(time),
 });
 
-const progressTooltipPercent = computed(() => {
-  const displayTime =
-    isDraggingSeek.value && pendingSeekTime.value !== null
-      ? pendingSeekTime.value
-      : playerStore.currentTime;
-
-  return (displayTime / Math.max(playerStore.duration, 1)) * 100;
+// hover 预览：指针位置实时换算时间与歌词（拖动时跟随待提交的 seek 目标）
+const progressSliderRef = ref<InstanceType<typeof SliderRoot> | null>(null);
+const {
+  anchorEl: progressPreviewAnchor,
+  hoverClientX: progressPreviewPointerX,
+  visible: isProgressPreviewVisible,
+  previewTime: progressPreviewTime,
+  previewPercent: progressPreviewPercent,
+  handlePointerEnter: handleProgressPointerEnter,
+  handlePointerMove: handleProgressPointerMove,
+  handlePointerLeave: handleProgressPointerLeave,
+} = useProgressPreview({
+  anchorSource: progressSliderRef,
+  getDuration: () => playerStore.duration,
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
 });
-
-const progressTooltipStyle = computed(() => {
-  // Reserve half the actual tooltip width plus a small gap on each side.
-  // Long durations, font changes and zoom must not push the time outside the bar.
-  const edgeGap = progressTooltipWidth.value / 2 + 8;
-  const percent = progressTooltipPercent.value;
-  const thumbOffset = 0.5 - percent / 100;
-  return {
-    left: `clamp(${edgeGap}px, calc(${percent}% + var(--slider-thumb-size, 12px) * ${thumbOffset}), calc(100% - ${edgeGap}px))`,
-  };
-});
-
-const formatTime = (seconds: number) => {
-  if (!seconds || isNaN(seconds)) return '00:00';
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-};
 
 const handleCopySongInfo = async () => {
   const track = currentTrack.value;
@@ -509,6 +495,7 @@ useResizeObserver(
       </div>
       <SliderRoot
         v-else
+        ref="progressSliderRef"
         :model-value="progressValue"
         :max="playerStore.duration || 100"
         :step="0.1"
@@ -521,8 +508,9 @@ useResizeObserver(
         @value-commit="handleSeekCommit"
         @pointerup="handleSeekEnd"
         @pointercancel="handleSeekCancel"
-        @mouseenter="isHoveringProgress = true"
-        @mouseleave="isHoveringProgress = false"
+        @pointerenter="handleProgressPointerEnter"
+        @pointermove="handleProgressPointerMove"
+        @pointerleave="handleProgressPointerLeave"
       >
         <SliderTrack class="echo-slider-track">
           <div class="bar-climax-layer">
@@ -549,20 +537,15 @@ useResizeObserver(
         </SliderTrack>
         <SliderThumb class="echo-slider-thumb" :aria-label="progressAriaLabel" />
       </SliderRoot>
-      <!-- 时间 tooltip -->
-      <div
-        v-if="isHoveringProgress || isDraggingSeek"
-        ref="progressTooltipRef"
-        class="bar-progress-tooltip app-tooltip-surface"
-        :style="progressTooltipStyle"
-      >
-        {{
-          formatTime(
-            isDraggingSeek && pendingSeekTime !== null ? pendingSeekTime : playerStore.currentTime,
-          )
-        }}
-        / {{ formatTime(playerStore.duration) }}
-      </div>
+      <!-- hover 预览：时间 + 命中的歌词行 -->
+      <ProgressPreviewTooltip
+        :visible="isProgressPreviewVisible && !playerStore.isLiveStream"
+        :anchor="progressPreviewAnchor"
+        :percent="progressPreviewPercent"
+        :pointer-x="progressPreviewPointerX"
+        :time="progressPreviewTime"
+        :duration="playerStore.duration"
+      />
     </div>
     <!-- 主控制区域 -->
     <div class="bar-main">
@@ -773,19 +756,6 @@ useResizeObserver(
   display: flex;
   align-items: center;
   justify-content: center;
-}
-
-.bar-progress-tooltip {
-  position: absolute;
-  bottom: 100%;
-  transform: translateX(-50%);
-  margin-bottom: 4px;
-  font-variant-numeric: tabular-nums;
-  width: max-content;
-  max-width: calc(100% - 16px);
-  overflow-wrap: anywhere;
-  pointer-events: none;
-  z-index: 20;
 }
 
 .bar-slider-top {
