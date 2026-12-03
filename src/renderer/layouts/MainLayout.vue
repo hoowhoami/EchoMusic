@@ -189,6 +189,8 @@ watch(routeViewKey, () => {
       :style="{ width: isSidebarCollapsed ? '80px' : '230px' }"
     >
       <Sidebar id="main-sidebar" class="absolute inset-0" :collapsed="isSidebarCollapsed" />
+      <!-- 侧边栏与内容区的垂直分割线，随侧边栏宽度过渡 -->
+      <div class="sidebar-boundary" aria-hidden="true" />
     </div>
 
     <div class="main-workspace flex-1 flex flex-col min-w-0 min-h-0 relative">
@@ -240,6 +242,16 @@ watch(routeViewKey, () => {
 }
 .sidebar-wrapper {
   transition: width var(--motion-duration-panel) var(--motion-ease-enter);
+}
+.sidebar-boundary {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+  z-index: 2;
 }
 .main-workspace {
   gap: var(--layout-panel-gap);
