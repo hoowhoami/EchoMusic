@@ -138,7 +138,13 @@ test('cover uploads forward client bytes and extension without server format pro
       uploaded = config;
       return { data: { IsSuccess: true, FileName: '20260914.png' } };
     },
-    fs: { existsSync: (path) => path === '/tmp/封面.png', readFileSync: () => bytes },
+    // 上传模块会先 path.resolve 再校验文件大小/扩展名，这里保持路径原样并模拟文件元数据。
+    path: { resolve: (value) => value, sep: '/' },
+    fs: {
+      existsSync: (file) => file === '/tmp/封面.png',
+      statSync: () => ({ isFile: () => true, size: bytes.length }),
+      readFileSync: () => bytes,
+    },
     '../util/crypto': { cryptoMd5: () => 'mock-digest' },
     '../util/runtime': { resolveProxy: () => false },
   };
