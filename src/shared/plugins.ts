@@ -896,6 +896,8 @@ export interface EchoPluginManifest {
     kugouVerification?: boolean;
     localFiles?: boolean;
     downloads?: boolean;
+    /** 自定义曲目收藏：接入宿主红心状态与操作（同时需要 audioSource） */
+    favorites?: boolean;
     lyricEffects?: boolean;
     lyrics?: boolean;
     lyricsPage?: boolean;

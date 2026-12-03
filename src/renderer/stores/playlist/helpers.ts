@@ -1,6 +1,7 @@
 import { markRaw, toRaw } from 'vue';
 import type { PlaylistMeta } from '@/models/playlist';
 import type { Song } from '@/models/song';
+import { resolveSongNamespace } from '@/utils/song';
 import { withoutEmbeddedMetadata } from '../../../shared/embeddedMetadata';
 import { withoutSearchHighlights } from '../../../shared/searchHighlight';
 import { DEFAULT_PLAYBACK_QUEUE_ID, PERSONAL_FM_MODE } from './constants';
@@ -113,9 +114,17 @@ export const findLikedPlaylist = (playlists: PlaylistMeta[]): PlaylistMeta | und
 };
 
 export const resolveSongQueueKey = (song: Song): string => {
-  if (String(song.mixSongId ?? '0') !== '0') return `mx:${String(song.mixSongId)}`;
-  if (song.hash) return `hash:${song.hash.toLowerCase()}`;
-  return `id:${String(song.id)}`;
+  const base =
+    String(song.mixSongId ?? '0') !== '0'
+      ? `mx:${String(song.mixSongId)}`
+      : song.hash
+        ? `hash:${song.hash.toLowerCase()}`
+        : `id:${String(song.id)}`;
+  // 插件自定义曲目的 hash/mx 仍可能是插件内局部值：队列身份必须带宿主命名
+  // 空间，否则不同插件的同 hash 曲目会互相顶掉（后入队者被静默丢弃）。
+  // 命名空间只在显式声明 sourceId 时生效，未声明的曲库歌曲保持旧键格式。
+  const namespace = resolveSongNamespace(song);
+  return namespace ? `pl:${namespace}\u001f${base}` : base;
 };
 
 export const dedupeSongs = (songs: Song[]): Song[] => {
@@ -226,18 +235,25 @@ export const buildPlaylistTrackPayload = (song: Song): string =>
   `${song.name}|${song.hash}|${song.albumId || 0}|${song.mixSongId}`;
 
 /**
- * 生成与 isSameSong（含可选 id 兜底）匹配语义完全一致的身份键集。
- * isSameSong 匹配 = 双方 mixSongId 均非 '0' 且相等，或双方 hash 均非空且相等；
- * 键集交集判断与之等价，用于把批量场景的 O(n×m) 双重扫描降为 O(n+m)。
+ * 批量匹配用的身份键集。曲库歌曲与 isSameSong 语义一致：mixSongId/hash 任一相等
+ * 即视为同一首（可选 id 兜底）；插件自定义曲目的键带宿主命名空间，只与同命名
+ * 空间曲目匹配——不同插件的同 hash（例如同一份本地音频）不能互相顶掉。
+ * 用于把批量场景的 O(n×m) 双重扫描降为 O(n+m)。
  */
+const matchKeyScope = (song: Song): string => {
+  const namespace = resolveSongNamespace(song);
+  return namespace ? `pl:${namespace}\u001f` : '';
+};
+
 export const addSongToMatchKeySet = (song: Song, keys: Set<string>, includeId: boolean): void => {
+  const scope = matchKeyScope(song);
   const mixSongId = String(song.mixSongId ?? '0');
-  if (mixSongId !== '0') keys.add(`mx:${mixSongId}`);
+  if (mixSongId !== '0') keys.add(`${scope}mx:${mixSongId}`);
   const hash = String(song.hash ?? '')
     .trim()
     .toLowerCase();
-  if (hash) keys.add(`hash:${hash}`);
-  if (includeId) keys.add(`id:${String(song.id)}`);
+  if (hash) keys.add(`${scope}hash:${hash}`);
+  if (includeId) keys.add(`${scope}id:${String(song.id)}`);
 };
 
 export const buildSongMatchKeySet = (songs: Song[], includeId = false): Set<string> => {
@@ -246,16 +262,17 @@ export const buildSongMatchKeySet = (songs: Song[], includeId = false): Set<stri
   return keys;
 };
 
-/** 判断单曲是否命中键集（与 isSameSong 同样的身份规范化）。 */
+/** 判断单曲是否命中键集（与 addSongToMatchKeySet 同一命名空间口径）。 */
 export const songMatchesKeySet = (song: Song, keys: Set<string>): boolean => {
+  const scope = matchKeyScope(song);
   const mixSongId = String(song.mixSongId ?? '0');
-  if (mixSongId !== '0' && keys.has(`mx:${mixSongId}`)) return true;
+  if (mixSongId !== '0' && keys.has(`${scope}mx:${mixSongId}`)) return true;
   const hash = String(song.hash ?? '')
     .trim()
     .toLowerCase();
-  if (hash && keys.has(`hash:${hash}`)) return true;
+  if (hash && keys.has(`${scope}hash:${hash}`)) return true;
   const id = String(song.id);
-  if (keys.has(`id:${id}`)) return true;
+  if (keys.has(`${scope}id:${id}`)) return true;
   return false;
 };
 

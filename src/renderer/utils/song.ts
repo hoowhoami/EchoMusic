@@ -62,7 +62,26 @@ export const canPlaySong = (song: Song): boolean => {
 export const isPlayableSong = (song: Song): boolean =>
   Boolean(song.hash?.trim() || song.audioUrl?.trim()) && canPlaySong(song);
 
+/**
+ * 插件曲目命名空间：只有显式声明 sourceId 的曲目才参与命名空间隔离。
+ * 未声明 sourceId 的入队曲目按宿主曲库歌曲处理——即使被旧版本盖过
+ * pluginSource，也不能改写它的队列/收藏身份，避免同一首曲库歌曲出现两个身份。
+ */
+export const resolveSongNamespace = (song: Song): string => {
+  const declared = typeof song.sourceId === 'string' ? song.sourceId.trim() : '';
+  if (!declared) return '';
+  return String(song.pluginSource ?? '').trim();
+};
+
 export const isSameSong = (left: Song, right: Song): boolean => {
+  // 插件自定义曲目以宿主命名空间区分来源：双方命名空间不同就不是同一首，
+  // 避免跨插件同 id/hash 互相顶掉；一方不是自定义曲目时仍按曲目身份比较
+  // （插件重入队曲库歌曲时与宿主队列条目互认）。命名空间只在显式声明
+  // sourceId 时生效，未声明的曲库歌曲不受历史盖章影响。
+  const leftSource = resolveSongNamespace(left);
+  const rightSource = resolveSongNamespace(right);
+  if (leftSource && rightSource && leftSource !== rightSource) return false;
+
   const leftMixSongId = String(left.mixSongId ?? '0');
   const rightMixSongId = String(right.mixSongId ?? '0');
   if (leftMixSongId !== '0' && rightMixSongId !== '0' && leftMixSongId === rightMixSongId) {

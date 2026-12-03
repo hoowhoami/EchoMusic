@@ -66,6 +66,10 @@ const {
   desktopLyricStore,
   currentTrack,
   isFavorite,
+  favoriteAvailable,
+  favoriteLoading,
+  favoriteBusy,
+  favoriteText,
   toggleFavorite,
   playModeLabel,
   playModeIcon,
@@ -283,11 +287,15 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     id: 'favorite',
     title: '收藏',
     icon: (isFavorite.value ? iconHeartFilled : iconHeart) as IconifyIcon,
-    tooltip: isFavorite.value ? '取消收藏' : '收藏',
+    tooltip: favoriteText.value,
     defaultPlacement: 'left',
     order: 8,
     visible: true,
-    disabled: !currentTrack.value,
+    disabled:
+      !currentTrack.value ||
+      !favoriteAvailable.value ||
+      favoriteLoading.value ||
+      favoriteBusy.value,
     active: isFavorite.value,
     onClick: async () => {
       await toggleFavorite();

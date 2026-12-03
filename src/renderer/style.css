@@ -481,7 +481,8 @@
   left: 50%;
   width: 100vw;
   transform: translateX(-50%);
-  background: var(--color-bg-main);
+  /* 主内容不再有独立面板，吸顶栏基色需要与窗口底色（shell）一致。 */
+  background: var(--color-bg-sidebar);
   z-index: -1;
   pointer-events: none;
 }

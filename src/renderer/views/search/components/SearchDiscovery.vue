@@ -19,7 +19,7 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div class="search-discovery px-10 pt-4">
+  <div class="search-discovery px-6 pt-4">
     <div v-if="isLoadingHot" class="search-discovery-skeleton" aria-busy="true">
       <div v-for="card in 2" :key="card" class="search-hot-card">
         <Skeleton variant="text" width="80px" height="20px" />

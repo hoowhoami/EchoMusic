@@ -633,7 +633,7 @@ const filteredArtistCards = computed(() => {
     }"
   >
     <div
-      class="explore-view px-10 pt-4 pb-10"
+      class="explore-view px-6 pt-4 pb-10"
       :style="{
         '--explore-header-height': `${exploreHeaderHeight}px`,
         '--explore-toolbar-height': `${exploreToolbarHeight}px`,

@@ -373,7 +373,7 @@ const handleRejectAgreement = () => {
 
 <template>
   <PageScrollContainer class="home-view-container">
-    <div class="home-view px-10 pt-4 pb-10">
+    <div class="home-view px-6 pt-4 pb-10">
       <div class="home-header motion-section-enter">
         <div class="text-[22px] font-semibold tracking-tight text-text-main">{{ greeting }}</div>
         <div class="text-[12px] text-text-secondary mt-1">由此开启好心情 ~</div>

@@ -144,7 +144,7 @@ const applyFavoriteChange = (songs: Song[], change: FavoriteChange): Song[] => {
   if (change.action === 'remove') {
     return removeSongsFromKnownList(songs, Array.from(change.songs));
   }
-  // 键集与 isSameSong + id 兜底语义一致，避免对大收藏列表逐条 some 扫描。
+  // 曲库歌曲保留 isSameSong + id 兜底语义；插件曲目按命名空间隔离，避免对大收藏列表逐条 some 扫描。
   const addedKeys = buildSongMatchKeySet(songs, true);
   const added = change.songs.filter((song) => !songMatchesKeySet(song, addedKeys));
   return dedupeSongs([...added, ...songs]);
@@ -581,7 +581,7 @@ export const favoritesActions = {
       }
       existingSongs = dedupeSongs([...loadedSongs, ...this.getKnownPlaylistSongs(targetId)]);
     }
-    // 键集与 isSameSong 语义一致，避免对大歌单逐条 some 扫描。
+    // 曲库歌曲保留 isSameSong 语义；插件曲目按命名空间隔离，避免对大歌单逐条 some 扫描。
     // 收藏回填键集取本次待加入的 songs：只有「已在歌单中且本次也在加入列表里」
     // 的条目才需要同步收藏状态；existingKeys 供下方新增去重使用。
     const incomingKeys = buildSongMatchKeySet(songs, false);

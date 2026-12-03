@@ -2,7 +2,7 @@ import type { Song } from '@/models/song';
 
 /** 播放生命周期事件名 */
 export type PlayerEventName =
-  'trackchange' | 'play' | 'pause' | 'ended' | 'seek' | 'error' | 'timeupdate';
+  'trackchange' | 'play' | 'pause' | 'ended' | 'seek' | 'error' | 'timeupdate' | 'favoritechange';
 
 /** 播放事件统一负载，携带当前播放状态快照，订阅方无需再单独查询 */
 export interface PlayerEventPayload {
@@ -20,6 +20,18 @@ export interface PlayerEventPayload {
   isPlaying: boolean;
   /** error 事件的错误码，仅 error 事件存在 */
   error?: string;
+  /** 收藏值，仅 favoritechange 事件提供 */
+  favorite?: boolean;
+  /** 当前曲目是否支持收藏（插件自定义曲目无注册提供方时为 false） */
+  favoriteAvailable?: boolean;
+  /** 收藏值是否已读取确认；false 表示未知，不应显示为已确认未收藏 */
+  favoriteKnown?: boolean;
+  /** 是否正在读取收藏状态 */
+  favoriteLoading?: boolean;
+  /** 是否正在读取或保存（覆盖 favoriteLoading） */
+  favoriteBusy?: boolean;
+  /** 最近一次收藏读取/保存失败原因 */
+  favoriteError?: string;
 }
 
 export type PlayerEventHandler = (payload: PlayerEventPayload) => void;
