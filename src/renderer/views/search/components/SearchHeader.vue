@@ -16,7 +16,7 @@ const emit = defineEmits<{
 
 <template>
   <PageStickyHeader v-if="showPinnedTabs" class="search-pinned-tabs sticky top-0 z-140">
-    <div class="px-10 py-1.5">
+    <div class="px-6 py-1.5">
       <CustomTabBar
         :model-value="activeTabIndex"
         :tabs="tabs"
@@ -24,7 +24,7 @@ const emit = defineEmits<{
       />
     </div>
   </PageStickyHeader>
-  <div v-show="!showPinnedTabs" class="px-10 pt-4">
+  <div v-show="!showPinnedTabs" class="px-6 pt-4">
     <h1 class="text-[22px] font-semibold text-text-main tracking-tight break-words">
       {{ hasSearched && keyword ? `搜索「${keyword}」` : '搜索' }}
     </h1>

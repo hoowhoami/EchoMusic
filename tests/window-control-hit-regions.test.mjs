@@ -149,10 +149,9 @@ for (const platform of ['win32', 'linux']) {
       });
       const html = await renderToString(app);
       const sidebarWidth = collapsed ? 80 : 230;
+      // 主内容贴窗口上沿后不再有独立拖拽条，标题栏自身从 y=0 起承担顶部拖拽。
       const regions = [...html.matchAll(/<[^>]*class="([^"]*)"[^>]*>/g)].flatMap((match) => {
         const classes = match[1].split(/\s+/);
-        if (classes.includes('layout-window-drag-strip'))
-          return [{ draggable: true, x: 0, y: 0, width: 1100, height: 8 }];
         if (classes.includes('sidebar-test-drag'))
           return [{ draggable: true, x: 0, y: 0, width: sidebarWidth, height: 46 }];
         if (
@@ -160,17 +159,17 @@ for (const platform of ['win32', 'linux']) {
           (classes.includes('drag-region') && !classes.includes('sidebar-test-drag'))
         )
           return [
-            { draggable: true, x: sidebarWidth, y: 8, width: 1092 - sidebarWidth, height: 46 },
+            { draggable: true, x: sidebarWidth, y: 0, width: 1092 - sidebarWidth, height: 46 },
           ];
         if (classes.includes('titlebar-drag-space'))
-          return [{ draggable: true, x: sidebarWidth + 450, y: 8, width: 100, height: 46 }];
+          return [{ draggable: true, x: sidebarWidth + 450, y: 0, width: 100, height: 46 }];
         if (classes.includes('window-caption-controls'))
-          return [{ draggable: false, x: 980, y: 16, width: 100, height: 30 }];
+          return [{ draggable: false, x: 980, y: 8, width: 100, height: 30 }];
         return [];
       });
       assert.equal(
         regions.length,
-        6,
+        5,
         'actual layout renders sidebar, titlebar drag regions and caption controls',
       );
       assert.equal(html.includes('traffic-lights'), false, 'no left traffic lights remain');
@@ -190,8 +189,8 @@ for (const platform of ['win32', 'linux']) {
       for (const x of [996, 1030, 1064])
         assert.equal(draggableAt(x, 30), false, `button at ${x}px`);
       assert.equal(draggableAt(1086, 30), true, 'right inset remains draggable');
-      assert.equal(draggableAt(1030, 12), true, 'top inset remains draggable');
-      assert.equal(draggableAt(500, 4), true, 'top window strip remains draggable');
+      assert.equal(draggableAt(1030, 4), true, 'above caption controls remains draggable');
+      assert.equal(draggableAt(500, 4), true, 'top edge remains draggable through the titlebar');
     });
   }
 }

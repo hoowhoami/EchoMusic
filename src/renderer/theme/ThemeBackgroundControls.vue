@@ -58,7 +58,7 @@ const updateAtmosphere = (patch: Partial<AppearancePreference['atmosphere']>) =>
     </div>
   </section>
   <section class="editor-section">
-    <header class="editor-heading"><h2>右侧面板遮罩</h2></header>
+    <header class="editor-heading"><h2>播放栏遮罩</h2></header>
     <div class="editor-field">
       <label class="editor-range-heading"
         >遮罩强度<output>{{ Math.round(theme.panelOpacity) }}%</output></label
@@ -68,10 +68,10 @@ const updateAtmosphere = (patch: Partial<AppearancePreference['atmosphere']>) =>
         :min="0"
         :max="100"
         :step="1"
-        aria-label="右侧面板遮罩"
+        aria-label="播放栏遮罩"
         @update:model-value="theme.setPanelOpacity($event)"
       />
-      <span class="editor-help">右侧内容区与底部播放器</span>
+      <span class="editor-help">底部播放器卡片</span>
     </div>
   </section>
   <section class="editor-section">

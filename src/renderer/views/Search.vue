@@ -580,7 +580,7 @@ onBeforeUnmount(() => {
         :lyric-column="activeSearchType === 'lyric'"
       />
 
-      <div v-else-if="searchErrors[activeSearchType]" class="search-placeholder px-10" role="alert">
+      <div v-else-if="searchErrors[activeSearchType]" class="search-placeholder px-6" role="alert">
         <p>{{ searchErrors[activeSearchType] }}</p>
         <Button
           variant="secondary"
@@ -590,7 +590,7 @@ onBeforeUnmount(() => {
         >
       </div>
 
-      <div v-else class="px-10 pt-4">
+      <div v-else class="px-6 pt-4">
         <div v-if="activeTabIndex === 0" class="motion-content-enter">
           <SearchSongResultsPanel
             ref="songResultsPanelRef"

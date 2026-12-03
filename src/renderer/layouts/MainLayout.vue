@@ -156,7 +156,6 @@ watch(routeViewKey, () => {
     class="main-layout relative h-screen w-screen flex overflow-hidden text-text-main transition-colors duration-300"
     :style="{ '--layout-sidebar-width': isSidebarCollapsed ? '80px' : '230px' }"
   >
-    <div class="layout-window-drag-strip window-drag-area" aria-hidden="true" />
     <!-- Compose all decorative layers together; transparency never wraps business content. -->
     <div class="layout-skin" aria-hidden="true">
       <ThemeBackground />
@@ -168,7 +167,6 @@ watch(routeViewKey, () => {
           />
         </div>
         <div class="skin-workspace">
-          <div class="skin-main-panel" />
           <div class="skin-player-panel">
             <div class="player-theme-decoration">
               <ThemeContent
@@ -228,17 +226,8 @@ watch(routeViewKey, () => {
 .main-layout {
   user-select: none;
   isolation: isolate;
-  --layout-edge-inset: 8px;
-  --layout-top-inset: 8px;
   --layout-panel-radius: var(--radius-shell);
-  --layout-panel-gap: 10px;
-}
-.layout-window-drag-strip {
-  position: absolute;
-  inset: 0 0 auto;
-  height: var(--layout-top-inset);
-  -webkit-app-region: drag;
-  z-index: 201;
+  --layout-panel-gap: 8px;
 }
 .sidebar-wrapper {
   transition: width var(--motion-duration-panel) var(--motion-ease-enter);
@@ -255,17 +244,16 @@ watch(routeViewKey, () => {
 }
 .main-workspace {
   gap: var(--layout-panel-gap);
-  padding: var(--layout-top-inset) var(--layout-edge-inset) var(--layout-edge-inset) 0;
 }
 .main-content {
   isolation: isolate;
-  border-radius: var(--layout-panel-radius);
   position: relative;
 }
 .main-player-panel {
   position: relative;
   isolation: isolate;
   flex-shrink: 0;
+  margin: 0 6px 6px;
   border-radius: var(--layout-panel-radius);
   overflow: hidden;
 }
@@ -279,12 +267,13 @@ watch(routeViewKey, () => {
 .skin-workspace {
   position: absolute;
   left: var(--layout-sidebar-width);
-  top: var(--layout-top-inset);
-  right: var(--layout-edge-inset);
-  bottom: var(--layout-edge-inset);
-  display: grid;
-  grid-template-rows: minmax(0, 1fr) var(--skin-player-height, 88px);
-  gap: var(--layout-panel-gap);
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 0 6px 6px;
   transition: left var(--motion-duration-panel) var(--motion-ease-enter);
 }
 .layout-surface-effects {
@@ -292,18 +281,13 @@ watch(routeViewKey, () => {
   inset: 0;
   isolation: isolate;
 }
-.skin-main-panel,
 .skin-player-panel {
   position: relative;
   isolation: isolate;
+  flex: none;
+  height: var(--skin-player-height, 88px);
   overflow: hidden;
   border-radius: var(--layout-panel-radius);
-}
-.skin-main-panel {
-  background: var(--bg-main);
-  backdrop-filter: var(--surface-backdrop-filter);
-}
-.skin-player-panel {
   background: var(--bg-player);
   backdrop-filter: var(--surface-player-backdrop-filter);
 }
@@ -327,9 +311,6 @@ watch(routeViewKey, () => {
 }
 @media (max-width: 700px) {
   .main-layout {
-    --layout-edge-inset: 4px;
-    --layout-top-inset: 4px;
-    --layout-panel-radius: var(--radius-shell);
     --layout-panel-gap: 6px;
   }
 }
