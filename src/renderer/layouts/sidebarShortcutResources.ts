@@ -2,7 +2,7 @@ import type { LocalHistoryEntry } from '@/stores/historyStore';
 import type { PlaybackQueueState } from '@/stores/playlist/types';
 import type { PlaylistMeta } from '@/models/playlist';
 
-/** 保存导航身份和展示快照，已添加入口不依赖历史记录继续存在。 */
+/** 保存导航身份和展示快照，已添加卡片不依赖历史记录继续存在。 */
 export interface SidebarShortcutResource {
   kind: 'artist' | 'playlist';
   id: string;
@@ -25,7 +25,7 @@ const findShortcutPlaylist = (id: string, playlists: readonly PlaylistMeta[]) =>
       ),
   );
 
-/** 已添加入口也读取实时封面；历史队列消失后仅用快照保留导航。 */
+/** 已添加卡片也读取实时封面；历史队列消失后仅用快照保留导航。 */
 export function resolvePlaylistShortcut(
   resource: SidebarShortcutResource,
   playlists: readonly PlaylistMeta[],
