@@ -376,6 +376,29 @@ const queueHelpers = load('../src/renderer/stores/playlist/helpers.ts', {
   '@/utils/song': load('../src/renderer/utils/song.ts'),
   './constants': load('../src/renderer/stores/playlist/constants.ts'),
   '../../../shared/embeddedMetadata': embeddedTags,
+  '../../../shared/searchHighlight': load('../src/shared/searchHighlight.ts'),
+});
+
+test('retained queue songs drop search-only highlight state', () => {
+  const searchSong = emptySong({
+    auxiliary: '译名 : 寂静之声',
+    highlights: { album: 'Wednesday <em>Morning</em>', auxiliary: '译名 : <em>寂静之声</em>' },
+  });
+
+  const retained = queueHelpers.toRawSongList([searchSong]);
+  assert.equal(retained[0].highlights, undefined);
+  // 副标题纯文本属于歌曲信息，保留；只剥离查询态高亮
+  assert.equal(retained[0].auxiliary, '译名 : 寂静之声');
+  assert.deepEqual(searchSong.highlights, {
+    album: 'Wednesday <em>Morning</em>',
+    auxiliary: '译名 : <em>寂静之声</em>',
+  });
+
+  // 已 markRaw 的数组同样不能借快速路径绕过剥离
+  const rawList = require('vue').markRaw([searchSong]);
+  const retainedRaw = queueHelpers.toRawSongList(rawList);
+  assert.notEqual(retainedRaw, rawList);
+  assert.equal(retainedRaw[0].highlights, undefined);
 });
 
 test('adding the active song to a retained list drops reader data without mutating the active snapshot', () => {

@@ -50,6 +50,8 @@ interface Props {
   queueOptions?: SetPlaybackQueueOptions;
   queueFilteredInvalidCount?: number;
   showLyricColumn?: boolean;
+  /** 是否在行内展示搜索副标题色块（仅搜索结果开启） */
+  showAuxiliary?: boolean;
   stickySelector?: string;
   disableInternalFilter?: boolean;
   /** 正在退场的歌曲 historyKey（播放历史页面两阶段动画） */
@@ -84,6 +86,7 @@ const props = withDefaults(defineProps<Props>(), {
   active: true,
   queueFilteredInvalidCount: 0,
   showLyricColumn: false,
+  showAuxiliary: false,
   stickySelector: '',
   contextSongs: undefined,
   disableInternalFilter: false,
@@ -955,6 +958,7 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
                 :showAlbum="false"
                 :showDuration="false"
                 :showMore="true"
+                :showAuxiliary="props.showAuxiliary"
                 :active="entry.isActive"
                 :queueContext="queueContextSongs"
                 :queueOptions="props.queueOptions"

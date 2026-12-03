@@ -3,9 +3,14 @@ export interface HighlightedTextSegment {
   highlighted: boolean;
 }
 
+/** 剥离上游文本中的所有标签；服务端 <em> 标记只用于界面高亮，不进入纯文本字段。 */
+export const stripTags = (value: string): string => value.replace(/<[^>]*>/g, '');
+
+/** 判断文本是否带服务端命中标记（<em> 可能带属性，大小写不敏感）。 */
+export const hasEmphasisMark = (value: string): boolean => /<em(?:\s[^>]*)?>/i.test(value);
+
 // 服务端 tag=em 用 <em> 标记命中的关键词；这里解析为纯文本片段供渲染，上游 HTML 不直接插入 DOM。
 export const parseHighlightedText = (raw: string): HighlightedTextSegment[] => {
-  const stripTags = (value: string) => value.replace(/<[^>]*>/g, '');
   const segments: HighlightedTextSegment[] = [];
   const pattern = /<em(?:\s[^>]*)?>([\s\S]*?)<\/em>/gi;
   let lastIndex = 0;

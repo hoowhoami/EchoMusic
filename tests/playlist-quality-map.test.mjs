@@ -27,7 +27,10 @@ const shared = load('../src/renderer/utils/mappers/shared.ts', {
   '../cover': { normalizeCoverUrl: (value) => value },
   '../../../shared/object': load('../src/shared/object.ts'),
 });
-const { mapPlaylistSong } = load('../src/renderer/utils/mappers/song.ts', { './shared': shared });
+const { mapPlaylistSong } = load('../src/renderer/utils/mappers/song.ts', {
+  './shared': shared,
+  '../highlight': load('../src/renderer/utils/highlight.ts'),
+});
 const { getSongDerivedState, getAvailableSongQualities } = load('../src/renderer/utils/song.ts');
 
 // Selected fields from live /playlist/track/all/new responses and independently

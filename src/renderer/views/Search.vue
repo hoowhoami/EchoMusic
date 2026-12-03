@@ -335,7 +335,7 @@ const applyPaginationState = (
 };
 
 const fetchSearchPage = async (keywords: string, type: SearchTabType, page = 1) => {
-  // 单曲页要点命中词的 <em> 高亮标记，用于标题/歌手/专辑/副标题的服务端高亮；其余 tab 不支持该参数。
+  // 单曲页取服务端命中标记：仅专辑列与副标题色块高亮，标题/歌手按产品要求只显示纯文本。
   const response = await search(
     keywords,
     type,

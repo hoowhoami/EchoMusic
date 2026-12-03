@@ -43,6 +43,8 @@ interface Props {
   onRemovedFromPlaylist?: (song: Song) => void;
   enableDefaultDoubleTapPlay?: boolean;
   showCoverPlayButton?: boolean;
+  /** 是否展示搜索副标题色块（仅搜索结果开启，历史/队列等场景保持简洁） */
+  showAuxiliary?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -58,6 +60,7 @@ const props = withDefaults(defineProps<Props>(), {
   disableLinks: false,
   enableDefaultDoubleTapPlay: false,
   showCoverPlayButton: false,
+  showAuxiliary: false,
   queueFilteredInvalidCount: 0,
 });
 
@@ -91,7 +94,12 @@ const songAlbumAudioId = computed(
     resolveNumericId(songId.value),
 );
 const songIsOriginal = computed(() => Boolean(songPayload.value.isOriginal));
-const songAuxiliary = computed(() => songPayload.value.auxiliary?.trim() ?? '');
+const songAuxiliary = computed(() => {
+  if (!props.showAuxiliary) return '';
+  // 命中标记只在搜索结果里存在（查询上下文）；历史/队列即使残留旧数据也只显示纯文本
+  const payload = songPayload.value;
+  return (payload.highlights?.auxiliary ?? payload.auxiliary ?? '').trim();
+});
 
 const derivedState = computed(() => getSongDerivedState(songPayload.value));
 // const isVip = computed(() => derivedState.value.isVip);
@@ -368,7 +376,7 @@ const handleFavorite = () => {
             <span v-if="index < artistList.length - 1" class="mx-1">/</span>
           </span>
         </span>
-        <!-- 注释字段（译名/曲目说明等）在歌手后方以色块展示 -->
+        <!-- 搜索结果副标题（译名/曲目说明等）在歌手后方以色块展示 -->
         <span v-if="songAuxiliary" class="song-auxiliary-chip">
           <HighlightedText :text="songAuxiliary" />
         </span>

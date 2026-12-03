@@ -29,6 +29,7 @@ const shared = compile('../src/renderer/utils/mappers/shared.ts', {
 });
 const { mapPlaylistSong, mapCloudSong } = compile('../src/renderer/utils/mappers/song.ts', {
   './shared': shared,
+  '../highlight': compile('../src/renderer/utils/highlight.ts'),
 });
 const mapping = compile('../src/renderer/utils/mappers/songMetadata.ts', { './shared': shared });
 const { applyMissingSongMetadata, needsSongMetadata } = mapping;

@@ -19,6 +19,7 @@ import {
   toRecord,
 } from './shared';
 import type { UnknownRecord } from './shared';
+import { hasEmphasisMark, stripTags } from '../highlight';
 
 const cleanupAudioExtension = (value: string): string => {
   const extensions = ['.mp3', '.flac', '.wav', '.aac', '.m4a', '.ape'];
@@ -641,10 +642,19 @@ export const mapRankSong = (json: unknown): Song => {
   };
 };
 
-// 单曲搜索带 tag=em 时，命中的标题/歌手/专辑等字段会被 <em> 包裹：纯文本字段剥离标签，
-// Auxiliary 等展示字段保留标记交给界面按服务端高亮渲染。
-const stripEmphasisTags = (value: string): string => value.replace(/<[^>]*>/g, '');
-const hasEmphasisMark = (value: string): boolean => /<em(?:\s[^>]*)?>/i.test(value);
+// 单曲搜索带 tag=em 时，命中的标题/歌手/专辑/副标题会被 <em> 包裹：
+// 标题与歌手按产品要求只展示纯文本，专辑与副标题（Auxiliary）的命中标记存入 highlights，
+// 前者供搜索列表的专辑列高亮，后者供搜索结果副标题色块高亮；highlights 属于查询上下文，不随歌曲持久化。
+const buildSearchHighlights = (
+  albumMarkup: string,
+  auxiliaryMarkup: string,
+): Song['highlights'] => {
+  const highlights: NonNullable<Song['highlights']> = {};
+  // 与专辑纯文本保持同一口径（下划线归一化、空白折叠），标签本身不含空白与下划线
+  if (hasEmphasisMark(albumMarkup)) highlights.album = normalizeText(albumMarkup);
+  if (hasEmphasisMark(auxiliaryMarkup)) highlights.auxiliary = auxiliaryMarkup;
+  return Object.keys(highlights).length > 0 ? highlights : undefined;
+};
 
 export const mapSearchSong = (json: unknown): Song => {
   const record = toRecord(json);
@@ -667,7 +677,7 @@ export const mapSearchSong = (json: unknown): Song => {
         ),
         '',
       ),
-      name: stripEmphasisTags(
+      name: stripTags(
         readString(
           pickValue(
             (item as UnknownRecord).name,
@@ -688,14 +698,13 @@ export const mapSearchSong = (json: unknown): Song => {
   if (hiRes.Hash) relateGoods.push({ hash: readString(hiRes.Hash, ''), quality: 'high' });
 
   const albumMarkup = readString(pickValue(record.AlbumName, '')).replace(/\s+/g, ' ').trim();
-  const albumName = normalizeText(stripEmphasisTags(albumMarkup));
+  const albumName = normalizeText(stripTags(albumMarkup));
   const cover = formatPic(readString(pickValue(record.Image, ''), ''));
-  // Auxiliary 是纯展示文案（译名/曲目说明等任意形态），保留上游 <em> 标记，统一按服务端高亮展示。
-  const auxiliary = readString(pickValue(record.Auxiliary, '')).replace(/\s+/g, ' ').trim();
+  // 副标题（译名/曲目说明等任意形态）以纯文本入库；命中标记单独放 highlights.auxiliary 供搜索界面高亮。
+  const auxiliaryMarkup = readString(pickValue(record.Auxiliary, '')).replace(/\s+/g, ' ').trim();
+  const auxiliary = stripTags(auxiliaryMarkup);
 
-  const rawTitle = stripEmphasisTags(
-    readString(pickValue(record.SongName, record.FileName, '未知歌曲')),
-  );
+  const rawTitle = stripTags(readString(pickValue(record.SongName, record.FileName, '未知歌曲')));
 
   return {
     id: readString(
@@ -706,14 +715,14 @@ export const mapSearchSong = (json: unknown): Song => {
     artist: normalizeText(
       artists.length > 0
         ? artists.map((item) => item.name).join(', ')
-        : stripEmphasisTags(readString(pickValue(record.SingerName, '未知歌手'))),
+        : stripTags(readString(pickValue(record.SingerName, '未知歌手'))),
     ),
     artists,
     singers: artists,
     album: albumName,
     albumName,
     auxiliary: auxiliary || undefined,
-    highlights: hasEmphasisMark(albumMarkup) ? { album: albumMarkup } : undefined,
+    highlights: buildSearchHighlights(albumMarkup, auxiliaryMarkup),
     albumId: readString(pickValue(record.AlbumID, record.AlbumId, record.albumid, '')),
     duration: parseIntSafe(pickValue(record.Duration, 0)),
     coverUrl: normalizeCoverUrl(cover, 400),

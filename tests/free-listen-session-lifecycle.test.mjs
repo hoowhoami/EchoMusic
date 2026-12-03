@@ -27,7 +27,11 @@ const shared = compile('../src/renderer/utils/mappers/shared.ts', {
   '../cover': { normalizeCoverUrl: (value) => value },
   '../../../shared/object': object,
 });
-const mappers = compile('../src/renderer/utils/mappers/song.ts', { './shared': shared });
+const highlight = compile('../src/renderer/utils/highlight.ts');
+const mappers = compile('../src/renderer/utils/mappers/song.ts', {
+  './shared': shared,
+  '../highlight': highlight,
+});
 const extractors = compile('../src/renderer/utils/extractors.ts', {
   '../../shared/object': object,
 });

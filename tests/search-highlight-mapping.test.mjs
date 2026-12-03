@@ -27,7 +27,11 @@ const shared = compile('../src/renderer/utils/mappers/shared.ts', {
   '../cover': cover,
   '../../../shared/object': compile('../src/shared/object.ts'),
 });
-const { mapSearchSong } = compile('../src/renderer/utils/mappers/song.ts', { './shared': shared });
+const highlight = compile('../src/renderer/utils/highlight.ts');
+const { mapSearchSong } = compile('../src/renderer/utils/mappers/song.ts', {
+  './shared': shared,
+  '../highlight': highlight,
+});
 
 test('search tag=em markup is stripped from plain fields and kept for highlights', () => {
   const song = mapSearchSong({
@@ -50,8 +54,11 @@ test('search tag=em markup is stripped from plain fields and kept for highlights
     ['Simon & Garfunkel'],
   );
   assert.equal(song.album, 'Wednesday Morning 3AM');
-  assert.equal(song.auxiliary, '译名 : <em>寂静之声</em>');
-  assert.deepEqual(song.highlights, { album: 'Wednesday <em>Morning</em> 3AM' });
+  assert.equal(song.auxiliary, '译名 : 寂静之声');
+  assert.deepEqual(song.highlights, {
+    album: 'Wednesday <em>Morning</em> 3AM',
+    auxiliary: '译名 : <em>寂静之声</em>',
+  });
 });
 
 test('search without tag=em keeps plain auxiliary and omits highlights', () => {
@@ -80,6 +87,24 @@ test('non-译名 auxiliary keeps server emphasis markers', () => {
     FileHash: 'H',
   });
 
-  assert.equal(song.auxiliary, '《<em>寂静</em>岭》动画 OP');
-  assert.equal(song.highlights, undefined);
+  assert.equal(song.auxiliary, '《寂静岭》动画 OP');
+  assert.deepEqual(song.highlights, { auxiliary: '《<em>寂静</em>岭》动画 OP' });
+});
+
+test('emphasis tags with attributes and underscore normalization are handled', () => {
+  const song = mapSearchSong({
+    MixSongID: 2,
+    SongName: 'Love <3',
+    Singers: [],
+    SingerName: '<em class="hl">Bandari</em>',
+    AlbumName: 'Wednesday_<em class="hl">Morning</em>',
+    FileHash: 'H2',
+  });
+
+  // 标题里的字面 "<3" 不含闭合尖括号，不能被当成标签删除
+  assert.equal(song.title, 'Love <3');
+  assert.equal(song.artist, 'Bandari');
+  assert.equal(song.album, 'Wednesday Morning');
+  // 专辑高亮标记与纯文本同口径：下划线归一化为空格
+  assert.deepEqual(song.highlights, { album: 'Wednesday <em class="hl">Morning</em>' });
 });

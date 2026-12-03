@@ -2,6 +2,7 @@ import { markRaw, toRaw } from 'vue';
 import type { PlaylistMeta } from '@/models/playlist';
 import type { Song } from '@/models/song';
 import { withoutEmbeddedMetadata } from '../../../shared/embeddedMetadata';
+import { withoutSearchHighlights } from '../../../shared/searchHighlight';
 import { DEFAULT_PLAYBACK_QUEUE_ID, PERSONAL_FM_MODE } from './constants';
 import type {
   PersonalFmMode,
@@ -132,10 +133,13 @@ export const toRawSong = (song: Song): Song => markRaw(toRaw(song));
 export const toRawSongList = (songs: Song[] = []): Song[] => {
   if (
     (songs as { __v_skip?: boolean }).__v_skip === true &&
-    !songs.some((song) => song.embeddedMetadata !== undefined)
+    !songs.some((song) => song.embeddedMetadata !== undefined || song.highlights !== undefined)
   )
     return songs;
-  return markRaw(songs.map((song) => toRawSong(withoutEmbeddedMetadata(toRaw(song)))));
+  // 队列属于歌曲集合：搜索关键词高亮是查询上下文，写入持久化与内存队列前统一剥离
+  return markRaw(
+    songs.map((song) => toRawSong(withoutSearchHighlights(withoutEmbeddedMetadata(toRaw(song))))),
+  );
 };
 
 export const normalizePlaybackQueueRuntime = (queue: PlaybackQueueState): PlaybackQueueState => {
