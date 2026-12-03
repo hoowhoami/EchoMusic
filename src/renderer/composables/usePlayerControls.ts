@@ -77,7 +77,11 @@ export function usePlayerControls() {
   // ── 收藏 ──
   // 插件自定义曲目走收藏注册表（provider 异步读写），其余曲目沿用酷狗收藏。
   const favoriteView = computed(() =>
-    resolveTrackFavoriteView(currentTrack.value ?? null, (song) => playlist.isFavoriteSong(song)),
+    resolveTrackFavoriteView(
+      currentTrack.value ?? null,
+      (song) => playlist.isFavoriteSong(song),
+      playlist.favoritesLoaded,
+    ),
   );
   const isFavorite = computed(() => favoriteView.value.favorite);
   const favoriteAvailable = computed(() => favoriteView.value.available);

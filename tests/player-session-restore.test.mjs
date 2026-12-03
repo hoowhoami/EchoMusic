@@ -352,6 +352,7 @@ test('real player-store init restores the transient queue before publishing meta
     '@/plugins/favorites': {
       favoriteExtensionsRevision: { value: 0 },
       resetPluginFavoriteExtensions: noop,
+      buildFavoriteViewEventKey: (track, view) => JSON.stringify([track ? track.id : '', view]),
       resolveTrackFavoriteView: () => ({
         available: true,
         known: true,

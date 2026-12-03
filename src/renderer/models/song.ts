@@ -82,7 +82,8 @@ export interface Song {
   source?: string;
   /**
    * 插件自定义曲目的来源命名空间（由插件提供，例如 `station/demo`）。
-   * 入队时宿主会与插件 ID 拼接为 `pluginSource` 并回填限定值。
+   * 是宿主判定“自定义曲目”的显式信号：未提供 sourceId 的入队歌曲按宿主
+   * 曲库歌曲处理；收藏回调中保留插件声明的原值，限定后的命名空间见 pluginSource。
    */
   sourceId?: string;
   /**

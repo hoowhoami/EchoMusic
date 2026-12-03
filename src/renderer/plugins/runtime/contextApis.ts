@@ -222,8 +222,10 @@ export const createPlayerApi = (
   const stampSongs = (songs: Song[]) => stampPluginSongs(descriptor.id, songs);
   const stampSong = (song: Song) => stampSongs([song])[0];
   const favoriteState = computed(() =>
-    resolveTrackFavoriteView(getPlayer().currentTrackSnapshot, (song) =>
-      getPlaylist().isFavoriteSong(song),
+    resolveTrackFavoriteView(
+      getPlayer().currentTrackSnapshot,
+      (song) => getPlaylist().isFavoriteSong(song),
+      getPlaylist().favoritesLoaded,
     ),
   );
 
@@ -623,8 +625,8 @@ export const createPlaylistApi = (pluginId: string, pinia?: Pinia) => {
     enqueuePlayNextSequential: (songId: string | number) =>
       getPlaylist().enqueuePlayNextSequential(songId),
     clear: (queueId?: string | number) => getPlaylist().clearPlaybackQueue(queueId),
-    remove: (songId: string | number, queueId?: string | number) =>
-      getPlaylist().removeFromQueue(songId, queueId),
+    remove: (songId: string | number, queueId?: string | number, pluginSource?: string) =>
+      getPlaylist().removeFromQueue(songId, queueId, pluginSource),
     reorder: (fromIndex: number, toIndex: number, queueId?: string | number) =>
       getPlaylist().reorderPlaybackQueue(fromIndex, toIndex, queueId),
   };

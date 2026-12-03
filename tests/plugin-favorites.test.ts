@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import {
+  buildFavoriteViewEventKey,
   createPluginFavoriteExtensions,
   isPluginCustomSong,
+  resolveTrackFavoriteView,
   setPluginFavoriteNoticeHandler,
   stampPluginSongs,
   type PluginFavoriteProviderDefinition,
+  type PluginFavoriteViewState,
 } from '../src/renderer/plugins/favorites.ts';
+import { isSameSong } from '../src/renderer/utils/song.ts';
 import type { Song } from '../src/renderer/models/song.ts';
 
 const song = (overrides: Partial<Song> = {}): Song =>
@@ -20,6 +24,7 @@ const song = (overrides: Partial<Song> = {}): Song =>
     audioUrl: '',
     hash: 'radio-one',
     mixSongId: 0,
+    sourceId: 'station/one',
     pluginSource: 'radio/station/one',
     ...overrides,
   }) as Song;
@@ -57,34 +62,39 @@ test('插件入队歌曲由宿主盖章命名空间且不信任外来前缀', ()
       .pluginSource,
     'radio/station/one',
   );
-  // 其它插件的前缀被重写，避免跨插件冒充来源
+  // 其它插件的前缀被包住，避免跨插件冒充来源
   assert.equal(
     stampPluginSongs('radio', [song({ sourceId: 'other/station/one', pluginSource: undefined })])[0]
       .pluginSource,
     'radio/other/station/one',
   );
-  // 未提供 sourceId 时回退 pluginSource，并为纯插件级命名空间兜底
+  // 未提供 sourceId 时仍记录插件级命名空间
   assert.equal(
-    stampPluginSongs('radio', [song({ pluginSource: undefined })])[0].pluginSource,
+    stampPluginSongs('radio', [song({ sourceId: undefined, pluginSource: undefined })])[0]
+      .pluginSource,
     'radio/',
   );
+  // 已盖章来源一律保留：转发/重入队不能改写其它插件的命名空间
   assert.equal(
-    stampPluginSongs('radio', [song({ pluginSource: 'station/one' })])[0].pluginSource,
-    'radio/station/one',
-  );
-  assert.equal(
-    stampPluginSongs('radio', [song({ pluginSource: 'radio/station/one' })])[0].pluginSource,
-    'radio/station/one',
+    stampPluginSongs('a', [song({ sourceId: 'station/one', pluginSource: 'b/station/one' })])[0]
+      .pluginSource,
+    'b/station/one',
   );
   // 盖章使用浅拷贝，不修改插件侧传入的对象
   const original = song({ pluginSource: undefined });
   stampPluginSongs('radio', [original]);
   assert.equal(original.pluginSource, undefined);
+});
+
+test('自定义曲目判定使用显式 sourceId，不按 hash 格式推断', () => {
   assert.equal(isPluginCustomSong(song({ hash: '' })), true);
   assert.equal(isPluginCustomSong(song({ hash: 'radio-one' })), true);
-  // 曲库 hash（32 位十六进制）始终走宿主收藏流程。
-  assert.equal(isPluginCustomSong(song({ hash: 'a'.repeat(32) })), false);
-  assert.equal(isPluginCustomSong(song({ pluginSource: undefined, hash: '' })), false);
+  // 本地文件 MD5（32 位十六进制）曲目仍属插件自定义，不能被误判为曲库歌曲
+  assert.equal(isPluginCustomSong(song({ hash: 'a'.repeat(32) })), true);
+  // 未声明 sourceId 的入队曲目按宿主曲库歌曲处理
+  assert.equal(isPluginCustomSong(song({ sourceId: undefined })), false);
+  assert.equal(isPluginCustomSong(song({ sourceId: '   ' })), false);
+  assert.equal(isPluginCustomSong(song({ pluginSource: undefined })), false);
   assert.equal(isPluginCustomSong(null), false);
 });
 
@@ -157,6 +167,68 @@ test('注册校验、命名空间隔离与同 ID 替换', () => {
   assert.equal(second.active, false);
   assert.equal(registry.stateForSong(song()).available, false);
   other.dispose();
+});
+
+test('前缀按路径段匹配，不吞并相邻命名空间', async () => {
+  const registry = createPluginFavoriteExtensions();
+  const station = registry.registerProvider(
+    'radio',
+    'a',
+    provider({ sourcePrefix: 'radio/station' }),
+    () => {},
+  );
+  assert.ok(station?.active);
+
+  // radio/station2/x 不应被 radio/station 接管
+  const neighbor = song({
+    id: 'radio:two',
+    sourceId: 'station2/x',
+    pluginSource: 'radio/station2/x',
+  });
+  assert.equal(registry.stateForSong(neighbor).available, false);
+
+  // radio/station 与 radio/station/ 语义重叠，拒绝并存
+  assert.equal(
+    registry.registerProvider('radio', 'b', provider({ sourcePrefix: 'radio/station/' }), () => {}),
+    null,
+  );
+  // 路径段不同的兄弟命名空间可以并存
+  const sibling = registry.registerProvider(
+    'radio',
+    'c',
+    provider({ sourcePrefix: 'radio/station2/', getState: () => ({ favorite: true }) }),
+    () => {},
+  );
+  assert.ok(sibling?.active);
+  await waitFor(() => registry.stateForSong(neighbor).known);
+  assert.equal(registry.stateForSong(neighbor).favorite, true);
+
+  // invalidate 只对本命名空间生效
+  assert.equal(station?.invalidate('radio/station2/x'), false);
+  assert.equal(station?.invalidate('station/one'), true);
+});
+
+test('重新注册失败保留旧的可用提供方', async () => {
+  const registry = createPluginFavoriteExtensions();
+  const first = registry.registerProvider(
+    'radio',
+    'a',
+    provider({ sourcePrefix: 'radio/station/' }),
+    () => {},
+  );
+  registry.registerProvider('radio', 'b', provider({ sourcePrefix: 'radio/other/' }), () => {});
+  // 与其它提供方冲突：返回 null，但旧租约不能被提前删除
+  const failed = registry.registerProvider(
+    'radio',
+    'a',
+    provider({ sourcePrefix: 'radio/other/deep/' }),
+    () => {},
+  );
+  assert.equal(failed, null);
+  assert.equal(first?.active, true);
+  const target = song();
+  await waitFor(() => registry.stateForSong(target).known);
+  assert.equal(registry.stateForSong(target).available, true);
 });
 
 test('读取、写入、失败保留已确认值与失败通知', async () => {
@@ -279,7 +351,11 @@ test('切歌取消当前曲目的在途读取并丢弃迟到结果', async () =>
     () => {},
   );
   const first = song({ id: 'radio:one' });
-  const second = song({ id: 'radio:two', pluginSource: 'radio/station/two' });
+  const second = song({
+    id: 'radio:two',
+    sourceId: 'station/two',
+    pluginSource: 'radio/station/two',
+  });
   registry.setCurrent(first);
   assert.equal(registry.stateForSong(first).loading, true);
   await waitFor(() => pending.has('radio:one'));
@@ -334,6 +410,8 @@ test('invalidate 在写入期间延后到写入结束后重读', async () => {
   assert.equal(registry.stateForSong(target).favorite, true);
   // 其它命名空间不接受失效
   assert.equal(handle?.invalidate('radio/other/one'), false);
+  // 原始 sourceId 会被限定到本插件命名空间后匹配
+  assert.equal(handle?.invalidate('station/one'), true);
 });
 
 test('提供方替换与账号重置只作废旧结果，不注销注册', async () => {
@@ -389,7 +467,11 @@ test('提供方替换与账号重置只作废旧结果，不注销注册', async
     () => {},
   );
   assert.ok(accountProvider?.active);
-  const accountTrack = song({ id: 'radio:account', pluginSource: 'radio/account/one' });
+  const accountTrack = song({
+    id: 'radio:account',
+    sourceId: 'account/one',
+    pluginSource: 'radio/account/one',
+  });
   assert.equal(registry.stateForSong(accountTrack).loading, true);
   registry.reset();
   assert.equal(registry.stateForSong(accountTrack).loading, true); // 重置后重新预读
@@ -399,7 +481,7 @@ test('提供方替换与账号重置只作废旧结果，不注销注册', async
 
 test('状态读取与回调参数使用快照副本', async () => {
   const registry = createPluginFavoriteExtensions();
-  let receivedTrack: { id?: string; sourceId?: string } | null = null;
+  let receivedTrack: { id?: string; sourceId?: string; pluginSource?: string } | null = null;
   let seenState: unknown = null;
   const target = song();
   registry.registerProvider(
@@ -419,11 +501,61 @@ test('状态读取与回调参数使用快照副本', async () => {
   const second = registry.stateForSong(target);
   // 下游 computed 依赖引用变化传播，状态读取必须返回新对象
   assert.notEqual(first, second);
-  assert.equal(receivedTrack?.sourceId, 'radio/station/one');
+  // 回调保留插件声明的原始 sourceId，并带上宿主限定命名空间
+  assert.equal(receivedTrack?.sourceId, 'station/one');
+  assert.equal(receivedTrack?.pluginSource, 'radio/station/one');
   if (receivedTrack) receivedTrack.id = 'mutated';
   // 回调拿到的曲目拷贝被修改不影响注册表缓存
   assert.equal(registry.stateForSong(target).favorite, false);
   assert.equal((seenState as { id?: string }).id, 'radio:one');
+});
+
+test('曲库收藏未加载时 known 为 false', () => {
+  const catalog = song({
+    sourceId: undefined,
+    pluginSource: undefined,
+    hash: 'a'.repeat(32),
+  });
+  const loadingView = resolveTrackFavoriteView(catalog, () => true, false);
+  assert.equal(loadingView.available, true);
+  assert.equal(loadingView.known, false);
+  assert.equal(loadingView.favorite, true);
+  assert.equal(resolveTrackFavoriteView(catalog, () => true, true).known, true);
+  // 插件自定义曲目仍走注册表（无提供方时不可收藏）
+  assert.equal(resolveTrackFavoriteView(song(), () => true, true).available, false);
+});
+
+test('favoritechange 去重键包含曲目身份', () => {
+  const view: PluginFavoriteViewState = {
+    available: true,
+    known: true,
+    favorite: true,
+    loading: false,
+    busy: false,
+    error: '',
+  };
+  const a = song({ id: 'radio:a', sourceId: 'station/a', pluginSource: 'radio/station/a' });
+  const b = song({ id: 'radio:b', sourceId: 'station/b', pluginSource: 'radio/station/b' });
+  // 收藏状态相同但曲目不同：必须派发新事件
+  assert.notEqual(buildFavoriteViewEventKey(a, view), buildFavoriteViewEventKey(b, view));
+  assert.equal(
+    buildFavoriteViewEventKey(a, view),
+    buildFavoriteViewEventKey({ ...a }, { ...view }),
+  );
+  assert.notEqual(
+    buildFavoriteViewEventKey(a, { ...view, favorite: false }),
+    buildFavoriteViewEventKey(a, view),
+  );
+});
+
+test('队列层跨插件同 id/hash 不再互相顶掉', () => {
+  const base = { hash: 'shared-hash', mixSongId: 0, duration: 0 } as Partial<Song>;
+  const songA = song({ ...base, id: 'same-id', sourceId: 'a/x', pluginSource: 'plugin-a/a/x' });
+  const songB = song({ ...base, id: 'same-id', sourceId: 'b/x', pluginSource: 'plugin-b/b/x' });
+  // isSameSong 以命名空间区分来源；未盖章一侧仍按曲目身份互认
+  assert.equal(isSameSong(songA, songB), false);
+  assert.equal(isSameSong(songA, { ...songA }), true);
+  assert.equal(isSameSong(songA, { ...songA, pluginSource: undefined }), true);
 });
 
 test('提供方移除后曲目回退为不可收藏', async () => {

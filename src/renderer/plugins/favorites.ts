@@ -5,9 +5,12 @@ import type { Song } from '@/models/song';
  * 插件自定义曲目收藏注册表。
  *
  * 曲目身份：插件通过播放/队列 API 入队歌曲时，宿主在 Song.pluginSource 上盖章
- * `<插件ID>/<sourceId>`（sourceId 由插件在歌曲上预先提供，可省略）。收藏数据与
- * 持久化仍由插件拥有；宿主只缓存有界的状态投影并负责播放栏、歌词页、Mini、
- * 任务栏等入口的状态与操作。带曲库 hash 的歌曲始终走宿主酷狗“我喜欢”流程。
+ * `<插件ID>/<sourceId>`（sourceId 由插件在歌曲上预先提供）。收藏数据与持久化
+ * 仍由插件拥有；宿主只缓存有界的状态投影并负责播放栏、歌词页、Mini、任务栏等
+ * 入口的状态与操作。带曲库 hash 的歌曲始终走宿主酷狗“我喜欢”流程。
+ *
+ * 自定义曲目判定使用显式信号：宿主已盖章来源（pluginSource）且插件声明了
+ * sourceId；不再按 hash 格式推断归属，避免本地文件 MD5 曲目被误判为曲库歌曲。
  *
  * 线程/宿主约束：本模块只运行在渲染进程；provider 回调在渲染进程内异步调用，
  * 取消通过 AbortSignal 表达（与 ctx.net / ctx.tcp 的取消语义一致）。
@@ -21,11 +24,16 @@ const MAX_ENTRIES = 128;
 const ENTRY_BUDGET_BYTES = 8 * 1024 * 1024;
 
 const SOURCE_PREFIX_PATTERN = /^[a-zA-Z0-9_.:/-]{1,256}$/;
-/** 曲库歌曲 hash（32 位十六进制），与 shared/share 的 isSongShareId 同义；此处内联以保持本模块无运行时依赖。 */
-const CATALOG_HASH_PATTERN = /^[a-f0-9]{32}$/i;
 
-/** 回调上下文中的曲目是队列曲目的拷贝，sourceId 为宿主限定后的命名空间。 */
-export type PluginFavoriteTrack = Song & { sourceId: string };
+/**
+ * 命名空间前缀按路径段匹配：`radio/station` 匹配 `radio/station/x` 与
+ * `radio/station/`，但不匹配 `radio/station2/x`，避免吞并相邻命名空间。
+ */
+const matchesPrefix = (id: string, prefix: string): boolean =>
+  id === prefix || id.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`);
+
+/** 回调上下文中的曲目是队列曲目的拷贝；pluginSource 为宿主限定命名空间。 */
+export type PluginFavoriteTrack = Song & { pluginSource: string; sourceId: string };
 
 export interface PluginFavoriteCallbackContext {
   track: PluginFavoriteTrack;
@@ -121,36 +129,42 @@ export interface PluginFavoriteExtensions {
 }
 
 const stampSingle = (pluginId: string, song: Song): Song => {
+  const existing = typeof song.pluginSource === 'string' ? song.pluginSource.trim() : '';
+  // 已盖章来源一律保留：插件 A 转发/重入队插件 B 的曲目时不得改写 B 的
+  // 命名空间，否则收藏会路由到错误的 provider。
+  if (existing) return { ...song };
   const prefix = `${pluginId}/`;
-  // 插件以 sourceId 声明每首曲目的命名空间；已带本插件前缀时保持原样，
-  // 其它插件前缀一律重写，避免跨插件冒充来源。
-  const declared =
-    typeof song.sourceId === 'string' && song.sourceId.trim()
-      ? song.sourceId.trim()
-      : typeof song.pluginSource === 'string'
-        ? song.pluginSource.trim()
-        : '';
+  const declared = typeof song.sourceId === 'string' ? song.sourceId.trim() : '';
+  // 已带本插件前缀时保持原样；其它插件前缀会被当前插件前缀包住，防止冒充。
   const pluginSource = declared.startsWith(prefix) ? declared : prefix + declared;
   return { ...song, pluginSource };
 };
 
-/** 插件入队曲目时由宿主盖章来源命名空间；非本插件前缀一律重写，防止跨插件冒充。 */
+/** 插件入队曲目时由宿主盖章来源命名空间；已盖章的来源保持不变。 */
 export const stampPluginSongs = (pluginId: string, songs: Song[]): Song[] =>
   songs.map((song) => stampSingle(pluginId, song));
 
-/** 插件自定义曲目：宿主已盖章且 hash 不是曲库 hash（曲库歌始终走宿主收藏）。 */
+/**
+ * 插件自定义曲目：宿主已盖章来源，且插件显式声明了 sourceId。
+ * sourceId 是插件侧的显式信号（next 契约中无 hash 曲目必须提供），
+ * 不按 hash 格式推断，避免本地文件 MD5 曲目被误判为曲库歌曲。
+ */
 export const isPluginCustomSong = (song: Song | null | undefined): boolean =>
-  (!!song &&
-    typeof song.pluginSource === 'string' &&
-    song.pluginSource.length > 0 &&
-    !CATALOG_HASH_PATTERN.test(String(song.hash ?? ''))) ||
-  false;
+  !!song &&
+  typeof song.pluginSource === 'string' &&
+  song.pluginSource.length > 0 &&
+  typeof song.sourceId === 'string' &&
+  song.sourceId.trim().length > 0;
 
 const identityOf = (song: Song): string =>
   `${String(song.pluginSource ?? '')}\n${String(song.id ?? '')}`;
 
 const projectTrack = (song: Song): PluginFavoriteTrack =>
-  ({ ...song, sourceId: String(song.pluginSource ?? '') }) as PluginFavoriteTrack;
+  ({
+    ...song,
+    pluginSource: String(song.pluginSource ?? ''),
+    sourceId: String(song.sourceId ?? ''),
+  }) as PluginFavoriteTrack;
 
 const readErrorMessage = (error: unknown): string => {
   if (error instanceof Error && error.message) return error.message;
@@ -198,7 +212,7 @@ export const createPluginFavoriteExtensions = (
 
   const providerFor = (sourceId: string): RegisteredProvider | null => {
     for (const provider of providers) {
-      if (provider.alive && sourceId.startsWith(provider.sourcePrefix)) return provider;
+      if (provider.alive && matchesPrefix(sourceId, provider.sourcePrefix)) return provider;
     }
     return null;
   };
@@ -410,10 +424,16 @@ export const createPluginFavoriteExtensions = (
   const invalidate = (key: string, revisionValue: string, sourceId = ''): boolean => {
     const provider = providerByKey(key, revisionValue);
     if (!provider) return false;
-    if (sourceId && !sourceId.startsWith(provider.sourcePrefix)) return false;
+    // sourceId 允许传插件声明的原始值或完整 pluginSource；统一限定后再比对。
+    let target = sourceId.trim();
+    if (target) {
+      const prefix = `${provider.pluginId}/`;
+      if (!target.startsWith(prefix)) target = prefix + target;
+      if (!matchesPrefix(target, provider.sourcePrefix)) return false;
+    }
     for (const entry of Array.from(entries.values())) {
       if (entry.providerKey !== key || entry.providerRevision !== revisionValue) continue;
-      if (sourceId && entry.sourceId !== sourceId) continue;
+      if (target && entry.sourceId !== target) continue;
       if (entry.state.busy) {
         entry.dirty = true;
         continue;
@@ -464,17 +484,20 @@ export const createPluginFavoriteExtensions = (
     }
     const entryId = String(id || 'default').trim() || 'default';
     const key = `${pluginId}:${entryId}`;
-    // 同 ID 注册替换旧租约；不同 ID 之间不允许前缀互相覆盖。
-    removeProvider(key);
-    if (providers.length >= MAX_PROVIDERS) return null;
+    // 先校验后替换：重注册失败（容量/前缀冲突）必须保留旧的可用提供方。
+    if (providers.length >= MAX_PROVIDERS && !providers.some((provider) => provider.key === key)) {
+      return null;
+    }
     for (const provider of providers) {
+      if (provider.key === key) continue;
       if (
-        provider.sourcePrefix.startsWith(sourcePrefix) ||
-        sourcePrefix.startsWith(provider.sourcePrefix)
+        matchesPrefix(provider.sourcePrefix, sourcePrefix) ||
+        matchesPrefix(sourcePrefix, provider.sourcePrefix)
       ) {
         return null;
       }
     }
+    removeProvider(key);
     const revisionValue = String(++revisionSeq);
     providers.push({
       key,
@@ -557,20 +580,40 @@ export const togglePluginFavoriteForSong = (song: Song, requireCurrent = true): 
 
 /**
  * 统一收藏视图：插件自定义曲目走注册表，其余曲目沿用宿主的酷狗收藏判断。
- * 调用方传入的 catalogFavorite 用于避免本模块依赖 Pinia store。
+ * 调用方传入的 catalogFavorite/catalogLoaded 用于避免本模块依赖 Pinia store；
+ * 曲库收藏尚未加载完成时返回 known:false，插件不应把此时的值当作确定答案。
  */
 export const resolveTrackFavoriteView = (
   song: Song | null | undefined,
   catalogFavorite: (song: Song) => boolean,
+  catalogLoaded = true,
 ): PluginFavoriteViewState => {
   if (!song) return emptyView();
   if (isPluginCustomSong(song)) return pluginFavoriteStateForSong(song);
   return {
     available: true,
-    known: true,
+    known: catalogLoaded,
     favorite: catalogFavorite(song),
     loading: false,
     busy: false,
     error: '',
   };
 };
+
+/**
+ * favoritechange 事件的去重键：包含曲目身份，切换到同状态的其他曲目也必须派发。
+ * 供播放器 store 计算事件差异；放在此处便于单测。
+ */
+export const buildFavoriteViewEventKey = (
+  song: Song | null | undefined,
+  view: PluginFavoriteViewState,
+): string =>
+  [
+    song ? identityOf(song) : '',
+    view.available,
+    view.known,
+    view.favorite,
+    view.loading,
+    view.busy,
+    view.error,
+  ].join('\u001f');

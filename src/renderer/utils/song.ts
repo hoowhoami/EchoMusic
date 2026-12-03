@@ -63,6 +63,13 @@ export const isPlayableSong = (song: Song): boolean =>
   Boolean(song.hash?.trim() || song.audioUrl?.trim()) && canPlaySong(song);
 
 export const isSameSong = (left: Song, right: Song): boolean => {
+  // 插件曲目以宿主命名空间区分来源：双方命名空间不同就不是同一首，避免
+  // 跨插件同 id/hash 互相顶掉；一方未盖章时仍按曲目身份比较（插件重入队
+  // 曲库歌曲时与宿主队列条目互认）。
+  const leftSource = String(left.pluginSource ?? '').trim();
+  const rightSource = String(right.pluginSource ?? '').trim();
+  if (leftSource && rightSource && leftSource !== rightSource) return false;
+
   const leftMixSongId = String(left.mixSongId ?? '0');
   const rightMixSongId = String(right.mixSongId ?? '0');
   if (leftMixSongId !== '0' && rightMixSongId !== '0' && leftMixSongId === rightMixSongId) {

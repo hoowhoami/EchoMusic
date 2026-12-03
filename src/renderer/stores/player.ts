@@ -45,6 +45,7 @@ import {
   type PlayerEventPayload,
 } from './player/events';
 import {
+  buildFavoriteViewEventKey,
   favoriteExtensionsRevision,
   resetPluginFavoriteExtensions,
   resolveTrackFavoriteView,
@@ -271,17 +272,13 @@ export const usePlayerStore = defineStore(
     {
       let lastFavoriteViewKey: string | null = null;
       const emitFavoriteChangeIfNeeded = () => {
-        const view = resolveTrackFavoriteView(state.currentTrackSnapshot ?? null, (song) =>
-          playlistStore.isFavoriteSong(song),
+        const view = resolveTrackFavoriteView(
+          state.currentTrackSnapshot ?? null,
+          (song) => playlistStore.isFavoriteSong(song),
+          playlistStore.favoritesLoaded,
         );
-        const key = [
-          view.available,
-          view.known,
-          view.favorite,
-          view.loading,
-          view.busy,
-          view.error,
-        ].join('\u001f');
+        // 去重键包含曲目身份：切到同收藏状态的另一首也需要通知订阅方。
+        const key = buildFavoriteViewEventKey(state.currentTrackSnapshot ?? null, view);
         if (key === lastFavoriteViewKey) return;
         lastFavoriteViewKey = key;
         emitPlayerEvent('favoritechange', {
