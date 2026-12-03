@@ -34,7 +34,8 @@ import {
 } from './sidebarShortcutResources';
 import { DEFAULT_SHORTCUT_KEYS, normalizeShortcutKeys, reorderShortcutKeys } from './sidebarLayout';
 const props = defineProps<{ collapsed?: boolean }>();
-const SHORTCUT_ICON_SIZE = 20;
+// 行式导航的图标尺寸与侧边栏菜单行保持一致
+const SHORTCUT_ICON_SIZE = 18;
 const settings = useSettingStore(),
   router = useRouter(),
   route = useRoute(),
@@ -254,15 +255,23 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="sidebar-shortcuts" :class="{ 'is-collapsed': collapsed }">
-    <div ref="container" class="shortcut-grid" aria-label="常用功能">
+    <div ref="container" class="shortcut-list" aria-label="常用功能">
       <div
-        v-tooltip="{
-          content: collapsed && index === 0 ? `${entry.title}（首页）` : entry.title,
-          side: 'right',
-        }"
+        v-tooltip="
+          collapsed
+            ? {
+                content: index === 0 ? `${entry.title}（首页）` : entry.title,
+                side: 'right',
+              }
+            : null
+        "
         v-for="(entry, index) in visible"
         :key="entry.key"
         class="shortcut-card"
+        :class="{
+          'is-active': route.path === entry.path,
+          'has-remove': !collapsed && canRemove(entry),
+        }"
         :data-shortcut-key="entry.key"
       >
         <button
@@ -308,7 +317,7 @@ onBeforeUnmount(() => {
           v-if="!collapsed && canRemove(entry)"
           type="button"
           class="action-icon shortcut-remove echo-button-sized echo-button-icon"
-          :aria-label="`移除${entry.title}卡片`"
+          :aria-label="`移除${entry.title}`"
           @pointerdown.stop
           @click.stop="remove(entry, $event.detail === 0)"
         >
@@ -318,19 +327,18 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="shortcut-add"
-        :class="{ 'is-wide': visible.length % 2 === 0 }"
-        aria-label="添加快捷卡片"
+        aria-label="添加快捷入口"
         aria-haspopup="dialog"
         :aria-expanded="open"
         @pointerdown.stop
         @focusin.stop
         @click="open = !open"
       >
-        <Icon :icon="iconPlus" :width="25" :height="25" />
+        <Icon :icon="iconPlus" :width="16" :height="16" /><span>添加快捷入口</span>
       </button>
       <Dialog
         v-model:open="open"
-        title="添加卡片"
+        title="添加快捷入口"
         show-close
         :modal="false"
         content-class="shortcut-picker"
@@ -355,7 +363,7 @@ onBeforeUnmount(() => {
               (keys.includes(entry.key) && !canRemove(entry)) ||
               (entry.disabled && !keys.includes(entry.key))
             "
-            :aria-label="`${keys.includes(entry.key) && !canRemove(entry) ? '至少保留一张卡片：' : keys.includes(entry.key) ? '移除' : '添加'}${entry.title}`"
+            :aria-label="`${keys.includes(entry.key) && !canRemove(entry) ? '至少保留一个入口：' : keys.includes(entry.key) ? '移除' : '添加'}${entry.title}`"
             :aria-pressed="keys.includes(entry.key)"
             @click="toggle(entry)"
           >
@@ -444,68 +452,86 @@ onBeforeUnmount(() => {
 </template>
 <style scoped>
 .sidebar-shortcuts {
-  padding: 0 18px;
+  padding: 0 16px;
   flex-shrink: 0;
 }
-.shortcut-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+.shortcut-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .shortcut-card,
 .shortcut-add {
-  display: grid;
-  place-items: center;
-  height: 46px;
-  min-height: 0;
   min-width: 0;
-  padding: 8px;
-  border-radius: var(--radius-card);
-  background: var(--control-muted-bg);
-  color: var(--icon-main);
-  cursor: pointer;
-  border: 0;
+  border-radius: var(--radius-item);
 }
+/* 快捷入口与菜单行同构：整行可点，图标与文字常显 */
 .shortcut-card {
-  --shortcut-dismiss-size: 24px;
   position: relative;
-  overflow: hidden;
-  padding: 0;
+  color: var(--color-text-main);
   cursor: grab;
   transition: background-color var(--motion-duration-normal) var(--motion-ease-standard);
-}
-.shortcut-card:is(:hover, :has(:focus-visible)) {
-  background: var(--control-hover-bg);
 }
 .shortcut-card:active {
   cursor: grabbing;
 }
+.shortcut-card:not(.is-active):is(:hover, :has(:focus-visible)) {
+  background: var(--row-hover-bg);
+}
+.shortcut-card.is-active {
+  background: var(--control-active-bg);
+  color: var(--color-primary-text);
+}
 .shortcut-activate {
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  gap: 14px;
   width: 100%;
-  height: 100%;
   min-width: 0;
-  min-height: 0;
-  padding: 4px 8px;
+  min-height: 36px;
+  padding: 8px 14px;
   border: 0;
   border-radius: inherit;
   background: transparent;
   color: inherit;
   cursor: inherit;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
+  text-align: left;
 }
-.shortcut-activate > * {
-  grid-area: 1/1;
+.shortcut-card.has-remove .shortcut-activate {
+  padding-right: 38px;
 }
 .shortcut-icon {
-  opacity: 1;
-  transition: opacity var(--motion-duration-normal) var(--motion-ease-standard);
+  flex: none;
+  color: var(--icon-main);
+  transition: color var(--motion-duration-normal) var(--motion-ease-standard);
+}
+.shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-icon {
+  color: var(--color-text-main);
+}
+.shortcut-card.is-active .shortcut-icon {
+  color: var(--color-primary-text);
+}
+.shortcut-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 20px;
+}
+.shortcut-card.is-active .shortcut-label {
+  font-weight: 600;
 }
 .shortcut-remove {
-  --button-height: var(--shortcut-dismiss-size);
+  --button-height: 24px;
   position: absolute;
-  top: 3px;
-  right: 3px;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
   display: grid;
   place-items: center;
   border: 0;
@@ -528,79 +554,75 @@ onBeforeUnmount(() => {
   background: var(--control-active-bg);
   color: var(--text-main);
 }
-.shortcut-label {
-  display: -webkit-box;
-  min-width: 0;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  opacity: 0;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-main);
-  line-height: 1.35;
-  text-align: center;
-  overflow-wrap: anywhere;
-  transition: opacity var(--motion-duration-normal) var(--motion-ease-standard);
-}
-.shortcut-card:has(.shortcut-remove) .shortcut-label {
-  width: calc(100% - var(--shortcut-dismiss-size));
-  justify-self: start;
-}
-.shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-label {
-  opacity: 1;
-}
-.shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-icon {
-  opacity: 0;
-}
-.shortcut-card:has(.shortcut-activate[aria-current='page']) {
-  background: var(--control-active-bg);
-  color: var(--color-primary-text);
-}
 .shortcut-add {
-  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  margin-top: 4px;
+  padding: 6px 14px;
   border: 1px dashed var(--border-strong);
+  background: transparent;
   color: var(--text-secondary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
 }
 .shortcut-add:hover {
   background: var(--control-hover-bg);
-}
-.shortcut-add {
-  width: 100%;
-}
-.shortcut-add.is-wide {
-  grid-column: 1/-1;
-  aspect-ratio: auto;
-  height: 28px;
-  padding: 0;
-}
-.is-collapsed {
-  padding: 0 10px;
-}
-.is-collapsed .shortcut-grid {
-  grid-template-columns: 1fr;
-}
-.is-collapsed .shortcut-card,
-.is-collapsed .shortcut-add {
-  aspect-ratio: auto;
-  height: 40px;
-  border-radius: var(--radius-card);
-}
-.is-collapsed .shortcut-label {
-  display: none;
-}
-.is-collapsed .shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-icon {
-  opacity: 1;
+  color: var(--text-main);
 }
 .shortcut-activate:disabled {
   cursor: default;
   opacity: 0.5;
 }
+/* 折叠态：与 rail 菜单一致的 38px 图标行 */
+.is-collapsed {
+  padding: 0 10px;
+}
+.is-collapsed .shortcut-list {
+  align-items: center;
+  gap: 6px;
+}
+.is-collapsed .shortcut-card {
+  width: 38px;
+  height: 38px;
+}
+.is-collapsed .shortcut-activate {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+}
+.is-collapsed .shortcut-card.has-remove .shortcut-activate {
+  padding-right: 0;
+}
+.is-collapsed .shortcut-label {
+  display: none;
+}
+.is-collapsed .shortcut-add {
+  width: 38px;
+  height: 38px;
+  min-height: 0;
+  margin-top: 0;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+}
+.is-collapsed .shortcut-add span {
+  display: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .shortcut-card,
   .shortcut-icon,
-  .shortcut-label,
-  .shortcut-remove {
+  .shortcut-remove,
+  .shortcut-add {
     transition: none;
   }
 }
@@ -608,12 +630,6 @@ onBeforeUnmount(() => {
   .shortcut-remove {
     opacity: 1;
     pointer-events: auto;
-  }
-  .sidebar-shortcuts:not(.is-collapsed) .shortcut-label {
-    opacity: 1;
-  }
-  .sidebar-shortcuts:not(.is-collapsed) .shortcut-icon {
-    opacity: 0;
   }
 }
 </style>
