@@ -86,6 +86,19 @@ assert.equal(overridden.mark_list, 'mark');
 assert.equal(overridden.active_swtich, 'off');
 assert.equal(overridden.uuid, '-');
 
-assert.equal(calls.length, 2);
+// 官方客户端的 client_playlist 原样透传：数组直接透传，JSON 字符串由 server 模块解析
+const officialPlaylist = [
+  { A: 1, T: 466, C: 1, f: 32, h: '37a9c74c33a9faeff672cfdf4c699581', m: 27994291, s: 0 },
+  { A: 1, T: 466, C: 1, f: 32, h: '87ebc49856d2cb3c04992c9a87e5a5c5', m: 32112460, s: 0 },
+];
+const withPlaylist = getPersonalFm({ action: 'login', client_playlist: officialPlaylist }).config
+  .params;
+assert.equal(withPlaylist.client_playlist, officialPlaylist);
+const playlistJson = JSON.stringify(officialPlaylist);
+const withPlaylistJson = getPersonalFm({ action: 'login', client_playlist: playlistJson }).config
+  .params;
+assert.equal(withPlaylistJson.client_playlist, playlistJson);
+
+assert.equal(calls.length, 4);
 assert.equal(calls[0].url, '/personal/fm');
 console.log('personal fm app defaults ok');

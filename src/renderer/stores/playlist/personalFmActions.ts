@@ -7,6 +7,7 @@ import { useUserStore } from '@/stores/user';
 import { isPlayableSong } from '@/utils/song';
 import { mapTopSong } from '@/utils/mappers';
 import { PERSONAL_FM_MODE, PERSONAL_FM_QUEUE_ID } from './constants';
+import { buildPersonalFmClientPlaylist } from './personalFmClientPlaylist';
 import {
   appendQueueSong,
   dedupeSongs,
@@ -70,6 +71,7 @@ type PersonalFmStoreShape = {
     },
   ) => PlaybackQueueState;
   fetchPersonalFmSongs: (params?: PersonalFmParams) => Promise<Song[]>;
+  favorites?: Song[];
   personalFmBuffer: Song[];
   personalFmSessionEpoch: number;
   personalFmMode: PersonalFmMode;
@@ -498,8 +500,18 @@ export const personalFmActions = {
   async fetchPersonalFmSongs(this: PersonalFmStoreShape, params: PersonalFmParams = {}) {
     const isCurrent = captureFmRequest(this);
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // 官方 client_playlist：FM 队列/缓冲 + 我喜欢，按 hash 去重；调用方显式传入时优先
+    const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
+    const clientPlaylist = buildPersonalFmClientPlaylist(
+      [...(queue?.songs ?? []), ...this.personalFmBuffer],
+      { favoriteSongs: this.favorites ?? [] },
+    );
+    const requestParams =
+      params.client_playlist !== undefined || clientPlaylist.length === 0
+        ? params
+        : { ...params, client_playlist: clientPlaylist };
     const response = await Promise.race([
-      getPersonalFm(params),
+      getPersonalFm(requestParams),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Personal FM request timed out')), 10_000);
       }),

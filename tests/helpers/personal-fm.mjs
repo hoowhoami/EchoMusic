@@ -45,7 +45,14 @@ export const queuePolicy = load('../../src/renderer/stores/player/queueAdvancePo
   '../playlist/constants': constants,
 });
 
-export function createFmStore({ queue, buffer, fetch, timers, user: initialUser } = {}) {
+export function createFmStore({
+  queue,
+  buffer,
+  fetch,
+  timers,
+  user: initialUser,
+  clientPlaylist,
+} = {}) {
   const user = vue.reactive(
     initialUser ?? { isLoggedIn: true, accountRevision: 0, info: { userid: 7, token: 'one' } },
   );
@@ -69,6 +76,10 @@ export function createFmStore({ queue, buffer, fetch, timers, user: initialUser 
       '@/utils/song': songUtils,
       './constants': constants,
       './helpers': helpers,
+      // 现有用例只断言请求参数，client_playlist 由独立单测覆盖
+      './personalFmClientPlaylist': {
+        buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
+      },
     },
     timers,
   );

@@ -70,6 +70,7 @@ const personalFmActions = compile('../src/renderer/stores/playlist/personalFmAct
   '@/utils/mappers': { mapTopSong: (value) => value },
   './constants': constants,
   './helpers': helpers,
+  './personalFmClientPlaylist': { buildPersonalFmClientPlaylist: () => [] },
 });
 const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
   pinia,
