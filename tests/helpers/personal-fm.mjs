@@ -29,6 +29,7 @@ const extractors = load('../../src/renderer/utils/extractors.ts', {
   '../../shared/object': object,
 });
 const session = load('../../src/renderer/utils/userSession.ts');
+const personalFmSync = load('../../src/renderer/stores/playlist/personalFmSync.ts');
 
 export const constants = load('../../src/renderer/stores/playlist/constants.ts');
 export const songUtils = load('../../src/renderer/utils/song.ts');
@@ -80,6 +81,7 @@ export function createFmStore({
       './personalFmClientPlaylist': {
         buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
       },
+      './personalFmSync': personalFmSync,
     },
     timers,
   );
@@ -91,6 +93,7 @@ export function createFmStore({
       { id: 'b', hash: 'b', duration: 100 },
       { id: 'c', hash: 'c', duration: 100 },
     ],
+    personalFmSync: { scope: '', markList: '', syncPoint: 0, likedHashes: [] },
     playbackQueues: [
       queue ?? {
         id: constants.PERSONAL_FM_QUEUE_ID,

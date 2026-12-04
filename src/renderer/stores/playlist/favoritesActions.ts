@@ -111,6 +111,8 @@ type FavoritesStoreShape = {
     action: 'click_red' | 'cancel_red',
     track?: Song | null,
   ) => Promise<number>;
+  /** FM 会话同步态的清空入口；账号切换/退出时随收藏一起重置，避免跨账号串号。 */
+  resetPersonalFmSyncState?: () => void;
   rememberPlaylistSongs: (
     listId: string | number | null | undefined,
     songs: readonly Song[],
@@ -212,6 +214,7 @@ const beginFavoriteChange = (store: FavoritesStoreShape, change: FavoriteChange)
 export const favoritesActions = {
   resetUserCollections(this: FavoritesStoreShape) {
     this.userCollectionsGeneration += 1;
+    this.resetPersonalFmSyncState?.();
     favoritesRuntimes.delete(this);
     favoritesLoader?.abort();
     favoritesLoader = null;

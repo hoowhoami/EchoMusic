@@ -28,6 +28,7 @@ import { personalFmActions } from './personalFmActions';
 import { discoverActions } from './discoverActions';
 import { queueActions } from './queueActions';
 import { userActions } from './userActions';
+import type { PersonalFmSyncState } from './personalFmSync';
 import type { PersonalFmMode, PersonalFmSongPoolId, PlaybackQueueState } from './types';
 
 // IPC 持久化前的纯化拷贝：structuredClone 比 JSON 往返快数倍且无字符串中间体，
@@ -120,6 +121,13 @@ export const usePlaylistStore = defineStore('playlist', {
     personalFmPreferencesReady: false,
     personalFmBuffer: toRawSongList([]),
     personalFmSessionEpoch: 0,
+    /** 私人 FM 会话同步态（mark_list / sync_point / 会话内红心 hash），随账号和会话重置清空。 */
+    personalFmSync: {
+      scope: '',
+      markList: '',
+      syncPoint: 0,
+      likedHashes: [],
+    } as PersonalFmSyncState,
   }),
   getters: {
     likedPlaylist(state) {
@@ -396,6 +404,7 @@ export const usePlaylistStore = defineStore('playlist', {
     reportPersonalFmAdvance: personalFmActions.reportPersonalFmAdvance,
     reportPersonalFmFeedback: personalFmActions.reportPersonalFmFeedback,
     getPersonalFmDisplayTracks: personalFmActions.getPersonalFmDisplayTracks,
+    resetPersonalFmSyncState: personalFmActions.resetPersonalFmSyncState,
     updatePersonalFmMode: personalFmActions.updatePersonalFmMode,
     updatePersonalFmSongPool: personalFmActions.updatePersonalFmSongPool,
     isPersonalFmSessionResetPending: personalFmActions.isPersonalFmSessionResetPending,
