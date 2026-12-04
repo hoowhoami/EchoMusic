@@ -166,3 +166,39 @@ test('history writes and removals carry the current account id', async () => {
   const nextRecord = storage.calls.filter(([type]) => type === 'record')[1];
   assert.equal(nextRecord[1].accountId, '202');
 });
+
+test('first hydrate in flight when switching accounts never exposes the old account data', async () => {
+  const user = vue.reactive(userSession(101, 1));
+  const storage = createStorage({
+    entriesByAccount: { 101: [entry(1)], 202: [entry(2)] },
+    totalsByAccount: { 101: 1_200, 202: 3_400 },
+  });
+  // 让两个账号的条目读取各自等到测试放行，模拟“在途加载期间切号”
+  const gates = new Map();
+  const readEntries = storage.getHistoryEntries;
+  storage.getHistoryEntries = async (payload) => {
+    await new Promise((resolve) => gates.set(payload.accountId, resolve));
+    return readEntries(payload);
+  };
+  const store = setup(storage, user);
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  const firstLoad = store.hydrate();
+  await tick();
+  assert.equal(typeof gates.get('101'), 'function');
+
+  Object.assign(user, userSession(202, 2));
+  const secondLoad = store.hydrate();
+  gates.get('101')?.();
+  await tick();
+  // 旧账号的加载结果必须被丢弃，不能在新账号加载完成前短暂展示
+  assert.deepEqual(store.entries, []);
+
+  gates.get('202')?.();
+  await Promise.all([firstLoad, secondLoad]);
+  assert.deepEqual(
+    store.entries.map((item) => item.song.id),
+    ['2'],
+  );
+  assert.equal(store.listenedTotalMs, 3_400);
+});

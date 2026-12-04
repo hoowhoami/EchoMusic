@@ -365,14 +365,7 @@ const handleFavorite = () => {
         >
           {{ songDisplayTitle }}
         </h3>
-        <Tag v-for="tag in privilegeTags" :key="tag.label" class="song-tag" :color="tag.color">
-          {{ tag.label }}
-        </Tag>
-        <Tag v-if="qualityTag && showQuality" class="song-tag" color="#06B6D4">
-          {{ qualityTag }}
-        </Tag>
-        <Tag v-if="songIsOriginal" class="song-tag" color="#F59E0B"> 原唱 </Tag>
-        <!-- 搜索歌名的括号后缀（如版本信息）单独用次要色小字紧随主标题 -->
+        <!-- 搜索歌名的括号后缀（如版本信息）单独用次要色小字紧随主标题，排在标签前 -->
         <span
           v-if="songSearchSuffix"
           class="song-title-suffix text-[12px] font-normal truncate"
@@ -380,6 +373,13 @@ const handleFavorite = () => {
         >
           <HighlightedText :text="songSearchSuffixMarkup" />
         </span>
+        <Tag v-for="tag in privilegeTags" :key="tag.label" class="song-tag" :color="tag.color">
+          {{ tag.label }}
+        </Tag>
+        <Tag v-if="qualityTag && showQuality" class="song-tag" color="#06B6D4">
+          {{ qualityTag }}
+        </Tag>
+        <Tag v-if="songIsOriginal" class="song-tag" color="#F59E0B"> 原唱 </Tag>
       </div>
       <div
         ref="sublineRef"

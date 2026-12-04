@@ -122,3 +122,32 @@ test('组件实例 anchor 取 $el 作为测量元素', () => {
 
   assert.equal(preview.anchorEl.value, el);
 });
+
+test('按 reka-ui contain 对齐换算：拇指两端各内缩半个拇指宽', () => {
+  const globals = globalThis as Record<string, unknown>;
+  const originalGetComputedStyle = globals.getComputedStyle;
+  globals.getComputedStyle = () => ({
+    getPropertyValue: (name: string) => (name === '--slider-thumb-size' ? '12px' : ''),
+  });
+  try {
+    // anchor：left 100、width 200，拇指 12px → 可用区间 [106, 294]
+    const { preview } = createPreview();
+
+    preview.handlePointerEnter(pointer(100));
+    assert.equal(preview.previewPercent.value, 0);
+    preview.handlePointerMove(pointer(106));
+    assert.equal(preview.previewPercent.value, 0);
+
+    // 中点 200 → (200 - 106) / 188 = 0.5
+    preview.handlePointerMove(pointer(200));
+    assert.equal(preview.previewPercent.value, 0.5);
+
+    // 越过右端时位置收拢到拇指中心可到达的最右点
+    preview.handlePointerMove(pointer(320));
+    assert.equal(preview.previewPercent.value, 1);
+    assert.equal(preview.hoverClientX.value, 294);
+  } finally {
+    if (originalGetComputedStyle === undefined) delete globals.getComputedStyle;
+    else globals.getComputedStyle = originalGetComputedStyle;
+  }
+});

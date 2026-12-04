@@ -65,7 +65,8 @@ const toStorageQueueMeta = (queue: PlaybackQueueState): Omit<PlaybackQueueState,
   updatedAt: queue.updatedAt,
   dynamic: queue.dynamic,
   meta: queue.meta,
-  // 与队列内容一起整份回写：存储层据此覆盖该队列的账号使用记录
+  // 与队列内容一起回写：存储层按 (queue, account) 合并使用序号（取最大值），
+  // 不会覆盖其他账号或旧快照里尚未带上来的记录
   usageByAccount: queue.usageByAccount,
 });
 

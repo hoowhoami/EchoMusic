@@ -162,6 +162,10 @@ export const useHistoryStore = defineStore('history', () => {
     if (hydratePromise) {
       await hydratePromise;
       if (hydrated.value && hydratedAccount === accountId) return;
+      // 在途请求结束时账号可能已经变化：它可能在等待期间写入了旧账号的数据
+      // （切号瞬间 hydrateAccount 还是 null，开头的检查不会触发 reset）。
+      // 这里必须复检，否则新账号加载完成前会短暂展示旧账号的条目。
+      if (hydratedAccount !== null && hydratedAccount !== accountId) resetForAccountChange();
     }
     const storage = window.electron?.storage;
     if (!storage) {
@@ -187,12 +191,14 @@ export const useHistoryStore = defineStore('history', () => {
       } catch (error) {
         logger.warn('HistoryStore', 'Adopt legacy history failed', error);
       }
-      if (requestGeneration !== generation) return;
+      // adopt 期间可能切号：账号不一致时放弃本次结果，交给新的 hydrate 重新加载
+      if (requestGeneration !== generation || currentAccountId() !== accountId) return;
       const [saved, total] = await Promise.all([
         storage.getHistoryEntries({ accountId, offset: 0, limit: maxEntries.value }),
         loadListenTotal(),
       ]);
-      if (requestGeneration !== generation) return;
+      // 加载期间可能又切了账号：不要把上一账号的结果写进当前视图
+      if (requestGeneration !== generation || currentAccountId() !== accountId) return;
       entries.value = (saved ?? []).map(toLocalEntry);
       const lifetime = Number(total?.listenedMs);
       if (total?.ok && Number.isFinite(lifetime) && lifetime >= 0) {

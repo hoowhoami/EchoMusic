@@ -95,6 +95,19 @@ fn with_connection_mut<T>(
     callback(connection)
 }
 
+/// play_history 的列与约束：新库建表与旧库重建共用同一份定义，避免两处 DDL 漂移。
+const PLAY_HISTORY_BODY: &str = r#"
+          account_id TEXT NOT NULL DEFAULT '',
+          song_key TEXT NOT NULL,
+          history_key TEXT NOT NULL,
+          last_played_at INTEGER NOT NULL,
+          play_count INTEGER NOT NULL DEFAULT 1,
+          listened_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (account_id, song_key),
+          UNIQUE (account_id, history_key),
+          FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
+        "#;
+
 fn ensure_schema(connection: &Connection) -> NativeResult<()> {
     map_sql(connection.execute_batch(
         r#"
@@ -163,25 +176,20 @@ fn ensure_schema(connection: &Connection) -> NativeResult<()> {
 
         CREATE INDEX IF NOT EXISTS idx_queue_items_song_key
           ON queue_items(song_key);
-
-        CREATE TABLE IF NOT EXISTS play_history (
-          account_id TEXT NOT NULL DEFAULT '',
-          song_key TEXT NOT NULL,
-          history_key TEXT NOT NULL,
-          last_played_at INTEGER NOT NULL,
-          play_count INTEGER NOT NULL DEFAULT 1,
-          listened_ms INTEGER NOT NULL DEFAULT 0,
-          PRIMARY KEY (account_id, song_key),
-          UNIQUE (account_id, history_key),
-          FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
-        );
-
-        CREATE TABLE IF NOT EXISTS listen_totals (
+        "#,
+    ))?;
+    map_sql(connection.execute(
+        &format!("CREATE TABLE IF NOT EXISTS play_history ({PLAY_HISTORY_BODY})"),
+        [],
+    ))?;
+    map_sql(connection.execute(
+        "CREATE TABLE IF NOT EXISTS listen_totals (
           account_id TEXT PRIMARY KEY,
           listened_ms INTEGER NOT NULL DEFAULT 0
-        );
-        "#,
-    ))
+        )",
+        [],
+    ))?;
+    Ok(())
 }
 
 /// 老库补列：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，需幂等补列。
@@ -212,19 +220,12 @@ fn ensure_play_history_accounts(connection: &Connection) -> NativeResult<()> {
     ))?;
     if has_account_id == 0 {
         let tx = map_sql(connection.unchecked_transaction())?;
+        map_sql(tx.execute(
+            &format!("CREATE TABLE play_history_by_account ({PLAY_HISTORY_BODY})"),
+            [],
+        ))?;
         map_sql(tx.execute_batch(
             r#"
-            CREATE TABLE play_history_by_account (
-              account_id TEXT NOT NULL DEFAULT '',
-              song_key TEXT NOT NULL,
-              history_key TEXT NOT NULL,
-              last_played_at INTEGER NOT NULL,
-              play_count INTEGER NOT NULL DEFAULT 1,
-              listened_ms INTEGER NOT NULL DEFAULT 0,
-              PRIMARY KEY (account_id, song_key),
-              UNIQUE (account_id, history_key),
-              FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
-            );
             INSERT INTO play_history_by_account (
               account_id, song_key, history_key, last_played_at, play_count, listened_ms
             )
@@ -268,7 +269,7 @@ fn ensure_listen_totals(connection: &Connection) -> NativeResult<()> {
         let tx = map_sql(connection.unchecked_transaction())?;
         map_sql(tx.execute_batch(
             r#"
-            DROP TABLE listen_totals;
+            DROP TABLE IF EXISTS listen_totals;
             CREATE TABLE listen_totals (
               account_id TEXT PRIMARY KEY,
               listened_ms INTEGER NOT NULL DEFAULT 0
@@ -713,14 +714,17 @@ fn upsert_queue(
             queue.updated_at
         ],
     ))?;
-    // 使用记录按账号独立存储：队列内容共享，但"最近常听"的归属与排序只看各账号自己的使用。
-    map_sql(tx.execute(
-        "DELETE FROM playback_queue_usage WHERE queue_id = ?",
-        params![queue.id],
-    ))?;
+    // 使用记录按账号独立存储：只做逐账号 upsert，不再整份删除重写。
+    // 整份回写会让旧快照/其他窗口的写入覆盖掉对方刚记录的使用序号；
+    // 以 last_used 取最大值合并，保证同一账号的“最近常听”顺序只前进不后退。
+    // 记录的生命周期跟随队列（删除队列时由外键级联清理）。
     for (account, last_used) in &queue.usage_by_account {
         map_sql(tx.execute(
-            "INSERT INTO playback_queue_usage (queue_id, account_id, last_used) VALUES (?, ?, ?)",
+            r#"
+            INSERT INTO playback_queue_usage (queue_id, account_id, last_used) VALUES (?, ?, ?)
+            ON CONFLICT(queue_id, account_id) DO UPDATE SET
+              last_used = MAX(last_used, excluded.last_used)
+            "#,
             params![queue.id, account, last_used],
         ))?;
     }
@@ -1791,13 +1795,19 @@ pub fn history_adopt_legacy(payload_json: Option<String>) -> NativeResult<String
             |row| row.get(0),
         ))?;
         if pending_entries > 0 {
+            // 合并而不是覆盖：同一首歌如果该账号已经有较新的条目（例如降级后再升级），
+            // 累加次数与时长、保留较新的播放时间，history_key 也沿用账号现有条目。
             map_sql(tx.execute(
                 r#"
-                INSERT OR REPLACE INTO play_history (
+                INSERT INTO play_history (
                   account_id, song_key, history_key, last_played_at, play_count, listened_ms
                 )
                 SELECT ?, song_key, history_key, last_played_at, play_count, listened_ms
                 FROM play_history WHERE account_id = ''
+                ON CONFLICT(account_id, song_key) DO UPDATE SET
+                  listened_ms = play_history.listened_ms + excluded.listened_ms,
+                  play_count = play_history.play_count + excluded.play_count,
+                  last_played_at = MAX(play_history.last_played_at, excluded.last_played_at)
                 "#,
                 params![account],
             ))?;
@@ -2068,6 +2078,52 @@ mod tests {
         .expect("listen total json")["listenedMs"]
             .as_i64()
             .unwrap_or(-1)
+    }
+
+    /// 写入按账号隔离之前的库结构：单主键 play_history + 单行 listen_totals。
+    /// 旧行数据用于验证迁移与 adopt 过户。
+    fn write_legacy_history_database(database_path: &std::path::Path) {
+        let legacy = Connection::open(database_path).expect("open legacy database");
+        legacy
+            .execute_batch(
+                r#"
+                CREATE TABLE songs (
+                  song_key TEXT PRIMARY KEY,
+                  source_id TEXT,
+                  hash TEXT,
+                  title TEXT NOT NULL,
+                  artist TEXT NOT NULL DEFAULT '',
+                  album TEXT NOT NULL DEFAULT '',
+                  cover_url TEXT NOT NULL DEFAULT '',
+                  duration INTEGER NOT NULL DEFAULT 0,
+                  payload_json TEXT NOT NULL,
+                  updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE play_history (
+                  song_key TEXT PRIMARY KEY,
+                  history_key TEXT NOT NULL UNIQUE,
+                  last_played_at INTEGER NOT NULL,
+                  play_count INTEGER NOT NULL DEFAULT 1,
+                  listened_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE listen_totals (
+                  id INTEGER PRIMARY KEY CHECK (id = 1),
+                  listened_ms INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO songs (
+                  song_key, source_id, hash, title, artist, album, cover_url,
+                  duration, payload_json, updated_at
+                ) VALUES (
+                  'mx:77', '77', 'hash-77', 'Legacy Song', 'Tester', '', '',
+                  180, '{"id":"77","mixSongId":77,"name":"Legacy Song","artist":"Tester"}', 500
+                );
+                INSERT INTO play_history (
+                  song_key, history_key, last_played_at, play_count, listened_ms
+                ) VALUES ('mx:77', '77:500', 500, 2, 1_200);
+                INSERT INTO listen_totals (id, listened_ms) VALUES (1, 1_200);
+                "#,
+            )
+            .expect("write legacy schema");
     }
 
     #[test]
@@ -2431,51 +2487,7 @@ mod tests {
         let _guard = test_db_lock();
         let root = temp_db_root("history-adopt");
         let database_path = root.join("storage.sqlite");
-
-        {
-            // 模拟按账号隔离之前的库：单主键 play_history + 单行 listen_totals
-            let legacy = Connection::open(&database_path).expect("open legacy database");
-            legacy
-                .execute_batch(
-                    r#"
-                    CREATE TABLE songs (
-                      song_key TEXT PRIMARY KEY,
-                      source_id TEXT,
-                      hash TEXT,
-                      title TEXT NOT NULL,
-                      artist TEXT NOT NULL DEFAULT '',
-                      album TEXT NOT NULL DEFAULT '',
-                      cover_url TEXT NOT NULL DEFAULT '',
-                      duration INTEGER NOT NULL DEFAULT 0,
-                      payload_json TEXT NOT NULL,
-                      updated_at INTEGER NOT NULL
-                    );
-                    CREATE TABLE play_history (
-                      song_key TEXT PRIMARY KEY,
-                      history_key TEXT NOT NULL UNIQUE,
-                      last_played_at INTEGER NOT NULL,
-                      play_count INTEGER NOT NULL DEFAULT 1,
-                      listened_ms INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE TABLE listen_totals (
-                      id INTEGER PRIMARY KEY CHECK (id = 1),
-                      listened_ms INTEGER NOT NULL DEFAULT 0
-                    );
-                    INSERT INTO songs (
-                      song_key, source_id, hash, title, artist, album, cover_url,
-                      duration, payload_json, updated_at
-                    ) VALUES (
-                      'mx:77', '77', 'hash-77', 'Legacy Song', 'Tester', '', '',
-                      180, '{"id":"77","mixSongId":77,"name":"Legacy Song","artist":"Tester"}', 500
-                    );
-                    INSERT INTO play_history (
-                      song_key, history_key, last_played_at, play_count, listened_ms
-                    ) VALUES ('mx:77', '77:500', 500, 2, 1_200);
-                    INSERT INTO listen_totals (id, listened_ms) VALUES (1, 1_200);
-                    "#,
-                )
-                .expect("write legacy schema");
-        }
+        write_legacy_history_database(&database_path);
 
         initialize(database_path.to_string_lossy().into_owned()).expect("migrate storage");
         // 未过户前任何账号都读不到旧数据（空账号不参与普通读写）
@@ -2494,6 +2506,32 @@ mod tests {
         // 重复 adopt 幂等
         history_adopt_legacy(Some(r#"{"accountId":"101"}"#.to_string())).expect("adopt again");
         assert_eq!(history_entries_for("101").as_array().expect("101").len(), 1);
+        assert_eq!(listen_total_for("101"), 1_200);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn legacy_adoption_merges_with_existing_account_history() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-adopt-merge");
+        let database_path = root.join("storage.sqlite");
+        write_legacy_history_database(&database_path);
+
+        initialize(database_path.to_string_lossy().into_owned()).expect("migrate storage");
+        // 该账号在过户前已有同一首歌的较新条目（例如降级后再升级）
+        history_record_play(record_play_payload_for("101", 77, 2_000, 1000))
+            .expect("record new entry");
+        history_adopt_legacy(Some(r#"{"accountId":"101"}"#.to_string())).expect("adopt 101");
+
+        let entries = history_entries_for("101");
+        let entry = entries.as_array().expect("101 entries")[0].clone();
+        // 次数/时长累加、播放时间取较新值，不整行覆盖账号现有条目
+        assert_eq!(entry["playCount"].as_i64(), Some(3));
+        assert_eq!(entry["listenedMs"].as_i64(), Some(1_200));
+        assert_eq!(entry["lastPlayedAt"].as_i64(), Some(2_000));
+        assert_eq!(entry["historyKey"].as_str(), Some("77:2000"));
         assert_eq!(listen_total_for("101"), 1_200);
 
         close();
@@ -2549,6 +2587,12 @@ mod tests {
         let queue = snapshot_queue();
         assert_eq!(queue["usageByAccount"]["101"].as_i64(), Some(11));
         assert_eq!(queue["usageByAccount"]["202"].as_i64(), Some(9));
+
+        // 旧快照携带较小的序号不会让“最近常听”的顺序回退
+        playback_update_queue_meta(queue_payload(json!({"101": 3, "202": 9})))
+            .expect("stale update");
+        let queue = snapshot_queue();
+        assert_eq!(queue["usageByAccount"]["101"].as_i64(), Some(11));
 
         // 队列删除时使用记录随外键级联清空，重建同名队列不会带出旧账号数据
         playback_remove_queue(json!({"queueId": "queue:playlist:1"}).to_string())

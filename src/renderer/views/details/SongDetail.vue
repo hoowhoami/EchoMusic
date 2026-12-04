@@ -1362,9 +1362,11 @@ watch(total, (value) => {
         <template #details>
           <div class="song-detail-header">
             <div v-if="songArtistLinks.length > 0" class="song-detail-artist">
+              <!-- 非音乐类型保持旧的“只展示不跳转”行为 -->
               <ArtistLinks
                 :artists="songArtistLinks"
                 :available-width="artistLinksWidth"
+                :links-enabled="isMusicType"
                 :require-complete-name="true"
                 @artist-requested="openArtistDetail"
               />

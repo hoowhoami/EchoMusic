@@ -155,6 +155,23 @@ const refreshMeasurement = () => {
   if (!disposed) measureNow();
 };
 
+let measureObserver: ResizeObserver | null = null;
+
+// 测量层是 max-content 的绝对定位元素：字体加载、字号变化或容器从隐藏变为可见
+// 都会改变它的尺寸，用它兜底重测，避免零宽挂载后名字宽度一直停留在 0。
+// 观察对象随 v-if 出现/消失，放在 watch 里统一接管。
+watch(
+  measureRoot,
+  (el) => {
+    measureObserver?.disconnect();
+    measureObserver = null;
+    if (!el || typeof ResizeObserver !== 'function') return;
+    measureObserver = new ResizeObserver(refreshMeasurement);
+    measureObserver.observe(el);
+  },
+  { flush: 'post' },
+);
+
 onMounted(() => {
   measureNow();
   document.fonts?.ready.then(refreshMeasurement).catch(() => {});
@@ -163,6 +180,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  measureObserver?.disconnect();
+  measureObserver = null;
   document.fonts?.removeEventListener('loadingdone', refreshMeasurement);
 });
 
@@ -299,6 +318,8 @@ watch(
 
 .artist-links-name {
   display: inline-block;
+  /* 首名会写入固定宽度；容器被 flex 收缩时用 max-width 兜底，让省略号仍然成立 */
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   text-align: left;
