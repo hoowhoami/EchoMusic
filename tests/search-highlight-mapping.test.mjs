@@ -61,6 +61,52 @@ test('search tag=em markup is stripped from plain fields and kept for highlights
   });
 });
 
+test('search presentation splits the title suffix and keeps suffix emphasis', () => {
+  const song = mapSearchSong({
+    MixSongID: 108429523,
+    SongName: '<em>寂静之声</em> (钢琴<em>纯音乐</em>)',
+    OriSongName: '<em>寂静之声</em>',
+    Suffix: '(<em>钢琴纯音乐</em>)',
+    Singers: [],
+    SingerName: 'Simon & Garfunkel',
+    FileHash: 'ABC',
+  });
+
+  // 播放与详情仍使用完整歌名；搜索列表改用主名 + 独立后缀呈现
+  assert.equal(song.title, '寂静之声 (钢琴纯音乐)');
+  assert.equal(song.name, '寂静之声 (钢琴纯音乐)');
+  assert.equal(song.searchTitle, '寂静之声');
+  assert.equal(song.searchSuffix, '(钢琴纯音乐)');
+  assert.deepEqual(song.highlights, { suffix: '(<em>钢琴纯音乐</em>)' });
+});
+
+test('a suffix already contained in the displayed title is not repeated', () => {
+  const song = mapSearchSong({
+    MixSongID: 108429523,
+    SongName: '寂静之声 (钢琴纯音乐)',
+    Suffix: '(钢琴纯音乐)',
+    Singers: [],
+    FileHash: 'ABC',
+  });
+
+  assert.equal(song.name, '寂静之声 (钢琴纯音乐)');
+  assert.equal(song.searchTitle, undefined);
+  assert.equal(song.searchSuffix, undefined);
+});
+
+test('a suffix absent from the canonical title is still split out', () => {
+  const song = mapSearchSong({
+    MixSongID: 108429523,
+    SongName: '寂静之声',
+    Suffix: '(钢琴纯音乐)',
+    Singers: [],
+    FileHash: 'ABC',
+  });
+
+  assert.equal(song.searchTitle, undefined);
+  assert.equal(song.searchSuffix, '(钢琴纯音乐)');
+});
+
 test('search without tag=em keeps plain auxiliary and omits highlights', () => {
   const song = mapSearchSong({
     MixSongID: 108429523,

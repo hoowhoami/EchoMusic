@@ -643,16 +643,19 @@ export const mapRankSong = (json: unknown): Song => {
 };
 
 // 单曲搜索带 tag=em 时，命中的标题/歌手/专辑/副标题会被 <em> 包裹：
-// 标题与歌手按产品要求只展示纯文本，专辑与副标题（Auxiliary）的命中标记存入 highlights，
-// 前者供搜索列表的专辑列高亮，后者供搜索结果副标题色块高亮；highlights 属于查询上下文，不随歌曲持久化。
+// 标题与歌手按产品要求只展示纯文本，专辑、副标题（Auxiliary）与歌名后缀（Suffix）的命中标记
+// 存入 highlights，前者供搜索列表的专辑列高亮，后者供副标题色块与歌名后缀高亮；
+// highlights 属于查询上下文，不随歌曲持久化。
 const buildSearchHighlights = (
   albumMarkup: string,
   auxiliaryMarkup: string,
+  suffixMarkup: string,
 ): Song['highlights'] => {
   const highlights: NonNullable<Song['highlights']> = {};
   // 与专辑纯文本保持同一口径（下划线归一化、空白折叠），标签本身不含空白与下划线
   if (hasEmphasisMark(albumMarkup)) highlights.album = normalizeText(albumMarkup);
   if (hasEmphasisMark(auxiliaryMarkup)) highlights.auxiliary = auxiliaryMarkup;
+  if (hasEmphasisMark(suffixMarkup)) highlights.suffix = suffixMarkup;
   return Object.keys(highlights).length > 0 ? highlights : undefined;
 };
 
@@ -705,13 +708,21 @@ export const mapSearchSong = (json: unknown): Song => {
   const auxiliary = stripTags(auxiliaryMarkup);
 
   const rawTitle = stripTags(readString(pickValue(record.SongName, record.FileName, '未知歌曲')));
+  const displayTitle = processSongTitle(rawTitle);
+  // 服务端把歌名拆成主名（OriSongName）与后缀（Suffix，通常自带括号的版本信息）。
+  // 与 Next 一致：有主名时优先主名；后缀若已包含在展示标题末尾则视为重复，不再单独展示。
+  const titleMarkup = readString(pickValue(record.OriSongName, '')).replace(/\s+/g, ' ').trim();
+  const searchTitle = stripTags(titleMarkup);
+  const suffixMarkup = readString(pickValue(record.Suffix, '')).replace(/\s+/g, ' ').trim();
+  let searchSuffix = stripTags(suffixMarkup);
+  if (searchSuffix && (searchTitle || displayTitle).endsWith(searchSuffix)) searchSuffix = '';
 
   return {
     id: readString(
       pickValue(record.MixSongID, record.Auditoid, record.Audioid, record.FileHash, ''),
     ),
     title: rawTitle,
-    name: processSongTitle(rawTitle),
+    name: displayTitle,
     artist: normalizeText(
       artists.length > 0
         ? artists.map((item) => item.name).join(', ')
@@ -722,7 +733,13 @@ export const mapSearchSong = (json: unknown): Song => {
     album: albumName,
     albumName,
     auxiliary: auxiliary || undefined,
-    highlights: buildSearchHighlights(albumMarkup, auxiliaryMarkup),
+    searchTitle: searchTitle || undefined,
+    searchSuffix: searchSuffix || undefined,
+    highlights: buildSearchHighlights(
+      albumMarkup,
+      auxiliaryMarkup,
+      searchSuffix ? suffixMarkup : '',
+    ),
     albumId: readString(pickValue(record.AlbumID, record.AlbumId, record.albumid, '')),
     duration: parseIntSafe(pickValue(record.Duration, 0)),
     coverUrl: normalizeCoverUrl(cover, 400),

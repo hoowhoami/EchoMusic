@@ -43,7 +43,7 @@ interface Props {
   onRemovedFromPlaylist?: (song: Song) => void;
   enableDefaultDoubleTapPlay?: boolean;
   showCoverPlayButton?: boolean;
-  /** 是否展示搜索副标题色块（仅搜索结果开启，历史/队列等场景保持简洁） */
+  /** 是否展示搜索呈现（歌名括号后缀与副标题色块），仅搜索结果开启 */
   showAuxiliary?: boolean;
 }
 
@@ -100,6 +100,19 @@ const songAuxiliary = computed(() => {
   const payload = songPayload.value;
   return (payload.highlights?.auxiliary ?? payload.auxiliary ?? '').trim();
 });
+// 与 Next 一致：搜索页把服务端返回的歌名主体（OriSongName）与后缀（版本等括号信息）
+// 分开渲染；其他场景仍使用完整歌名，播放与详情等逻辑不受影响。
+const songSearchTitle = computed(() =>
+  props.showAuxiliary ? String(songPayload.value.searchTitle ?? '').trim() : '',
+);
+const songSearchSuffix = computed(() =>
+  props.showAuxiliary ? String(songPayload.value.searchSuffix ?? '').trim() : '',
+);
+const songSearchSuffixMarkup = computed(() => {
+  if (!songSearchSuffix.value) return '';
+  return String(songPayload.value.highlights?.suffix ?? songSearchSuffix.value).trim();
+});
+const songDisplayTitle = computed(() => songSearchTitle.value || songTitle.value);
 
 const derivedState = computed(() => getSongDerivedState(songPayload.value));
 // const isVip = computed(() => derivedState.value.isVip);
@@ -351,7 +364,7 @@ const handleFavorite = () => {
           class="song-title text-[13px] font-semibold truncate"
           :class="props.active ? 'text-primary-text' : 'text-text-main'"
         >
-          {{ songTitle }}
+          {{ songDisplayTitle }}
         </h3>
         <Tag v-for="tag in privilegeTags" :key="tag.label" class="song-tag" :color="tag.color">
           {{ tag.label }}
@@ -360,6 +373,14 @@ const handleFavorite = () => {
           {{ qualityTag }}
         </Tag>
         <Tag v-if="songIsOriginal" class="song-tag" color="#F59E0B"> 原唱 </Tag>
+        <!-- 搜索歌名的括号后缀（如版本信息）单独用次要色小字紧随主标题 -->
+        <span
+          v-if="songSearchSuffix"
+          class="song-title-suffix text-[12px] font-normal truncate"
+          :class="props.active ? 'text-primary-text' : 'text-text-secondary'"
+        >
+          <HighlightedText :text="songSearchSuffixMarkup" />
+        </span>
       </div>
       <div
         class="song-subline text-[12px] flex items-center gap-1 min-w-0 overflow-hidden whitespace-nowrap"
@@ -735,6 +756,12 @@ const handleFavorite = () => {
 }
 
 .song-title {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* 搜索歌名后缀与主标题同排：自身可收缩省略，不把主标题挤出可用宽度 */
+.song-title-suffix {
   flex: 0 1 auto;
   min-width: 0;
 }
