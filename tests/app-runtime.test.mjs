@@ -99,6 +99,12 @@ function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {
         hydratePersonalFmPreferences: record('fm.hydrate'),
       }),
     },
+    '@/stores/playlist/personalFmProfile': {
+      ensurePersonalFmProfile: async () => null,
+      loadPersonalFmProfile: async () => null,
+      loadPersonalFmGarbage: async () => [],
+    },
+    '@/utils/userSession': { resolveAccountId: () => '0' },
     '@/stores/historyStore': { useHistoryStore: () => ({ hydrate: record('history.hydrate') }) },
     '@/stores/user': {
       useUserStore: () => ({ isLoggedIn: true, fetchUserInfoOnce: record('user.fetch') }),
@@ -317,7 +323,7 @@ test('late lyric initializer is disposed after unmount and delayed autoplay is c
   await f.mount();
   assert.deepEqual(
     [...f.timers.values()].map(({ delay }) => delay),
-    [300, 4000],
+    [300, 4000, 2000],
   );
   f.stop();
   desktopSync.resolve();

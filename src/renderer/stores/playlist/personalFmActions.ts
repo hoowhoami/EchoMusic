@@ -2,12 +2,24 @@ import { getPersonalFm, type PersonalFmParams } from '@/api/music';
 import type { Song } from '@/models/song';
 import { extractList } from '@/utils/extractors';
 import logger from '@/utils/logger';
-import { captureUserSession } from '@/utils/userSession';
+import { captureUserSession, resolveAccountId } from '@/utils/userSession';
 import { useUserStore } from '@/stores/user';
+import { useHistoryStore } from '@/stores/historyStore';
 import { isPlayableSong } from '@/utils/song';
 import { mapTopSong } from '@/utils/mappers';
 import { PERSONAL_FM_MODE, PERSONAL_FM_QUEUE_ID } from './constants';
-import { buildPersonalFmClientPlaylist } from './personalFmClientPlaylist';
+import {
+  buildPersonalFmClientPlaylist,
+  toPersonalFmCollectTracks,
+} from './personalFmClientPlaylist';
+import {
+  ensurePersonalFmProfile,
+  getPersonalFmCollectPlaylists,
+  getPersonalFmGarbageSnapshot,
+  getPersonalFmProfileSnapshot,
+  loadPersonalFmGarbage,
+  updatePersonalFmGarbage,
+} from './personalFmProfile';
 import {
   appendQueueSong,
   dedupeSongs,
@@ -63,6 +75,30 @@ const rememberOnce = (ledger: WeakMap<object, Set<string>>, store: object, key: 
   return true;
 };
 
+/** 插件/自定义曲目没有酷狗 hash 语义，不进入官方 client_playlist。 */
+const isCustomSong = (song: Song): boolean => Boolean(song.sourceId || song.pluginSource);
+
+/** 读取最近 500 条本地播放历史，作为官方 A=3/4 来源。 */
+const readHistoryTracks = () => {
+  try {
+    return useHistoryStore()
+      .getAllEntries()
+      .filter((entry) => !isCustomSong(entry.song))
+      .slice(0, 500)
+      .map((entry) => ({
+        hash: entry.song.hash,
+        mixSongId: entry.song.mixSongId,
+        lastPlayedAt: entry.lastPlayedAt,
+        listenedMs: entry.listenedMs,
+        source: entry.source,
+      }));
+  } catch (error) {
+    // 测试或应用初始化早期 Pinia 尚未就绪时不影响 FM 主流程
+    logger.warn('PlaylistStore', 'Read local history for client playlist failed:', error);
+    return [];
+  }
+};
+
 type PersonalFmStoreShape = {
   activeQueueId: string;
   ensurePlaybackQueue: (
@@ -80,6 +116,8 @@ type PersonalFmStoreShape = {
   ) => PlaybackQueueState;
   fetchPersonalFmSongs: (params?: PersonalFmParams) => Promise<Song[]>;
   favorites?: Song[];
+  /** 收藏是否已全量加载；未加载时回退到画像缓存里的“我喜欢”歌单 */
+  favoritesLoaded?: boolean;
   personalFmBuffer: Song[];
   personalFmSessionEpoch: number;
   personalFmSync: PersonalFmSyncState;
@@ -320,6 +358,10 @@ export const personalFmActions = {
     // 只有当前 FM 曲目的红心/取消红心才计入本会话 hash_like_list；
     // 普通歌单收藏会因上面的归属校验直接返回，不会污染 FM 同步态。
     applyPersonalFmFeedback(ensurePersonalFmSyncState(this, useUserStore()), action, target);
+    // 官方 client_playlist 的 A=5 来源：记录/移除本地垃圾桶（账号隔离，异步落 KV）
+    if (action === 'garbage' || action === 'cancel_garbage') {
+      void updatePersonalFmGarbage(target, action === 'cancel_garbage');
+    }
     const current =
       queue.songs.find((song) => String(song.id) === String(queue.currentTrackId ?? '')) ?? target;
     const marked = resolvePersonalFmCurMark(target)
@@ -529,14 +571,30 @@ export const personalFmActions = {
       ensurePersonalFmSyncState(this, useUserStore()),
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // 官方 client_playlist：FM 队列/缓冲 + 我喜欢，按 hash 去重；调用方显式传入时优先
-    const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
-    const clientPlaylist = buildPersonalFmClientPlaylist(
-      [...(queue?.songs ?? []), ...this.personalFmBuffer],
-      { favoriteSongs: this.favorites ?? [] },
-    );
+    // 官方 client_playlist 只在 FM 会话启动（login / change_song_pool）时上传，
+    // 数据来自真实账号歌单 + 我喜欢 + 本地播放历史 + FM 垃圾桶；调用方显式传入时优先。
+    const isSessionStart =
+      (params.action === 'login' || params.action === 'change_song_pool') &&
+      Boolean(useUserStore().isLoggedIn);
+    let clientPlaylist: ReturnType<typeof buildPersonalFmClientPlaylist> | null = null;
+    if (isSessionStart && params.client_playlist === undefined) {
+      const accountId = resolveAccountId(useUserStore());
+      // 只读内存快照，绝不在发请求前 await：保持 FM 会话启动的既有请求时序。
+      // 启动预热与应用启动时的 hint 负责把 KV 缓存载入内存；缺失时后台补拉。
+      const profile = getPersonalFmProfileSnapshot(accountId);
+      void ensurePersonalFmProfile(accountId);
+      void loadPersonalFmGarbage(accountId);
+      const favoriteSongs = (this.favorites ?? []).filter((song) => !isCustomSong(song));
+      clientPlaylist = buildPersonalFmClientPlaylist({
+        playlists: getPersonalFmCollectPlaylists(profile),
+        // 收藏已全量加载时用实时数据替换缓存里的“我喜欢”；未加载时沿用缓存
+        likedTracks: this.favoritesLoaded ? toPersonalFmCollectTracks(favoriteSongs) : undefined,
+        history: readHistoryTracks(),
+        garbage: getPersonalFmGarbageSnapshot(accountId),
+      });
+    }
     const requestParams =
-      params.client_playlist !== undefined || clientPlaylist.length === 0
+      params.client_playlist !== undefined || !clientPlaylist?.length
         ? syncParams
         : { ...syncParams, client_playlist: clientPlaylist };
     const response = await Promise.race([

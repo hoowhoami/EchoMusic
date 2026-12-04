@@ -1,15 +1,15 @@
 import type { Song } from '@/models/song';
 
 /**
- * 官方客户端 client_playlist 单曲条目。
- * 字段含义来自 App 的 com.kugou.android.app.personalfm.a.a.e：
- * - A: 来源类别（1=歌单/FM，2=本地音乐等）
- * - T: 加入周数（基准 2018-01-01，每周 604800000ms）
- * - C: 出现在多少个歌单中
- * - f: 标志位（32 = 我喜欢）
- * - s: 来源位
- * - h: 歌曲 hash
- * - m: mixsongid
+ * 官方客户端 `/persnfm.service/v2/personal_recommend` 的 client_playlist 单曲条目。
+ * 字段含义来自 323 解包 `com.kugou.android.app.personalfm.a.a.e`：
+ * - A：来源类别，1=歌单（含“我喜欢”）、2=本地音乐、3=播放历史且完整播放、4=播放历史未完整、5=垃圾桶
+ * - T：加入/播放时间所在周数（基准 2018-01-01，每周 604800000ms，向上取整）
+ * - C：出现在多少个歌单 / 同一键出现次数
+ * - f：标志位，32=在“我喜欢”歌单；播放历史里 1=完整播放过
+ * - s：播放入口来源位（见 utils/historySource）
+ * - h：歌曲 hash
+ * - m：mixsongid（官方新版请求同时携带 h 与 m）
  */
 export interface PersonalFmClientPlaylistItem {
   A: number;
@@ -24,14 +24,32 @@ export interface PersonalFmClientPlaylistItem {
 const WEEK_MS = 604800000;
 // 与 App 端 com.kugou.android.mymusic.d.c(long) 一致：2018-01-01 起算
 const WEEK_BASE_MS = 1514736000000;
-const DEFAULT_LIMIT = 600;
 const FAVORITE_FLAG = 32;
+/** 官方 CompleteValue 默认 120 秒：达到该实听时长视为“完整播放” */
+const DEFAULT_COMPLETE_LISTEN_MS = 120_000;
+/** 官方 CollectLimit 抓包为 600；本地音乐/下载来源本项目没有，故不占额度 */
+const DEFAULT_COLLECT_LIMIT = 600;
+/** 官方 PlayLimit 默认 500 */
+const DEFAULT_HISTORY_LIMIT = 500;
+/** 官方 GarbageLimit 默认 100 */
+const DEFAULT_GARBAGE_LIMIT = 100;
+const DEFAULT_TOTAL_LIMIT = 1200;
 
 const normalizeTimestampMs = (value: number | undefined): number => {
   const timestamp = Number(value);
   if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;
-  // collectTime/cloudAddedAt 可能是秒，lastPlayedAt 是毫秒
+  // collecttime 是秒，lastPlayedAt/removedAt 是毫秒
   return timestamp < 1e12 ? timestamp * 1000 : timestamp;
+};
+
+const normalizeHash = (value: string | undefined): string =>
+  String(value ?? '')
+    .trim()
+    .toLowerCase();
+
+const normalizeMixSongId = (value: number | string | undefined): number => {
+  const mixSongId = Number(value);
+  return Number.isFinite(mixSongId) && mixSongId > 0 ? Math.floor(mixSongId) : 0;
 };
 
 /** App 端周数：ceil((timestamp - 2018-01-01) / 7 天)，小于 0 取 0 */
@@ -41,69 +59,239 @@ export const personalFmWeekOf = (timestampMs: number): number => {
   return Math.max(0, Math.ceil((timestamp - WEEK_BASE_MS) / WEEK_MS));
 };
 
-export interface BuildPersonalFmClientPlaylistOptions {
-  /** “我喜欢”歌曲；用于 f=32 标志，并补充到列表末尾 */
-  favoriteSongs?: readonly Song[];
-  /** 当前时间（毫秒），测试可注入 */
-  now?: number;
-  /** 最多上报条数，官方抓包为 600 */
-  limit?: number;
+/** A=1 歌单成员：hash、mixsongid、加入时间（上游 collecttime，秒或毫秒均可） */
+export interface PersonalFmCollectTrack {
+  hash?: string;
+  mixSongId?: number | string;
+  collectTime?: number;
 }
 
-const isCustomSong = (song: Song): boolean => Boolean(song.sourceId || song.pluginSource);
+/** 一个账号歌单；“我喜欢”用 isLiked 标记（官方 f=32 只在这里置位） */
+export interface PersonalFmCollectPlaylist {
+  listid?: string | number;
+  name?: string;
+  isLiked?: boolean;
+  tracks: readonly PersonalFmCollectTrack[];
+}
+
+/** A=3/4 本地播放历史（EchoMusic 每个 song_key 一条，代表最近一次播放） */
+export interface PersonalFmHistoryTrack {
+  hash?: string;
+  mixSongId?: number | string;
+  lastPlayedAt?: number;
+  listenedMs?: number;
+  /** 官方来源位（play_history.source） */
+  source?: number;
+}
+
+/** A=5 私人 FM 垃圾桶 */
+export interface PersonalFmGarbageTrack {
+  hash?: string;
+  mixSongId?: number | string;
+  removedAt?: number;
+}
+
+export interface BuildPersonalFmClientPlaylistOptions {
+  /** 账号歌单成员（缓存）；isLiked 的歌单会被 likedTracks 替换以避免重复计数 */
+  playlists?: readonly PersonalFmCollectPlaylist[];
+  /** 实时“我喜欢”歌曲；传入后视为一个歌单参与 C 计算，并置 f=32 */
+  likedTracks?: readonly PersonalFmCollectTrack[];
+  history?: readonly PersonalFmHistoryTrack[];
+  garbage?: readonly PersonalFmGarbageTrack[];
+  /** 当前时间（毫秒），测试可注入 */
+  now?: number;
+  /** 完整播放判定阈值（毫秒），默认 120 秒 */
+  completeListenMs?: number;
+  collectLimit?: number;
+  historyLimit?: number;
+  garbageLimit?: number;
+  totalLimit?: number;
+}
+
+type TimedItem = PersonalFmClientPlaylistItem & { timestamp: number };
+
+const sortByTimestampDesc = (items: TimedItem[]): TimedItem[] =>
+  items.sort((a, b) => b.timestamp - a.timestamp);
+
+const sliceLimit = (items: TimedItem[], limit: number): TimedItem[] => {
+  const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
+  return safeLimit > 0 ? items.slice(0, safeLimit) : [];
+};
 
 /**
- * 从 FM 队列/缓冲和“我喜欢”构造官方 client_playlist。
- * 队列歌优先，随后补充收藏；按 hash 去重，最多 limit 条。
+ * A=1：账号歌单 + “我喜欢”。
+ * 官方本地库按 hash+周 去重并累加 C；这里按 hash 合并（同一首歌只上报一次），
+ * C 取它在多少个不同歌单中出现，T 取最近一次加入时间所在周。
  */
-export const buildPersonalFmClientPlaylist = (
-  songs: readonly Song[],
-  options: BuildPersonalFmClientPlaylistOptions = {},
-): PersonalFmClientPlaylistItem[] => {
-  const { favoriteSongs = [], now = Date.now(), limit = DEFAULT_LIMIT } = options;
-  const favoriteHashes = new Set<string>();
-  for (const song of favoriteSongs) {
-    const hash = String(song.hash ?? '')
-      .trim()
-      .toLowerCase();
-    if (hash) favoriteHashes.add(hash);
-    const originalHash = String(song.originalHash ?? '')
-      .trim()
-      .toLowerCase();
-    if (originalHash) favoriteHashes.add(originalHash);
-  }
+const buildCollectEntries = (
+  options: BuildPersonalFmClientPlaylistOptions,
+  now: number,
+): TimedItem[] => {
+  const playlists = (options.playlists ?? []).filter((playlist) => !playlist.isLiked);
+  const cachedLiked = (options.playlists ?? []).find((playlist) => playlist.isLiked);
+  const likedSource: PersonalFmCollectPlaylist | undefined =
+    options.likedTracks !== undefined
+      ? { name: '我喜欢', isLiked: true, tracks: options.likedTracks }
+      : cachedLiked;
+  const sources = likedSource ? [...playlists, likedSource] : [...playlists];
 
-  const seen = new Set<string>();
-  const items: PersonalFmClientPlaylistItem[] = [];
-  const append = (song: Song) => {
-    if (items.length >= limit) return;
-    if (isCustomSong(song)) return;
+  const merged = new Map<
+    string,
+    { timestamp: number; playlistKeys: Set<string>; favorite: boolean; mixSongId: number }
+  >();
+  sources.forEach((source, index) => {
+    const sourceKey = String(source.listid ?? `source:${index}`);
+    for (const track of source.tracks) {
+      const hash = normalizeHash(track.hash);
+      if (!hash) continue;
+      const timestamp = normalizeTimestampMs(track.collectTime) || now;
+      const mixSongId = normalizeMixSongId(track.mixSongId);
+      let entry = merged.get(hash);
+      if (!entry) {
+        entry = { timestamp, playlistKeys: new Set(), favorite: false, mixSongId };
+        merged.set(hash, entry);
+      }
+      entry.playlistKeys.add(sourceKey);
+      if (timestamp > entry.timestamp) entry.timestamp = timestamp;
+      if (!entry.mixSongId && mixSongId) entry.mixSongId = mixSongId;
+      // 官方 f 位只在“我喜欢”歌单命中时置 32
+      if (source.isLiked) entry.favorite = true;
+    }
+  });
 
-    const hash = String(song.hash ?? '')
-      .trim()
-      .toLowerCase();
-    if (!hash || seen.has(hash)) return;
-    seen.add(hash);
-
-    const timestamp =
-      normalizeTimestampMs(song.collectTime) ||
-      normalizeTimestampMs(song.cloudAddedAt) ||
-      normalizeTimestampMs(song.lastPlayedAt) ||
-      now;
-    const mixSongId = Number(song.mixSongId);
-    const item: PersonalFmClientPlaylistItem = {
+  const items: TimedItem[] = [];
+  for (const [hash, entry] of merged) {
+    items.push({
       A: 1,
+      T: personalFmWeekOf(entry.timestamp),
+      C: entry.playlistKeys.size,
+      f: entry.favorite ? FAVORITE_FLAG : 0,
+      h: hash,
+      ...(entry.mixSongId > 0 ? { m: entry.mixSongId } : {}),
+      s: 0,
+      timestamp: entry.timestamp,
+    });
+  }
+  return sortByTimestampDesc(items);
+};
+
+/**
+ * A=3/4：本地播放历史。
+ * 官方按 hash+A+周 去重并累加 C；EchoMusic 的 play_history 每个 song_key 一条，
+ * 这里仍保留同样的去重键，避免同一首歌在极端情况下重复上报。
+ */
+const buildHistoryEntries = (
+  options: BuildPersonalFmClientPlaylistOptions,
+  now: number,
+): TimedItem[] => {
+  const completeListenMs = Math.max(
+    0,
+    Number(options.completeListenMs ?? DEFAULT_COMPLETE_LISTEN_MS) || 0,
+  );
+  const merged = new Map<string, TimedItem>();
+  for (const track of options.history ?? []) {
+    const hash = normalizeHash(track.hash);
+    if (!hash) continue;
+    const timestamp = normalizeTimestampMs(track.lastPlayedAt) || now;
+    const listenedMs = Math.max(0, Number(track.listenedMs) || 0);
+    const complete = listenedMs >= completeListenMs;
+    const A = complete ? 3 : 4;
+    const week = personalFmWeekOf(timestamp);
+    const key = `${hash}|${A}|${week}`;
+    const mixSongId = normalizeMixSongId(track.mixSongId);
+    const source = Math.max(0, Math.floor(Number(track.source) || 0));
+    const existing = merged.get(key);
+    if (existing) {
+      existing.C += 1;
+      if (timestamp > existing.timestamp) existing.timestamp = timestamp;
+      if (!existing.m && mixSongId) existing.m = mixSongId;
+      continue;
+    }
+    merged.set(key, {
+      A,
+      T: week,
+      C: 1,
+      f: complete ? 1 : 0,
+      h: hash,
+      ...(mixSongId > 0 ? { m: mixSongId } : {}),
+      s: source,
+      timestamp,
+    });
+  }
+  return sortByTimestampDesc([...merged.values()]);
+};
+
+/** A=5：私人 FM 垃圾桶；官方每个 hash 只保留最近一次 */
+const buildGarbageEntries = (
+  options: BuildPersonalFmClientPlaylistOptions,
+  now: number,
+): TimedItem[] => {
+  const merged = new Map<string, TimedItem>();
+  for (const track of options.garbage ?? []) {
+    const hash = normalizeHash(track.hash);
+    if (!hash) continue;
+    const timestamp = normalizeTimestampMs(track.removedAt) || now;
+    const mixSongId = normalizeMixSongId(track.mixSongId);
+    const existing = merged.get(hash);
+    if (existing) {
+      if (timestamp > existing.timestamp) existing.timestamp = timestamp;
+      if (!existing.m && mixSongId) existing.m = mixSongId;
+      continue;
+    }
+    merged.set(hash, {
+      A: 5,
       T: personalFmWeekOf(timestamp),
       C: 1,
-      f: favoriteHashes.has(hash) ? FAVORITE_FLAG : 0,
+      f: 0,
       h: hash,
+      ...(mixSongId > 0 ? { m: mixSongId } : {}),
       s: 0,
-    };
-    if (Number.isFinite(mixSongId) && mixSongId > 0) item.m = mixSongId;
-    items.push(item);
-  };
-
-  for (const song of songs) append(song);
-  for (const song of favoriteSongs) append(song);
-  return items;
+      timestamp,
+    });
+  }
+  return sortByTimestampDesc([...merged.values()]);
 };
+
+/**
+ * 用用户真实数据构造官方语义的 client_playlist：
+ * - A=1 账号歌单（含“我喜欢”，f=32）
+ * - A=3/4 本地播放历史（完整/未完整）
+ * - A=5 私人 FM 垃圾桶
+ * 当前 FM 队列不再参与构造（官方不上传队列本身）。
+ */
+export const buildPersonalFmClientPlaylist = (
+  options: BuildPersonalFmClientPlaylistOptions = {},
+): PersonalFmClientPlaylistItem[] => {
+  const now = Number(options.now) || Date.now();
+  const collectLimit = options.collectLimit ?? DEFAULT_COLLECT_LIMIT;
+  const historyLimit = options.historyLimit ?? DEFAULT_HISTORY_LIMIT;
+  const garbageLimit = options.garbageLimit ?? DEFAULT_GARBAGE_LIMIT;
+  const totalLimit = options.totalLimit ?? DEFAULT_TOTAL_LIMIT;
+
+  const collect = sliceLimit(buildCollectEntries(options, now), collectLimit);
+  const history = sliceLimit(buildHistoryEntries(options, now), historyLimit);
+  const garbage = sliceLimit(buildGarbageEntries(options, now), garbageLimit);
+  // 与官方一致：歌单条目优先，其次播放历史，最后垃圾桶；总量做最后兜底。
+  const merged = [...collect, ...history, ...garbage];
+  const limited =
+    Number.isFinite(totalLimit) && totalLimit > 0 ? merged.slice(0, totalLimit) : merged;
+  return limited.map((item) => ({
+    A: item.A,
+    T: item.T,
+    C: item.C,
+    f: item.f,
+    h: item.h,
+    ...(item.m ? { m: item.m } : {}),
+    s: item.s,
+  }));
+};
+
+/** 仅用于测试/调试：把 Song[] 转成构造器需要的精简歌单成员。 */
+export const toPersonalFmCollectTracks = (
+  songs: readonly Pick<Song, 'hash' | 'mixSongId' | 'collectTime'>[],
+): PersonalFmCollectTrack[] =>
+  songs.map((song) => ({
+    hash: song.hash,
+    mixSongId: song.mixSongId,
+    collectTime: song.collectTime,
+  }));

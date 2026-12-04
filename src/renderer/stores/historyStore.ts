@@ -20,6 +20,8 @@ export interface LocalHistoryEntry {
   playCount: number;
   /** 本地累计实听时长（ms，老数据为 0） */
   listenedMs: number;
+  /** 官方私 FM 播放入口来源位（s 字段）；老数据/未知来源为 0 */
+  source: number;
   /** 去重键 = `${mxid}:${lastPlayedAt}` */
   historyKey: string;
 }
@@ -40,6 +42,7 @@ const toLocalEntry = (entry: StorageHistoryEntry): LocalHistoryEntry => ({
   lastPlayedAt: entry.lastPlayedAt,
   playCount: entry.playCount,
   listenedMs: Number(entry.listenedMs) || 0,
+  source: Number(entry.source) || 0,
   historyKey: entry.historyKey,
 });
 
@@ -249,8 +252,8 @@ export const useHistoryStore = defineStore('history', () => {
     }, EXIT_ANIM_MS);
   };
 
-  /** 记录一次播放，由 player 在 play 事件触发时调用 */
-  const recordPlay = async (song: Song) => {
+  /** 记录一次播放，由 player 在 play 事件触发时调用；source 为官方私 FM 来源位 */
+  const recordPlay = async (song: Song, options?: { source?: number }) => {
     // 与 addListenTime 同理：先整树解除响应式 Proxy，避免 IPC 结构化克隆失败；
     // 搜索关键词高亮属于查询上下文，不能随历史落库
     song = withoutSearchHighlights(withoutEmbeddedMetadata(deepToRaw(song)));
@@ -268,6 +271,7 @@ export const useHistoryStore = defineStore('history', () => {
         song,
         playedAt: now,
         maxEntries: maxEntries.value,
+        source: Math.max(0, Math.floor(Number(options?.source) || 0)),
       });
     } catch {
       return;

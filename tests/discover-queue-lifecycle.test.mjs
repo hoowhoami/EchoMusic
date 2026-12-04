@@ -66,12 +66,24 @@ const personalFmActions = compile('../src/renderer/stores/playlist/personalFmAct
 
   '@/utils/userSession': userSession,
   '@/stores/user': { useUserStore: () => ({ isLoggedIn: false, accountRevision: 0, info: null }) },
+  '@/stores/historyStore': { useHistoryStore: () => ({ getAllEntries: () => [] }) },
   '@/utils/logger': { default: { warn() {} } },
   '@/utils/song': songUtils,
   '@/utils/mappers': { mapTopSong: (value) => value },
   './constants': constants,
   './helpers': helpers,
-  './personalFmClientPlaylist': { buildPersonalFmClientPlaylist: () => [] },
+  './personalFmClientPlaylist': {
+    buildPersonalFmClientPlaylist: () => [],
+    toPersonalFmCollectTracks: (songs) => songs,
+  },
+  './personalFmProfile': {
+    ensurePersonalFmProfile: async () => null,
+    getPersonalFmProfileSnapshot: () => null,
+    getPersonalFmCollectPlaylists: () => [],
+    getPersonalFmGarbageSnapshot: () => [],
+    loadPersonalFmGarbage: async () => [],
+    updatePersonalFmGarbage: async () => {},
+  },
   './personalFmSync': personalFmSync,
 });
 const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {

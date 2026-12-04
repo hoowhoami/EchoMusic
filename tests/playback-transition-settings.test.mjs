@@ -209,6 +209,10 @@ function setup({
     '../../../shared/trackTransition': transitions,
     '@/utils/song': { isPlayableSong: playable },
     '@/utils/player': { normalizePlayerErrorPayload: (error) => error },
+    '@/utils/historySource': {
+      HISTORY_SOURCE_BIT: { personalFm: 128 },
+      resolveHistorySourceBit: () => 0,
+    },
     '../playlist': constants,
     '../playlist/helpers': {
       toRawSong: (song) => ({ ...song }),

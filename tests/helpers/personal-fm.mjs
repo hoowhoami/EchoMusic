@@ -72,6 +72,9 @@ export function createFmStore({
 
       '@/utils/userSession': session,
       '@/stores/user': { useUserStore: () => user },
+      '@/stores/historyStore': {
+        useHistoryStore: () => ({ getAllEntries: () => [] }),
+      },
       '@/utils/mappers': { mapTopSong: (song) => song },
       '@/utils/logger': { warn: noop },
       '@/utils/song': songUtils,
@@ -80,6 +83,15 @@ export function createFmStore({
       // 现有用例只断言请求参数，client_playlist 由独立单测覆盖
       './personalFmClientPlaylist': {
         buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
+        toPersonalFmCollectTracks: (songs) => songs,
+      },
+      './personalFmProfile': {
+        ensurePersonalFmProfile: async () => null,
+        getPersonalFmProfileSnapshot: () => null,
+        getPersonalFmCollectPlaylists: () => [],
+        getPersonalFmGarbageSnapshot: () => [],
+        loadPersonalFmGarbage: async () => [],
+        updatePersonalFmGarbage: async () => {},
       },
       './personalFmSync': personalFmSync,
     },

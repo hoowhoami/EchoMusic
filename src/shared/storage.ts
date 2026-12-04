@@ -133,6 +133,8 @@ export interface StorageHistoryEntry {
   historyKey: string;
   /** 本地累计实听毫秒（老库/老 IPC 可能缺省，按 0 处理） */
   listenedMs?: number;
+  /** 官方私 FM 播放入口来源位（s 字段）；老数据/未知来源为 0 */
+  source?: number;
 }
 
 /**
@@ -152,6 +154,8 @@ export interface StorageHistoryRecordPlayPayload {
   song: StorageSong;
   playedAt?: number;
   maxEntries?: number;
+  /** 官方私 FM 播放入口来源位（s 字段）；缺省 0 表示未知来源 */
+  source?: number;
 }
 
 export interface StorageHistoryAddListenTimePayload {
