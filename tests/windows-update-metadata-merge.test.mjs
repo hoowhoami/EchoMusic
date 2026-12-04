@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import yaml from 'js-yaml';
 import {
   loadAndMergeWindowsUpdateMetadata,
   mergeWindowsUpdateMetadata,
   parseWindowsUpdateMetadata,
   serializeWindowsUpdateMetadata,
 } from '../scripts/merge-windows-update-metadata.mjs';
+
+const scriptPath = fileURLToPath(
+  new URL('../scripts/merge-windows-update-metadata.mjs', import.meta.url),
+);
 
 const sha512Of = (buffer) => createHash('sha512').update(buffer).digest('base64');
 
@@ -90,10 +97,17 @@ test('合并两份清单后同时包含双架构安装包', () => {
   // releaseDate 取较晚的一份
   assert.equal(merged.releaseDate, '2026-12-04T07:39:59.000Z');
 
-  const reparsed = parseWindowsUpdateMetadata(serializeWindowsUpdateMetadata(merged));
+  const serialized = serializeWindowsUpdateMetadata(merged);
+  const reparsed = parseWindowsUpdateMetadata(serialized);
   assert.deepEqual(reparsed.files, merged.files);
   assert.equal(reparsed.version, merged.version);
   assert.equal(reparsed.releaseDate, merged.releaseDate);
+
+  // 更新器实际用 js-yaml 解析清单，序列化结果必须能被它原样读回（含 base64 的 +/=）
+  const parsedByUpdater = yaml.load(serialized);
+  assert.deepEqual(parsedByUpdater.files, merged.files);
+  assert.equal(parsedByUpdater.version, merged.version);
+  assert.equal(parsedByUpdater.releaseDate, merged.releaseDate);
 });
 
 test('拒绝版本不一致的清单', () => {
@@ -229,4 +243,172 @@ test('读取清单时校验安装包存在、大小与 sha512', async (t) => {
     }),
   );
   await assert.rejects(() => loadAndMergeWindowsUpdateMetadata(x64Path, arm64Path), /安装包不存在/);
+});
+
+test('拒绝大写架构标识的清单（electron-updater 的匹配区分大小写）', () => {
+  const upperX64 = parseWindowsUpdateMetadata(
+    buildMetadataText({
+      version: '1.2.3',
+      url: 'EchoMusic-1.2.3-Windows-Setup-X64.exe',
+      sha512: sha512Of(Buffer.from('x64')),
+      size: 3,
+    }),
+  );
+  const arm64 = parseWindowsUpdateMetadata(
+    buildMetadataText({
+      version: '1.2.3',
+      url: arm64InstallerName,
+      sha512: sha512Of(Buffer.from('arm64')),
+      size: 5,
+    }),
+  );
+  assert.throws(() => mergeWindowsUpdateMetadata({ x64: upperX64, arm64 }), /不包含架构标识 x64/);
+});
+
+test('releaseDate 按时间取较晚而非字典序', () => {
+  const build = (url, sha, size, releaseDate) =>
+    parseWindowsUpdateMetadata(
+      buildMetadataText({ version: '1.2.3', url, sha512: sha, size, releaseDate }),
+    );
+  const x64 = build(
+    x64InstallerName,
+    sha512Of(Buffer.from('x64')),
+    3,
+    '2026-12-04T15:39:59.000+08:00',
+  );
+  const arm64 = build(
+    arm64InstallerName,
+    sha512Of(Buffer.from('arm64')),
+    5,
+    '2026-12-04T08:00:00.000Z',
+  );
+  const merged = mergeWindowsUpdateMetadata({ x64, arm64 });
+  // 15:39+08:00 实际是 07:39Z，早于 08:00Z；按字典序会误选带时区偏移的那份
+  assert.equal(merged.releaseDate, '2026-12-04T08:00:00.000Z');
+});
+
+test('兼容缩进为 0 的 files 列表项', () => {
+  const metadata = parseWindowsUpdateMetadata(`version: 1.2.3
+files:
+- url: ${x64InstallerName}
+  sha512: hash
+  size: 3
+path: ${x64InstallerName}
+sha512: hash
+`);
+  assert.equal(metadata.files.length, 1);
+  assert.equal(metadata.files[0].url, x64InstallerName);
+  assert.equal(metadata.files[0].size, 3);
+});
+
+test('拒绝无法完整保留的清单格式，而不是静默丢字段', () => {
+  // 块标量（如未来加入 releaseNotes: |）无法完整保留
+  assert.throws(
+    () => parseWindowsUpdateMetadata('version: 1.2.3\nreleaseNotes: |\n  hello\n'),
+    /块标量/,
+  );
+  // files 之外出现缩进内容
+  assert.throws(() => parseWindowsUpdateMetadata('version: 1.2.3\n  nested: value\n'), /嵌套内容/);
+  // 顶层无法识别的行
+  assert.throws(() => parseWindowsUpdateMetadata('version: 1.2.3\nnot a mapping\n'), /顶层内容/);
+});
+
+test('保留 x64 清单的额外顶层字段', () => {
+  const x64 = parseWindowsUpdateMetadata(
+    `${buildMetadataText({
+      version: '1.2.3',
+      url: x64InstallerName,
+      sha512: sha512Of(Buffer.from('x64')),
+      size: 3,
+    })}isAdminRightsRequired: true\n`,
+  );
+  const arm64 = parseWindowsUpdateMetadata(
+    buildMetadataText({
+      version: '1.2.3',
+      url: arm64InstallerName,
+      sha512: sha512Of(Buffer.from('arm64')),
+      size: 5,
+    }),
+  );
+
+  const serialized = serializeWindowsUpdateMetadata(mergeWindowsUpdateMetadata({ x64, arm64 }));
+  assert.match(serialized, /^isAdminRightsRequired: true$/m);
+  assert.equal(yaml.load(serialized).isAdminRightsRequired, true);
+});
+
+test('拒绝引用清单目录之外的安装包路径', async (t) => {
+  const dir = await createTempDir(t);
+  const arm64Bytes = Buffer.from('arm64-installer');
+  await fs.writeFile(path.join(dir, arm64InstallerName), arm64Bytes);
+
+  const arm64Path = path.join(dir, 'latest-win-arm64.yml');
+  await fs.writeFile(
+    arm64Path,
+    buildMetadataText({
+      version: '1.2.3',
+      url: arm64InstallerName,
+      sha512: sha512Of(arm64Bytes),
+      size: arm64Bytes.length,
+    }),
+  );
+
+  const x64Path = path.join(dir, 'latest.yml');
+  await fs.writeFile(
+    x64Path,
+    buildMetadataText({
+      version: '1.2.3',
+      // 文件名含 x64 可通过架构校验，但路径指向清单目录之外
+      url: `../${x64InstallerName}`,
+      sha512: sha512Of(Buffer.from('x64')),
+      size: 3,
+    }),
+  );
+
+  await assert.rejects(() => loadAndMergeWindowsUpdateMetadata(x64Path, arm64Path), /路径越界/);
+});
+
+test('命令行入口：缺参数报用法，成功时写出可解析的合并清单', async (t) => {
+  const usage = spawnSync(process.execPath, [scriptPath], { encoding: 'utf8' });
+  assert.equal(usage.status, 1);
+  assert.match(usage.stderr, /用法/);
+
+  const dir = await createTempDir(t);
+  const x64Bytes = Buffer.from('x64-installer');
+  const arm64Bytes = Buffer.from('arm64-installer');
+  await fs.writeFile(path.join(dir, x64InstallerName), x64Bytes);
+  await fs.writeFile(path.join(dir, arm64InstallerName), arm64Bytes);
+
+  const x64Path = path.join(dir, 'latest.yml');
+  const arm64Path = path.join(dir, 'latest-win-arm64.yml');
+  await fs.writeFile(
+    x64Path,
+    buildMetadataText({
+      version: '1.2.3',
+      url: x64InstallerName,
+      sha512: sha512Of(x64Bytes),
+      size: x64Bytes.length,
+    }),
+  );
+  await fs.writeFile(
+    arm64Path,
+    buildMetadataText({
+      version: '1.2.3',
+      url: arm64InstallerName,
+      sha512: sha512Of(arm64Bytes),
+      size: arm64Bytes.length,
+    }),
+  );
+
+  const outputPath = path.join(dir, 'latest-merged.yml');
+  const result = spawnSync(process.execPath, [scriptPath, x64Path, arm64Path, outputPath], {
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+
+  const merged = yaml.load(await fs.readFile(outputPath, 'utf8'));
+  assert.deepEqual(
+    merged.files.map((file) => file.url),
+    [x64InstallerName, arm64InstallerName],
+  );
+  assert.equal(merged.version, '1.2.3');
 });

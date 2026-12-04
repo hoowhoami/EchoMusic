@@ -41,7 +41,8 @@ const assignFileField = (file, key, rawValue) => {
 };
 
 /**
- * 解析更新清单。只要求识别顶层标量与 files 列表，其余嵌套块忽略。
+ * 解析更新清单。只要求识别顶层标量与 files 列表；无法完整保留的内容
+ * （块标量、files 之外的嵌套块）直接抛错，避免清单格式变化时静默丢字段。
  * @param {string} text
  */
 export const parseWindowsUpdateMetadata = (text) => {
@@ -54,6 +55,18 @@ export const parseWindowsUpdateMetadata = (text) => {
     const indent = rawLine.length - rawLine.trimStart().length;
     const content = rawLine.trim();
 
+    // 列表项先于缩进判断：js-yaml 目前对 files 输出 2 空格缩进，
+    // 但缩进为 0 的列表项同样合法，不能因为 indent === 0 被当成顶层行丢掉。
+    if (content.startsWith('- ')) {
+      if (!inFiles) throw new Error(`更新清单在 files 之外出现列表项：${content}`);
+      currentFile = {};
+      metadata.files.push(currentFile);
+      const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content.slice(2));
+      if (!match) throw new Error(`无法解析更新清单的 files 列表项：${content}`);
+      assignFileField(currentFile, match[1], match[2]);
+      continue;
+    }
+
     if (indent === 0) {
       inFiles = false;
       currentFile = null;
@@ -62,23 +75,23 @@ export const parseWindowsUpdateMetadata = (text) => {
         continue;
       }
       const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content);
-      if (match) metadata[match[1]] = parseScalar(match[2]);
+      if (!match) throw new Error(`无法解析更新清单的顶层内容：${content}`);
+      const rawValue = match[2].trim();
+      // 块标量（如未来的 releaseNotes: |）会把后续缩进行当正文，当前解析器
+      // 无法完整保留，直接报错让维护者扩展解析逻辑，避免静默丢字段。
+      if (rawValue.startsWith('|') || rawValue.startsWith('>')) {
+        throw new Error(`更新清单的 ${match[1]} 使用了暂不支持的块标量：${content}`);
+      }
+      metadata[match[1]] = parseScalar(match[2]);
       continue;
     }
 
-    if (!inFiles) continue;
-
-    if (content.startsWith('- ')) {
-      currentFile = {};
-      metadata.files.push(currentFile);
-      const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content.slice(2));
-      if (!match) throw new Error(`无法解析更新清单的 files 列表项：${content}`);
-      assignFileField(currentFile, match[1], match[2]);
-    } else if (currentFile) {
-      const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content);
-      if (!match) throw new Error(`无法解析更新清单的 files 字段：${content}`);
-      assignFileField(currentFile, match[1], match[2]);
-    }
+    // 缩进行只允许出现在 files 列表内，其余嵌套内容说明清单格式已变化。
+    if (!inFiles) throw new Error(`更新清单出现无法解析的嵌套内容：${content}`);
+    if (!currentFile) throw new Error(`更新清单的 files 字段缺少列表项：${content}`);
+    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content);
+    if (!match) throw new Error(`无法解析更新清单的 files 字段：${content}`);
+    assignFileField(currentFile, match[1], match[2]);
   }
 
   return metadata;
@@ -109,13 +122,15 @@ const pickInstaller = (metadata, arch) => {
     throw new Error(`${label} 安装包 size 必须为正整数，实际为 ${installer.size}`);
   }
 
-  const lowerUrl = url.toLowerCase();
-  if (!lowerUrl.includes(arch)) {
+  // 架构标识必须是文件名里的小写架构名：electron-updater 的 findFile 用大小写
+  // 敏感的 includes(process.arch) 匹配，写成大写会让 ARM64 客户端匹配失败并回退
+  // 到第一个 .exe（正是本脚本要防的「误选 x64 安装包」）。
+  if (!url.includes(arch)) {
     throw new Error(`${label} 安装包文件名不包含架构标识 ${arch}：${url}`);
   }
   // 反向校验，避免两份清单被互换或误标（arm64 不包含 x64 子串，反之亦然）。
   const opposite = arch === 'x64' ? 'arm64' : 'x64';
-  if (lowerUrl.includes(opposite)) {
+  if (url.includes(opposite)) {
     throw new Error(`${label} 安装包文件名混入了 ${opposite} 标识：${url}`);
   }
 
@@ -135,15 +150,15 @@ export const mergeWindowsUpdateMetadata = ({ x64, arm64 }) => {
 
   const x64Installer = pickInstaller(x64, 'x64');
   const arm64Installer = pickInstaller(arm64, 'arm64');
-  if (x64Installer.url === arm64Installer.url) {
-    throw new Error(`两份清单指向同一个安装包：${x64Installer.url}`);
-  }
 
-  // releaseDate 是 ISO 字符串，可直接按字典序取较晚的一个。
-  const releaseDates = [x64.releaseDate, arm64.releaseDate]
+  // releaseDate 是 ISO 字符串，但不能直接按字典序比较（两侧时区偏移不同会排错），
+  // 按时间戳取较晚的一份；无法解析的值会被忽略，全部无效时不写 releaseDate。
+  const releaseDate = [x64.releaseDate, arm64.releaseDate]
     .filter((value) => typeof value === 'string' && value.trim() !== '')
-    .sort();
-  const releaseDate = releaseDates.at(-1);
+    .map((value) => ({ value, time: Date.parse(value) }))
+    .filter((entry) => Number.isFinite(entry.time))
+    .sort((a, b) => a.time - b.time)
+    .at(-1)?.value;
 
   return {
     // 保留 x64 清单的其余顶层字段（如未来新增的兼容字段），再覆盖合并结果。

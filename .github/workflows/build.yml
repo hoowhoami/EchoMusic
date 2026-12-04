@@ -410,11 +410,13 @@ jobs:
           }
 
           // 每个构建任务只会产出本架构的安装包，清单指向的必须是本 runner 的架构；
-          // 否则发布时会合并出错误架构的清单。
+          // 否则发布时会合并出错误架构的清单。架构标识必须小写：electron-updater
+          // 的 findFile 用大小写敏感的 includes(process.arch) 匹配，大写会让 ARM64
+          // 客户端匹配失败并回退到第一个 .exe。
           const expectedArch = process.env.RUNNER_ARCH_NAME === 'ARM64' ? 'arm64' : 'x64';
-          if (!path.basename(file.url).toLowerCase().endsWith(`-${expectedArch}.exe`)) {
+          if (!path.basename(file.url).endsWith(`-${expectedArch}.exe`)) {
             throw new Error(
-              `latest.yml points to ${file.url}, expected a -${expectedArch}.exe installer on the ${expectedArch} runner`,
+              `latest.yml points to ${file.url}, expected a lowercase -${expectedArch}.exe installer on the ${expectedArch} runner`,
             );
           }
 
