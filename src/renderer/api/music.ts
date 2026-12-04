@@ -49,6 +49,25 @@ export interface PersonalFmParams {
   is_overplay?: string | number;
   remain_songcnt?: string | number;
   cur_mark?: string | number;
+  platform?: 'android' | 'ios' | string;
+  m_type?: string | number;
+  vip_flags?: string | number;
+  vip_type?: string | number;
+  area_code?: string | number;
+  callerid?: string | number;
+  recommend_source_locked?: string | number;
+  uuid?: string;
+  playlist_ver?: string | number;
+  mark_list?: string;
+  hash_like_list?: string | string[];
+  active_swtich?: 'on' | 'off' | string;
+  new_sync_point?: string | number;
+  client_playlist?: unknown[] | string;
+  u_info?: string;
+  is_channel?: string | number;
+  fix_playlist?: unknown[] | string;
+  recommend_source?: unknown[] | string;
+  black_singerid?: Array<string | number> | string;
 }
 
 export interface EverydayStyleRecommendParams {
@@ -287,9 +306,24 @@ export function getEverydayStyleRecommend(params: EverydayStyleRecommendParams =
   });
 }
 
+// App 端（概念版）首拉/播放默认参数；上游 KuGouMusicApi 只负责字段透传，这些默认值属于本项目的本地策略。
+const PERSONAL_FM_APP_DEFAULTS: PersonalFmParams = {
+  platform: 'android',
+  m_type: 0,
+  vip_flags: 3,
+  area_code: '1',
+  callerid: '0',
+  recommend_source_locked: '0',
+  uuid: '-',
+  playlist_ver: 2,
+  mark_list: '',
+  hash_like_list: '',
+  active_swtich: 'on',
+};
+
 export function getPersonalFm(params: PersonalFmParams = {}) {
   return request.get('/personal/fm', {
-    params,
+    params: { ...PERSONAL_FM_APP_DEFAULTS, ...params },
   });
 }
 
