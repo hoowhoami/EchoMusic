@@ -17,6 +17,14 @@ import {
   resolveSongQueueKey,
   toRawSongList,
 } from './helpers';
+import {
+  applyPersonalFmFeedback,
+  applyPersonalFmSyncResponse,
+  ensurePersonalFmSyncState,
+  resetPersonalFmSyncState as resetFmSyncState,
+  withPersonalFmSyncParams,
+  type PersonalFmSyncState,
+} from './personalFmSync';
 import type {
   PersonalFmAction,
   PersonalFmMode,
@@ -72,6 +80,7 @@ type PersonalFmStoreShape = {
   fetchPersonalFmSongs: (params?: PersonalFmParams) => Promise<Song[]>;
   personalFmBuffer: Song[];
   personalFmSessionEpoch: number;
+  personalFmSync: PersonalFmSyncState;
   personalFmMode: PersonalFmMode;
   personalFmSongPoolId: PersonalFmSongPoolId;
   playbackQueues: PlaybackQueueState[];
@@ -306,6 +315,9 @@ export const personalFmActions = {
       queue?.songs.find((song) => String(song.id) === String(queue.currentTrackId ?? '')) ??
       null;
     if (!queue || !target || !isCurrentPersonalFmTrack(queue, target)) return Promise.resolve(0);
+    // 只有当前 FM 曲目的红心/取消红心才计入本会话 hash_like_list；
+    // 普通歌单收藏会因上面的归属校验直接返回，不会污染 FM 同步态。
+    applyPersonalFmFeedback(ensurePersonalFmSyncState(this, useUserStore()), action, target);
     const current =
       queue.songs.find((song) => String(song.id) === String(queue.currentTrackId ?? '')) ?? target;
     const marked = resolvePersonalFmCurMark(target)
@@ -360,9 +372,16 @@ export const personalFmActions = {
 
     return result;
   },
+  /** 清空 FM 会话同步态（账号切换、队列/会话重置时由各入口调用）。 */
+  resetPersonalFmSyncState(this: PersonalFmStoreShape) {
+    resetFmSyncState(this);
+  },
   updatePersonalFmMode(this: PersonalFmStoreShape, mode: PersonalFmMode) {
     const presentation = getPersonalFmModePresentation(mode);
-    if (this.personalFmMode !== presentation.mode) this.personalFmSessionEpoch++;
+    if (this.personalFmMode !== presentation.mode) {
+      this.personalFmSessionEpoch++;
+      resetFmSyncState(this);
+    }
     this.personalFmMode = presentation.mode;
     this.persistPersonalFmPreferences();
     const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
@@ -378,7 +397,10 @@ export const personalFmActions = {
   },
   updatePersonalFmSongPool(this: PersonalFmStoreShape, songPoolId?: PersonalFmSongPoolId | number) {
     const presentation = getPersonalFmSongPoolPresentation(songPoolId);
-    if (this.personalFmSongPoolId !== presentation.songPoolId) this.personalFmSessionEpoch++;
+    if (this.personalFmSongPoolId !== presentation.songPoolId) {
+      this.personalFmSessionEpoch++;
+      resetFmSyncState(this);
+    }
     this.personalFmSongPoolId = presentation.songPoolId;
     this.persistPersonalFmPreferences();
     const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
@@ -411,6 +433,7 @@ export const personalFmActions = {
       options?.songPoolId ?? previousPool,
     );
     this.personalFmSessionEpoch++;
+    resetFmSyncState(this);
     this.personalFmMode = presentation.mode;
     this.personalFmSongPoolId = songPoolPresentation.songPoolId;
     this.persistPersonalFmPreferences();
@@ -477,6 +500,7 @@ export const personalFmActions = {
     const presentation = getPersonalFmModePresentation(mode ?? this.personalFmMode);
     this.updatePersonalFmMode(presentation.mode);
     this.personalFmSessionEpoch++;
+    resetFmSyncState(this);
     const isCurrent = captureFmRequest(this);
     try {
       const songs = await this.fetchPersonalFmSongs({
@@ -497,15 +521,22 @@ export const personalFmActions = {
   },
   async fetchPersonalFmSongs(this: PersonalFmStoreShape, params: PersonalFmParams = {}) {
     const isCurrent = captureFmRequest(this);
+    // 所有 FM 请求统一在这里合并会话同步态，避免遗漏 login / 模式切换等直接调用点。
+    const requestParams = withPersonalFmSyncParams(
+      params,
+      ensurePersonalFmSyncState(this, useUserStore()),
+    );
     let timer: ReturnType<typeof setTimeout> | undefined;
     const response = await Promise.race([
-      getPersonalFm(params),
+      getPersonalFm(requestParams),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Personal FM request timed out')), 10_000);
       }),
     ]).finally(() => clearTimeout(timer));
     if (!isCurrent()) return [];
 
+    // 旧账号/旧会话的迟到响应不能覆盖当前同步态。
+    applyPersonalFmSyncResponse(ensurePersonalFmSyncState(this, useUserStore()), response);
     return extractList(response).map((item) => mapTopSong(item));
   },
   async startPersonalFm(
@@ -528,6 +559,7 @@ export const personalFmActions = {
     const queue = ensurePersonalFmPlaybackQueue(this);
     if (options?.fresh) {
       this.personalFmSessionEpoch++;
+      resetFmSyncState(this);
       queue.songs = toRawSongList([]);
       queue.queuedNextTrackIds = [];
       queue.currentTrackId = null;

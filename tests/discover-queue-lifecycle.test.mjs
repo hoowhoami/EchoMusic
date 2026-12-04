@@ -58,6 +58,7 @@ const extractors = compile('../src/renderer/utils/extractors.ts', {
   '../../shared/object': object,
 });
 const userSession = compile('../src/renderer/utils/userSession.ts');
+const personalFmSync = compile('../src/renderer/stores/playlist/personalFmSync.ts');
 let fetchPersonalFm = async () => [];
 const personalFmActions = compile('../src/renderer/stores/playlist/personalFmActions.ts', {
   '@/api/music': { getPersonalFm: (...args) => fetchPersonalFm(...args) },
@@ -70,6 +71,7 @@ const personalFmActions = compile('../src/renderer/stores/playlist/personalFmAct
   '@/utils/mappers': { mapTopSong: (value) => value },
   './constants': constants,
   './helpers': helpers,
+  './personalFmSync': personalFmSync,
 });
 const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
   pinia,
@@ -362,4 +364,19 @@ test('opening or switching a queue records per-account usage and persists it wit
   // 使用记录随队列 meta 一起落库，供“最近常听”按账号过滤
   const metaWrite = writes.filter((w) => w.method === 'updatePlaybackQueueMeta').at(-1);
   assert.equal(metaWrite.args.queue.usageByAccount['0'], queue.usageByAccount['0']);
+});
+
+test('removing or clearing the FM queue also clears the FM session sync state', () => {
+  const { store } = setup();
+  const oldState = { scope: 'old', markList: 'mark-old', syncPoint: 12, likedHashes: ['a'] };
+  const snapshot = () => JSON.parse(JSON.stringify(store.personalFmSync));
+
+  store.personalFmSync = oldState;
+  store.removePersonalFmQueue();
+  assert.deepEqual(snapshot(), { scope: '', markList: '', syncPoint: 0, likedHashes: [] });
+
+  store.ensurePlaybackQueue(PERSONAL_FM_QUEUE_ID);
+  store.personalFmSync = oldState;
+  store.clearPlaybackQueue(PERSONAL_FM_QUEUE_ID);
+  assert.deepEqual(snapshot(), { scope: '', markList: '', syncPoint: 0, likedHashes: [] });
 });

@@ -29,6 +29,8 @@ type QueueStoreShape = {
   markLastNonFmQueue: (queueId: string | number | null | undefined) => void;
   personalFmBuffer: Song[];
   personalFmSessionEpoch: number;
+  /** 由 personalFmActions 提供；FM 会话重置时同步清空 mark_list / sync_point / 红心 hash。 */
+  resetPersonalFmSyncState?: () => void;
   playbackQueues: PlaybackQueueState[];
   queueFilteredInvalidCount: number;
   queuedNextTrackIds: string[];
@@ -228,6 +230,7 @@ export const queueActions = {
   },
   removePersonalFmQueue(this: QueueStoreShape, options?: { preserveBuffer?: boolean }) {
     this.personalFmSessionEpoch++;
+    this.resetPersonalFmSyncState?.();
     const nextQueues = this.playbackQueues.filter((queue) => queue.id !== PERSONAL_FM_QUEUE_ID);
     this.playbackQueues = nextQueues.map(normalizePlaybackQueueRuntime);
     if (this.activeQueueId === PERSONAL_FM_QUEUE_ID) {
@@ -348,6 +351,7 @@ export const queueActions = {
     targetQueue.currentTrackId = null;
     if (targetQueue.id === PERSONAL_FM_QUEUE_ID) {
       this.personalFmSessionEpoch++;
+      this.resetPersonalFmSyncState?.();
       this.personalFmBuffer = toRawSongList([]);
     }
     if (playbackDecisionChanged) bumpPlaybackQueueRevision(targetQueue);
