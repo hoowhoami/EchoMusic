@@ -23,6 +23,7 @@ import { useUserStore } from '@/stores/user';
 import { getArtistDetail } from '@/api/artist';
 import { extractFirstObject } from '@/utils/extractors';
 import { mapArtistDetailMeta } from '@/utils/mappers';
+import { resolveAccountId } from '@/utils/userSession';
 import {
   frequentArtistShortcuts,
   recentPlaylistShortcuts,
@@ -89,8 +90,12 @@ const resourceEntry = (snapshot: SidebarShortcutResource): Entry => {
 };
 const frequentArtists = computed(() => frequentArtistShortcuts(history.entries));
 const artistCandidates = computed(() => frequentArtists.value.map(resourceEntry));
+// “最近常听”按当前账号过滤：切号/退出登录时 computed 立刻随 accountId 重算
+const accountId = computed(() => resolveAccountId(user));
 const playlistCandidates = computed(() =>
-  recentPlaylistShortcuts(playlists.playbackQueues, playlists.userPlaylists).map(resourceEntry),
+  recentPlaylistShortcuts(playlists.playbackQueues, playlists.userPlaylists, accountId.value).map(
+    resourceEntry,
+  ),
 );
 const catalogue = computed(() => [
   ...functions.value,

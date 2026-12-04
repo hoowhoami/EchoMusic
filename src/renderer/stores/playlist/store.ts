@@ -2,6 +2,8 @@ import { defineStore } from 'pinia';
 import { shallowRef } from 'vue';
 import type { PlaylistMeta } from '@/models/playlist';
 import type { Song } from '@/models/song';
+import { useUserStore } from '@/stores/user';
+import { resolveAccountId } from '@/utils/userSession';
 import {
   DEFAULT_PLAYBACK_QUEUE_ID,
   DISCOVER_QUEUE_ID,
@@ -63,6 +65,9 @@ const toStorageQueueMeta = (queue: PlaybackQueueState): Omit<PlaybackQueueState,
   updatedAt: queue.updatedAt,
   dynamic: queue.dynamic,
   meta: queue.meta,
+  // 与队列内容一起回写：存储层按 (queue, account) 合并使用序号（取最大值），
+  // 不会覆盖其他账号或旧快照里尚未带上来的记录
+  usageByAccount: queue.usageByAccount,
 });
 
 export type { Song, SongRelateGood, SongArtist } from '@/models/song';
@@ -102,6 +107,8 @@ export const usePlaylistStore = defineStore('playlist', {
     activeQueueId: DEFAULT_PLAYBACK_QUEUE_ID,
     lastNonFmQueueId: DEFAULT_PLAYBACK_QUEUE_ID,
     playbackStorageReady: false,
+    /** 队列使用记录的单调序号，保证同一账号内的“最近常听”顺序稳定 */
+    playbackUsageSeq: 0,
     playlistContentChangeSeq: 0,
     playlistContentVersions: {} as Record<string, number>,
     playlistContentChanges: {} as Record<
@@ -185,7 +192,30 @@ export const usePlaylistStore = defineStore('playlist', {
       );
       this.activeQueueId = snapshot.activeQueueId || DEFAULT_PLAYBACK_QUEUE_ID;
       this.lastNonFmQueueId = snapshot.lastNonFmQueueId || this.activeQueueId;
+      // 恢复各账号已持久化的使用序号，新的记录从最大值继续递增
+      let usageSeq = 0;
+      for (const queue of this.playbackQueues) {
+        for (const value of Object.values(queue.usageByAccount ?? {})) {
+          if (Number.isFinite(value)) usageSeq = Math.max(usageSeq, value);
+        }
+      }
+      this.playbackUsageSeq = usageSeq;
       this.syncLegacyPlaybackState();
+    },
+    /**
+     * 记录一次队列“使用”：打开/切换队列或真正开始播放时调用。
+     * 队列内容全局共享，只有这份按账号的使用序号用于“最近常听”的过滤与排序；
+     * 与上游一致，恢复快照（applyPlaybackSnapshot）时绝不记录，避免把旧队列推断给当前账号。
+     */
+    recordPlaybackQueueUsage(queueId?: string | number | null) {
+      const resolvedId = String(queueId ?? this.activeQueueId ?? '');
+      const queue = this.playbackQueues.find((item) => item.id === resolvedId);
+      if (!queue) return null;
+      const account = resolveAccountId(useUserStore());
+      const nextUsage = this.playbackUsageSeq + 1;
+      this.playbackUsageSeq = nextUsage;
+      queue.usageByAccount = { ...(queue.usageByAccount ?? {}), [account]: nextUsage };
+      return queue;
     },
     upsertPlaybackQueueInMemory(queue: PlaybackQueueState) {
       normalizePlaybackQueueRuntime(queue);

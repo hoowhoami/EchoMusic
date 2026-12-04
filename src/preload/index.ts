@@ -172,6 +172,7 @@ import type {
 } from '../shared/plugins';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAccountPayload,
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
@@ -1775,11 +1776,17 @@ contextBridge.exposeInMainWorld('electron', {
         'storage:history:add-listen-time',
         payload,
       ),
-    getHistoryListenTotal: () =>
-      invokeWithPlainPayload<StorageHistoryListenTotalResult>('storage:history:get-listen-total'),
+    getHistoryListenTotal: (payload?: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageHistoryListenTotalResult>(
+        'storage:history:get-listen-total',
+        payload ?? {},
+      ),
     removeHistoryEntries: (payload: StorageHistoryRemoveEntriesPayload) =>
       invokeWithPlainPayload<StorageResetResult>('storage:history:remove-entries', payload),
-    clearHistory: () => ipcRenderer.invoke('storage:history:clear') as Promise<StorageResetResult>,
+    clearHistory: (payload?: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageResetResult>('storage:history:clear', payload ?? {}),
+    adoptHistoryLegacy: (payload: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageResetResult>('storage:history:adopt-legacy', payload),
     getKv: <T = unknown>(key: string) =>
       ipcRenderer.invoke('storage:kv:get', key) as Promise<T | null>,
     setKv: (key: string, value: unknown) =>

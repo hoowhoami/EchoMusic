@@ -48,12 +48,20 @@ export interface Song {
   /** 搜索结果展示副标题（译名/曲目说明等，任意形态）；纯文本，不参与歌曲匹配。 */
   auxiliary?: string;
   /**
+   * 搜索结果歌名主体（服务端 OriSongName）；与 Next 一致，仅在搜索列表与后缀分开显示。
+   * 属于查询态呈现字段，播放与详情等场景仍使用 title/name。
+   */
+  searchTitle?: string;
+  /** 搜索结果歌名后缀（服务端 Suffix，如版本/备注，通常自带括号）；与歌名主体分开展示。 */
+  searchSuffix?: string;
+  /**
    * 搜索关键词命中标记（服务端 <em> 文本，键为展示字段），仅用于搜索界面高亮。
    * 属于查询上下文而非歌曲属性：禁止随歌曲持久化（见 shared/searchHighlight）。
    */
   highlights?: {
     album?: string;
     auxiliary?: string;
+    suffix?: string;
   };
   duration: number;
   coverUrl: string;

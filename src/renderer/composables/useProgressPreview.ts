@@ -35,15 +35,41 @@ export function useProgressPreview(options: ProgressPreviewOptions) {
   const hoverRatio = ref<number | null>(null);
   const hoverClientX = ref<number | null>(null);
 
+  // 与 reka-ui SliderRoot 的默认 contain 对齐保持一致：拇指中心只能在
+  // [left + thumb/2, right - thumb/2] 之间移动，值映射到 width - thumb 的区间。
+  // 预览必须用同一套公式，否则滑轨两端会出现最多半个拇指宽（约 1%~2% 时长）的偏差。
+  const thumbSizeCache = new WeakMap<HTMLElement, number>();
+  const readThumbSize = (el: HTMLElement): number => {
+    const cached = thumbSizeCache.get(el);
+    if (cached !== undefined) return cached;
+    let size = 0;
+    try {
+      const raw =
+        typeof getComputedStyle === 'function'
+          ? getComputedStyle(el).getPropertyValue('--slider-thumb-size').trim()
+          : '';
+      const parsed = Number.parseFloat(raw);
+      if (Number.isFinite(parsed) && parsed > 0) size = parsed;
+    } catch {
+      // 样式不可读（测试环境/非浏览器）时退回整宽映射
+    }
+    thumbSizeCache.set(el, size);
+    return size;
+  };
+
   const syncFromPointer = (event: PointerEvent) => {
     const el = anchorEl.value;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return;
+    const thumb = Math.min(readThumbSize(el), rect.width);
+    const usableWidth = rect.width - thumb;
+    // 指针可能移出滑轨（拖动中），位置与比例都收拢到拇指可到达的范围
+    const start = rect.left + thumb / 2;
+    const offset = Math.min(usableWidth, Math.max(0, event.clientX - start));
     isPointerInside.value = true;
-    // 指针可能移出滑轨（拖动中），位置与比例都收拢到滑轨范围内
-    hoverClientX.value = Math.min(rect.left + rect.width, Math.max(rect.left, event.clientX));
-    hoverRatio.value = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    hoverClientX.value = start + offset;
+    hoverRatio.value = usableWidth > 0 ? offset / usableWidth : 0;
   };
 
   const handlePointerEnter = (event: PointerEvent) => syncFromPointer(event);

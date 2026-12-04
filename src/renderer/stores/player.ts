@@ -6,6 +6,7 @@ import { useSettingStore } from './setting';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
 import logger from '@/utils/logger';
+import { resolveAccountId } from '@/utils/userSession';
 import { normalizePlayerErrorPayload, PlayerEngine, type PlayerEngineEvents } from '@/utils/player';
 import type { Song } from '@/models/song';
 import type { PlayerErrorPayload } from '../../shared/playerError';
@@ -113,6 +114,8 @@ export const usePlayerStore = defineStore(
     // 本地收听时长累计：与登录/远端上报无关，纯本地历史统计
     const localListenHistory = createListenHistory({
       now: () => performance.now(),
+      // 本地历史按账号隔离：计时起点与结算都绑定当时的账号
+      account: () => resolveAccountId(userStore),
       blocked: () =>
         !getPlaybackIsPlaying(state) ||
         getPlaybackIsLoading(state) ||
@@ -120,7 +123,8 @@ export const usePlayerStore = defineStore(
         state.stallRecovering ||
         state.nativeSeekActive ||
         state.seekTargetTime !== null,
-      record: (song, listenedMs) => useHistoryStore().addListenTime(song, listenedMs),
+      record: (song, listenedMs, account) =>
+        useHistoryStore().addListenTime(song, listenedMs, account),
       onError: (error) => logger.warn('PlayerStore', 'Local listen time settle failed', error),
     });
     // 页面关闭前尽力结算最后一段；强退/崩溃由 60s 周期结算兜底
@@ -267,7 +271,12 @@ export const usePlayerStore = defineStore(
     // 账号切换只作废在途操作与旧账号缓存，插件提供方注册本身保留。
     watch(
       () => userStore.accountRevision,
-      () => resetPluginFavoriteExtensions(),
+      () => {
+        // 本地历史按账号隔离：先把切换前已累计的时长结算给旧账号，
+        // 之后的时长继续按新账号累计，避免跨账号串号。
+        localListenHistory.flush();
+        resetPluginFavoriteExtensions();
+      },
     );
     {
       let lastFavoriteViewKey: string | null = null;

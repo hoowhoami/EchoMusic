@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
+import { useElementSize } from '@vueuse/core';
 import Cover from '@/components/ui/Cover.vue';
 import Tag from '@/components/ui/Tag.vue';
+import ArtistLinks from '@/components/music/ArtistLinks.vue';
 import { formatDuration } from '@/utils/format';
-import type { Song, SongArtist } from '@/models/song';
+import type { Song } from '@/models/song';
+import { buildArtistLinks } from '@/utils/artistLinks';
 import type { SetPlaybackQueueOptions } from '@/stores/playlist';
 import { usePlaylistStore } from '@/stores/playlist';
 import { usePlayerStore } from '@/stores/player';
@@ -43,7 +46,7 @@ interface Props {
   onRemovedFromPlaylist?: (song: Song) => void;
   enableDefaultDoubleTapPlay?: boolean;
   showCoverPlayButton?: boolean;
-  /** 是否展示搜索副标题色块（仅搜索结果开启，历史/队列等场景保持简洁） */
+  /** 是否展示搜索呈现（歌名括号后缀与副标题色块），仅搜索结果开启 */
   showAuxiliary?: boolean;
 }
 
@@ -100,6 +103,29 @@ const songAuxiliary = computed(() => {
   const payload = songPayload.value;
   return (payload.highlights?.auxiliary ?? payload.auxiliary ?? '').trim();
 });
+// 与 Next 一致：搜索页把服务端返回的歌名主体（OriSongName）与后缀（版本等括号信息）
+// 分开渲染；其他场景仍使用完整歌名，播放与详情等逻辑不受影响。
+const songSearchTitle = computed(() =>
+  props.showAuxiliary ? String(songPayload.value.searchTitle ?? '').trim() : '',
+);
+const songSearchSuffix = computed(() =>
+  props.showAuxiliary ? String(songPayload.value.searchSuffix ?? '').trim() : '',
+);
+const songSearchSuffixMarkup = computed(() => {
+  if (!songSearchSuffix.value) return '';
+  return String(songPayload.value.highlights?.suffix ?? songSearchSuffix.value).trim();
+});
+const songDisplayTitle = computed(() => songSearchTitle.value || songTitle.value);
+
+// 与 Next 一致：副标题（搜索注释）存在时，歌手区域最多占副行宽度的 40%，
+// 其余空间留给副标题；没有副标题时歌手可使用整行宽度。
+const sublineRef = ref<HTMLElement | null>(null);
+const { width: sublineWidth } = useElementSize(sublineRef);
+const artistAvailableWidth = computed(() => {
+  const total = sublineWidth.value;
+  if (!Number.isFinite(total) || total <= 0) return Number.POSITIVE_INFINITY;
+  return songAuxiliary.value ? total * 0.4 : total;
+});
 
 const derivedState = computed(() => getSongDerivedState(songPayload.value));
 // const isVip = computed(() => derivedState.value.isVip);
@@ -132,18 +158,9 @@ const coverPlayTitle = computed(() => {
   return isCoverPlaying.value ? '暂停' : '播放';
 });
 
-const artistList = computed(() => {
-  if (songArtists.value && songArtists.value.length > 0) return songArtists.value;
-  if (!songArtistText.value) return [] as SongArtist[];
-  const names = songArtistText.value
-    .split(/[,/，]/)
-    .map((name) => name.trim())
-    .filter((name) => name.length > 0);
-  if (names.length === 1) {
-    return [{ id: songArtists.value?.[0]?.id, name: names[0] }];
-  }
-  return names.map((name) => ({ name }));
-});
+const artistList = computed(() =>
+  buildArtistLinks(songArtists.value, songArtistText.value, songArtists.value?.[0]?.id),
+);
 
 const resolveNumericId = (value?: string | number) => {
   if (value === undefined || value === null) return null;
@@ -158,19 +175,14 @@ const hasAlbumDetail = computed(() => {
   return Boolean(songAlbum.value.trim());
 });
 
-const isArtistClickable = (artist: SongArtist) => {
-  if (props.disableLinks) return false;
-  return resolveNumericId(artist.id) !== null;
-};
-
 const isAlbumClickable = computed(() => {
   if (props.disableLinks) return false;
   const albumId = albumDetailId.value;
   return Boolean(albumId && hasAlbumDetail.value);
 });
 
-const goToArtist = (artist: SongArtist) => {
-  const artistId = resolveNumericId(artist.id);
+const goToArtist = (artistIdText: string) => {
+  const artistId = resolveNumericId(artistIdText);
   if (!artistId) return;
   router.push({
     name: 'artist-detail',
@@ -351,8 +363,16 @@ const handleFavorite = () => {
           class="song-title text-[13px] font-semibold truncate"
           :class="props.active ? 'text-primary-text' : 'text-text-main'"
         >
-          {{ songTitle }}
+          {{ songDisplayTitle }}
         </h3>
+        <!-- 搜索歌名的括号后缀（如版本信息）单独用次要色小字紧随主标题，排在标签前 -->
+        <span
+          v-if="songSearchSuffix"
+          class="song-title-suffix text-[12px] font-normal truncate"
+          :class="props.active ? 'text-primary-text' : 'text-text-secondary'"
+        >
+          <HighlightedText :text="songSearchSuffixMarkup" />
+        </span>
         <Tag v-for="tag in privilegeTags" :key="tag.label" class="song-tag" :color="tag.color">
           {{ tag.label }}
         </Tag>
@@ -362,20 +382,17 @@ const handleFavorite = () => {
         <Tag v-if="songIsOriginal" class="song-tag" color="#F59E0B"> 原唱 </Tag>
       </div>
       <div
+        ref="sublineRef"
         class="song-subline text-[12px] flex items-center gap-1 min-w-0 overflow-hidden whitespace-nowrap"
         :class="props.active ? 'text-primary-text' : 'text-text-secondary'"
       >
-        <span class="song-artist-list">
-          <span
-            v-for="(artistItem, index) in artistList"
-            :key="`${artistItem.name}-${index}`"
-            :class="isArtistClickable(artistItem) ? 'song-artist song-link' : 'song-artist'"
-            @click.stop="isArtistClickable(artistItem) && goToArtist(artistItem)"
-          >
-            {{ artistItem.name }}
-            <span v-if="index < artistList.length - 1" class="mx-1">/</span>
-          </span>
-        </span>
+        <ArtistLinks
+          class="song-artist-list"
+          :artists="artistList"
+          :available-width="artistAvailableWidth"
+          :links-enabled="!disableLinks"
+          @artist-requested="goToArtist"
+        />
         <!-- 搜索结果副标题（译名/曲目说明等）在歌手后方以色块展示 -->
         <span v-if="songAuxiliary" class="song-auxiliary-chip">
           <HighlightedText :text="songAuxiliary" />
@@ -576,28 +593,8 @@ const handleFavorite = () => {
   flex-shrink: 0;
 }
 
-.song-artist {
-  white-space: nowrap;
-  display: inline;
-}
-
 .song-subline {
   flex-wrap: nowrap;
-}
-
-.song-artist-list {
-  display: block;
-  /* 不抢占剩余空间：让注释色块紧贴歌手名，而不是被推到行尾 */
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.song-subline .song-artist {
-  max-width: none;
 }
 
 .song-album {
@@ -735,6 +732,12 @@ const handleFavorite = () => {
 }
 
 .song-title {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* 搜索歌名后缀与主标题同排：自身可收缩省略，不把主标题挤出可用宽度 */
+.song-title-suffix {
   flex: 0 1 auto;
   min-width: 0;
 }

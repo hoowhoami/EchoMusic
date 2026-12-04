@@ -336,6 +336,8 @@ test('real player-store init restores the transient queue before publishing meta
     './player/listenHistory': {
       createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
     },
+    // 本地历史按账号隔离：计时/结算读取当前账号键
+    '@/utils/userSession': { resolveAccountId: () => '0' },
     './player/device': { createDeviceManager: () => manager },
     './player/spatialAudioSupport': { createSpatialAudioSupport: () => manager },
     './player/progressStatus': { shouldShowPlaybackBuffering: () => false },

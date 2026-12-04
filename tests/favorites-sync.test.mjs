@@ -102,6 +102,8 @@ function setup(
   const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
     pinia,
     vue,
+    '@/stores/user': { useUserStore: () => ({ info: { userid: 7 } }) },
+    '@/utils/userSession': compile('../src/renderer/utils/userSession.ts'),
     './constants': constants,
     './helpers': helpers,
     './favoritesActions': { favoritesActions },

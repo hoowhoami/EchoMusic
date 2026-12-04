@@ -56,6 +56,11 @@ export interface PlaybackQueueState {
   updatedAt: number;
   dynamic: boolean;
   meta: PlaybackQueueMetaValueMap;
+  /**
+   * 按账号记录的最后使用序号（账号键为字符串，匿名账号为 "0"）。
+   * 队列内容共享，只有这份使用记录按账号隔离，用于“最近常听”的归属与排序。
+   */
+  usageByAccount?: Record<string, number>;
 }
 
 export interface SetPlaybackQueueOptions {

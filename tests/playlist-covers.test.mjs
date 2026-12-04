@@ -173,6 +173,8 @@ test('recent playlist candidates and saved cards react to the shared cover cache
       coverUrl: 'old-queue',
       songs: [{}],
       updatedAt: 1,
+      // “最近常听”按账号过滤：匿名账号（"0"）必须真正使用过该队列
+      usageByAccount: { 0: 1 },
     },
   ];
   const resolve = (entry) =>

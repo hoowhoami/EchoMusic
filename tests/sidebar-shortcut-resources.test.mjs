@@ -33,6 +33,8 @@ const queue = (id, updatedAt, options = {}) => ({
   coverUrl: '',
   songs: [{}],
   updatedAt,
+  // 默认视为匿名账号（"0"）使用过，与端口径一致；测试可显式覆盖 usageByAccount
+  usageByAccount: { 0: updatedAt },
   ...options,
 });
 
@@ -70,6 +72,30 @@ test('recent playlists include active and lazily-loaded queues while excluding a
     ['2', '1'],
   );
   assert.equal(api.resourceShortcutPath(entries[0]), '/main/playlist/2');
+});
+
+test('recent playlists are isolated per account and ignore legacy usage-less queues', () => {
+  const legacy = queue(1, 99, { usageByAccount: {} });
+  const usedByA = queue(2, 10, { usageByAccount: { 101: 5 } });
+  const usedByB = queue(3, 20, { usageByAccount: { 202: 8 } });
+  const all = [legacy, usedByA, usedByB];
+  assert.deepEqual(
+    api.recentPlaylistShortcuts(all, [], '101').map((item) => item.id),
+    ['2'],
+  );
+  assert.deepEqual(
+    api.recentPlaylistShortcuts(all, [], '202').map((item) => item.id),
+    ['3'],
+  );
+  // 匿名账号没有使用记录时不显示；旧数据（无 usage）不推断归属
+  assert.deepEqual(api.recentPlaylistShortcuts(all, [], '0'), []);
+  // 同一账号按自己的使用序号排序，而不是共享的 updatedAt
+  const olderUse = queue(4, 100, { usageByAccount: { 101: 1 } });
+  const newerUse = queue(5, 1, { usageByAccount: { 101: 9 } });
+  assert.deepEqual(
+    api.recentPlaylistShortcuts([olderUse, newerUse], [], '101').map((item) => item.id),
+    ['5', '4'],
+  );
 });
 
 test('playlist identity resolves saved collection IDs, deduplicates aliases and preserves genuine cover metadata', () => {

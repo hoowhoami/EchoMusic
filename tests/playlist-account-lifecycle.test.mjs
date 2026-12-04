@@ -121,6 +121,8 @@ function setup(overrides = {}) {
   const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
     vue,
     pinia,
+    '@/stores/user': { useUserStore: () => user },
+    '@/utils/userSession': compile('../src/renderer/utils/userSession.ts'),
     './constants': constants,
     './helpers': helpers,
     './favoritesActions': { favoritesActions },

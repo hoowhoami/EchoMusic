@@ -75,13 +75,26 @@ export function frequentArtistShortcuts(
     .map((entry) => entry.resource);
 }
 
+/**
+ * “最近常听”候选：只保留当前账号真正使用过的歌单队列，并按该账号自己的使用序号排序。
+ * 队列内容与全局 updatedAt 是共享的，不能拿它们判断归属；升级前的旧队列没有账号
+ * 使用记录（usageByAccount 为空），与上游一致不推断归属，直到某个账号再次使用。
+ */
 export function recentPlaylistShortcuts(
   queues: readonly PlaybackQueueState[],
   playlists: readonly PlaylistMeta[] = [],
+  accountId = '0',
   limit = 12,
 ): SidebarShortcutResource[] {
+  const usageOf = (queue: PlaybackQueueState): number | null => {
+    const value = Number(queue.usageByAccount?.[accountId]);
+    return Number.isFinite(value) ? value : null;
+  };
+  const candidates = queues
+    .filter((queue) => usageOf(queue) !== null)
+    .sort((a, b) => (usageOf(b) ?? 0) - (usageOf(a) ?? 0) || b.updatedAt - a.updatedAt);
   const result = new Map<string, SidebarShortcutResource>();
-  for (const queue of [...queues].sort((a, b) => b.updatedAt - a.updatedAt)) {
+  for (const queue of candidates) {
     // 仅详情页生成的歌单队列有可导航的歌单身份；不把 FM、专辑或临时队列当作歌单。
     if (queue.type !== 'playlist' || !queue.id.startsWith('queue:playlist:')) continue;
     const queueId = queue.id.slice('queue:playlist:'.length);

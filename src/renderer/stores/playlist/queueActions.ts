@@ -41,6 +41,7 @@ type QueueStoreShape = {
   persistQueueReorderToStorage: (queue: PlaybackQueueState) => void;
   persistQueueToStorage: (queue: PlaybackQueueState) => void;
   persistQueueCurrentTrackToStorage: (queueId: string, trackId: string | null) => void;
+  recordPlaybackQueueUsage: (queueId?: string | number | null) => PlaybackQueueState | null;
   setPlaybackQueueWithOptions: (
     songs: Song[],
     filteredInvalidCount?: number,
@@ -217,6 +218,7 @@ export const queueActions = {
     this.activeQueueId = matched.id;
     matched.updatedAt = Date.now();
     this.markLastNonFmQueue(matched.id);
+    this.recordPlaybackQueueUsage(matched.id);
     if (previousActiveQueueId === PERSONAL_FM_QUEUE_ID && matched.id !== PERSONAL_FM_QUEUE_ID) {
       this.removePersonalFmQueue();
       return;
@@ -312,6 +314,9 @@ export const queueActions = {
     if (shouldActivate) {
       this.activeQueueId = targetQueue.id;
       this.markLastNonFmQueue(targetQueue.id);
+      // 打开/切换队列即算一次使用：按当前账号记录，供“最近常听”过滤与排序。
+      // 恢复快照（applyPlaybackSnapshot）不走这里，旧队列不会被推断归属给当前账号。
+      this.recordPlaybackQueueUsage(targetQueue.id);
     }
     if (
       shouldActivate &&

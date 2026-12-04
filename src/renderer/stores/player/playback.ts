@@ -1508,6 +1508,11 @@ export const createPlaybackManager = (
       playlistStore.activeQueueId ??
       null;
     state.currentSourceQueueId = sourceQueueId;
+    // 真正起播也算一次队列使用（对齐上游 markActiveUsed）：使用记录按账号隔离，
+    // 避免“最近常听”把上个账号打开的队列算到当前账号头上。起播路径不会整份持久化
+    // 队列元数据，这里补一次 meta 写，把账号使用序号落库。
+    const usageQueue = playlistStore.recordPlaybackQueueUsage(sourceQueueId);
+    if (usageQueue) playlistStore.persistQueueMetaToStorage(usageQueue);
     if (!options?.preResolved) clearGaplessPreparedSource();
 
     if (!isPlayableSong(track)) {

@@ -200,6 +200,9 @@ function playbackFixture({ live }) {
     peekNextPersonalFmCandidate: () => null,
     reportPersonalFmAdvance: async () => {},
     skipFailedPersonalFmCandidate: () => {},
+    // 起播时按账号记录队列使用；该用例只关心直播语义
+    recordPlaybackQueueUsage: () => null,
+    persistQueueMetaToStorage: () => {},
   };
   const settingStore = {
     syncPreventSleep: () => {},

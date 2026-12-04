@@ -183,6 +183,14 @@ export function useAppRuntime(isMiniPlayerRoute: Readonly<Ref<boolean>>) {
       if (!isMiniPlayerRoute.value) settings.syncRememberWindowSize();
     },
   );
+  // 本地播放历史按账号隔离：切换/退出登录后重新 hydrate，
+  // hydrate 内部会检测账号变化、先清空旧账号数据再拉取当前账号的条目。
+  watch(
+    () => userStore.accountRevision,
+    () => {
+      void historyStore.hydrate();
+    },
+  );
   watch(
     () => settings.preventSleep,
     () => {

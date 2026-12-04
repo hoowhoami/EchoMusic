@@ -1,6 +1,7 @@
 import { ipcRegistry } from './registry';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAccountPayload,
   StorageHistoryAddListenTimePayload,
   StorageHistoryGetEntriesPayload,
   StorageHistoryRecordPlayPayload,
@@ -15,6 +16,16 @@ import type {
 import { getPlaybackQueueStorage } from '../storage/playbackQueues';
 import { getHistoryStorage } from '../storage/history';
 import { getKvStorage } from '../storage/kv';
+
+/**
+ * 历史类接口的账号键收口：缺省或空白一律按匿名账号 "0" 处理，
+ * 与 native 侧 `account_from_payload` 的口径一致，避免用空串冒充账号。
+ */
+const normalizeHistoryAccount = (payload: unknown): StorageHistoryAccountPayload => {
+  const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+  const accountId = String(record.accountId ?? '').trim();
+  return { accountId: accountId || '0' };
+};
 
 export const registerStorageHandlers = () => {
   ipcRegistry.registerHandler('storage:playback:get-snapshot', () =>
@@ -94,8 +105,10 @@ export const registerStorageHandlers = () => {
       getHistoryStorage().addListenTime(payload),
   );
 
-  ipcRegistry.registerHandler('storage:history:get-listen-total', () =>
-    getHistoryStorage().getListenTotal(),
+  ipcRegistry.registerHandler(
+    'storage:history:get-listen-total',
+    (_event, payload: StorageHistoryAccountPayload) =>
+      getHistoryStorage().getListenTotal(normalizeHistoryAccount(payload)),
   );
 
   ipcRegistry.registerHandler(
@@ -104,7 +117,17 @@ export const registerStorageHandlers = () => {
       getHistoryStorage().removeEntries(payload),
   );
 
-  ipcRegistry.registerHandler('storage:history:clear', () => getHistoryStorage().clear());
+  ipcRegistry.registerHandler(
+    'storage:history:clear',
+    (_event, payload: StorageHistoryAccountPayload) =>
+      getHistoryStorage().clear(normalizeHistoryAccount(payload)),
+  );
+
+  ipcRegistry.registerHandler(
+    'storage:history:adopt-legacy',
+    (_event, payload: StorageHistoryAccountPayload) =>
+      getHistoryStorage().adoptLegacy(normalizeHistoryAccount(payload)),
+  );
 
   ipcRegistry.registerHandler('storage:kv:get', (_event, key: string) =>
     getKvStorage().get(String(key)),

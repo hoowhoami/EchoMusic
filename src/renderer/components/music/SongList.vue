@@ -50,7 +50,7 @@ interface Props {
   queueOptions?: SetPlaybackQueueOptions;
   queueFilteredInvalidCount?: number;
   showLyricColumn?: boolean;
-  /** 是否在行内展示搜索副标题色块（仅搜索结果开启） */
+  /** 是否在行内展示搜索呈现（歌名括号后缀与副标题色块，仅搜索结果开启） */
   showAuxiliary?: boolean;
   stickySelector?: string;
   disableInternalFilter?: boolean;
