@@ -34,6 +34,7 @@ const session = load('../src/renderer/utils/userSession.ts');
 const log = { error() {}, debug() {}, info() {}, warn() {} };
 const loaders = load('../src/renderer/utils/PagedSongLoader.ts', { '@/utils/logger': log });
 const trackSource = load('../src/renderer/utils/playlistTrackSource.ts');
+const artistLinks = load('../src/renderer/utils/artistLinks.ts');
 const sources = Object.fromEntries(
   ['Album', 'Artist', 'Playlist'].map((kind) => {
     const { descriptor } = parse(
@@ -67,6 +68,9 @@ new Function('require', 'module', 'exports', songCardCode)(
     if (name.endsWith('.vue')) return {};
     const dependencies = {
       vue,
+      '@vueuse/core': {
+        useElementSize: () => ({ width: vue.ref(0), height: vue.ref(0) }),
+      },
       'vue-router': { useRouter: () => ({ push() {} }) },
       '@/stores/playlist': { usePlaylistStore: () => ({ isFavoriteSong: () => false }) },
       '@/stores/player': { usePlayerStore: () => ({}) },
@@ -74,6 +78,7 @@ new Function('require', 'module', 'exports', songCardCode)(
       '@/utils/format': {},
       '@/icons': {},
       '@/utils/playback': {},
+      '@/utils/artistLinks': artistLinks,
       '@/utils/song': load('../src/renderer/utils/song.ts'),
     };
     assert.ok(name in dependencies, name);

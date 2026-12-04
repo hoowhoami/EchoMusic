@@ -55,6 +55,7 @@ const errorComponent = evaluate(
   },
 ).default;
 const songUtils = evaluate(read('src/renderer/utils/song.ts'));
+const artistLinks = evaluate(read('src/renderer/utils/artistLinks.ts'));
 const cover = evaluate(read('src/renderer/utils/cover.ts'), {
   '@/plugins/coverFallback': {},
   './themedCover': {},
@@ -104,6 +105,9 @@ function fixture(t, query = {}, id = '123') {
   });
   const dependencies = {
     vue: { ...vue, onMounted() {}, onBeforeUnmount: (fn) => unmounts.push(fn) },
+    '@vueuse/core': {
+      useElementSize: () => ({ width: vue.ref(0), height: vue.ref(0) }),
+    },
     'vue-router': {
       useRoute: () => route,
       useRouter: () => ({ push: (value) => pushes.push(value) }),
@@ -116,6 +120,7 @@ function fixture(t, query = {}, id = '123') {
     '@/services/songMetadata': { completeSongMetadata },
     '@/utils/commentVipCache': {},
     '@/utils/song': songUtils,
+    '@/utils/artistLinks': artistLinks,
     '@/utils/playback': {},
     '@/utils/share': { isSongHashId: (id) => /^[a-f\d]{32}$/i.test(id) },
     '@/icons': {},
@@ -347,12 +352,15 @@ test('a hash-only share resolves real artist and album links through album_audio
   assert.deepEqual(requests, [['573072668']]);
   assert.equal(f.view.songArtistId.value, 10002646);
   assert.equal(f.view.songAlbumId.value, '80678641');
-  assert.equal(f.view.canOpenArtist.value, true);
+  assert.deepEqual(
+    f.view.songArtistLinks.value.map(({ id, name }) => ({ id, name })),
+    [{ id: '10002646', name: '王新阳' }],
+  );
   assert.equal(f.view.canOpenAlbum.value, true);
   assert.equal(f.view.actionSong.value.albumAudioId, '573072668');
   assert.equal(f.view.actionSong.value.duration, 361);
   assert.ok(f.view.resourceCover.value.includes('/400/'));
-  f.view.openArtistDetail();
+  f.view.openArtistDetail('10002646');
   f.view.openAlbumDetail();
   assert.deepEqual(f.pushes, [
     { name: 'artist-detail', params: { id: '10002646' } },
@@ -400,7 +408,10 @@ test('a missing metadata response preserves names, playback identity and known a
   assert.equal(f.view.detailSong.value.hash, sharedSongRecord.hash);
   assert.equal(f.view.detailSong.value.mixSongId, '573072668');
   assert.equal(f.view.detailSong.value.artists[0].name, '王新阳');
-  assert.equal(f.view.canOpenArtist.value, false);
+  assert.equal(
+    f.view.songArtistLinks.value.every((artist) => !artist.id),
+    true,
+  );
   assert.equal(f.view.canOpenAlbum.value, false);
 });
 
@@ -427,7 +438,10 @@ test('unmount rejects a late metadata completion', async (t) => {
   resolve({ status: 1, data: [sharedSongMetadata] });
   await pending;
   assert.equal(f.view.detailSong.value, original);
-  assert.equal(f.view.canOpenArtist.value, false);
+  assert.equal(
+    f.view.songArtistLinks.value.every((artist) => !artist.id),
+    true,
+  );
   assert.equal(f.view.canOpenAlbum.value, false);
 });
 
