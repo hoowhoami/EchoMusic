@@ -1,0 +1,268 @@
+// 合并 Windows x64 与 ARM64 的自动更新清单。
+//
+// electron-builder 只为 Linux 的更新清单追加架构后缀（latest-linux-arm64.yml），
+// Windows 的更新清单固定叫 latest.yml，因此 x64 与 ARM64 两个独立的构建任务会各自
+// 产出一份只列单架构安装包的 latest.yml。若发布时只剩 x64 那份，electron-updater
+// 在清单里找不到 URL 含 process.arch（arm64）的文件时会回退到第一个 .exe，
+// 于是 ARM64 客户端会静默下载 x64 安装包。
+//
+// 这里把两份清单合并成一份同时列出双架构安装包的 latest.yml：electron-updater 的
+// findFile 会优先挑选 URL 中包含 process.arch 的安装包，从而各架构各取所需。
+//
+// 发布任务是干净 runner，不会先安装项目依赖，所以脚本只使用 Node 内置模块，
+// 并针对 electron-builder 生成的最小 YAML 结构做严格解析与校验。
+
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const ARCH_LABELS = { x64: 'x64', arm64: 'ARM64' };
+
+// 解析 electron-builder（js-yaml）写出的标量：支持裸值、单引号与双引号。
+const parseScalar = (raw) => {
+  const value = raw.trim();
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1).replaceAll("''", "'");
+  }
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value.slice(1, -1);
+    }
+  }
+  return value;
+};
+
+const assignFileField = (file, key, rawValue) => {
+  file[key] = key === 'size' ? Number(rawValue.trim()) : parseScalar(rawValue);
+};
+
+/**
+ * 解析更新清单。只要求识别顶层标量与 files 列表，其余嵌套块忽略。
+ * @param {string} text
+ */
+export const parseWindowsUpdateMetadata = (text) => {
+  const metadata = { files: [] };
+  let currentFile = null;
+  let inFiles = false;
+
+  for (const rawLine of String(text).replaceAll('\r\n', '\n').split('\n')) {
+    if (!rawLine.trim() || rawLine.trimStart().startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const content = rawLine.trim();
+
+    if (indent === 0) {
+      inFiles = false;
+      currentFile = null;
+      if (content === 'files:') {
+        inFiles = true;
+        continue;
+      }
+      const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content);
+      if (match) metadata[match[1]] = parseScalar(match[2]);
+      continue;
+    }
+
+    if (!inFiles) continue;
+
+    if (content.startsWith('- ')) {
+      currentFile = {};
+      metadata.files.push(currentFile);
+      const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content.slice(2));
+      if (!match) throw new Error(`无法解析更新清单的 files 列表项：${content}`);
+      assignFileField(currentFile, match[1], match[2]);
+    } else if (currentFile) {
+      const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content);
+      if (!match) throw new Error(`无法解析更新清单的 files 字段：${content}`);
+      assignFileField(currentFile, match[1], match[2]);
+    }
+  }
+
+  return metadata;
+};
+
+const requireString = (value, label) => {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${label} 缺失或为空`);
+  }
+  return value;
+};
+
+// 从单架构清单中挑出唯一安装包，并确认文件名确实属于该架构。
+const pickInstaller = (metadata, arch) => {
+  const label = ARCH_LABELS[arch];
+  const files = Array.isArray(metadata.files) ? metadata.files : [];
+  const installers = files.filter(
+    (file) => typeof file.url === 'string' && file.url.toLowerCase().endsWith('.exe'),
+  );
+  if (installers.length !== 1) {
+    throw new Error(`${label} 清单必须且只能包含一个 .exe 安装包，实际为 ${installers.length} 个`);
+  }
+
+  const installer = installers[0];
+  const url = requireString(installer.url, `${label} 安装包 url`);
+  const sha512 = requireString(installer.sha512, `${label} 安装包 sha512`);
+  if (!Number.isInteger(installer.size) || installer.size <= 0) {
+    throw new Error(`${label} 安装包 size 必须为正整数，实际为 ${installer.size}`);
+  }
+
+  const lowerUrl = url.toLowerCase();
+  if (!lowerUrl.includes(arch)) {
+    throw new Error(`${label} 安装包文件名不包含架构标识 ${arch}：${url}`);
+  }
+  // 反向校验，避免两份清单被互换或误标（arm64 不包含 x64 子串，反之亦然）。
+  const opposite = arch === 'x64' ? 'arm64' : 'x64';
+  if (lowerUrl.includes(opposite)) {
+    throw new Error(`${label} 安装包文件名混入了 ${opposite} 标识：${url}`);
+  }
+
+  return { url, sha512, size: installer.size };
+};
+
+/**
+ * 合并两份单架构更新清单，得到一份 electron-updater 可按 process.arch 选择的双架构清单。
+ * @param {{ x64: object, arm64: object }} inputs
+ */
+export const mergeWindowsUpdateMetadata = ({ x64, arm64 }) => {
+  const x64Version = requireString(x64?.version, 'x64 清单 version');
+  const arm64Version = requireString(arm64?.version, 'ARM64 清单 version');
+  if (x64Version !== arm64Version) {
+    throw new Error(`两份清单版本不一致：x64=${x64Version}，ARM64=${arm64Version}`);
+  }
+
+  const x64Installer = pickInstaller(x64, 'x64');
+  const arm64Installer = pickInstaller(arm64, 'arm64');
+  if (x64Installer.url === arm64Installer.url) {
+    throw new Error(`两份清单指向同一个安装包：${x64Installer.url}`);
+  }
+
+  // releaseDate 是 ISO 字符串，可直接按字典序取较晚的一个。
+  const releaseDates = [x64.releaseDate, arm64.releaseDate]
+    .filter((value) => typeof value === 'string' && value.trim() !== '')
+    .sort();
+  const releaseDate = releaseDates.at(-1);
+
+  return {
+    // 保留 x64 清单的其余顶层字段（如未来新增的兼容字段），再覆盖合并结果。
+    ...x64,
+    version: x64Version,
+    files: [x64Installer, arm64Installer],
+    path: x64Installer.url,
+    sha512: x64Installer.sha512,
+    ...(releaseDate ? { releaseDate } : {}),
+  };
+};
+
+const yamlScalar = (value) => {
+  const text = String(value);
+  // 仅含安全字符时保持裸标量，其余用单引号（YAML 内单引号转义为两个单引号）。
+  if (/^[A-Za-z0-9_./+=@-]+$/.test(text)) return text;
+  return `'${text.replaceAll("'", "''")}'`;
+};
+
+/**
+ * 序列化为 electron-builder 风格的更新清单。
+ * @param {object} metadata
+ */
+export const serializeWindowsUpdateMetadata = (metadata) => {
+  const lines = [`version: ${yamlScalar(metadata.version)}`, 'files:'];
+  for (const file of metadata.files) {
+    lines.push(`  - url: ${yamlScalar(file.url)}`);
+    lines.push(`    sha512: ${yamlScalar(file.sha512)}`);
+    lines.push(`    size: ${file.size}`);
+  }
+  lines.push(`path: ${yamlScalar(metadata.path)}`);
+  lines.push(`sha512: ${yamlScalar(metadata.sha512)}`);
+  if (metadata.releaseDate) lines.push(`releaseDate: ${yamlScalar(metadata.releaseDate)}`);
+
+  const knownKeys = new Set(['version', 'files', 'path', 'sha512', 'releaseDate']);
+  for (const [key, value] of Object.entries(metadata)) {
+    if (knownKeys.has(key) || typeof value === 'object' || value == null) continue;
+    lines.push(`${key}: ${yamlScalar(value)}`);
+  }
+
+  return `${lines.join('\n')}\n`;
+};
+
+const sha512File = async (filePath) => {
+  const hash = createHash('sha512');
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('base64');
+};
+
+// 校验清单引用的安装包确实存在，且大小/哈希与清单一致。
+const verifyInstaller = async (metadataPath, installer, arch) => {
+  const label = ARCH_LABELS[arch];
+  const baseDir = path.dirname(path.resolve(metadataPath));
+  const installerPath = path.resolve(baseDir, installer.url);
+  const relative = path.relative(baseDir, installerPath);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error(`${label} 安装包路径越界：${installer.url}`);
+  }
+
+  let stat;
+  try {
+    stat = await fs.stat(installerPath);
+  } catch {
+    throw new Error(`${label} 安装包不存在：${installerPath}`);
+  }
+  if (!stat.isFile()) throw new Error(`${label} 安装包不是文件：${installerPath}`);
+  if (stat.size !== installer.size) {
+    throw new Error(`${label} 安装包大小与清单不一致：清单 ${installer.size}，实际 ${stat.size}`);
+  }
+
+  const actualSha512 = await sha512File(installerPath);
+  if (actualSha512 !== installer.sha512) {
+    throw new Error(`${label} 安装包 sha512 与清单不一致：${installer.url}`);
+  }
+};
+
+/**
+ * 读取两份清单文件、合并，并校验各自引用的安装包。
+ * @param {string} x64MetadataPath
+ * @param {string} arm64MetadataPath
+ */
+export const loadAndMergeWindowsUpdateMetadata = async (x64MetadataPath, arm64MetadataPath) => {
+  const [x64Text, arm64Text] = await Promise.all([
+    fs.readFile(x64MetadataPath, 'utf8'),
+    fs.readFile(arm64MetadataPath, 'utf8'),
+  ]);
+
+  const merged = mergeWindowsUpdateMetadata({
+    x64: parseWindowsUpdateMetadata(x64Text),
+    arm64: parseWindowsUpdateMetadata(arm64Text),
+  });
+
+  await verifyInstaller(x64MetadataPath, merged.files[0], 'x64');
+  await verifyInstaller(arm64MetadataPath, merged.files[1], 'arm64');
+  return merged;
+};
+
+const main = async () => {
+  const [x64MetadataPath, arm64MetadataPath, outputPath] = process.argv.slice(2);
+  if (!x64MetadataPath || !arm64MetadataPath || !outputPath) {
+    throw new Error(
+      '用法: node scripts/merge-windows-update-metadata.mjs <x64 latest.yml> <arm64 latest.yml> <输出 latest.yml>',
+    );
+  }
+
+  const merged = await loadAndMergeWindowsUpdateMetadata(x64MetadataPath, arm64MetadataPath);
+  await fs.writeFile(outputPath, serializeWindowsUpdateMetadata(merged), 'utf8');
+
+  console.log(`[merge-windows-update-metadata] 已合并 Windows 更新清单 v${merged.version}`);
+  for (const file of merged.files) {
+    console.log(`  - ${file.url} (${file.size} bytes)`);
+  }
+};
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    await main();
+  } catch (error) {
+    console.error(`[merge-windows-update-metadata] ${error.message}`);
+    process.exitCode = 1;
+  }
+}
