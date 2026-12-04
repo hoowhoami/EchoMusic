@@ -166,6 +166,7 @@ import type {
 } from '../shared/plugins';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAccountPayload,
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
@@ -784,11 +785,16 @@ export interface IElectronAPI {
     addHistoryListenTime: (
       payload: StorageHistoryAddListenTimePayload,
     ) => Promise<StorageHistoryAddListenTimeResult>;
-    getHistoryListenTotal: () => Promise<StorageHistoryListenTotalResult>;
+    getHistoryListenTotal: (
+      payload?: StorageHistoryAccountPayload,
+    ) => Promise<StorageHistoryListenTotalResult>;
     removeHistoryEntries: (
       payload: StorageHistoryRemoveEntriesPayload,
     ) => Promise<StorageResetResult>;
-    clearHistory: () => Promise<StorageResetResult>;
+    clearHistory: (payload?: StorageHistoryAccountPayload) => Promise<StorageResetResult>;
+    adoptHistoryLegacy: (
+      payload: StorageHistoryAccountPayload,
+    ) => Promise<StorageResetResult>;
     getKv: <T = unknown>(key: string) => Promise<T | null>;
     setKv: (key: string, value: unknown) => Promise<StorageResetResult>;
     deleteKv: (key: string) => Promise<StorageResetResult>;

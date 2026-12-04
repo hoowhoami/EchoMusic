@@ -38,12 +38,14 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const fixture = (options = {}) => {
   let now = 0;
+  let account = options.account ?? '0';
   const writes = [];
   const errors = [];
   const instance = createListenHistory({
     now: () => now,
-    record: (song, listenedMs) => {
-      writes.push({ id: song.id, listenedMs });
+    account: () => account,
+    record: (song, listenedMs, owner) => {
+      writes.push({ id: song.id, listenedMs, account: owner });
     },
     blocked: options.blocked,
     onError: (error) => {
@@ -57,6 +59,9 @@ const fixture = (options = {}) => {
     advance: (ms) => {
       now += ms;
     },
+    setAccount: (value) => {
+      account = value;
+    },
   };
 };
 
@@ -69,7 +74,7 @@ test('连续前进的播放按时长累计并在 stop 时结算', async () => {
   f.instance.tick(songA, 2, 1);
   f.instance.stop();
   await settle();
-  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 2000 }]);
+  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 2000, account: '0' }]);
 });
 
 test('暂停门控期间不累计，恢复后从新基线继续', async () => {
@@ -108,7 +113,7 @@ test('seek 跳跃不计入时长', async () => {
   f.instance.tick(songA, 91, 1);
   f.instance.stop();
   await settle();
-  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 2000 }]);
+  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 2000, account: '0' }]);
 });
 
 test('超过 5 秒的采样间隔（卡顿/休眠）丢弃', async () => {
@@ -120,7 +125,7 @@ test('超过 5 秒的采样间隔（卡顿/休眠）丢弃', async () => {
   f.instance.tick(songA, 7, 1);
   f.instance.stop();
   await settle();
-  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 1000 }]);
+  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 1000, account: '0' }]);
 });
 
 test('倍速播放按墙钟计时', async () => {
@@ -132,7 +137,7 @@ test('倍速播放按墙钟计时', async () => {
   f.instance.tick(songA, 4, 2);
   f.instance.stop();
   await settle();
-  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 2000 }]);
+  assert.deepEqual(f.writes, [{ id: '1', listenedMs: 2000, account: '0' }]);
 });
 
 test('切歌时先结算旧曲，再为新曲建立基线', async () => {
@@ -146,8 +151,26 @@ test('切歌时先结算旧曲，再为新曲建立基线', async () => {
   f.instance.stop();
   await settle();
   assert.deepEqual(f.writes, [
-    { id: '1', listenedMs: 1000 },
-    { id: '2', listenedMs: 1000 },
+    { id: '1', listenedMs: 1000, account: '0' },
+    { id: '2', listenedMs: 1000, account: '0' },
+  ]);
+});
+
+test('切换账号时把切换前的时长结算给旧账号，之后计入新账号', async () => {
+  const f = fixture({ account: '101' });
+  f.instance.tick(songA, 0, 1);
+  f.advance(1000);
+  f.instance.tick(songA, 1, 1);
+  f.setAccount('202');
+  f.advance(1000);
+  f.instance.tick(songA, 2, 1);
+  f.advance(1000);
+  f.instance.tick(songA, 3, 1);
+  f.instance.stop();
+  await settle();
+  assert.deepEqual(f.writes, [
+    { id: '1', listenedMs: 1000, account: '101' },
+    { id: '1', listenedMs: 1000, account: '202' },
   ]);
 });
 

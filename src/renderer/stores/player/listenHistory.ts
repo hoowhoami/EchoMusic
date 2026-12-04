@@ -14,13 +14,16 @@ export const LISTEN_SETTLE_INTERVAL_MS = 60_000;
  */
 export const createListenHistory = (deps: {
   now: () => number;
+  /** 当前账号键；计时起点记录账号，结算时把时长记回该账号（切号不串号） */
+  account?: () => string;
   /** 把一段实听时长累加到该歌曲的历史条目（条目不存在时应静默忽略） */
-  record: (song: Song, listenedMs: number) => Promise<void> | void;
+  record: (song: Song, listenedMs: number, account: string) => Promise<void> | void;
   /** 播放状态门控：加载中/暂停/seek 中一律不计时 */
   blocked?: () => boolean;
   onError?: (error: unknown) => void;
 }) => {
-  let active: { song: Song; ms: number } | null = null;
+  const currentAccount = () => deps.account?.() ?? '';
+  let active: { song: Song; ms: number; account: string } | null = null;
   let lastSettleAt = deps.now();
   // 串行化写入，避免同一首歌的多次增量并发乱序
   let writing: Promise<void> = Promise.resolve();
@@ -39,12 +42,12 @@ export const createListenHistory = (deps: {
   /** 把当前歌曲已累计的毫秒数落库（不清除采样基线，时长继续正常累计） */
   const flush = () => {
     if (!active || active.ms <= 0) return;
-    const { song } = active;
+    const { song, account } = active;
     const listenedMs = Math.round(active.ms);
     active.ms = 0;
     if (listenedMs <= 0) return;
     writing = writing
-      .then(() => deps.record(song, listenedMs))
+      .then(() => deps.record(song, listenedMs, account))
       .catch((error) => deps.onError?.(error));
   };
 
@@ -61,13 +64,16 @@ export const createListenHistory = (deps: {
       return;
     }
     const songId = resolveSongId(song);
-    if (active && resolveSongId(active.song) !== songId) {
+    const account = currentAccount();
+    // 账号切换：先把已累计时长结算给计时起点的账号，再从新账号重新起算。
+    // 这一判断放在同一帧里，避免 watch 异步触发时把旧账号时长记到新账号。
+    if (active && (resolveSongId(active.song) !== songId || active.account !== account)) {
       // 漏发 trackchange 也能在下一帧自动结算旧曲
       flush();
-      active = { song, ms: 0 };
+      active = { song, ms: 0, account };
       session.resetPosition();
     }
-    if (!active) active = { song, ms: 0 };
+    if (!active) active = { song, ms: 0, account };
     session.tick({ account: 'local', track: songId, mixsongid: 0 }, position, rate);
     const now = deps.now();
     if (now - lastSettleAt >= LISTEN_SETTLE_INTERVAL_MS) {

@@ -25,9 +25,10 @@ export interface NativeStorageAddon {
   historyGetEntries(payloadJson?: string): string;
   historyRecordPlay(payloadJson: string): string;
   historyAddListenTime(payloadJson: string): string;
-  historyGetListenTotal(): string;
+  historyGetListenTotal(payloadJson?: string): string;
   historyRemoveEntries(payloadJson: string): string;
-  historyClear(): string;
+  historyClear(payloadJson?: string): string;
+  historyAdoptLegacy(payloadJson?: string): string;
   pluginSqliteOpen(databaseId: string, databasePath: string, optionsJson?: string | null): string;
   pluginSqliteClose(databaseId: string): string;
   pluginSqliteCloseByPrefix(prefix: string): string;

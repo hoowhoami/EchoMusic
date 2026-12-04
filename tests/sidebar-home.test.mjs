@@ -44,6 +44,10 @@ const bundle = (path) => {
 };
 const accountVip = evaluate(read('utils/accountVip.ts'));
 const layout = evaluate(read('layouts/sidebarLayout.ts'));
+// SidebarShortcuts 需要按当前账号过滤“最近常听”，这里提供与真实实现一致的账号键
+const userSession = {
+  resolveAccountId: (user) => String(user.info?.userid ?? user.info?.userId ?? 0),
+};
 const resources = bundle('layouts/sidebarShortcutResources.ts');
 const order = bundle('utils/playlistOrder.ts');
 const registry = {
@@ -272,6 +276,7 @@ test('removing either default card leaves one and last visible card cannot be re
         usePlaylistCoversStore: () => ({ hydrate() {}, coverFor() {} }),
       },
       '@/utils/watchUserSession': userSessionWatch,
+      '@/utils/userSession': userSession,
       '@/stores/user': { useUserStore: () => ({}) },
       './sidebarShortcutEntries': entries,
       './sidebarLayout': layout,
@@ -318,6 +323,7 @@ test('card handlers preserve minimum/order and only restore focus for keyboard r
         usePlaylistCoversStore: () => ({ hydrate() {}, coverFor() {} }),
       },
       '@/utils/watchUserSession': userSessionWatch,
+      '@/utils/userSession': userSession,
       '@/stores/user': { useUserStore: () => ({}) },
       './sidebarShortcutEntries': entries,
       './sidebarLayout': layout,

@@ -1,6 +1,7 @@
 import { ipcRegistry } from './registry';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAccountPayload,
   StorageHistoryAddListenTimePayload,
   StorageHistoryGetEntriesPayload,
   StorageHistoryRecordPlayPayload,
@@ -94,8 +95,10 @@ export const registerStorageHandlers = () => {
       getHistoryStorage().addListenTime(payload),
   );
 
-  ipcRegistry.registerHandler('storage:history:get-listen-total', () =>
-    getHistoryStorage().getListenTotal(),
+  ipcRegistry.registerHandler(
+    'storage:history:get-listen-total',
+    (_event, payload: StorageHistoryAccountPayload) =>
+      getHistoryStorage().getListenTotal(payload ?? { accountId: '' }),
   );
 
   ipcRegistry.registerHandler(
@@ -104,7 +107,17 @@ export const registerStorageHandlers = () => {
       getHistoryStorage().removeEntries(payload),
   );
 
-  ipcRegistry.registerHandler('storage:history:clear', () => getHistoryStorage().clear());
+  ipcRegistry.registerHandler(
+    'storage:history:clear',
+    (_event, payload: StorageHistoryAccountPayload) =>
+      getHistoryStorage().clear(payload ?? { accountId: '' }),
+  );
+
+  ipcRegistry.registerHandler(
+    'storage:history:adopt-legacy',
+    (_event, payload: StorageHistoryAccountPayload) =>
+      getHistoryStorage().adoptLegacy(payload ?? { accountId: '' }),
+  );
 
   ipcRegistry.registerHandler('storage:kv:get', (_event, key: string) =>
     getKvStorage().get(String(key)),

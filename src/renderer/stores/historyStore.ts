@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia';
 import { isProxy, isRef, ref, toRaw, unref } from 'vue';
 import type { Song } from '@/models/song';
+import { useUserStore } from '@/stores/user';
+import { resolveAccountId } from '@/utils/userSession';
 import type { StorageHistoryAddListenTimeResult, StorageHistoryEntry } from '../../shared/storage';
 import { resolveSongId } from '../../shared/historyStats';
 import { withoutEmbeddedMetadata } from '../../shared/embeddedMetadata';
@@ -88,6 +90,8 @@ export const useHistoryStore = defineStore('history', () => {
   /** 正在被删除的歌曲 historyKey 集合（退场动画期间标记，动画结束后实际移除） */
   const removingKeys = ref(new Set<string>());
   let hydratePromise: Promise<void> | null = null;
+  /** 已加载数据所属的账号键；与当前账号不一致时 hydrate 会清空并重新加载 */
+  let hydratedAccount: string | null = null;
   let exitTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingPromotion: LocalHistoryEntry | null = null;
   let removeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -124,37 +128,79 @@ export const useHistoryStore = defineStore('history', () => {
     }
   };
 
+  /**
+   * 本地历史的账号键：登录账号为 userid 字符串，匿名账号为 "0"，
+   * 与存储层的账号列口径一致（空串只代表升级前未归属的旧数据）。
+   */
+  const currentAccountId = () => resolveAccountId(useUserStore());
+
+  /** 账号切换：作废在途加载/补全，并立即清空旧账号的视图数据，避免串号与闪现 */
+  const resetForAccountChange = () => {
+    generation += 1;
+    entries.value = [];
+    listenedTotalMs.value = null;
+    removingKeys.value = new Set();
+    promotedKey.value = null;
+    pendingPromotion = null;
+    if (exitTimer !== null) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    if (removeTimer !== null) {
+      clearTimeout(removeTimer);
+      removeTimer = null;
+    }
+    hydrated.value = false;
+    hydratedAccount = null;
+  };
+
   const hydrate = async () => {
-    if (hydrated.value) return;
-    if (hydratePromise) return hydratePromise;
+    const accountId = currentAccountId();
+    if (hydrated.value && hydratedAccount === accountId) return;
+    // 切号（已有其他账号的数据）时先清空；同账号并发调用只等待在途结果。
+    if (hydratedAccount !== null && hydratedAccount !== accountId) resetForAccountChange();
+    if (hydratePromise) {
+      await hydratePromise;
+      if (hydrated.value && hydratedAccount === accountId) return;
+    }
     const storage = window.electron?.storage;
     if (!storage) {
       hydrated.value = true;
+      hydratedAccount = accountId;
       return;
     }
     const requestGeneration = generation;
     // 终身累计与条目分开取：聚合读取失败不影响历史列表展示
     const loadListenTotal = async () => {
       try {
-        return (await storage.getHistoryListenTotal?.()) ?? null;
+        return (await storage.getHistoryListenTotal?.({ accountId })) ?? null;
       } catch (error) {
         logger.warn('HistoryStore', 'Load listen total failed', error);
         return null;
       }
     };
-    hydratePromise = Promise.all([
-      storage.getHistoryEntries({ offset: 0, limit: maxEntries.value }),
-      loadListenTotal(),
-    ])
-      .then(([saved, total]) => {
-        if (requestGeneration !== generation) return;
-        entries.value = (saved ?? []).map(toLocalEntry);
-        const lifetime = Number(total?.listenedMs);
-        if (total?.ok && Number.isFinite(lifetime) && lifetime >= 0) {
-          listenedTotalMs.value = lifetime;
-        }
-        hydrated.value = true;
-      })
+    hydratePromise = (async () => {
+      // 升级迁移：旧版未归属（空账号）的历史与累计由首次访问的账号接住。
+      // 幂等且失败不阻塞读取；渲染层与存储层都按账号过滤，不会串号。
+      try {
+        await storage.adoptHistoryLegacy?.({ accountId });
+      } catch (error) {
+        logger.warn('HistoryStore', 'Adopt legacy history failed', error);
+      }
+      if (requestGeneration !== generation) return;
+      const [saved, total] = await Promise.all([
+        storage.getHistoryEntries({ accountId, offset: 0, limit: maxEntries.value }),
+        loadListenTotal(),
+      ]);
+      if (requestGeneration !== generation) return;
+      entries.value = (saved ?? []).map(toLocalEntry);
+      const lifetime = Number(total?.listenedMs);
+      if (total?.ok && Number.isFinite(lifetime) && lifetime >= 0) {
+        listenedTotalMs.value = lifetime;
+      }
+      hydrated.value = true;
+      hydratedAccount = accountId;
+    })()
       .catch((error) => {
         logger.warn('HistoryStore', 'Load history failed', error);
       })
@@ -212,6 +258,7 @@ export const useHistoryStore = defineStore('history', () => {
     let stored: StorageHistoryEntry | null | undefined;
     try {
       stored = await window.electron?.storage?.recordHistoryPlay({
+        accountId: currentAccountId(),
         song,
         playedAt: now,
         maxEntries: maxEntries.value,
@@ -229,7 +276,7 @@ export const useHistoryStore = defineStore('history', () => {
    * 条目维度：条目不存在（被删除/被上限 prune）时存储层不会重建，这里也不新建；
    * 终身累计维度：无论条目是否存在都会累加，历史变动不影响总时长。
    */
-  const addListenTime = async (song: Song, listenedMs: number) => {
+  const addListenTime = async (song: Song, listenedMs: number, accountId?: string) => {
     const amount = Math.round(Number(listenedMs));
     if (!Number.isFinite(amount) || amount <= 0) return;
     // snapshot 顶层与嵌套字段都可能带响应式 Proxy（内嵌元数据补全等路径会用普通字面量
@@ -237,9 +284,12 @@ export const useHistoryStore = defineStore('history', () => {
     // IPC 结构化克隆拒绝 Proxy（"An object could not be cloned"），异常被上层吞掉导致
     // 时长静默丢失；整树解除包装后再落库，同时剥离只属于搜索上下文的关键词高亮
     const plain = withoutSearchHighlights(withoutEmbeddedMetadata(deepToRaw(song)));
+    // 结算目标账号由调用方指定：切号瞬间的时长要记回开始计时时的旧账号
+    const targetAccount = accountId ?? currentAccountId();
     let result: StorageHistoryAddListenTimeResult | undefined;
     try {
       result = await window.electron?.storage?.addHistoryListenTime?.({
+        accountId: targetAccount,
         song: plain,
         listenedMs: amount,
       });
@@ -248,6 +298,8 @@ export const useHistoryStore = defineStore('history', () => {
       return;
     }
     if (!result?.ok) return;
+    // 结算给其他账号时，回传的累计总值属于那个账号，不能覆盖当前账号的缓存
+    if (targetAccount !== currentAccountId()) return;
     // 终身累计是权威总值，直接覆盖本地缓存
     const lifetime = Number(result.totalListenedMs);
     if (Number.isFinite(lifetime) && lifetime >= 0) listenedTotalMs.value = lifetime;
@@ -260,10 +312,11 @@ export const useHistoryStore = defineStore('history', () => {
     entry.listenedMs = Number.isFinite(total) ? total : (Number(entry.listenedMs) || 0) + amount;
   };
 
-  /** 清空所有本地播放历史（立即生效，无动画） */
+  /** 清空当前账号的本地播放历史（立即生效，无动画） */
   const clear = () => {
     generation += 1;
     hydrated.value = true;
+    hydratedAccount = currentAccountId();
     entries.value = [];
     removingKeys.value = new Set();
     promotedKey.value = null;
@@ -276,9 +329,11 @@ export const useHistoryStore = defineStore('history', () => {
       clearTimeout(removeTimer);
       removeTimer = null;
     }
-    void window.electron?.storage?.clearHistory().catch((error) => {
-      logger.warn('HistoryStore', 'Clear history failed', error);
-    });
+    void window.electron?.storage
+      ?.clearHistory({ accountId: currentAccountId() })
+      .catch((error) => {
+        logger.warn('HistoryStore', 'Clear history failed', error);
+      });
   };
 
   /** 删除单条播放历史（退场动画 → 250ms 后实际移除） */
@@ -289,9 +344,11 @@ export const useHistoryStore = defineStore('history', () => {
   /** 批量删除播放历史（退场动画 → 250ms 后实际移除） */
   const removeEntries = (historyKeys: string[]) => {
     if (!historyKeys.length) return;
-    void window.electron?.storage?.removeHistoryEntries({ historyKeys }).catch((error) => {
-      logger.warn('HistoryStore', 'Remove history failed', error);
-    });
+    void window.electron?.storage
+      ?.removeHistoryEntries({ accountId: currentAccountId(), historyKeys })
+      .catch((error) => {
+        logger.warn('HistoryStore', 'Remove history failed', error);
+      });
     removingKeys.value = new Set([...removingKeys.value, ...historyKeys]);
     if (removeTimer !== null) clearTimeout(removeTimer);
     removeTimer = setTimeout(() => {

@@ -276,6 +276,11 @@ function historyFixture(completeSongMetadata = async (songs) => songs) {
       '@/utils/logger': logger,
       '@/services/songMetadata': { completeSongMetadata },
       '@/utils/mappers/songMetadata': { needsSongMetadata: (song) => !!song.albumAudioId },
+      // 本地历史按账号隔离后，store 会读取当前账号键
+      '@/stores/user': {
+        useUserStore: () => ({ isLoggedIn: false, accountRevision: 0, info: null }),
+      },
+      '@/utils/userSession': compile('../src/renderer/utils/userSession.ts'),
     },
     { ...clock, electron: { storage } },
   ).useHistoryStore();
