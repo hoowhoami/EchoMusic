@@ -203,10 +203,41 @@ export const mergeWindowsUpdateMetadata = ({ x64, arm64 }) => {
   return merged;
 };
 
+// 裸值会被 js-yaml（electron-updater 用来读清单的解析器）按 YAML 的类型规则解析：'10.0' 读成数字、
+// 'null' 读成 null、'2026-12-04' 读成 Date，'@foo' 这种以保留字符开头的值甚至直接解析失败。
+// 所以没有来源原文的字符串只对确定能原样读回的写法裸写，其余一律加引号。
+// 首字符限定为字母或数字（不以 - + . 等符号开头），其余字符只允许字母、数字与 - _ . +。
+const BARE_STRING = /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/;
+// 像数字：十进制整数 / 浮点 / 科学计数、下划线分隔，以及 0x / 0o / 0b 前缀。判定故意比 js-yaml 宽，
+// 多排除几个只会多加一对引号，不会读错类型。
+const NUMBER_LIKE = /^(?:0[xXoObB][0-9a-fA-F_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9_]+)?)$/;
+// 像布尔 / null：js-yaml 只认 true / false / null / ~，这里连同 YAML 1.1 的 yes / no / on / off 一起排除
+const BOOL_OR_NULL_LIKE = /^(?:y|yes|true|on|n|no|false|off|null|~)$/i;
+// 像 ISO 日期时间：js-yaml 的时间戳一律以「四位年份-」开头
+const DATE_LIKE = /^[0-9]{4}-/;
+
 const yamlScalar = (value) => {
+  // 布尔与数字按字面写出即可读回相同的值，NaN / Infinity 对应 YAML 字面量 .nan / .inf
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return '.nan';
+    if (value === Infinity) return '.inf';
+    if (value === -Infinity) return '-.inf';
+    return String(value);
+  }
+
   const text = String(value);
-  // 仅含安全字符时保持裸标量，其余用单引号（YAML 内单引号转义为两个单引号）。
-  if (/^[A-Za-z0-9_./+=@-]+$/.test(text)) return text;
+  if (
+    BARE_STRING.test(text) &&
+    !NUMBER_LIKE.test(text) &&
+    !BOOL_OR_NULL_LIKE.test(text) &&
+    !DATE_LIKE.test(text)
+  ) {
+    return text;
+  }
+  // 单引号内除 ''（表示一个单引号）外都是字面量，但换行会被折成空格、除制表符外的控制字符会让
+  // js-yaml 直接报错；这类字符串改用双引号，JSON 的转义写法是 YAML 1.2 双引号转义的子集。
+  if (/[\u0000-\u0008\u000A-\u001F]/.test(text)) return JSON.stringify(text);
   return `'${text.replaceAll("'", "''")}'`;
 };
 

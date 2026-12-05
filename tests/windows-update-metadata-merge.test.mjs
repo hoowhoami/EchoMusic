@@ -378,6 +378,144 @@ test('保留 x64 清单的额外顶层标量，并按原文写回', () => {
   assert.match(serialized, /^note: '10\.0'$/m);
 });
 
+/** 把一个手写值（没有来源原文）同时写到顶层字段与 files 条目字段上，序列化后用 js-yaml 读回 */
+const roundTripScalar = (value) => {
+  const serialized = serializeWindowsUpdateMetadata({
+    version: '1.2.3',
+    files: [{ url: x64InstallerName, sha512: 'hash', size: 3, extra: value }],
+    path: x64InstallerName,
+    sha512: 'hash',
+    note: value,
+  });
+  return { serialized, loaded: yaml.load(serialized) };
+};
+
+test('没有来源原文的标量：只有确定能被 js-yaml 读回为相同字符串的写法才裸写', () => {
+  // 评审实测：裸写时 '10.0' 被读成数字、'null' 读成 null、'true' 读成布尔、'2026-12-04' 读成 Date，
+  // 以指示符 @ 开头的值甚至让 js-yaml（electron-updater 用的解析器）直接报错
+  const cases = [
+    // 像数字：整数、浮点、科学计数、十六进制 / 八进制 / 二进制、下划线分隔
+    '10.0',
+    '1.0',
+    '2026',
+    '1e3',
+    '1E5',
+    '1e+3',
+    '1.2e3',
+    '0x10',
+    '0o17',
+    '0b101',
+    '1_000',
+    '08',
+    '1.',
+    // 像布尔 / null
+    'null',
+    'NULL',
+    'true',
+    'False',
+    'yes',
+    'off',
+    '~',
+    // 像 ISO 日期时间
+    '2026-12-04',
+    '2026-12-04T07:30:59.832Z',
+    // 以 YAML 指示符或保留字符开头
+    '@foo',
+    '`foo',
+    '-foo',
+    '+foo',
+    '.foo',
+    '#foo',
+    '*foo',
+    '&foo',
+    '!foo',
+    '%foo',
+    '|foo',
+    '>foo',
+    '?foo',
+    // 空串与空白；含引号 / 冒号 / 井号 / 方括号 / 反斜杠
+    '',
+    ' ',
+    "it's",
+    'say "hi"',
+    'a:b',
+    'a #b',
+    'foo: bar',
+    '[foo]',
+    '{foo}',
+    'a\\b',
+    // 单引号写不下的形态：换行（会被折成空格）与控制字符（js-yaml 直接报错）
+    'line1\nline2',
+    ' line1\nline2 ',
+    'line1\r\nline2',
+    'a\tb',
+    '\x01ctrl',
+    '\x00',
+  ];
+
+  const problems = [];
+  for (const value of cases) {
+    try {
+      const { loaded } = roundTripScalar(value);
+      for (const [label, actual] of [
+        ['顶层', loaded.note],
+        ['files 条目', loaded.files[0].extra],
+      ]) {
+        if (typeof actual !== 'string' || actual !== value) {
+          const type = actual instanceof Date ? 'Date' : typeof actual;
+          problems.push(
+            `${JSON.stringify(value)}（${label}）读回为 ${type} ${JSON.stringify(actual)}`,
+          );
+        }
+      }
+    } catch (error) {
+      problems.push(`${JSON.stringify(value)} 解析失败：${error.reason ?? error.message}`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('没有来源原文的标量：安全值继续裸写，其余加引号，布尔与数字保持原类型', () => {
+  // 版本号、文件名这类安全值保持裸写，输出格式不变
+  for (const version of ['2.3.3-beta.8', '1.0.0-rc.4', '1.0.0+build.1', '1.2.3']) {
+    const serialized = serializeWindowsUpdateMetadata({
+      version,
+      files: [{ url: x64InstallerName, sha512: 'hash', size: 3 }],
+      path: x64InstallerName,
+      sha512: 'hash',
+    });
+    assert.equal(serialized.split('\n')[0], `version: ${version}`);
+    assert.ok(serialized.includes(`  - url: ${x64InstallerName}\n`));
+    assert.equal(yaml.load(serialized).version, version);
+  }
+
+  // 长得像数字 / 布尔 / 日期的字符串、以指示符开头的字符串：写成单引号，读回仍是相同的字符串
+  for (const value of ['10.0', 'null', 'true', '2026-12-04', '@foo']) {
+    const { serialized } = roundTripScalar(value);
+    assert.equal(serialized.split('\n').at(-2), `note: '${value}'`);
+  }
+
+  // 手写的布尔与数字必须裸写并保持原类型：electron-updater 按 === true 判断 isAdminRightsRequired；
+  // NaN / Infinity 写成 YAML 字面量 .nan / .inf，读回仍是相同的数字
+  for (const [value, text] of [
+    [true, 'true'],
+    [false, 'false'],
+    [100, '100'],
+    [0.5, '0.5'],
+    [-1, '-1'],
+    [1e21, '1e+21'],
+    [NaN, '.nan'],
+    [Infinity, '.inf'],
+    [-Infinity, '-.inf'],
+  ]) {
+    const { serialized, loaded } = roundTripScalar(value);
+    assert.equal(serialized.split('\n').at(-2), `note: ${text}`);
+    assert.equal(typeof loaded.note, typeof value, `${text} 顶层字段类型`);
+    assert.ok(Object.is(loaded.note, value), `${text} 顶层字段的值`);
+    assert.ok(Object.is(loaded.files[0].extra, value), `${text} files 条目字段的值`);
+  }
+});
+
 test('两份清单的 releaseDate 都无法解析时不写 releaseDate', () => {
   const build = (url, releaseDate) =>
     parseWindowsUpdateMetadata(
