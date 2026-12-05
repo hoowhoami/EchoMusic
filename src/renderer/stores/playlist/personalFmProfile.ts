@@ -146,16 +146,26 @@ type RawPlaylistItem = {
   source?: unknown;
 };
 
+const describeError = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 const readPlaylistItems = (response: unknown): RawPlaylistItem[] => {
-  if (!response || typeof response !== 'object') return [];
+  // 报错必须抛出而不是返回空数组：空数组会被当成“账号没有歌单”，
+  // 让一份空画像以新鲜缓存的形式覆盖掉原本可用的旧缓存。
+  if (!response || typeof response !== 'object') {
+    throw new Error('歌单列表响应为空');
+  }
   const record = response as Record<string, unknown>;
-  if ('status' in record && Number(record.status) !== 1) return [];
+  if ('status' in record && Number(record.status) !== 1) {
+    throw new Error(`歌单列表接口返回错误状态：status=${String(record.status)}`);
+  }
   const data =
     record.data && typeof record.data === 'object'
       ? (record.data as Record<string, unknown>)
       : undefined;
   const raw = data?.info ?? record.info ?? data?.list ?? record.list ?? [];
-  return Array.isArray(raw) ? (raw as RawPlaylistItem[]) : [];
+  if (!Array.isArray(raw)) throw new Error('歌单列表响应格式无法识别');
+  return raw as RawPlaylistItem[];
 };
 
 const isLikedPlaylistName = (name: string): boolean =>
@@ -169,6 +179,9 @@ const shouldIncludePlaylist = (meta: ReturnType<typeof mapPlaylistMeta>): boolea
   return true;
 };
 
+/**
+ * 拉取单个歌单的全部成员；请求失败或接口报错时抛出，由调用方决定沿用旧缓存还是放弃本次刷新。
+ */
 const fetchPlaylistTracks = async (
   listid: number,
   expectedCount: number,
@@ -182,12 +195,15 @@ const fetchPlaylistTracks = async (
     try {
       response = await getPlaylistTracksNew(listid, page, TRACK_PAGE_SIZE);
     } catch (error) {
-      logger.warn('PersonalFmProfile', 'Fetch playlist tracks failed:', listid, page, error);
-      break;
+      throw new Error(`歌单 ${listid} 第 ${page} 页成员拉取失败：${describeError(error)}`);
     }
-    if (!response || typeof response !== 'object') break;
+    if (!response || typeof response !== 'object') {
+      throw new Error(`歌单 ${listid} 第 ${page} 页响应为空`);
+    }
     const record = response as Record<string, unknown>;
-    if ('status' in record && Number(record.status) !== 1) break;
+    if ('status' in record && Number(record.status) !== 1) {
+      throw new Error(`歌单 ${listid} 第 ${page} 页返回错误状态：status=${String(record.status)}`);
+    }
 
     const parsed = parsePlaylistTracks(response);
     const received = parsed.songs.length + parsed.filteredCount;
@@ -223,10 +239,12 @@ const fetchPlaylistTracks = async (
 /**
  * 拉取全部账号歌单成员。并发 3、单歌单最多 1000 首、总量最多 6000 首；
  * 按 update_time 倒序优先保证最近改动的歌单在限额内。
+ * 单个歌单拉取失败时沿用 previous（上一次缓存）里同一歌单的成员；全部失败则抛出。
  */
 const fetchAllPlaylists = async (
   accountId: string,
   isScopeCurrent: () => boolean,
+  previous: readonly PersonalFmProfilePlaylist[] = [],
 ): Promise<PersonalFmProfilePlaylist[]> => {
   const rawItems: RawPlaylistItem[] = [];
   let page = 1;
@@ -256,7 +274,13 @@ const fetchAllPlaylists = async (
   let totalTracks = 0;
   const results: PersonalFmProfilePlaylist[] = new Array(candidates.length);
   let nextIndex = 0;
+  // 成功 / 失败的歌单数：全部失败通常意味着网络或风控整体异常，交由调用方保留旧缓存
+  let fetchedCount = 0;
+  let failedCount = 0;
   const takeSlot = () => totalTracks < MAX_TOTAL_TRACKS;
+  const previousTracks = new Map<number, PersonalFmCollectTrack[]>(
+    previous.map((playlist) => [playlist.listid, playlist.tracks]),
+  );
 
   const worker = async () => {
     while (true) {
@@ -287,7 +311,17 @@ const fetchAllPlaylists = async (
         };
         continue;
       }
-      const tracks = await fetchPlaylistTracks(listid, Number(meta.count ?? 0), takeSlot);
+      let tracks: PersonalFmCollectTrack[];
+      try {
+        tracks = await fetchPlaylistTracks(listid, Number(meta.count ?? 0), takeSlot);
+        fetchedCount += 1;
+      } catch (error) {
+        if (!isScopeCurrent()) return;
+        logger.warn('PersonalFmProfile', 'Fetch playlist tracks failed:', listid, error);
+        failedCount += 1;
+        // 单个歌单失败不拖累整次刷新：沿用旧缓存里同一歌单的成员，其余歌单照常更新
+        tracks = previousTracks.get(listid) ?? [];
+      }
       if (!isScopeCurrent()) return;
       totalTracks += tracks.length;
       results[index] = {
@@ -306,6 +340,9 @@ const fetchAllPlaylists = async (
   );
   await Promise.all(workers);
   if (!isScopeCurrent()) return [];
+  if (failedCount > 0 && fetchedCount === 0) {
+    throw new Error(`全部 ${failedCount} 个歌单的成员拉取失败`);
+  }
   // 并发也会让总曲目数略超上限；这里按歌单顺序裁掉尾部，保证缓存体积可控。
   let remaining = MAX_TOTAL_TRACKS;
   return results.filter(Boolean).map((playlist) => {
@@ -316,7 +353,8 @@ const fetchAllPlaylists = async (
 };
 
 /**
- * 强制刷新账号画像。失败时保留旧缓存；并发调用共享同一在途请求。
+ * 强制刷新账号画像。失败时保留旧缓存：歌单列表报错或全部歌单成员拉取失败则整次放弃，
+ * 单个歌单失败则沿用旧缓存里同一歌单的成员；并发调用共享同一在途请求。
  */
 export const refreshPersonalFmProfile = (
   accountId = currentAccountId(),
@@ -326,7 +364,9 @@ export const refreshPersonalFmProfile = (
   const isScopeCurrent = captureAccountScope(accountId);
   const promise = (async () => {
     try {
-      const playlists = await fetchAllPlaylists(accountId, isScopeCurrent);
+      // 先把上一次的缓存读进内存，拉取过程中单个歌单失败时才能沿用它的成员
+      const previous = (await loadPersonalFmProfile(accountId))?.playlists ?? [];
+      const playlists = await fetchAllPlaylists(accountId, isScopeCurrent, previous);
       if (!isScopeCurrent()) return profileCache.get(accountId) ?? null;
       const cache: PersonalFmProfileCache = {
         version: PROFILE_CACHE_VERSION,
