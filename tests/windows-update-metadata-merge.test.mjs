@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -774,4 +775,60 @@ test('命令行入口：经符号链接调用时同样执行合并，而不是�
     merged.files.map((file) => file.url),
     [x64InstallerName, arm64InstallerName],
   );
+});
+
+// 合并清单能否按架构选包，完全取决于 electron-updater 的 findFile / resolveFiles 的真实行为，
+// 所以契约测试直接加载 node_modules 里的真实实现，升级 electron-updater 后语义变了会被发现。
+// 它是 electron-updater 的 CommonJS 内部模块，按文件路径加载，不经过包入口。
+const require = createRequire(import.meta.url);
+const { findFile, parseUpdateInfo, resolveFiles } = require(
+  fileURLToPath(
+    new URL('../node_modules/electron-updater/out/providers/Provider.js', import.meta.url),
+  ),
+);
+
+/** 临时切换 process.arch（findFile 直接读它），结束后恢复成原来的属性描述 */
+const withArch = (arch, run) => {
+  const original = Object.getOwnPropertyDescriptor(process, 'arch');
+  Object.defineProperty(process, 'arch', { value: arch, configurable: true });
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(process, 'arch', original);
+  }
+};
+
+test('契约：electron-updater 的 findFile 在合并清单上按架构选包，匹配区分大小写', async (t) => {
+  const { x64Path, arm64Path } = await setupReleaseDir(t);
+  const merged = await loadAndMergeWindowsUpdateMetadata(x64Path, arm64Path);
+  const serialized = serializeWindowsUpdateMetadata(merged);
+
+  // 与更新器的调用链一致：parseUpdateInfo 用 js-yaml 读清单，resolveFiles 解析出下载地址，
+  // NsisUpdater 再按 findFile(files, 'exe') 挑选安装包
+  const baseUrl = new URL('https://github.com/owner/repo/releases/download/v1.2.3/');
+  const manifestUrl = new URL('latest.yml', baseUrl);
+  const resolve = (text) => resolveFiles(parseUpdateInfo(text, 'latest.yml', manifestUrl), baseUrl);
+  const pick = (files, arch) => withArch(arch, () => findFile(files, 'exe').info.url);
+
+  const files = resolve(serialized);
+  // 各架构选到各自的安装包；清单里没有 ia32 安装包，回退到列表第一个 exe（x64）
+  assert.equal(pick(files, 'arm64'), arm64InstallerName);
+  assert.equal(pick(files, 'x64'), x64InstallerName);
+  assert.equal(pick(files, 'ia32'), x64InstallerName);
+
+  // 反例：arm64 条目的文件名改成大写后，arm64 客户端匹配不到，回退到 x64。
+  // 匹配区分大小写，正是脚本拒绝大写架构标识的原因。脚本的架构校验会拦下这种清单，
+  // 所以这里在合并产物上手工改写。
+  const upperFiles = resolve(
+    serialized.replaceAll(arm64InstallerName, arm64InstallerName.replace('arm64', 'ARM64')),
+  );
+  assert.equal(pick(upperFiles, 'arm64'), x64InstallerName);
+
+  // withArch 结束后 process.arch 恢复原值，不影响后续用例
+  const originalArch = process.arch;
+  assert.equal(
+    withArch('ia32', () => process.arch),
+    'ia32',
+  );
+  assert.equal(process.arch, originalArch);
 });
