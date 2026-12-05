@@ -10,7 +10,10 @@ export const HISTORY_SOURCE_BIT = {
   download: 4,
   /** 最近播放 */
   recentPlay: 8,
-  /** 收藏（单曲 / 我喜欢 / 自建歌单 / 收藏歌单） */
+  /**
+   * 收藏位。本项目只有收藏页“我最喜爱”队列（queue:favorites）命中它；
+   * 歌单详情页的队列是 type='playlist'，同样按歌单计 2048。
+   */
   favorite: 16,
   /** 私人 FM */
   personalFm: 128,
@@ -26,7 +29,7 @@ export const HISTORY_SOURCE_BIT = {
   discover: 4096,
 } as const;
 
-/** 收藏页“我最喜爱”队列：官方页面路径命中“收藏/我喜欢” → 16 */
+/** 收藏页“我最喜爱”队列：本项目唯一命中来源位 16 的入口 */
 const FAVORITES_QUEUE_ID = 'queue:favorites';
 
 /**
