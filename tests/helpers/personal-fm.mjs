@@ -29,7 +29,7 @@ const extractors = load('../../src/renderer/utils/extractors.ts', {
   '../../shared/object': object,
 });
 const session = load('../../src/renderer/utils/userSession.ts');
-const personalFmSync = load('../../src/renderer/stores/playlist/personalFmSync.ts');
+export const personalFmSync = load('../../src/renderer/stores/playlist/personalFmSync.ts');
 // personalFmClientPlaylist.ts 没有运行时依赖，直接加载真实模块；画像与 actions 共用同一份导出
 const clientPlaylistModule = load('../../src/renderer/stores/playlist/personalFmClientPlaylist.ts');
 

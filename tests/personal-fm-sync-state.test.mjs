@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createFmStore } from './helpers/personal-fm.mjs';
+import { createFmStore, personalFmSync } from './helpers/personal-fm.mjs';
 
 const song = (id) => ({
   id: String(id),
@@ -10,6 +10,14 @@ const song = (id) => ({
   curMark: `mark-${id}`,
 });
 const fmResponse = (list, extra = {}) => ({ status: 1, data: { list, ...extra } });
+/** 请求由用例手动放行，用来构造“后发的先回、先发的后回” */
+const deferredFetch = () => {
+  const requests = [];
+  return {
+    requests,
+    fetch: (params) => new Promise((resolve, reject) => requests.push({ params, resolve, reject })),
+  };
+};
 
 test('FM sync: login response stores sync_point and the next login sends new_sync_point', async () => {
   let calls = 0;
@@ -172,4 +180,121 @@ test('FM sync: fresh FM start clears the previous session state', async () => {
   assert.equal(store.personalFmSync.syncPoint, 0);
   assert.deepEqual(store.personalFmSync.likedHashes, []);
   await pending;
+});
+
+// 同一会话内并发请求的响应可能乱序返回：同步态只能跟着“最后发出的请求”走
+
+test('FM sync: 并发请求乱序返回时，先发出而后返回的旧响应不覆盖较新的同步态', async () => {
+  const net = deferredFetch();
+  const { store } = createFmStore({ fetch: net.fetch });
+
+  const login = store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
+  const play = store.fetchPersonalFmSongs({ action: 'play' });
+  assert.deepEqual(
+    net.requests.map((request) => request.params.action),
+    ['login', 'play'],
+  );
+
+  // 后发出的 play 先返回，先发出的 login 后返回
+  net.requests[1].resolve(fmResponse([song('new')], { mark_list: 'NEWER', sync_point: 200 }));
+  await play;
+  assert.equal(store.personalFmSync.markList, 'NEWER');
+
+  net.requests[0].resolve(fmResponse([song('old')], { mark_list: 'OLDER', sync_point: 100 }));
+  const songs = await login;
+
+  // login 的响应照常交给调用方，只是不再回写同步态
+  assert.deepEqual(
+    songs.map((entry) => entry.id),
+    ['old'],
+  );
+  assert.equal(store.personalFmSync.markList, 'NEWER');
+  assert.equal(store.personalFmSync.syncPoint, 200);
+});
+
+test('FM sync: 并发请求按发出顺序返回时两个响应都照常应用', async () => {
+  const net = deferredFetch();
+  const { store } = createFmStore({ fetch: net.fetch });
+
+  const login = store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
+  const play = store.fetchPersonalFmSongs({ action: 'play' });
+
+  net.requests[0].resolve(fmResponse([song('a')], { mark_list: 'LOGIN', sync_point: 100 }));
+  await login;
+  assert.equal(store.personalFmSync.markList, 'LOGIN');
+  assert.equal(store.personalFmSync.syncPoint, 100);
+
+  net.requests[1].resolve(fmResponse([song('b')], { mark_list: 'PLAY', sync_point: 200 }));
+  await play;
+  assert.equal(store.personalFmSync.markList, 'PLAY');
+  assert.equal(store.personalFmSync.syncPoint, 200);
+});
+
+test('FM sync: 降级重试是新请求，它的响应用自己的序号参与先后比较', async () => {
+  // 第一次（带 client_playlist）挂起，等并发的 play 返回之后再失败，触发回退重试
+  const gate = deferredFetch();
+  let calls = 0;
+  const { store, requests } = createFmStore({
+    clientPlaylist: [{ A: 1, T: 1, C: 1, f: 0, h: 'a', s: 0 }],
+    fetch: (params) => {
+      calls += 1;
+      if (calls === 1) return gate.fetch(params);
+      if (calls === 2) {
+        return Promise.resolve(fmResponse([song('play')], { mark_list: 'PLAY', sync_point: 20 }));
+      }
+      return Promise.resolve(fmResponse([song('retry')], { mark_list: 'RETRY', sync_point: 30 }));
+    },
+  });
+
+  const login = store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
+  await store.fetchPersonalFmSongs({ action: 'play' });
+  assert.equal(store.personalFmSync.markList, 'PLAY');
+
+  gate.requests[0].reject(new Error('API Error: 502'));
+  const songs = await login;
+  assert.deepEqual(
+    requests.map((params) => 'client_playlist' in params),
+    [true, false, false],
+  );
+  assert.deepEqual(
+    songs.map((entry) => entry.id),
+    ['retry'],
+  );
+  // 重试比 play 发出得晚，它的响应才是最新的，不能沿用第一次 login 的先后位置
+  assert.equal(store.personalFmSync.markList, 'RETRY');
+  assert.equal(store.personalFmSync.syncPoint, 30);
+});
+
+test('FM sync: applyPersonalFmSyncResponse 带序号时只应用不小于已应用序号的响应', () => {
+  const state = personalFmSync.createPersonalFmSyncState();
+  personalFmSync.applyPersonalFmSyncResponse(state, { mark_list: 'second', sync_point: 2 }, 2);
+  personalFmSync.applyPersonalFmSyncResponse(state, { mark_list: 'first', sync_point: 1 }, 1);
+  assert.equal(state.markList, 'second', '序号更小的旧响应不应用');
+  assert.equal(state.syncPoint, 2);
+
+  // 不小于（含相等）都应用
+  personalFmSync.applyPersonalFmSyncResponse(
+    state,
+    { mark_list: 'second-again', sync_point: 2 },
+    2,
+  );
+  assert.equal(state.markList, 'second-again');
+
+  // 序号记录不挂在同步态对象上，对外的形状不变
+  assert.deepEqual(Object.keys(state), ['scope', 'markList', 'syncPoint', 'likedHashes']);
+});
+
+test('FM sync: 不带序号的调用方保持原行为，新的同步态不被上一会话的序号挡住', () => {
+  const state = personalFmSync.createPersonalFmSyncState();
+  personalFmSync.applyPersonalFmSyncResponse(state, { mark_list: 'seq-5' }, 5);
+
+  // 没有序号的调用方不做先后校验
+  personalFmSync.applyPersonalFmSyncResponse(state, { mark_list: 'legacy', sync_point: 9 });
+  assert.equal(state.markList, 'legacy');
+  assert.equal(state.syncPoint, 9);
+
+  // 会话切换后同步态整个被替换，已应用序号随之作废
+  const next = personalFmSync.createPersonalFmSyncState();
+  personalFmSync.applyPersonalFmSyncResponse(next, { mark_list: 'fresh' }, 1);
+  assert.equal(next.markList, 'fresh');
 });

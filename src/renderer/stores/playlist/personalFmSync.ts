@@ -75,11 +75,39 @@ const readRecord = (value: unknown): Record<string, unknown> | undefined =>
     ? (value as Record<string, unknown>)
     : undefined;
 
-/** 从 /personal/fm 响应中提取 data.mark_list / data.sync_point（兼容 data/info 包裹）。 */
+let nextRequestSeq = 0;
+
+/**
+ * 为一次真正发出的 FM 请求取号（降级重试也是一次新请求），每次调用得到一个更大的序号。
+ * 序号只用来比较响应的先后，不进入任何请求参数。
+ */
+export const nextPersonalFmRequestSeq = (): number => {
+  nextRequestSeq += 1;
+  return nextRequestSeq;
+};
+
+/**
+ * 各同步态已应用响应的请求序号。不挂在同步态对象上，对象对外的形状
+ * （scope / markList / syncPoint / likedHashes）保持不变；会话切换时同步态整个被替换，
+ * 序号也随新对象从零开始。
+ */
+const appliedRequestSeqs = new WeakMap<PersonalFmSyncState, number>();
+
+/**
+ * 从 /personal/fm 响应中提取 data.mark_list / data.sync_point（兼容 data/info 包裹）。
+ * 传入 requestSeq 时只应用序号不小于已应用序号的响应：同一会话内并发请求乱序返回时，
+ * 先发出而后返回的旧响应不能覆盖较新的 mark_list / sync_point。
+ * 不传 requestSeq 的调用方保持原行为，不做先后校验。
+ */
 export const applyPersonalFmSyncResponse = (
   state: PersonalFmSyncState,
   response: unknown,
+  requestSeq?: number,
 ): void => {
+  if (requestSeq !== undefined) {
+    if (requestSeq < (appliedRequestSeqs.get(state) ?? 0)) return;
+    appliedRequestSeqs.set(state, requestSeq);
+  }
   const payload = readRecord(response);
   if (!payload) return;
   const data = readRecord(payload.data) ?? readRecord(payload.info) ?? payload;
