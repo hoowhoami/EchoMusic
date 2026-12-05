@@ -67,7 +67,8 @@ export const DISCLAIMER_SECTIONS: LegalSection[] = [
   },
   {
     title: '开源协议',
-    content: '本项目基于 MIT 协议开源，不接受任何形式的商业合作、广告植入或捐赠。',
+    content:
+      '本项目基于 GNU General Public License v3.0（GPL-3.0-only）协议开源，任何分发或修改版本都必须以相同协议公开源码，不接受任何形式的商业合作、广告植入或捐赠。',
   },
   {
     title: '争议解决',
