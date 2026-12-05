@@ -42,7 +42,8 @@ const normalizeTimestampMs = (value: number | undefined): number => {
   return timestamp < 1e12 ? timestamp * 1000 : timestamp;
 };
 
-const normalizeHash = (value: string | undefined): string =>
+/** hash 的统一口径：去空白、转小写。账号画像（personalFmProfile）与这里共用这一份 */
+export const normalizeHash = (value: unknown): string =>
   String(value ?? '')
     .trim()
     .toLowerCase();

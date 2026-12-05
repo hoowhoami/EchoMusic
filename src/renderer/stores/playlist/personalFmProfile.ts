@@ -3,10 +3,11 @@ import { mapPlaylistMeta, parsePlaylistTracks } from '@/utils/mappers/playlist';
 import { captureUserSession, resolveAccountId } from '@/utils/userSession';
 import { useUserStore } from '@/stores/user';
 import logger from '@/utils/logger';
-import type {
-  PersonalFmCollectPlaylist,
-  PersonalFmCollectTrack,
-  PersonalFmGarbageTrack,
+import {
+  normalizeHash,
+  type PersonalFmCollectPlaylist,
+  type PersonalFmCollectTrack,
+  type PersonalFmGarbageTrack,
 } from './personalFmClientPlaylist';
 
 /**
@@ -57,11 +58,6 @@ const garbageCache = new Map<string, PersonalFmGarbageItem[]>();
 const garbageLoads = new Map<string, Promise<PersonalFmGarbageItem[]>>();
 /** 每个账号一条在途写入链，用来串行化垃圾桶的读-改-写 */
 const garbageWrites = new Map<string, Promise<void>>();
-
-const normalizeHash = (value: unknown): string =>
-  String(value ?? '')
-    .trim()
-    .toLowerCase();
 
 const normalizePositiveInt = (value: unknown): number => {
   const number = Number(value);

@@ -91,6 +91,22 @@ const session = {
   resolveAccountId: (target) => String(target.info.userid),
 };
 
+/** personalFmClientPlaylist.ts 没有运行时依赖，直接编译真实源码 */
+const clientPlaylistModule = (() => {
+  const code = transformSync(
+    readFileSync(
+      new URL('../src/renderer/stores/playlist/personalFmClientPlaylist.ts', import.meta.url),
+      'utf8',
+    ),
+    { loader: 'ts', format: 'cjs' },
+  ).code;
+  const module = { exports: {} };
+  new Function('require', 'module', code)(() => {
+    throw new Error('unexpected require');
+  }, module);
+  return module.exports;
+})();
+
 function loadProfileModule() {
   const code = transformSync(
     readFileSync(
@@ -107,6 +123,7 @@ function loadProfileModule() {
       '@/utils/userSession': session,
       '@/stores/user': { useUserStore: () => user },
       '@/utils/logger': { warn: () => {} },
+      './personalFmClientPlaylist': clientPlaylistModule,
     };
     assert.ok(id in dependencies, `unexpected dependency: ${id}`);
     return dependencies[id];
