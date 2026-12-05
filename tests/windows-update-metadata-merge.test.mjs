@@ -537,9 +537,15 @@ test('两份清单的 releaseDate 都无法解析时不写 releaseDate', () => {
   assert.doesNotMatch(serializeWindowsUpdateMetadata(merged), /releaseDate/);
 });
 
-test('拒绝引用清单目录之外的安装包路径', async (t) => {
+test('拒绝不是裸文件名的安装包 url：发布资产扁平上传，带目录的地址发出去只会 404', async (t) => {
   const dir = await createTempDir(t);
+  const x64Bytes = Buffer.from('x64-installer');
   const arm64Bytes = Buffer.from('arm64-installer');
+  // 子目录里也放一份大小与 sha512 都对得上的 x64 安装包：
+  // 只判断「解析后是否落在清单目录内」拦不住它，本地校验会全部通过
+  await fs.mkdir(path.join(dir, 'sub'));
+  await fs.writeFile(path.join(dir, 'sub', x64InstallerName), x64Bytes);
+  await fs.writeFile(path.join(dir, x64InstallerName), x64Bytes);
   await fs.writeFile(path.join(dir, arm64InstallerName), arm64Bytes);
 
   const arm64Path = path.join(dir, 'latest-win-arm64.yml');
@@ -554,18 +560,28 @@ test('拒绝引用清单目录之外的安装包路径', async (t) => {
   );
 
   const x64Path = path.join(dir, 'latest.yml');
-  await fs.writeFile(
-    x64Path,
-    buildMetadataText({
-      version: '1.2.3',
-      // 文件名含 x64 可通过架构校验，但路径指向清单目录之外
-      url: `../${x64InstallerName}`,
-      sha512: sha512Of(Buffer.from('x64')),
-      size: 3,
-    }),
-  );
-
-  await assert.rejects(() => loadAndMergeWindowsUpdateMetadata(x64Path, arm64Path), /路径越界/);
+  const cases = [
+    ['清单目录内的子目录', `sub/${x64InstallerName}`],
+    ['清单目录内的绝对路径', path.join(dir, x64InstallerName)],
+    // 反斜杠在 Windows 上是目录分隔符，在类 Unix 上只是文件名里的普通字符，两种平台都要拒绝
+    ['Windows 风格的目录分隔符', `sub\\${x64InstallerName}`],
+    ['清单目录之外', `../${x64InstallerName}`],
+    ['清单目录之外的绝对路径', path.join(dir, '..', x64InstallerName)],
+  ];
+  for (const [name, url] of cases) {
+    await t.test(name, async () => {
+      await fs.writeFile(
+        x64Path,
+        buildMetadataText({
+          version: '1.2.3',
+          url,
+          sha512: sha512Of(x64Bytes),
+          size: x64Bytes.length,
+        }),
+      );
+      await assert.rejects(() => loadAndMergeWindowsUpdateMetadata(x64Path, arm64Path), /裸文件名/);
+    });
+  }
 });
 
 test('命令行入口：缺参数报用法，成功时写出可解析的合并清单', async (t) => {

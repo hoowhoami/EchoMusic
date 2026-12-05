@@ -284,12 +284,15 @@ const sha512File = async (filePath) => {
 // 校验清单引用的安装包确实存在，且大小/哈希与清单一致。
 const verifyInstaller = async (metadataPath, installer, arch) => {
   const label = ARCH_LABELS[arch];
+  // Release 资产是扁平上传的，清单里的 url 只能是裸文件名。只判断「解析后是否落在清单目录内」
+  // 并不够：子目录（sub/x.exe）与目录内的绝对路径都能通过，原样写进清单后客户端只会拿到 404。
+  // 反斜杠在 Windows 上是目录分隔符，与 / 同样拒绝，不依赖运行平台的路径语义。
+  if (/[\\/]/.test(installer.url) || path.isAbsolute(installer.url)) {
+    throw new Error(`${label} 安装包 url 必须是裸文件名（不含目录或绝对路径）：${installer.url}`);
+  }
+
   const baseDir = path.dirname(path.resolve(metadataPath));
   const installerPath = path.resolve(baseDir, installer.url);
-  const relative = path.relative(baseDir, installerPath);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(`${label} 安装包路径越界：${installer.url}`);
-  }
 
   let stat;
   try {
