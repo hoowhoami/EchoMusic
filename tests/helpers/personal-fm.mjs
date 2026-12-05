@@ -148,6 +148,11 @@ export function createFmStore({
   timers,
   user: initialUser,
   clientPlaylist,
+  // historyStore.getAllEntries() 的返回值；传可变数组即可模拟切号后历史随账号切换
+  history,
+  // 收藏与加载状态：会话启动时实时“我喜欢”的来源
+  favorites,
+  favoritesLoaded = false,
   // 用真实模块替换默认的空桩：垃圾桶记录、client_playlist 装配这类跨模块接缝
   // 只有在真实实现下才测得到，否则桩会把接线错误一起吞掉。
   realProfile = false,
@@ -159,6 +164,8 @@ export function createFmStore({
   const requests = [];
   const persisted = [];
   const kv = realProfile ? installKvStub() : null;
+  // 构造器桩收到的入参：画像/红心/历史/垃圾桶这几个跨模块接缝只能在这里观测
+  const clientPlaylistCalls = [];
   const profileModule = realProfile
     ? load('../../src/renderer/stores/playlist/personalFmProfile.ts', {
         '@/api/playlist': {
@@ -190,7 +197,7 @@ export function createFmStore({
       '@/utils/userSession': session,
       '@/stores/user': { useUserStore: () => user },
       '@/stores/historyStore': {
-        useHistoryStore: () => ({ getAllEntries: () => [] }),
+        useHistoryStore: () => ({ getAllEntries: () => history ?? [] }),
       },
       '@/utils/mappers': { mapTopSong: (song) => song },
       '@/utils/logger': { warn: noop },
@@ -204,7 +211,10 @@ export function createFmStore({
         ? clientPlaylistModule
         : {
             ...clientPlaylistModule,
-            buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
+            buildPersonalFmClientPlaylist: (options) => {
+              clientPlaylistCalls.push(options);
+              return clientPlaylist ?? [];
+            },
             toPersonalFmCollectTracks: (songs) => songs,
           },
       './personalFmProfile': profileModule ?? {
@@ -228,6 +238,8 @@ export function createFmStore({
       { id: 'c', hash: 'c', duration: 100 },
     ],
     personalFmSync: { scope: '', markList: '', syncPoint: 0, likedHashes: [] },
+    favorites: favorites ?? [],
+    favoritesLoaded,
     playbackQueues: [
       queue ?? {
         id: constants.PERSONAL_FM_QUEUE_ID,
@@ -290,6 +302,7 @@ export function createFmStore({
     helpers,
     profile: profileModule,
     clientPlaylist: clientPlaylistModule,
+    clientPlaylistCalls,
     kv,
   };
 }

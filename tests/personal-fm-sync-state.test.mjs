@@ -298,3 +298,28 @@ test('FM sync: 不带序号的调用方保持原行为，新的同步态不被�
   personalFmSync.applyPersonalFmSyncResponse(next, { mark_list: 'fresh' }, 1);
   assert.equal(next.markList, 'fresh');
 });
+
+test('FM sync: 在途请求遇到切号后，迟到的响应不写入当前账号的同步态', async () => {
+  const net = deferredFetch();
+  // 账号会话用真实的 captureUserSession 判定，不桩成恒真
+  const { store, user } = createFmStore({ fetch: net.fetch });
+
+  // 账号 7 的 login 在途时切到账号 8，账号 8 发出自己的 login
+  const stale = store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
+  user.info = { userid: 8, token: 'two' };
+  user.accountRevision++;
+  const current = store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
+  const currentState = store.personalFmSync;
+
+  // 账号 7 的响应后到：此时账号 8 还没有任何响应被应用，请求序号挡不住它，只能靠会话校验挡下
+  net.requests[0].resolve(fmResponse([song('stale')], { mark_list: 'STALE', sync_point: 999 }));
+  assert.deepEqual(await stale, []);
+  assert.equal(store.personalFmSync, currentState);
+  assert.equal(store.personalFmSync.markList, '');
+  assert.equal(store.personalFmSync.syncPoint, 0);
+
+  net.requests[1].resolve(fmResponse([song('fresh')], { mark_list: 'FRESH', sync_point: 1 }));
+  await current;
+  assert.equal(store.personalFmSync.markList, 'FRESH');
+  assert.equal(store.personalFmSync.syncPoint, 1);
+});
