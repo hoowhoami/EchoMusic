@@ -29,7 +29,33 @@ const extractors = load('../../src/renderer/utils/extractors.ts', {
   '../../shared/object': object,
 });
 const session = load('../../src/renderer/utils/userSession.ts');
-const personalFmSync = load('../../src/renderer/stores/playlist/personalFmSync.ts');
+export const personalFmSync = load('../../src/renderer/stores/playlist/personalFmSync.ts');
+// personalFmClientPlaylist.ts 没有运行时依赖，直接加载真实模块；画像与 actions 共用同一份导出
+const clientPlaylistModule = load('../../src/renderer/stores/playlist/personalFmClientPlaylist.ts');
+
+/**
+ * 只镜像 mapPlaylistMeta / parsePlaylistTracks 里画像与 findLikedPlaylist 会读到的字段；
+ * name / listid / count / updateTime / source / type / isDefault 的取值方式与真实 mapper 一致。
+ */
+const playlistMappers = {
+  mapPlaylistMeta: (item) => ({
+    listid: Number(item.listid),
+    name: String(item.name ?? ''),
+    count: Number(item.count ?? 0),
+    updateTime: Number(item.update_time ?? 0),
+    source: Number(item.source ?? 1),
+    type: item.type === undefined ? undefined : Number(item.type),
+    isDefault: item.is_def === 1 || item.is_default === 1 || item.is_def === 2,
+  }),
+  parsePlaylistTracks: (response) => ({
+    songs: (response?.data?.info ?? []).map((item) => ({
+      hash: item.hash,
+      mixSongId: item.mixsongid,
+      collectTime: item.collecttime,
+    })),
+    filteredCount: 0,
+  }),
+};
 
 export const constants = load('../../src/renderer/stores/playlist/constants.ts');
 export const songUtils = load('../../src/renderer/utils/song.ts');
@@ -66,6 +92,55 @@ const installKvStub = () => {
   return kv;
 };
 
+/**
+ * 单独加载真实的 personalFmProfile 模块（不经过 actions），用来测画像的选取规则与保护性限额。
+ * 歌单列表与每页成员由调用方给出，API 桩记录调用；账号会话沿用真实的 userSession。
+ */
+export function createFmProfile({
+  // 歌单列表接口第一页的原始条目
+  playlists = [],
+  // 每页成员的原始条目：(playlist, page) => info；缺省每个歌单一首
+  trackPage,
+  // 歌单列表接口的完整响应（注入故障用），给出时优先于 playlists
+  listResponse,
+  user: initialUser,
+} = {}) {
+  const kv = installKvStub();
+  const user = initialUser ?? {
+    isLoggedIn: true,
+    accountRevision: 0,
+    info: { userid: 42, token: 't' },
+  };
+  const calls = { playlists: [], tracks: [] };
+  const warnings = [];
+  const api = {
+    getUserPlaylists: async (page, pagesize) => {
+      calls.playlists.push({ page, pagesize });
+      return listResponse
+        ? listResponse(page)
+        : { status: 1, data: { info: page === 1 ? playlists : [] } };
+    },
+    getPlaylistTracksNew: async (listid, page, pagesize) => {
+      const playlist = playlists.find((item) => Number(item.listid) === listid);
+      calls.tracks.push({ listid, page, pagesize });
+      const info = trackPage
+        ? await trackPage(playlist, page)
+        : [{ hash: `H-${listid}`, mixsongid: listid, collecttime: 1514736000 }];
+      return { status: 1, data: { info, count: playlist?.count } };
+    },
+  };
+  const profile = load('../../src/renderer/stores/playlist/personalFmProfile.ts', {
+    '@/api/playlist': api,
+    '@/utils/mappers/playlist': playlistMappers,
+    '@/utils/userSession': session,
+    '@/stores/user': { useUserStore: () => user },
+    '@/utils/logger': { warn: (...args) => warnings.push(args) },
+    './personalFmClientPlaylist': clientPlaylistModule,
+    './helpers': helpers,
+  });
+  return { profile, kv, user, calls, warnings, mappers: playlistMappers };
+}
+
 export function createFmStore({
   queue,
   buffer,
@@ -73,6 +148,11 @@ export function createFmStore({
   timers,
   user: initialUser,
   clientPlaylist,
+  // historyStore.getAllEntries() 的返回值；传可变数组即可模拟切号后历史随账号切换
+  history,
+  // 收藏与加载状态：会话启动时实时“我喜欢”的来源
+  favorites,
+  favoritesLoaded = false,
   // 用真实模块替换默认的空桩：垃圾桶记录、client_playlist 装配这类跨模块接缝
   // 只有在真实实现下才测得到，否则桩会把接线错误一起吞掉。
   realProfile = false,
@@ -84,10 +164,8 @@ export function createFmStore({
   const requests = [];
   const persisted = [];
   const kv = realProfile ? installKvStub() : null;
-  // 构造器之外的真实导出（DEFAULT_HISTORY_LIMIT 等）始终沿用，避免桩与实现脱节
-  const clientPlaylistModule = load(
-    '../../src/renderer/stores/playlist/personalFmClientPlaylist.ts',
-  );
+  // 构造器桩收到的入参：画像/红心/历史/垃圾桶这几个跨模块接缝只能在这里观测
+  const clientPlaylistCalls = [];
   const profileModule = realProfile
     ? load('../../src/renderer/stores/playlist/personalFmProfile.ts', {
         '@/api/playlist': {
@@ -102,6 +180,7 @@ export function createFmStore({
         '@/stores/user': { useUserStore: () => user },
         '@/utils/logger': { warn: noop },
         './personalFmClientPlaylist': clientPlaylistModule,
+        './helpers': helpers,
       })
     : null;
   const actions = load(
@@ -118,7 +197,7 @@ export function createFmStore({
       '@/utils/userSession': session,
       '@/stores/user': { useUserStore: () => user },
       '@/stores/historyStore': {
-        useHistoryStore: () => ({ getAllEntries: () => [] }),
+        useHistoryStore: () => ({ getAllEntries: () => history ?? [] }),
       },
       '@/utils/mappers': { mapTopSong: (song) => song },
       '@/utils/logger': { warn: noop },
@@ -126,12 +205,16 @@ export function createFmStore({
       './constants': constants,
       './helpers': helpers,
       // 现有用例只断言请求参数：默认把构造器替换成可注入的固定结果，
-      // realClientPlaylist 时改用真实构造器
+      // realClientPlaylist 时改用真实构造器。
+      // 构造器之外的真实导出（DEFAULT_HISTORY_LIMIT 等）始终沿用，避免桩与实现脱节
       './personalFmClientPlaylist': realClientPlaylist
         ? clientPlaylistModule
         : {
             ...clientPlaylistModule,
-            buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
+            buildPersonalFmClientPlaylist: (options) => {
+              clientPlaylistCalls.push(options);
+              return clientPlaylist ?? [];
+            },
             toPersonalFmCollectTracks: (songs) => songs,
           },
       './personalFmProfile': profileModule ?? {
@@ -155,6 +238,8 @@ export function createFmStore({
       { id: 'c', hash: 'c', duration: 100 },
     ],
     personalFmSync: { scope: '', markList: '', syncPoint: 0, likedHashes: [] },
+    favorites: favorites ?? [],
+    favoritesLoaded,
     playbackQueues: [
       queue ?? {
         id: constants.PERSONAL_FM_QUEUE_ID,
@@ -217,6 +302,7 @@ export function createFmStore({
     helpers,
     profile: profileModule,
     clientPlaylist: clientPlaylistModule,
+    clientPlaylistCalls,
     kv,
   };
 }

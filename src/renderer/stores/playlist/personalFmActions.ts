@@ -35,6 +35,7 @@ import {
   applyPersonalFmFeedback,
   applyPersonalFmSyncResponse,
   ensurePersonalFmSyncState,
+  nextPersonalFmRequestSeq,
   withPersonalFmSyncParams,
   type PersonalFmSyncState,
 } from './personalFmSync';
@@ -615,7 +616,10 @@ export const personalFmActions = {
       ensurePersonalFmSyncState(this, useUserStore()),
     );
     const clientPlaylist = buildSessionClientPlaylist(this, params);
+    // 每次真正发出的请求（含降级重试）各取一个序号，最终采用的响应属于最后发出的那一次
+    let responseSeq: number | undefined;
     const request = async (withPlaylist: boolean) => {
+      responseSeq = nextPersonalFmRequestSeq();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
@@ -662,8 +666,13 @@ export const personalFmActions = {
     }
     if (!isCurrent()) return [];
 
-    // 旧账号/旧会话的迟到响应不能覆盖当前同步态。
-    applyPersonalFmSyncResponse(ensurePersonalFmSyncState(this, useUserStore()), response);
+    // 旧账号/旧会话的迟到响应不能覆盖当前同步态；
+    // 同一会话内先发出而后返回的旧响应也由请求序号挡下，不能盖掉较新的 mark_list / sync_point。
+    applyPersonalFmSyncResponse(
+      ensurePersonalFmSyncState(this, useUserStore()),
+      response,
+      responseSeq,
+    );
     return extractList(response).map((item) => mapTopSong(item));
   },
   async startPersonalFm(

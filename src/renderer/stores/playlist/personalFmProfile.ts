@@ -3,11 +3,13 @@ import { mapPlaylistMeta, parsePlaylistTracks } from '@/utils/mappers/playlist';
 import { captureUserSession, resolveAccountId } from '@/utils/userSession';
 import { useUserStore } from '@/stores/user';
 import logger from '@/utils/logger';
-import type {
-  PersonalFmCollectPlaylist,
-  PersonalFmCollectTrack,
-  PersonalFmGarbageTrack,
+import {
+  normalizeHash,
+  type PersonalFmCollectPlaylist,
+  type PersonalFmCollectTrack,
+  type PersonalFmGarbageTrack,
 } from './personalFmClientPlaylist';
+import { findLikedPlaylist } from './helpers';
 
 /**
  * 私人 FM 画像缓存：官方 client_playlist 的 A=1 来源是“本地库里的全部账号歌单”，
@@ -57,11 +59,6 @@ const garbageCache = new Map<string, PersonalFmGarbageItem[]>();
 const garbageLoads = new Map<string, Promise<PersonalFmGarbageItem[]>>();
 /** 每个账号一条在途写入链，用来串行化垃圾桶的读-改-写 */
 const garbageWrites = new Map<string, Promise<void>>();
-
-const normalizeHash = (value: unknown): string =>
-  String(value ?? '')
-    .trim()
-    .toLowerCase();
 
 const normalizePositiveInt = (value: unknown): number => {
   const number = Number(value);
@@ -170,9 +167,6 @@ const readPlaylistItems = (response: unknown): RawPlaylistItem[] => {
   return raw as RawPlaylistItem[];
 };
 
-const isLikedPlaylistName = (name: string): boolean =>
-  name === '我喜欢' || name === '我喜欢的音乐' || name.includes('我喜欢的');
-
 /** 官方会排除“每日歌曲推荐”这种系统生成歌单；收藏的专辑（source=2）也不属于歌单成员 */
 const shouldIncludePlaylist = (meta: ReturnType<typeof mapPlaylistMeta>): boolean => {
   if (!normalizePositiveInt(meta.listid)) return false;
@@ -260,16 +254,21 @@ const fetchAllPlaylists = async (
     page += 1;
   }
 
-  const candidates = rawItems
+  const entries = rawItems
     .map((item) => {
       const meta = mapPlaylistMeta(item);
-      const isDefault = Number(item.is_def ?? item.is_default ?? 0) === 2;
-      return {
-        meta,
-        isLiked: isDefault || isLikedPlaylistName(meta.name),
-      };
+      return { meta, flagged: Number(item.is_def ?? item.is_default ?? 0) === 2 };
     })
-    .filter(({ meta }) => shouldIncludePlaylist(meta))
+    .filter(({ meta }) => shouldIncludePlaylist(meta));
+
+  // “我喜欢”以服务端标志（is_def=2）为准，带标志的都算。只有没有任何歌单带标志时才按名称兜底，
+  // 口径直接复用收藏 store 的 findLikedPlaylist，不在这里另写一套启发式；
+  // 它的“名称含喜欢”偏宽，所以只做兜底，不能排在标志前面。
+  const fallbackLiked = entries.some(({ flagged }) => flagged)
+    ? undefined
+    : findLikedPlaylist(entries.map(({ meta }) => meta));
+  const candidates = entries
+    .map(({ meta, flagged }) => ({ meta, isLiked: flagged || meta === fallbackLiked }))
     .sort((a, b) => Number(b.meta.updateTime ?? 0) - Number(a.meta.updateTime ?? 0))
     .slice(0, MAX_PLAYLISTS);
 
