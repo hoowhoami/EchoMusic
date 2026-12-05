@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import { helpers as playlistHelpers } from './helpers/personal-fm.mjs';
 
 /**
  * 画像刷新的失败路径：拉取失败不能被当成“账号没有歌单”，以新鲜缓存的形式覆盖掉可用的旧缓存。
@@ -99,6 +100,7 @@ function setup() {
     './personalFmClientPlaylist': compile(
       '../src/renderer/stores/playlist/personalFmClientPlaylist.ts',
     ),
+    './helpers': playlistHelpers,
   });
   return { profile, kv, warnings, fault, state };
 }

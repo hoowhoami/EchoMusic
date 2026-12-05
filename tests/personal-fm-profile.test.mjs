@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
+// “我喜欢”的名称兜底复用收藏 store 的 findLikedPlaylist，画像因此依赖真实的 playlist/helpers
+import { helpers as playlistHelpers } from './helpers/personal-fm.mjs';
 
 /**
  * personalFmProfile.ts 依赖 window.electron.storage 的 KV 与用户会话。
@@ -124,6 +126,7 @@ function loadProfileModule() {
       '@/stores/user': { useUserStore: () => user },
       '@/utils/logger': { warn: () => {} },
       './personalFmClientPlaylist': clientPlaylistModule,
+      './helpers': playlistHelpers,
     };
     assert.ok(id in dependencies, `unexpected dependency: ${id}`);
     return dependencies[id];

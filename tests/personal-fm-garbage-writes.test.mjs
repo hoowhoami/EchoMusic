@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
+import { helpers as playlistHelpers } from './helpers/personal-fm.mjs';
 
 /**
  * personalFmProfile.ts 的 FM 垃圾桶：依赖 window.electron.storage 的 KV 与当前账号。
@@ -60,6 +61,7 @@ function setup() {
       '@/stores/user': { useUserStore: () => user },
       '@/utils/logger': { warn: () => {} },
       './personalFmClientPlaylist': clientPlaylistModule.exports,
+      './helpers': playlistHelpers,
     };
     assert.ok(id in dependencies, `unexpected dependency: ${id}`);
     return dependencies[id];
