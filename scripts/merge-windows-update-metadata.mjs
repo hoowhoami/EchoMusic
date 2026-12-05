@@ -40,10 +40,12 @@ const parseScalar = (raw) => {
     return value.slice(1, -1).replaceAll("''", "'");
   }
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    // 双引号标量只认 JSON 兼容的转义（\" \\ \n \uXXXX 等）。YAML 专有的转义（\a \e \N \x…）
+    // JSON.parse 解析不了，不能回退成「去掉引号的原样文本」——那会得到未解转义的错误值。
     try {
       return JSON.parse(value);
     } catch {
-      return value.slice(1, -1);
+      throw new Error(`更新清单的双引号标量包含暂不支持的转义（只支持 JSON 兼容的转义）：${value}`);
     }
   }
   return value;
@@ -56,13 +58,16 @@ const assignFileField = (file, key, rawValue) => {
 
 /**
  * 解析更新清单。只要求识别顶层标量与 files 列表；无法完整保留的内容
- * （块标量、files 之外的嵌套块）直接抛错，避免清单格式变化时静默丢字段。
+ * （块标量、files 之外或列表项内部的嵌套块、YAML 专有转义）直接抛错，
+ * 避免清单格式变化时静默丢字段或改变结构。
  * @param {string} text
  */
 export const parseWindowsUpdateMetadata = (text) => {
   const metadata = { files: [] };
   let currentFile = null;
   let inFiles = false;
+  // files 列表项「-」所在的列；条目的字段固定在它右侧 2 格（紧跟「- 」之后）
+  let filesIndent = null;
 
   for (const rawLine of String(text).replaceAll('\r\n', '\n').split('\n')) {
     if (!rawLine.trim() || rawLine.trimStart().startsWith('#')) continue;
@@ -73,6 +78,12 @@ export const parseWindowsUpdateMetadata = (text) => {
     // 但缩进为 0 的列表项同样合法，不能因为 indent === 0 被当成顶层行丢掉。
     if (content.startsWith('- ')) {
       if (!inFiles) throw new Error(`更新清单在 files 之外出现列表项：${content}`);
+      // 列表项必须与 files 的其它列表项对齐。缩进更深的是条目内部的嵌套列表，
+      // 放行的话会被当成一个新的 files 条目，清单里凭空多出一个安装包。
+      if (filesIndent !== null && indent !== filesIndent) {
+        throw new Error(`更新清单的 files 列表项内出现暂不支持的嵌套列表项：${content}`);
+      }
+      filesIndent = indent;
       currentFile = {};
       metadata.files.push(currentFile);
       const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content.slice(2));
@@ -84,6 +95,7 @@ export const parseWindowsUpdateMetadata = (text) => {
     if (indent === 0) {
       inFiles = false;
       currentFile = null;
+      filesIndent = null;
       if (content === 'files:') {
         inFiles = true;
         continue;
@@ -104,6 +116,11 @@ export const parseWindowsUpdateMetadata = (text) => {
     // 缩进行只允许出现在 files 列表内，其余嵌套内容说明清单格式已变化。
     if (!inFiles) throw new Error(`更新清单出现无法解析的嵌套内容：${content}`);
     if (!currentFile) throw new Error(`更新清单的 files 字段缺少列表项：${content}`);
+    // 条目的字段必须与该条目的第一个字段（紧跟「- 」）对齐。更深的缩进是嵌套块（如 meta: 下的
+    // k: v），更浅的缩进不是合法 YAML；此前两者都会被拍平成条目字段，悄悄改变清单结构。
+    if (indent !== filesIndent + 2) {
+      throw new Error(`更新清单的 files 列表项内出现暂不支持的嵌套内容：${content}`);
+    }
     const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(content);
     if (!match) throw new Error(`无法解析更新清单的 files 字段：${content}`);
     assignFileField(currentFile, match[1], match[2]);
@@ -203,10 +220,41 @@ export const mergeWindowsUpdateMetadata = ({ x64, arm64 }) => {
   return merged;
 };
 
+// 裸值会被 js-yaml（electron-updater 用来读清单的解析器）按 YAML 的类型规则解析：'10.0' 读成数字、
+// 'null' 读成 null、'2026-12-04' 读成 Date，'@foo' 这种以保留字符开头的值甚至直接解析失败。
+// 所以没有来源原文的字符串只对确定能原样读回的写法裸写，其余一律加引号。
+// 首字符限定为字母或数字（不以 - + . 等符号开头），其余字符只允许字母、数字与 - _ . +。
+const BARE_STRING = /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/;
+// 像数字：十进制整数 / 浮点 / 科学计数、下划线分隔，以及 0x / 0o / 0b 前缀。判定故意比 js-yaml 宽，
+// 多排除几个只会多加一对引号，不会读错类型。
+const NUMBER_LIKE = /^(?:0[xXoObB][0-9a-fA-F_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9_]+)?)$/;
+// 像布尔 / null：js-yaml 只认 true / false / null / ~，这里连同 YAML 1.1 的 yes / no / on / off 一起排除
+const BOOL_OR_NULL_LIKE = /^(?:y|yes|true|on|n|no|false|off|null|~)$/i;
+// 像 ISO 日期时间：js-yaml 的时间戳一律以「四位年份-」开头
+const DATE_LIKE = /^[0-9]{4}-/;
+
 const yamlScalar = (value) => {
+  // 布尔与数字按字面写出即可读回相同的值，NaN / Infinity 对应 YAML 字面量 .nan / .inf
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return '.nan';
+    if (value === Infinity) return '.inf';
+    if (value === -Infinity) return '-.inf';
+    return String(value);
+  }
+
   const text = String(value);
-  // 仅含安全字符时保持裸标量，其余用单引号（YAML 内单引号转义为两个单引号）。
-  if (/^[A-Za-z0-9_./+=@-]+$/.test(text)) return text;
+  if (
+    BARE_STRING.test(text) &&
+    !NUMBER_LIKE.test(text) &&
+    !BOOL_OR_NULL_LIKE.test(text) &&
+    !DATE_LIKE.test(text)
+  ) {
+    return text;
+  }
+  // 单引号内除 ''（表示一个单引号）外都是字面量，但换行会被折成空格、除制表符外的控制字符会让
+  // js-yaml 直接报错；这类字符串改用双引号，JSON 的转义写法是 YAML 1.2 双引号转义的子集。
+  if (/[\u0000-\u0008\u000A-\u001F]/.test(text)) return JSON.stringify(text);
   return `'${text.replaceAll("'", "''")}'`;
 };
 
@@ -253,12 +301,15 @@ const sha512File = async (filePath) => {
 // 校验清单引用的安装包确实存在，且大小/哈希与清单一致。
 const verifyInstaller = async (metadataPath, installer, arch) => {
   const label = ARCH_LABELS[arch];
+  // Release 资产是扁平上传的，清单里的 url 只能是裸文件名。只判断「解析后是否落在清单目录内」
+  // 并不够：子目录（sub/x.exe）与目录内的绝对路径都能通过，原样写进清单后客户端只会拿到 404。
+  // 反斜杠在 Windows 上是目录分隔符，与 / 同样拒绝，不依赖运行平台的路径语义。
+  if (/[\\/]/.test(installer.url) || path.isAbsolute(installer.url)) {
+    throw new Error(`${label} 安装包 url 必须是裸文件名（不含目录或绝对路径）：${installer.url}`);
+  }
+
   const baseDir = path.dirname(path.resolve(metadataPath));
   const installerPath = path.resolve(baseDir, installer.url);
-  const relative = path.relative(baseDir, installerPath);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(`${label} 安装包路径越界：${installer.url}`);
-  }
 
   let stat;
   try {
