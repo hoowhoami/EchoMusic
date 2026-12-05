@@ -29,8 +29,8 @@ const FAVORITE_FLAG = 32;
 const DEFAULT_COMPLETE_LISTEN_MS = 120_000;
 /** 官方 CollectLimit 抓包为 600；本地音乐/下载来源本项目没有，故不占额度 */
 const DEFAULT_COLLECT_LIMIT = 600;
-/** 官方 PlayLimit 默认 500 */
-const DEFAULT_HISTORY_LIMIT = 500;
+/** 官方 PlayLimit 默认 500；读取本地播放历史时沿用同一上限，避免两处各写一个数字 */
+export const DEFAULT_HISTORY_LIMIT = 500;
 /** 官方 GarbageLimit 默认 100 */
 const DEFAULT_GARBAGE_LIMIT = 100;
 const DEFAULT_TOTAL_LIMIT = 1200;
@@ -79,7 +79,12 @@ export interface PersonalFmHistoryTrack {
   hash?: string;
   mixSongId?: number | string;
   lastPlayedAt?: number;
+  /** 本地累计实听时长（毫秒），跨多次播放 */
   listenedMs?: number;
+  /** 歌曲时长（毫秒）；未知时完整播放阈值退回 CompleteValue */
+  durationMs?: number;
+  /** 本地累计播放次数；未知按 1 计 */
+  playCount?: number;
   /** 官方来源位（play_history.source） */
   source?: number;
 }
@@ -194,7 +199,13 @@ const buildHistoryEntries = (
     if (!hash) continue;
     const timestamp = normalizeTimestampMs(track.lastPlayedAt) || now;
     const listenedMs = Math.max(0, Number(track.listenedMs) || 0);
-    const complete = listenedMs >= completeListenMs;
+    // 近似规则（官方口径无法离线验证）：listenedMs 是跨多次播放的累计值，而官方 CompleteValue
+    // 针对的是单次播放，因此按“单次平均实听 = 累计实听 / 播放次数”判定；
+    // 阈值再与歌曲时长取小，否则不足 2 分钟的短曲永远只能记成未完整播放。
+    const playCount = Math.max(1, Math.floor(Number(track.playCount) || 1));
+    const durationMs = Math.max(0, Number(track.durationMs) || 0);
+    const threshold = durationMs > 0 ? Math.min(completeListenMs, durationMs) : completeListenMs;
+    const complete = listenedMs / playCount >= threshold;
     const A = complete ? 3 : 4;
     const week = personalFmWeekOf(timestamp);
     const key = `${hash}|${A}|${week}`;
@@ -286,7 +297,7 @@ export const buildPersonalFmClientPlaylist = (
   }));
 };
 
-/** 仅用于测试/调试：把 Song[] 转成构造器需要的精简歌单成员。 */
+/** 把 Song[] 转成构造器需要的精简歌单成员；FM 会话启动上报实时“我喜欢”时使用。 */
 export const toPersonalFmCollectTracks = (
   songs: readonly Pick<Song, 'hash' | 'mixSongId' | 'collectTime'>[],
 ): PersonalFmCollectTrack[] =>

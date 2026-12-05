@@ -55,6 +55,8 @@ const profileLoads = new Map<string, Promise<PersonalFmProfileCache | null>>();
 const profileRefreshes = new Map<string, Promise<PersonalFmProfileCache | null>>();
 const garbageCache = new Map<string, PersonalFmGarbageItem[]>();
 const garbageLoads = new Map<string, Promise<PersonalFmGarbageItem[]>>();
+/** 每个账号一条在途写入链，用来串行化垃圾桶的读-改-写 */
+const garbageWrites = new Map<string, Promise<void>>();
 
 const normalizeHash = (value: unknown): string =>
   String(value ?? '')
@@ -450,6 +452,7 @@ export const getPersonalFmGarbageSnapshot = (accountId: string): PersonalFmGarba
 /**
  * 记录/移除 FM 垃圾桶条目（账号隔离，上限 100，按最近移除时间倒序）。
  * 写入是“先内存、后异步落 KV”，不阻塞 FM 请求。
+ * 同一账号的写入按调用顺序串行：这是“读取-计算-写回”，并发调用会读到同一份旧列表而后写覆盖前写。
  */
 export const updatePersonalFmGarbage = async (
   track: { hash?: string; mixSongId?: number | string } | null | undefined,
@@ -458,17 +461,28 @@ export const updatePersonalFmGarbage = async (
   const hash = normalizeHash(track?.hash);
   if (!hash) return;
   const accountId = currentAccountId();
-  const current = await loadPersonalFmGarbage(accountId);
-  const next = removed
-    ? current.filter((item) => item.hash !== hash)
-    : [
-        {
-          hash,
-          mixSongId: normalizePositiveInt(track?.mixSongId) || undefined,
-          removedAt: Date.now(),
-        },
-        ...current.filter((item) => item.hash !== hash),
-      ].slice(0, MAX_GARBAGE_ITEMS);
-  garbageCache.set(accountId, next);
-  await writeKv(garbageKey(accountId), next);
+  // 排在上一次写入之后；上一次失败不应堵住后续写入
+  const pending = (garbageWrites.get(accountId) ?? Promise.resolve())
+    .catch(() => undefined)
+    .then(async () => {
+      const current = await loadPersonalFmGarbage(accountId);
+      const next = removed
+        ? current.filter((item) => item.hash !== hash)
+        : [
+            {
+              hash,
+              mixSongId: normalizePositiveInt(track?.mixSongId) || undefined,
+              removedAt: Date.now(),
+            },
+            ...current.filter((item) => item.hash !== hash),
+          ].slice(0, MAX_GARBAGE_ITEMS);
+      garbageCache.set(accountId, next);
+      await writeKv(garbageKey(accountId), next);
+    });
+  garbageWrites.set(accountId, pending);
+  try {
+    await pending;
+  } finally {
+    if (garbageWrites.get(accountId) === pending) garbageWrites.delete(accountId);
+  }
 };

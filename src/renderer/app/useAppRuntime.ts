@@ -191,6 +191,9 @@ export function useAppRuntime(isMiniPlayerRoute: Readonly<Ref<boolean>>) {
     // 预热私人 FM 画像：真实账号歌单拉取较慢，提前缓存后首次进入 FM 就能带完整 client_playlist
     if (userStore.isLoggedIn) {
       const timer = window.setTimeout(() => {
+        // 调度时已登录不代表现在仍登录：2 秒内退出的话不能再用未登录状态去拉歌单列表，
+        // 否则画像会写到匿名账号（"0"）的键下。
+        if (!userStore.isLoggedIn) return;
         const accountId = resolveAccountId(userStore);
         void ensurePersonalFmProfile(accountId);
         void loadPersonalFmGarbage(accountId);

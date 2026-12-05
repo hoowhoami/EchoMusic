@@ -51,14 +51,11 @@ export const resolvePersonalFmSyncScope = (
     sessionEpoch,
   ]);
 
-/** 显式清空（账号切换、FM 会话重置时调用）；下一次 ensure 会按当前身份重新建立。 */
-export const resetPersonalFmSyncState = (store: PersonalFmSyncStore) => {
-  store.personalFmSync = createPersonalFmSyncState();
-};
-
 /**
- * 读取当前会话的同步态；scope 不一致说明状态属于旧账号/旧会话，先整体清空再返回新状态。
- * 作为兜底，即使调用方漏了显式 reset，也不会把上一账号的 mark_list / 红心串到当前账号。
+ * 读取当前会话的同步态；scope 不一致说明状态属于旧账号/旧会话，整体作废后返回新状态。
+ * 这是同步态唯一的清空入口：账号会话（登录态 / accountRevision / userid / token）或
+ * FM 会话世代任一变化，下一次调用都会丢弃旧的 mark_list / sync_point / 红心，
+ * 各调用点推进世代或切换账号即可，不需要再显式 reset。
  */
 export const ensurePersonalFmSyncState = (
   store: PersonalFmSyncStore,
@@ -101,6 +98,7 @@ export const applyPersonalFmSyncResponse = (
 /**
  * 更新会话内红心 hash 集合。调用方必须先确认歌曲属于当前 FM 队列，
  * 普通歌单页的收藏/取消收藏不应计入 hash_like_list。
+ * hash 与 client_playlist 的 h 同一口径（小写去空白），否则大小写不同时去重与取消都会失效。
  */
 export const applyPersonalFmFeedback = (
   state: PersonalFmSyncState,
@@ -108,7 +106,9 @@ export const applyPersonalFmFeedback = (
   track?: PersonalFmSyncTrack | null,
 ): void => {
   if (action !== 'click_red' && action !== 'cancel_red') return;
-  const hash = String(track?.hash ?? '').trim();
+  const hash = String(track?.hash ?? '')
+    .trim()
+    .toLowerCase();
   if (!hash) return;
   if (action === 'click_red') {
     if (!state.likedHashes.includes(hash)) state.likedHashes = [...state.likedHashes, hash];

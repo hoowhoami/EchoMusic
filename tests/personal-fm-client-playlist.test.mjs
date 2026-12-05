@@ -123,6 +123,30 @@ assert.deepEqual(history, [
   { A: 4, T: 20, C: 1, f: 0, h: 'bbb', m: 123, s: 2048 },
 ]);
 
+// listenedMs 是跨多次播放的累计值：按“单次平均实听”判定完整播放
+const averaged = buildPersonalFmClientPlaylist({
+  history: [
+    // 累计 180 秒但播放 3 次：平均每次 60 秒，未完整
+    historyTrack({ hash: 'aaa', listenedMs: 180000, playCount: 3 }),
+    // 90 秒短曲完整听一次：阈值取 min(120s, 歌曲时长)
+    historyTrack({ hash: 'bbb', listenedMs: 90000, playCount: 1, durationMs: 90000 }),
+    // 播放次数与时长未知：退回“累计实听 >= 120s”的原判定
+    historyTrack({ hash: 'ccc', listenedMs: 180000 }),
+    // 短曲没听完同样算未完整
+    historyTrack({ hash: 'ddd', listenedMs: 30000, playCount: 1, durationMs: 90000 }),
+  ],
+  now,
+});
+assert.deepEqual(
+  averaged.map((item) => [item.h, item.A, item.f]),
+  [
+    ['aaa', 4, 0],
+    ['bbb', 3, 1],
+    ['ccc', 3, 1],
+    ['ddd', 4, 0],
+  ],
+);
+
 // A=5 垃圾桶
 const garbage = buildPersonalFmClientPlaylist({
   garbage: [{ hash: 'ccc', mixSongId: 9, removedAt: BASE + WEEK * 25 }],
