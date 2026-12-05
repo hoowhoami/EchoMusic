@@ -84,9 +84,10 @@ export function createFmStore({
   const requests = [];
   const persisted = [];
   const kv = realProfile ? installKvStub() : null;
-  const clientPlaylistModule = realClientPlaylist
-    ? load('../../src/renderer/stores/playlist/personalFmClientPlaylist.ts')
-    : null;
+  // 构造器之外的真实导出（DEFAULT_HISTORY_LIMIT 等）始终沿用，避免桩与实现脱节
+  const clientPlaylistModule = load(
+    '../../src/renderer/stores/playlist/personalFmClientPlaylist.ts',
+  );
   const profileModule = realProfile
     ? load('../../src/renderer/stores/playlist/personalFmProfile.ts', {
         '@/api/playlist': {
@@ -100,12 +101,7 @@ export function createFmStore({
         '@/utils/userSession': session,
         '@/stores/user': { useUserStore: () => user },
         '@/utils/logger': { warn: noop },
-        './personalFmClientPlaylist': clientPlaylistModule ?? {
-          normalizeHash: (value) =>
-            String(value ?? '')
-              .trim()
-              .toLowerCase(),
-        },
+        './personalFmClientPlaylist': clientPlaylistModule,
       })
     : null;
   const actions = load(
@@ -129,11 +125,15 @@ export function createFmStore({
       '@/utils/song': songUtils,
       './constants': constants,
       './helpers': helpers,
-      // 现有用例只断言请求参数，client_playlist 由独立单测覆盖
-      './personalFmClientPlaylist': clientPlaylistModule ?? {
-        buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
-        toPersonalFmCollectTracks: (songs) => songs,
-      },
+      // 现有用例只断言请求参数：默认把构造器替换成可注入的固定结果，
+      // realClientPlaylist 时改用真实构造器
+      './personalFmClientPlaylist': realClientPlaylist
+        ? clientPlaylistModule
+        : {
+            ...clientPlaylistModule,
+            buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
+            toPersonalFmCollectTracks: (songs) => songs,
+          },
       './personalFmProfile': profileModule ?? {
         ensurePersonalFmProfile: async () => null,
         getPersonalFmProfileSnapshot: () => null,

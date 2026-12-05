@@ -59,6 +59,9 @@ const extractors = compile('../src/renderer/utils/extractors.ts', {
 });
 const userSession = compile('../src/renderer/utils/userSession.ts');
 const personalFmSync = compile('../src/renderer/stores/playlist/personalFmSync.ts');
+const personalFmClientPlaylist = compile(
+  '../src/renderer/stores/playlist/personalFmClientPlaylist.ts',
+);
 let fetchPersonalFm = async () => [];
 const personalFmActions = compile('../src/renderer/stores/playlist/personalFmActions.ts', {
   '@/api/music': { getPersonalFm: (...args) => fetchPersonalFm(...args) },
@@ -72,7 +75,9 @@ const personalFmActions = compile('../src/renderer/stores/playlist/personalFmAct
   '@/utils/mappers': { mapTopSong: (value) => value },
   './constants': constants,
   './helpers': helpers,
+  // 只替换构造器，其余导出（DEFAULT_HISTORY_LIMIT 等）沿用真实实现
   './personalFmClientPlaylist': {
+    ...personalFmClientPlaylist,
     buildPersonalFmClientPlaylist: () => [],
     toPersonalFmCollectTracks: (songs) => songs,
   },
