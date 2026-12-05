@@ -13,12 +13,25 @@
 // 并针对 electron-builder 生成的最小 YAML 结构做严格解析与校验。
 
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const ARCH_LABELS = { x64: 'x64', arm64: 'ARM64' };
+
+// 每个标量在来源清单里的原始写法（裸值或带引号），按对象身份记录，合并后按原文写回。
+// 这样 electron-updater 用 js-yaml 读回时的类型与原清单完全一致（布尔仍是布尔、
+// 带引号的 '10.0' 仍是字符串），脚本不必自己推断 YAML 的类型规则。
+const rawScalars = new WeakMap();
+
+const rememberRaw = (holder, key, rawValue) => {
+  const raw = rawScalars.get(holder) ?? {};
+  raw[key] = rawValue;
+  rawScalars.set(holder, raw);
+};
+
+const scalarText = (value, raw) => (raw === undefined ? yamlScalar(value) : raw);
 
 // 解析 electron-builder（js-yaml）写出的标量：支持裸值、单引号与双引号。
 const parseScalar = (raw) => {
@@ -38,6 +51,7 @@ const parseScalar = (raw) => {
 
 const assignFileField = (file, key, rawValue) => {
   file[key] = key === 'size' ? Number(rawValue.trim()) : parseScalar(rawValue);
+  rememberRaw(file, key, rawValue.trim());
 };
 
 /**
@@ -83,6 +97,7 @@ export const parseWindowsUpdateMetadata = (text) => {
         throw new Error(`更新清单的 ${match[1]} 使用了暂不支持的块标量：${content}`);
       }
       metadata[match[1]] = parseScalar(match[2]);
+      rememberRaw(metadata, match[1], match[2].trim());
       continue;
     }
 
@@ -115,9 +130,13 @@ const pickInstaller = (metadata, arch) => {
     throw new Error(`${label} 清单必须且只能包含一个 .exe 安装包，实际为 ${installers.length} 个`);
   }
 
-  const installer = installers[0];
+  // 带回条目上的全部字段：electron-builder 会把 isAdminRightsRequired 这类逐文件信息写在条目上，
+  // electron-updater 再按 fileInfo.info 读取；只保留 url/sha512/size 会把它们悄悄丢掉。
+  const source = installers[0];
+  const installer = { ...source };
+  if (rawScalars.has(source)) rawScalars.set(installer, { ...rawScalars.get(source) });
   const url = requireString(installer.url, `${label} 安装包 url`);
-  const sha512 = requireString(installer.sha512, `${label} 安装包 sha512`);
+  requireString(installer.sha512, `${label} 安装包 sha512`);
   if (!Number.isInteger(installer.size) || installer.size <= 0) {
     throw new Error(`${label} 安装包 size 必须为正整数，实际为 ${installer.size}`);
   }
@@ -134,7 +153,7 @@ const pickInstaller = (metadata, arch) => {
     throw new Error(`${label} 安装包文件名混入了 ${opposite} 标识：${url}`);
   }
 
-  return { url, sha512, size: installer.size };
+  return installer;
 };
 
 /**
@@ -153,22 +172,35 @@ export const mergeWindowsUpdateMetadata = ({ x64, arm64 }) => {
 
   // releaseDate 是 ISO 字符串，但不能直接按字典序比较（两侧时区偏移不同会排错），
   // 按时间戳取较晚的一份；无法解析的值会被忽略，全部无效时不写 releaseDate。
-  const releaseDate = [x64.releaseDate, arm64.releaseDate]
-    .filter((value) => typeof value === 'string' && value.trim() !== '')
-    .map((value) => ({ value, time: Date.parse(value) }))
+  const releaseDate = [
+    { value: x64.releaseDate, raw: rawScalars.get(x64)?.releaseDate },
+    { value: arm64.releaseDate, raw: rawScalars.get(arm64)?.releaseDate },
+  ]
+    .filter((entry) => typeof entry.value === 'string' && entry.value.trim() !== '')
+    .map((entry) => ({ ...entry, time: Date.parse(entry.value) }))
     .filter((entry) => Number.isFinite(entry.time))
     .sort((a, b) => a.time - b.time)
-    .at(-1)?.value;
+    .at(-1);
 
-  return {
+  const merged = {
     // 保留 x64 清单的其余顶层字段（如未来新增的兼容字段），再覆盖合并结果。
     ...x64,
     version: x64Version,
     files: [x64Installer, arm64Installer],
     path: x64Installer.url,
     sha512: x64Installer.sha512,
-    ...(releaseDate ? { releaseDate } : {}),
   };
+  if (releaseDate) merged.releaseDate = releaseDate.value;
+  else delete merged.releaseDate;
+  // path / sha512 取自 x64 安装包条目，原始写法也跟着它走
+  rawScalars.set(merged, {
+    ...rawScalars.get(x64),
+    version: rawScalars.get(x64)?.version,
+    path: rawScalars.get(x64Installer)?.url,
+    sha512: rawScalars.get(x64Installer)?.sha512,
+    releaseDate: releaseDate ? releaseDate.raw : undefined,
+  });
+  return merged;
 };
 
 const yamlScalar = (value) => {
@@ -183,20 +215,30 @@ const yamlScalar = (value) => {
  * @param {object} metadata
  */
 export const serializeWindowsUpdateMetadata = (metadata) => {
-  const lines = [`version: ${yamlScalar(metadata.version)}`, 'files:'];
+  const topRaw = rawScalars.get(metadata) ?? {};
+  const lines = [`version: ${scalarText(metadata.version, topRaw.version)}`, 'files:'];
   for (const file of metadata.files) {
-    lines.push(`  - url: ${yamlScalar(file.url)}`);
-    lines.push(`    sha512: ${yamlScalar(file.sha512)}`);
+    const fileRaw = rawScalars.get(file) ?? {};
+    lines.push(`  - url: ${scalarText(file.url, fileRaw.url)}`);
+    lines.push(`    sha512: ${scalarText(file.sha512, fileRaw.sha512)}`);
     lines.push(`    size: ${file.size}`);
+    // 条目上的其余字段（如 isAdminRightsRequired）原样保留，顺序与 electron-builder 的输出一致
+    for (const [key, value] of Object.entries(file)) {
+      if (key === 'url' || key === 'sha512' || key === 'size') continue;
+      if (value == null || typeof value === 'object') continue;
+      lines.push(`    ${key}: ${scalarText(value, fileRaw[key])}`);
+    }
   }
-  lines.push(`path: ${yamlScalar(metadata.path)}`);
-  lines.push(`sha512: ${yamlScalar(metadata.sha512)}`);
-  if (metadata.releaseDate) lines.push(`releaseDate: ${yamlScalar(metadata.releaseDate)}`);
+  lines.push(`path: ${scalarText(metadata.path, topRaw.path)}`);
+  lines.push(`sha512: ${scalarText(metadata.sha512, topRaw.sha512)}`);
+  if (metadata.releaseDate) {
+    lines.push(`releaseDate: ${scalarText(metadata.releaseDate, topRaw.releaseDate)}`);
+  }
 
   const knownKeys = new Set(['version', 'files', 'path', 'sha512', 'releaseDate']);
   for (const [key, value] of Object.entries(metadata)) {
     if (knownKeys.has(key) || typeof value === 'object' || value == null) continue;
-    lines.push(`${key}: ${yamlScalar(value)}`);
+    lines.push(`${key}: ${scalarText(value, topRaw[key])}`);
   }
 
   return `${lines.join('\n')}\n`;
@@ -273,7 +315,18 @@ const main = async () => {
   }
 };
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// 经符号链接调用时 import.meta.url 是解析后的真实路径，与 argv[1] 不相等。
+// 入口判定必须按真实路径比较，否则会静默跳过 main、以退出码 0 结束而不产出任何文件。
+const isEntryPoint = () => {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+};
+
+if (isEntryPoint()) {
   try {
     await main();
   } catch (error) {

@@ -489,6 +489,16 @@ jobs:
             release-artifacts/latest.yml \
             release-artifacts/latest-win-arm64.yml \
             release-artifacts/latest.yml
+          # 合并结果必须同时列出双架构安装包。脚本的入口判定万一失效，它会静默以 0 退出
+          # 且不产出文件，这里独立复查，不能带着 x64 单架构清单发布。
+          for arch in x64 arm64; do
+            count=$(grep -c -E -- "^[[:space:]]*-?[[:space:]]*url:.*-${arch}\.exe" release-artifacts/latest.yml || true)
+            if [ "${count:-0}" != "1" ]; then
+              echo "ERROR: merged latest.yml must list exactly one -${arch}.exe installer, found ${count:-0}"
+              cat release-artifacts/latest.yml
+              exit 1
+            fi
+          done
           # 中间文件不随 Release 发布
           rm release-artifacts/latest-win-arm64.yml
 

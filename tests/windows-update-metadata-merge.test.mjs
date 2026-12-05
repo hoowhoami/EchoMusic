@@ -26,15 +26,24 @@ const buildMetadataText = ({
   sha512,
   size,
   releaseDate = '2026-12-04T07:30:59.832Z',
-}) => `version: ${version}
-files:
-  - url: ${url}
-    sha512: ${sha512}
-    size: ${size}
-path: ${url}
-sha512: ${sha512}
-releaseDate: '${releaseDate}'
-`;
+  // files 条目上的附加字段：electron-builder 把逐文件信息（如 isAdminRightsRequired）写在条目上
+  fileFields = [],
+  // 顶层附加标量
+  topFields = [],
+}) =>
+  [
+    `version: ${version}`,
+    'files:',
+    `  - url: ${url}`,
+    `    sha512: ${sha512}`,
+    `    size: ${size}`,
+    ...fileFields.map((line) => `    ${line}`),
+    `path: ${url}`,
+    `sha512: ${sha512}`,
+    `releaseDate: '${releaseDate}'`,
+    ...topFields,
+    '',
+  ].join('\n');
 
 const x64InstallerName = 'EchoMusic-1.2.3-Windows-Setup-x64.exe';
 const arm64InstallerName = 'EchoMusic-1.2.3-Windows-Setup-arm64.exe';
@@ -313,14 +322,42 @@ test('拒绝无法完整保留的清单格式，而不是静默丢字段', () =>
   assert.throws(() => parseWindowsUpdateMetadata('version: 1.2.3\nnot a mapping\n'), /顶层内容/);
 });
 
-test('保留 x64 清单的额外顶层字段', () => {
+test('保留 files 条目上的额外字段（electron-builder 把 isAdminRightsRequired 写在条目上）', () => {
+  // perMachine 且 oneClick / packElevateHelper 时，updateInfoBuilder 会把
+  // isAdminRightsRequired 合并进 files[0]，electron-updater 再按 fileInfo.info 读取
+  const build = (url, sha512, size) =>
+    parseWindowsUpdateMetadata(
+      buildMetadataText({
+        version: '1.2.3',
+        url,
+        sha512,
+        size,
+        fileFields: ['isAdminRightsRequired: true'],
+      }),
+    );
+  const x64 = build(x64InstallerName, sha512Of(Buffer.from('x64')), 3);
+  const arm64 = build(arm64InstallerName, sha512Of(Buffer.from('arm64')), 5);
+
+  const serialized = serializeWindowsUpdateMetadata(mergeWindowsUpdateMetadata({ x64, arm64 }));
+  const loaded = yaml.load(serialized);
+
+  // 更新器按 fileInfo.info.isAdminRightsRequired === true 判断，必须保持布尔值且留在条目上
+  assert.deepEqual(
+    loaded.files.map((file) => file.isAdminRightsRequired),
+    [true, true],
+  );
+  assert.equal('isAdminRightsRequired' in loaded, false);
+});
+
+test('保留 x64 清单的额外顶层标量，并按原文写回', () => {
   const x64 = parseWindowsUpdateMetadata(
-    `${buildMetadataText({
+    buildMetadataText({
       version: '1.2.3',
       url: x64InstallerName,
       sha512: sha512Of(Buffer.from('x64')),
       size: 3,
-    })}isAdminRightsRequired: true\n`,
+      topFields: ['stagingPercentage: 100', "note: '10.0'", 'releaseName: Echo Music'],
+    }),
   );
   const arm64 = parseWindowsUpdateMetadata(
     buildMetadataText({
@@ -332,8 +369,34 @@ test('保留 x64 清单的额外顶层字段', () => {
   );
 
   const serialized = serializeWindowsUpdateMetadata(mergeWindowsUpdateMetadata({ x64, arm64 }));
-  assert.match(serialized, /^isAdminRightsRequired: true$/m);
-  assert.equal(yaml.load(serialized).isAdminRightsRequired, true);
+  const loaded = yaml.load(serialized);
+
+  assert.equal(loaded.stagingPercentage, 100);
+  // 原文带引号、长得像数字的字符串不能被写成裸值，否则更新器会读成数字
+  assert.equal(loaded.note, '10.0');
+  assert.equal(loaded.releaseName, 'Echo Music');
+  assert.match(serialized, /^note: '10\.0'$/m);
+});
+
+test('两份清单的 releaseDate 都无法解析时不写 releaseDate', () => {
+  const build = (url, releaseDate) =>
+    parseWindowsUpdateMetadata(
+      buildMetadataText({
+        version: '1.2.3',
+        url,
+        sha512: sha512Of(Buffer.from(url)),
+        size: 3,
+        releaseDate,
+      }),
+    );
+
+  const merged = mergeWindowsUpdateMetadata({
+    x64: build(x64InstallerName, 'not-a-date'),
+    arm64: build(arm64InstallerName, 'yesterday'),
+  });
+
+  assert.equal('releaseDate' in merged, false);
+  assert.doesNotMatch(serializeWindowsUpdateMetadata(merged), /releaseDate/);
 });
 
 test('拒绝引用清单目录之外的安装包路径', async (t) => {
@@ -411,4 +474,66 @@ test('命令行入口：缺参数报用法，成功时写出可解析的合并�
     [x64InstallerName, arm64InstallerName],
   );
   assert.equal(merged.version, '1.2.3');
+});
+
+/** 准备一份可直接合并的发布目录：两个安装包 + x64 / arm64 两份清单 */
+const setupReleaseDir = async (t) => {
+  const dir = await createTempDir(t);
+  const x64Bytes = Buffer.from('x64-installer');
+  const arm64Bytes = Buffer.from('arm64-installer');
+  await fs.writeFile(path.join(dir, x64InstallerName), x64Bytes);
+  await fs.writeFile(path.join(dir, arm64InstallerName), arm64Bytes);
+  const writeMetadata = (name, url, bytes) =>
+    fs.writeFile(
+      path.join(dir, name),
+      buildMetadataText({
+        version: '1.2.3',
+        url,
+        sha512: sha512Of(bytes),
+        size: bytes.length,
+      }),
+    );
+  await writeMetadata('latest.yml', x64InstallerName, x64Bytes);
+  await writeMetadata('latest-win-arm64.yml', arm64InstallerName, arm64Bytes);
+  return {
+    dir,
+    x64Path: path.join(dir, 'latest.yml'),
+    arm64Path: path.join(dir, 'latest-win-arm64.yml'),
+  };
+};
+
+test('命令行入口：输出路径与 x64 输入相同时原地覆盖（发布任务的调用方式）', async (t) => {
+  const { x64Path, arm64Path } = await setupReleaseDir(t);
+
+  const result = spawnSync(process.execPath, [scriptPath, x64Path, arm64Path, x64Path], {
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+
+  const merged = yaml.load(await fs.readFile(x64Path, 'utf8'));
+  assert.deepEqual(
+    merged.files.map((file) => file.url),
+    [x64InstallerName, arm64InstallerName],
+  );
+});
+
+test('命令行入口：经符号链接调用时同样执行合并，而不是静默退出', async (t) => {
+  const { dir, x64Path, arm64Path } = await setupReleaseDir(t);
+  // 入口判定若直接比较 argv[1] 与 import.meta.url，符号链接会让它不成立：
+  // 脚本以 0 退出却不产出文件，发布会带着单架构清单
+  const linkPath = path.join(dir, 'merge-link.mjs');
+  await fs.symlink(scriptPath, linkPath);
+  const outputPath = path.join(dir, 'latest-merged.yml');
+
+  const result = spawnSync(process.execPath, [linkPath, x64Path, arm64Path, outputPath], {
+    encoding: 'utf8',
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /已合并 Windows 更新清单/);
+  const merged = yaml.load(await fs.readFile(outputPath, 'utf8'));
+  assert.deepEqual(
+    merged.files.map((file) => file.url),
+    [x64InstallerName, arm64InstallerName],
+  );
 });
