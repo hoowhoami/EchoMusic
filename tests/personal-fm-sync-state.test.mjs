@@ -73,6 +73,23 @@ test('FM sync: hearts for songs outside the current FM track are ignored', async
   assert.equal(requests.length, 0);
 });
 
+test('FM sync: hash_like_list normalizes hash case so one song is only recorded once', async () => {
+  const { store, requests } = createFmStore({ fetch: async () => fmResponse([]) });
+  const current = store.activeQueue.songs[0];
+  const upperCased = { ...current, hash: String(current.hash).toUpperCase() };
+
+  await store.reportPersonalFmFeedback('click_red', current);
+  // 与 client_playlist 的 h 同一口径（小写去空白）：大小写不同不重复计数
+  await store.reportPersonalFmFeedback('click_red', upperCased);
+  assert.deepEqual(store.personalFmSync.likedHashes, [current.hash]);
+  assert.equal(requests.at(-1).hash_like_list, current.hash);
+
+  // 取消红心时大小写不同也要能移除同一条
+  await store.reportPersonalFmFeedback('cancel_red', upperCased);
+  assert.deepEqual(store.personalFmSync.likedHashes, []);
+  assert.equal(requests.at(-1).hash_like_list, undefined);
+});
+
 test('FM sync: account switch clears the state and the next login starts fresh', async () => {
   const { store, user, requests } = createFmStore({
     fetch: async () => fmResponse([song('x')], { mark_list: 'mark-old', sync_point: 500 }),

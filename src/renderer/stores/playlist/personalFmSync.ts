@@ -101,6 +101,7 @@ export const applyPersonalFmSyncResponse = (
 /**
  * 更新会话内红心 hash 集合。调用方必须先确认歌曲属于当前 FM 队列，
  * 普通歌单页的收藏/取消收藏不应计入 hash_like_list。
+ * hash 与 client_playlist 的 h 同一口径（小写去空白），否则大小写不同时去重与取消都会失效。
  */
 export const applyPersonalFmFeedback = (
   state: PersonalFmSyncState,
@@ -108,7 +109,9 @@ export const applyPersonalFmFeedback = (
   track?: PersonalFmSyncTrack | null,
 ): void => {
   if (action !== 'click_red' && action !== 'cancel_red') return;
-  const hash = String(track?.hash ?? '').trim();
+  const hash = String(track?.hash ?? '')
+    .trim()
+    .toLowerCase();
   if (!hash) return;
   if (action === 'click_red') {
     if (!state.likedHashes.includes(hash)) state.likedHashes = [...state.likedHashes, hash];
