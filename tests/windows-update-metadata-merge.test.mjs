@@ -322,6 +322,90 @@ test('拒绝无法完整保留的清单格式，而不是静默丢字段', () =>
   assert.throws(() => parseWindowsUpdateMetadata('version: 1.2.3\nnot a mapping\n'), /顶层内容/);
 });
 
+test('拒绝 files 条目内的嵌套结构，而不是拍平成条目字段或多出一个条目', () => {
+  const parse = (entryLines) =>
+    parseWindowsUpdateMetadata(['version: 1.2.3', 'files:', ...entryLines, ''].join('\n'));
+
+  // 条目内的嵌套映射：此前 meta: 被读成空字符串，k: v 被拍平成条目字段
+  assert.throws(
+    () =>
+      parse([
+        `  - url: ${x64InstallerName}`,
+        '    meta:',
+        '      k: v',
+        '    sha512: hash',
+        '    size: 3',
+      ]),
+    /嵌套/,
+  );
+  // 嵌套块里是列表、或是块标量的正文，同样落在条目字段所在的缩进之外
+  assert.throws(() => parse([`  - url: ${x64InstallerName}`, '    meta:', '      - a']), /嵌套/);
+  assert.throws(
+    () => parse([`  - url: ${x64InstallerName}`, '    note: |', '      hello']),
+    /嵌套/,
+  );
+  // 条目内再出现列表项：此前会被当成一个新的 files 条目
+  assert.throws(
+    () => parse([`  - url: ${x64InstallerName}`, '    sha512: hash', '    size: 3', '    - a: 1']),
+    /嵌套/,
+  );
+  // 列表项缩进为 0 的形态同理
+  assert.throws(
+    () => parse([`- url: ${x64InstallerName}`, '  sha512: hash', '  size: 3', '  - a: 1']),
+    /嵌套/,
+  );
+});
+
+test('拒绝带 YAML 专有转义的双引号标量，而不是返回未解转义的原文', () => {
+  // \a \e \N 是 YAML 专有转义（JSON 没有）：js-yaml 读回的是 a\x07b\x1bc\x85d
+  assert.throws(
+    () =>
+      parseWindowsUpdateMetadata(
+        `version: 1.2.3\nfiles:\n  - url: ${x64InstallerName}\n    sha512: ${String.raw`"a\ab\ec\Nd"`}\n    size: 3\npath: ${x64InstallerName}\nsha512: hash\n`,
+      ),
+    /转义/,
+  );
+  // 顶层标量走同一个解析函数
+  assert.throws(
+    () => parseWindowsUpdateMetadata('version: 1.2.3\nreleaseName: "a\\x41b"\n'),
+    /转义/,
+  );
+});
+
+test('files 列表内的注释、空行与引号标量照常解析（收紧嵌套判定不误伤合法形态）', () => {
+  const metadata = parseWindowsUpdateMetadata(String.raw`version: 1.2.3
+files:
+  # 合并结果就是这个形态：列表项缩进 2 空格，条目字段缩进 4 空格
+  - url: ${x64InstallerName}
+    sha512: 'gIfE+abc/=='
+    size: 3
+    isAdminRightsRequired: true
+    releaseName: "Echo \"Music\" 1.2.3"
+
+  # 条目之间可以有注释与空行
+  - url: ${arm64InstallerName}
+    sha512: "a\"b\\c\nd\u4e2d"
+    size: 5
+path: ${x64InstallerName}
+sha512: 'gIfE+abc/=='
+`);
+
+  assert.equal(metadata.files.length, 2);
+  assert.equal(metadata.files[0].sha512, 'gIfE+abc/==');
+  assert.equal(metadata.files[0].size, 3);
+  // 解析结果是标量文本，按原文写回后 js-yaml 读到的仍是布尔
+  assert.equal(metadata.files[0].isAdminRightsRequired, 'true');
+  assert.equal(metadata.files[0].releaseName, 'Echo "Music" 1.2.3');
+  // JSON 兼容的转义（\" \\ \n \uXXXX）照常解出
+  assert.equal(metadata.files[1].sha512, 'a"b\\c\nd中');
+  const loaded = yaml.load(serializeWindowsUpdateMetadata(metadata));
+  assert.equal(loaded.files[0].isAdminRightsRequired, true);
+  assert.deepEqual(
+    loaded.files.map((file) => file.url),
+    [x64InstallerName, arm64InstallerName],
+  );
+});
+
 test('保留 files 条目上的额外字段（electron-builder 把 isAdminRightsRequired 写在条目上）', () => {
   // perMachine 且 oneClick / packElevateHelper 时，updateInfoBuilder 会把
   // isAdminRightsRequired 合并进 files[0]，electron-updater 再按 fileInfo.info 读取
