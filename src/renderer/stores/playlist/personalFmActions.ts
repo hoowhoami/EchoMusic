@@ -221,6 +221,47 @@ const recordPersonalFmGarbage = (action: PersonalFmAction | undefined, track?: S
   void updatePersonalFmGarbage(track, action === 'cancel_garbage');
 };
 
+/**
+ * FM 会话启动（login / change_song_pool）时用真实数据构造官方 client_playlist，
+ * 数据来自账号歌单 + 我喜欢 + 本地播放历史 + FM 垃圾桶；调用方显式传入时不参与。
+ * 它只是推荐画像：任何一步出错都降级为不带，绝不能让会话启动请求发不出去。
+ */
+const buildSessionClientPlaylist = (
+  store: Pick<PersonalFmStoreShape, 'favorites' | 'favoritesLoaded'>,
+  params: PersonalFmParams,
+): ReturnType<typeof buildPersonalFmClientPlaylist> | null => {
+  if (params.client_playlist !== undefined) return null;
+  if (params.action !== 'login' && params.action !== 'change_song_pool') return null;
+  if (!useUserStore().isLoggedIn) return null;
+  try {
+    const accountId = resolveAccountId(useUserStore());
+    // 只读内存快照，绝不在发请求前 await：保持 FM 会话启动的既有请求时序。
+    // 启动预热与应用启动时的 hint 负责把 KV 缓存载入内存；缺失时后台补拉。
+    const profile = getPersonalFmProfileSnapshot(accountId);
+    void ensurePersonalFmProfile(accountId);
+    void loadPersonalFmGarbage(accountId);
+    const favoriteSongs = (store.favorites ?? []).filter((song) => !isCustomSong(song));
+    const playlist = buildPersonalFmClientPlaylist({
+      playlists: getPersonalFmCollectPlaylists(profile),
+      // 收藏已全量加载时用实时数据替换缓存里的“我喜欢”；未加载时沿用缓存
+      likedTracks: store.favoritesLoaded ? toPersonalFmCollectTracks(favoriteSongs) : undefined,
+      history: readHistoryTracks(),
+      garbage: getPersonalFmGarbageSnapshot(accountId),
+    });
+    return playlist.length > 0 ? playlist : null;
+  } catch (error) {
+    // 画像缓存形状异常等构造失败只影响推荐质量，降级为不带 client_playlist 继续
+    logger.warn('PlaylistStore', 'Build client playlist failed:', error);
+    return null;
+  }
+};
+
+const createPersonalFmTimeoutError = () =>
+  Object.assign(new Error('Personal FM request timed out'), { name: 'PersonalFmTimeoutError' });
+
+const isPersonalFmTimeoutError = (error: unknown): boolean =>
+  error instanceof Error && error.name === 'PersonalFmTimeoutError';
+
 export const personalFmActions = {
   peekNextPersonalFmCandidate(
     this: PersonalFmStoreShape,
@@ -578,39 +619,52 @@ export const personalFmActions = {
       params,
       ensurePersonalFmSyncState(this, useUserStore()),
     );
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    // 官方 client_playlist 只在 FM 会话启动（login / change_song_pool）时上传，
-    // 数据来自真实账号歌单 + 我喜欢 + 本地播放历史 + FM 垃圾桶；调用方显式传入时优先。
-    const isSessionStart =
-      (params.action === 'login' || params.action === 'change_song_pool') &&
-      Boolean(useUserStore().isLoggedIn);
-    let clientPlaylist: ReturnType<typeof buildPersonalFmClientPlaylist> | null = null;
-    if (isSessionStart && params.client_playlist === undefined) {
-      const accountId = resolveAccountId(useUserStore());
-      // 只读内存快照，绝不在发请求前 await：保持 FM 会话启动的既有请求时序。
-      // 启动预热与应用启动时的 hint 负责把 KV 缓存载入内存；缺失时后台补拉。
-      const profile = getPersonalFmProfileSnapshot(accountId);
-      void ensurePersonalFmProfile(accountId);
-      void loadPersonalFmGarbage(accountId);
-      const favoriteSongs = (this.favorites ?? []).filter((song) => !isCustomSong(song));
-      clientPlaylist = buildPersonalFmClientPlaylist({
-        playlists: getPersonalFmCollectPlaylists(profile),
-        // 收藏已全量加载时用实时数据替换缓存里的“我喜欢”；未加载时沿用缓存
-        likedTracks: this.favoritesLoaded ? toPersonalFmCollectTracks(favoriteSongs) : undefined,
-        history: readHistoryTracks(),
-        garbage: getPersonalFmGarbageSnapshot(accountId),
-      });
+    const clientPlaylist = buildSessionClientPlaylist(this, params);
+    const request = async (withPlaylist: boolean) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          getPersonalFm(
+            withPlaylist && clientPlaylist
+              ? { ...syncParams, client_playlist: clientPlaylist }
+              : syncParams,
+          ),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(createPersonalFmTimeoutError()), 10_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    let response: unknown;
+    if (!clientPlaylist) {
+      response = await request(false);
+    } else {
+      // client_playlist 只是推荐画像：携带它失败或换不来任何推荐时降级为不带，重试一次，
+      // 不让画像问题拖垮 FM 会话启动。超时说明网络本身有问题，与画像无关，不重试。
+      try {
+        response = await request(true);
+      } catch (error) {
+        // 会话已失效时与迟到响应同样按空结果处理，不再补发请求
+        if (!isCurrent()) return [];
+        if (isPersonalFmTimeoutError(error)) throw error;
+        logger.warn(
+          'PlaylistStore',
+          'Personal FM session start failed with client_playlist, retrying without it:',
+          error,
+        );
+        response = await request(false);
+      }
+      if (isCurrent() && extractList(response).length === 0) {
+        logger.warn(
+          'PlaylistStore',
+          'Personal FM session start returned no songs with client_playlist, retrying without it',
+        );
+        response = await request(false);
+      }
     }
-    const requestParams =
-      params.client_playlist !== undefined || !clientPlaylist?.length
-        ? syncParams
-        : { ...syncParams, client_playlist: clientPlaylist };
-    const response = await Promise.race([
-      getPersonalFm(requestParams),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Personal FM request timed out')), 10_000);
-      }),
-    ]).finally(() => clearTimeout(timer));
     if (!isCurrent()) return [];
 
     // 旧账号/旧会话的迟到响应不能覆盖当前同步态。
