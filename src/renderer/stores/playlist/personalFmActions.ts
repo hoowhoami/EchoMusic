@@ -10,6 +10,7 @@ import { mapTopSong } from '@/utils/mappers';
 import { PERSONAL_FM_MODE, PERSONAL_FM_QUEUE_ID } from './constants';
 import {
   buildPersonalFmClientPlaylist,
+  DEFAULT_HISTORY_LIMIT,
   toPersonalFmCollectTracks,
 } from './personalFmClientPlaylist';
 import {
@@ -84,12 +85,15 @@ const readHistoryTracks = () => {
     return useHistoryStore()
       .getAllEntries()
       .filter((entry) => !isCustomSong(entry.song))
-      .slice(0, 500)
+      .slice(0, DEFAULT_HISTORY_LIMIT)
       .map((entry) => ({
         hash: entry.song.hash,
         mixSongId: entry.song.mixSongId,
         lastPlayedAt: entry.lastPlayedAt,
         listenedMs: entry.listenedMs,
+        // 歌曲时长（秒转毫秒）与播放次数用于按“单次平均实听”判定完整播放
+        durationMs: entry.song.duration * 1000,
+        playCount: entry.playCount,
         source: entry.source,
       }));
   } catch (error) {
