@@ -46,6 +46,26 @@ export const queuePolicy = load('../../src/renderer/stores/player/queueAdvancePo
   '../playlist/constants': constants,
 });
 
+/**
+ * 为真实的 personalFmProfile 模块准备 window.electron.storage：
+ * 用内存 Map 模拟 IPC 的结构化克隆语义（函数与 undefined 属性不会原样保留）。
+ */
+const installKvStub = () => {
+  const kv = new Map();
+  globalThis.window = {
+    electron: {
+      storage: {
+        getKv: async (key) => (kv.has(key) ? structuredClone(kv.get(key)) : null),
+        setKv: async (key, value) => {
+          kv.set(key, structuredClone(value));
+          return { ok: true };
+        },
+      },
+    },
+  };
+  return kv;
+};
+
 export function createFmStore({
   queue,
   buffer,
@@ -53,12 +73,41 @@ export function createFmStore({
   timers,
   user: initialUser,
   clientPlaylist,
+  // 用真实模块替换默认的空桩：垃圾桶记录、client_playlist 装配这类跨模块接缝
+  // 只有在真实实现下才测得到，否则桩会把接线错误一起吞掉。
+  realProfile = false,
+  realClientPlaylist = false,
 } = {}) {
   const user = vue.reactive(
     initialUser ?? { isLoggedIn: true, accountRevision: 0, info: { userid: 7, token: 'one' } },
   );
   const requests = [];
   const persisted = [];
+  const kv = realProfile ? installKvStub() : null;
+  const clientPlaylistModule = realClientPlaylist
+    ? load('../../src/renderer/stores/playlist/personalFmClientPlaylist.ts')
+    : null;
+  const profileModule = realProfile
+    ? load('../../src/renderer/stores/playlist/personalFmProfile.ts', {
+        '@/api/playlist': {
+          getUserPlaylists: async () => ({ status: 1, data: { info: [] } }),
+          getPlaylistTracksNew: async () => ({ status: 1, data: { info: [] } }),
+        },
+        '@/utils/mappers/playlist': {
+          mapPlaylistMeta: (item) => item,
+          parsePlaylistTracks: () => ({ songs: [], filteredCount: 0 }),
+        },
+        '@/utils/userSession': session,
+        '@/stores/user': { useUserStore: () => user },
+        '@/utils/logger': { warn: noop },
+        './personalFmClientPlaylist': clientPlaylistModule ?? {
+          normalizeHash: (value) =>
+            String(value ?? '')
+              .trim()
+              .toLowerCase(),
+        },
+      })
+    : null;
   const actions = load(
     '../../src/renderer/stores/playlist/personalFmActions.ts',
     {
@@ -81,11 +130,11 @@ export function createFmStore({
       './constants': constants,
       './helpers': helpers,
       // 现有用例只断言请求参数，client_playlist 由独立单测覆盖
-      './personalFmClientPlaylist': {
+      './personalFmClientPlaylist': clientPlaylistModule ?? {
         buildPersonalFmClientPlaylist: () => clientPlaylist ?? [],
         toPersonalFmCollectTracks: (songs) => songs,
       },
-      './personalFmProfile': {
+      './personalFmProfile': profileModule ?? {
         ensurePersonalFmProfile: async () => null,
         getPersonalFmProfileSnapshot: () => null,
         getPersonalFmCollectPlaylists: () => [],
@@ -160,5 +209,14 @@ export function createFmStore({
     persistQueueAppendToStorage: (_queue, songs) => persisted.push(...songs),
     ...actions.personalFmActions,
   });
-  return { store, user, requests, persisted, helpers };
+  return {
+    store,
+    user,
+    requests,
+    persisted,
+    helpers,
+    profile: profileModule,
+    clientPlaylist: clientPlaylistModule,
+    kv,
+  };
 }

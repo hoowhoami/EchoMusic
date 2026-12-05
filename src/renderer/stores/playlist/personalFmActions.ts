@@ -211,6 +211,16 @@ const buildPersonalFmParams = (
   return params;
 };
 
+/**
+ * 官方 client_playlist 的 A=5 来源：把 garbage / cancel_garbage 记进本地垃圾桶（账号隔离，异步落 KV）。
+ * 播放器的「不喜欢」经 reportPersonalFmAdvance 上报，红心类反馈经 reportPersonalFmFeedback 上报，
+ * 两条路径共用这一处，避免只挂在其中一条上而另一条漏记。
+ */
+const recordPersonalFmGarbage = (action: PersonalFmAction | undefined, track?: Song | null) => {
+  if (action !== 'garbage' && action !== 'cancel_garbage') return;
+  void updatePersonalFmGarbage(track, action === 'cancel_garbage');
+};
+
 export const personalFmActions = {
   peekNextPersonalFmCandidate(
     this: PersonalFmStoreShape,
@@ -331,6 +341,7 @@ export const personalFmActions = {
     if (!rememberOnce(fmFeedback, this, `${epoch}|${occurrence}`)) return Promise.resolve(0);
     const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
     if (!queue) return Promise.resolve(0);
+    recordPersonalFmGarbage(options.action, options.track);
     return this.fetchPersonalFmSongs(
       buildPersonalFmParams(queue, options.track, this.personalFmBuffer.length, options),
     )
@@ -358,10 +369,7 @@ export const personalFmActions = {
     // 只有当前 FM 曲目的红心/取消红心才计入本会话 hash_like_list；
     // 普通歌单收藏会因上面的归属校验直接返回，不会污染 FM 同步态。
     applyPersonalFmFeedback(ensurePersonalFmSyncState(this, useUserStore()), action, target);
-    // 官方 client_playlist 的 A=5 来源：记录/移除本地垃圾桶（账号隔离，异步落 KV）
-    if (action === 'garbage' || action === 'cancel_garbage') {
-      void updatePersonalFmGarbage(target, action === 'cancel_garbage');
-    }
+    recordPersonalFmGarbage(action, target);
     const current =
       queue.songs.find((song) => String(song.id) === String(queue.currentTrackId ?? '')) ?? target;
     const marked = resolvePersonalFmCurMark(target)
