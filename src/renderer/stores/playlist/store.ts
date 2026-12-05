@@ -404,7 +404,6 @@ export const usePlaylistStore = defineStore('playlist', {
     reportPersonalFmAdvance: personalFmActions.reportPersonalFmAdvance,
     reportPersonalFmFeedback: personalFmActions.reportPersonalFmFeedback,
     getPersonalFmDisplayTracks: personalFmActions.getPersonalFmDisplayTracks,
-    resetPersonalFmSyncState: personalFmActions.resetPersonalFmSyncState,
     updatePersonalFmMode: personalFmActions.updatePersonalFmMode,
     updatePersonalFmSongPool: personalFmActions.updatePersonalFmSongPool,
     isPersonalFmSessionResetPending: personalFmActions.isPersonalFmSessionResetPending,

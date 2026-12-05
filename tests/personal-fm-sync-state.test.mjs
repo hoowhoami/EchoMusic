@@ -90,28 +90,33 @@ test('FM sync: hash_like_list normalizes hash case so one song is only recorded 
   assert.equal(requests.at(-1).hash_like_list, undefined);
 });
 
-test('FM sync: account switch clears the state and the next login starts fresh', async () => {
+test('FM sync: account switch discards the state and the next login starts fresh', async () => {
+  let calls = 0;
   const { store, user, requests } = createFmStore({
-    fetch: async () => fmResponse([song('x')], { mark_list: 'mark-old', sync_point: 500 }),
+    fetch: async () => {
+      calls++;
+      return fmResponse([song('x')], { mark_list: `mark-${calls}`, sync_point: 100 * calls });
+    },
   });
 
   await store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
   await store.reportPersonalFmFeedback('click_red', store.activeQueue.songs[0]);
-  assert.equal(store.personalFmSync.syncPoint, 500);
+  // login 与红心各一次请求：syncPoint 已是第 2 次响应的值
+  assert.equal(store.personalFmSync.syncPoint, 200);
   assert.deepEqual(store.personalFmSync.likedHashes, ['a']);
+  const stale = store.personalFmSync;
 
-  // 应用层账号会话变化会走 resetUserCollections，这里直接校验其清空入口
+  // 账号会话变化没有显式 reset：下一次请求按新的 scope 丢弃旧状态（应用层切号走同一条路径）
   user.accountRevision++;
-  store.resetPersonalFmSyncState();
-  assert.equal(store.personalFmSync.markList, '');
-  assert.equal(store.personalFmSync.syncPoint, 0);
-  assert.deepEqual(store.personalFmSync.likedHashes, []);
-
   await store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
   const login = requests.at(-1);
   assert.equal(login.mark_list, undefined);
   assert.equal(login.new_sync_point, undefined);
   assert.equal(login.hash_like_list, undefined);
+  // 是整份作废后新建的状态，而不是沿用旧对象
+  assert.notEqual(store.personalFmSync, stale);
+  assert.deepEqual(store.personalFmSync.likedHashes, []);
+  assert.equal(store.personalFmSync.syncPoint, 300);
 });
 
 test('FM sync: lazy scope guard discards state left over by another account', async () => {

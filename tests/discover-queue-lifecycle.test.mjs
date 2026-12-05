@@ -379,17 +379,45 @@ test('opening or switching a queue records per-account usage and persists it wit
   assert.equal(metaWrite.args.queue.usageByAccount['0'], queue.usageByAccount['0']);
 });
 
-test('removing or clearing the FM queue also clears the FM session sync state', () => {
+test('removing or clearing the FM queue also clears the FM session sync state', async () => {
   const { store } = setup();
   const oldState = { scope: 'old', markList: 'mark-old', syncPoint: 12, likedHashes: ['a'] };
   const snapshot = () => JSON.parse(JSON.stringify(store.personalFmSync));
+  const sent = [];
+  const sessionUser = { isLoggedIn: false, accountRevision: 0, info: null };
+  fetchPersonalFm = async (params) => {
+    sent.push(params);
+    return [];
+  };
+  try {
+    // 两种操作都会推进 FM 会话世代：下一次请求按当前身份拿到全新状态，
+    // 旧会话的 mark_list / sync_point / 红心不再回传
+    const expectFreshState = async () => {
+      await store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
+      const login = sent.at(-1);
+      assert.equal(login.mark_list, undefined);
+      assert.equal(login.new_sync_point, undefined);
+      assert.equal(login.hash_like_list, undefined);
+      assert.deepEqual(snapshot(), {
+        scope: personalFmSync.resolvePersonalFmSyncScope(sessionUser, store.personalFmSessionEpoch),
+        markList: '',
+        syncPoint: 0,
+        likedHashes: [],
+      });
+    };
 
-  store.personalFmSync = oldState;
-  store.removePersonalFmQueue();
-  assert.deepEqual(snapshot(), { scope: '', markList: '', syncPoint: 0, likedHashes: [] });
+    const previousEpoch = store.personalFmSessionEpoch;
+    store.personalFmSync = oldState;
+    store.removePersonalFmQueue();
+    assert.equal(store.personalFmSessionEpoch, previousEpoch + 1);
+    await expectFreshState();
 
-  store.ensurePlaybackQueue(PERSONAL_FM_QUEUE_ID);
-  store.personalFmSync = oldState;
-  store.clearPlaybackQueue(PERSONAL_FM_QUEUE_ID);
-  assert.deepEqual(snapshot(), { scope: '', markList: '', syncPoint: 0, likedHashes: [] });
+    store.ensurePlaybackQueue(PERSONAL_FM_QUEUE_ID);
+    store.personalFmSync = oldState;
+    store.clearPlaybackQueue(PERSONAL_FM_QUEUE_ID);
+    assert.equal(store.personalFmSessionEpoch, previousEpoch + 2);
+    await expectFreshState();
+  } finally {
+    fetchPersonalFm = async () => [];
+  }
 });

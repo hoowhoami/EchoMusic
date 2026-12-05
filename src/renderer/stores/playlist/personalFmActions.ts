@@ -35,7 +35,6 @@ import {
   applyPersonalFmFeedback,
   applyPersonalFmSyncResponse,
   ensurePersonalFmSyncState,
-  resetPersonalFmSyncState as resetFmSyncState,
   withPersonalFmSyncParams,
   type PersonalFmSyncState,
 } from './personalFmSync';
@@ -420,15 +419,10 @@ export const personalFmActions = {
 
     return result;
   },
-  /** 清空 FM 会话同步态（账号切换、队列/会话重置时由各入口调用）。 */
-  resetPersonalFmSyncState(this: PersonalFmStoreShape) {
-    resetFmSyncState(this);
-  },
   updatePersonalFmMode(this: PersonalFmStoreShape, mode: PersonalFmMode) {
     const presentation = getPersonalFmModePresentation(mode);
     if (this.personalFmMode !== presentation.mode) {
       this.personalFmSessionEpoch++;
-      resetFmSyncState(this);
     }
     this.personalFmMode = presentation.mode;
     this.persistPersonalFmPreferences();
@@ -447,7 +441,6 @@ export const personalFmActions = {
     const presentation = getPersonalFmSongPoolPresentation(songPoolId);
     if (this.personalFmSongPoolId !== presentation.songPoolId) {
       this.personalFmSessionEpoch++;
-      resetFmSyncState(this);
     }
     this.personalFmSongPoolId = presentation.songPoolId;
     this.persistPersonalFmPreferences();
@@ -481,7 +474,6 @@ export const personalFmActions = {
       options?.songPoolId ?? previousPool,
     );
     this.personalFmSessionEpoch++;
-    resetFmSyncState(this);
     this.personalFmMode = presentation.mode;
     this.personalFmSongPoolId = songPoolPresentation.songPoolId;
     this.persistPersonalFmPreferences();
@@ -548,7 +540,6 @@ export const personalFmActions = {
     const presentation = getPersonalFmModePresentation(mode ?? this.personalFmMode);
     this.updatePersonalFmMode(presentation.mode);
     this.personalFmSessionEpoch++;
-    resetFmSyncState(this);
     const isCurrent = captureFmRequest(this);
     try {
       const songs = await this.fetchPersonalFmSongs({
@@ -633,7 +624,6 @@ export const personalFmActions = {
     const queue = ensurePersonalFmPlaybackQueue(this);
     if (options?.fresh) {
       this.personalFmSessionEpoch++;
-      resetFmSyncState(this);
       queue.songs = toRawSongList([]);
       queue.queuedNextTrackIds = [];
       queue.currentTrackId = null;

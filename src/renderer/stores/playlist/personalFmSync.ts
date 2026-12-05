@@ -51,14 +51,11 @@ export const resolvePersonalFmSyncScope = (
     sessionEpoch,
   ]);
 
-/** 显式清空（账号切换、FM 会话重置时调用）；下一次 ensure 会按当前身份重新建立。 */
-export const resetPersonalFmSyncState = (store: PersonalFmSyncStore) => {
-  store.personalFmSync = createPersonalFmSyncState();
-};
-
 /**
- * 读取当前会话的同步态；scope 不一致说明状态属于旧账号/旧会话，先整体清空再返回新状态。
- * 作为兜底，即使调用方漏了显式 reset，也不会把上一账号的 mark_list / 红心串到当前账号。
+ * 读取当前会话的同步态；scope 不一致说明状态属于旧账号/旧会话，整体作废后返回新状态。
+ * 这是同步态唯一的清空入口：账号会话（登录态 / accountRevision / userid / token）或
+ * FM 会话世代任一变化，下一次调用都会丢弃旧的 mark_list / sync_point / 红心，
+ * 各调用点推进世代或切换账号即可，不需要再显式 reset。
  */
 export const ensurePersonalFmSyncState = (
   store: PersonalFmSyncStore,
