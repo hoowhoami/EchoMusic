@@ -1978,6 +1978,55 @@ impl Task for LoadFileTask {
                 );
                 match new_decoder {
                     Ok(decoder) => {
+                        if !plan.config.can_reuse_mix_sample_rate(
+                            decoder.source_sample_rate(),
+                            plan.shared.mix_format.sample_rate,
+                        ) {
+                            let shared = plan.shared.clone();
+                            let interrupt_for_validation = interrupt.clone();
+                            // 丢弃探测解码器会取消其令牌，重新打开必须绑定新的可取消请求。
+                            let interrupt = Arc::new(AtomicBool::new(false));
+                            let interrupt_for_restart = interrupt.clone();
+                            let restart =
+                                call_core_command("restart-load-sample-rate", move |runtime| {
+                                    if !runtime.source_open_is_current(
+                                        open_request_seq,
+                                        &interrupt_for_validation,
+                                    ) || runtime.latest_load_seq != seq
+                                        || !runtime.session.as_ref().is_some_and(|session| {
+                                            Arc::ptr_eq(&session.shared, &shared)
+                                        })
+                                    {
+                                        return Ok(None);
+                                    }
+                                    let output = runtime
+                                        .session
+                                        .as_mut()
+                                        .and_then(|session| session.output_thread.take());
+                                    runtime.stop_session();
+                                    runtime.begin_source_open(open_request_seq, interrupt_for_restart);
+                                    Ok(Some((runtime.pause_on_device_disconnect, output)))
+                                })?;
+                            let Some((pause_on_device_disconnect, output)) = restart else {
+                                return Ok(());
+                            };
+                            if let Some(output) = output {
+                                output.shutdown();
+                            }
+                            drop(decoder);
+                            return replace_source_async(
+                                url,
+                                audio_stream,
+                                seq,
+                                0.0,
+                                plan.config,
+                                plan.dsp_settings,
+                                plan.spatial_file_path,
+                                pause_on_device_disconnect,
+                                open_request_seq,
+                                interrupt,
+                            );
+                        }
                         let embedded_metadata = decoder.embedded_metadata();
                         let duration = decoder.duration_secs();
                         let source_sample_format = decoder.source_sample_format();

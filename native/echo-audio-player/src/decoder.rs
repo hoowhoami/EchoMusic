@@ -252,6 +252,10 @@ impl DecoderData {
         self.source_sample_format
     }
 
+    pub fn source_sample_rate(&self) -> u32 {
+        source_sample_rate(self.reader.source_info())
+    }
+
     pub fn mix_sample_rate(&self) -> u32 {
         self.mix_sample_rate
     }

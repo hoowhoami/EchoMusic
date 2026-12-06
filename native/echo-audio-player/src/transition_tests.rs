@@ -25,15 +25,27 @@ impl TestWav {
     /// Stereo 16-bit WAV with `secs` seconds of a tone, optional leading/trailing silence
     /// and a kick on every beat at `bpm` (so the analyzer finds a grid).
     fn new(secs: f64, tone_hz: f32, bpm: f32, lead_silence: f64, tail_silence: f64) -> Self {
-        let frames = (secs * f64::from(SR)) as usize;
+        Self::with_sample_rate(SR, secs, tone_hz, bpm, lead_silence, tail_silence)
+    }
+
+    fn with_sample_rate(
+        sample_rate: u32,
+        secs: f64,
+        tone_hz: f32,
+        bpm: f32,
+        lead_silence: f64,
+        tail_silence: f64,
+    ) -> Self {
+        let frames = (secs * f64::from(sample_rate)) as usize;
         let beat = 60.0 / f64::from(bpm);
         let mut samples = Vec::with_capacity(frames * 2);
         for frame in 0..frames {
-            let t = frame as f64 / f64::from(SR);
+            let t = frame as f64 / f64::from(sample_rate);
             let mut value = 0.0f32;
             if t >= lead_silence && t < secs - tail_silence {
-                value =
-                    (2.0 * std::f32::consts::PI * tone_hz * frame as f32 / SR as f32).sin() * 0.25;
+                value = (2.0 * std::f32::consts::PI * tone_hz * frame as f32 / sample_rate as f32)
+                    .sin()
+                    * 0.25;
                 let beat_pos = ((t - lead_silence) / beat).fract() * beat;
                 if beat_pos < 0.05 {
                     let env = (-(beat_pos as f32) / 0.01).exp();
@@ -55,8 +67,8 @@ impl TestWav {
         wav.extend_from_slice(&16u32.to_le_bytes());
         wav.extend_from_slice(&1u16.to_le_bytes());
         wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&SR.to_le_bytes());
-        wav.extend_from_slice(&(SR * 4).to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
         wav.extend_from_slice(&4u16.to_le_bytes());
         wav.extend_from_slice(&16u16.to_le_bytes());
         wav.extend_from_slice(b"data");
@@ -94,6 +106,106 @@ fn open(url: &str) -> DecoderData {
         &crate::stream::StreamOptions::default(),
     )
     .expect("open test wav")
+}
+
+#[test]
+fn exclusive_auto_preparation_rejects_rate_changes_but_keeps_same_rate_gapless() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    set_mode(TransitionMode::None, 0.0);
+    for source_rate in [44_100, 48_000, 96_000] {
+        let wav = TestWav::with_sample_rate(source_rate, 0.2, 440.0, 120.0, 0.0, 0.0);
+        for (exclusive, policy) in [
+            (true, config::AudioSampleratePolicy::Auto),
+            (false, config::AudioSampleratePolicy::Auto),
+            (true, config::AudioSampleratePolicy::Fixed(48_000)),
+        ] {
+            let config = PlayerConfig {
+                exclusive_output: exclusive,
+                audio_samplerate: policy,
+                ..PlayerConfig::default()
+            };
+            let interrupt = PreparationCancellation::default();
+            let result = prepare_transition_audio(
+                48_000,
+                PreparedTransitionInputs {
+                    next_url: &wav.url(),
+                    next_audio_stream_ordinal: None,
+                    current_url: None,
+                    current_audio_stream_ordinal: None,
+                    current_duration_secs: None,
+                    config: &config,
+                    interrupt: &interrupt,
+                },
+            );
+            if exclusive && policy == config::AudioSampleratePolicy::Auto && source_rate != 48_000 {
+                assert!(result.err().unwrap().contains("requires output restart"));
+            } else {
+                let audio = result.expect("compatible gapless source");
+                assert_eq!(audio.decoder.source_sample_rate(), source_rate);
+                assert_eq!(audio.decoder.mix_sample_rate(), 48_000);
+                assert!(!audio.predecoded.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn exclusive_auto_loads_follow_each_track_rate_with_gapless_disabled_or_weak() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for (exclusive, policy, gapless) in [
+        (true, config::AudioSampleratePolicy::Auto, GaplessAudioPolicy::No),
+        (true, config::AudioSampleratePolicy::Auto, GaplessAudioPolicy::Weak),
+        (true, config::AudioSampleratePolicy::Fixed(48_000), GaplessAudioPolicy::Weak),
+        (false, config::AudioSampleratePolicy::Auto, GaplessAudioPolicy::Weak),
+    ] {
+        initialize(None).unwrap();
+        let mut previous = Arc::new(SharedAudio::new(
+            MixFormat::stereo_f32(48_000),
+            0.2,
+            8.0,
+            &DspSettings::default(),
+        ));
+        let shared = previous.clone();
+        call_core_command("test-sample-rate-session", move |runtime| {
+            runtime.config.exclusive_output = exclusive;
+            runtime.config.audio_samplerate = policy;
+            runtime.config.gapless_audio = gapless;
+            runtime.config.audio_device = "echo-test-nonexistent-output".to_string();
+            runtime.session = Some(PlaybackSession {
+                shared: shared.clone(),
+                output_thread: None,
+                filter_thread: None,
+                decode_thread: None,
+                decode_commands: None,
+                position_thread: None,
+            });
+            set_current_shared(Some(shared));
+            Ok(())
+        })
+        .unwrap();
+        for (index, source_rate) in [96_000, 44_100, 48_000, 48_000].into_iter().enumerate() {
+            let wav = TestWav::with_sample_rate(source_rate, 0.2, 440.0, 120.0, 0.0, 0.0);
+            begin_source_change().unwrap();
+            crate::load_file_task_for_test(wav.url(), index as u64 + 1)
+                .compute()
+                .expect("source loads without a physical output");
+            let current = current_shared().unwrap();
+            let expected_rate = if exclusive && policy == config::AudioSampleratePolicy::Auto {
+                source_rate
+            } else {
+                48_000
+            };
+            assert_eq!(current.mix_format.sample_rate, expected_rate);
+            assert_eq!(
+                Arc::ptr_eq(&previous, &current),
+                gapless == GaplessAudioPolicy::Weak
+                    && previous.mix_format.sample_rate == expected_rate
+            );
+            assert!(!current.should_stop_decoding());
+            previous = current;
+        }
+        destroy().unwrap();
+    }
 }
 
 #[test]
