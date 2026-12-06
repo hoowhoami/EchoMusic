@@ -164,6 +164,7 @@ pub fn validate_output_device(device_name: &str, exclusive: bool) -> Result<(), 
         return crate::device::platform_linux::validate_alsa_exclusive_output(
             device_name,
             sample_rate,
+            false,
         );
     }
 
@@ -269,25 +270,12 @@ fn select_output_device(host: &cpal::Host, name: &str, _exclusive: bool) -> Opti
 #[cfg(target_os = "linux")]
 fn select_alsa_exclusive_output_device(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
     let name = crate::device::platform_linux::linux_device_selector(name);
-    let wants_default = is_default_device_name(name);
-    let selector = parse_device_key(name);
-    let mut occurrence = 0usize;
+    // 与 `resolve_alsa_exclusive_device_name` 落到同一个 PCM，探测出的采样率才是实际打开设备的。
+    let resolved = crate::device::platform_linux::resolve_alsa_exclusive_device_name(name)?;
     host.output_devices().ok()?.find(|device| {
-        let Some(device_name) = device_display_name(device) else {
-            return false;
-        };
-        if !crate::device::platform_linux::is_alsa_hardware_pcm(&device_name) {
-            return false;
-        }
-        if wants_default {
-            return device.default_output_config().is_ok();
-        }
-        if !device_name_matches_key(&device_name, &selector) {
-            return false;
-        }
-        let matched = occurrence == selector.occurrence && device.default_output_config().is_ok();
-        occurrence += 1;
-        matched
+        crate::device::platform_linux::alsa_pcm_id(device).is_some_and(|pcm_id| {
+            crate::device::platform_linux::alsa_exclusive_pcm_matches(&pcm_id, &resolved)
+        })
     })
 }
 
