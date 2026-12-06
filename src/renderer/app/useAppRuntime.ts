@@ -9,8 +9,14 @@ import { useUserStore } from '@/stores/user';
 import { waitForSqlitePersistHydration } from '@/stores/sqlitePersist';
 import { normalizeQuality } from '@/stores/player/utils';
 import { setupStartupPluginUpdateCheck } from '@/stores/pluginUpdates';
+import {
+  ensurePersonalFmProfile,
+  loadPersonalFmGarbage,
+  loadPersonalFmProfile,
+} from '@/stores/playlist/personalFmProfile';
 import { registerContentBlacklistIntegration } from '@/services/contentBlacklistIntegration';
 import { installWindowFrame } from '@/utils/windowFrame';
+import { resolveAccountId } from '@/utils/userSession';
 import { setOpenThemesHandler } from '@/theme/registry';
 import { settingsDialogOpen } from '@/composables/useSettingsDialog';
 import { createAppLifetime } from './lifetime';
@@ -118,6 +124,13 @@ export function useAppRuntime(isMiniPlayerRoute: Readonly<Ref<boolean>>) {
       historyStore.hydrate(),
     ]);
     if (!lifetime.active) return;
+    // 私人 FM 画像先只读 KV（本地 IPC，毫秒级），保证首次进入 FM 时内存里已有完整歌单；
+    // 过期时的网络刷新延后到 2s 定时器，避免和启动阶段争抢请求。
+    if (userStore.isLoggedIn) {
+      const accountId = resolveAccountId(userStore);
+      void loadPersonalFmProfile(accountId);
+      void loadPersonalFmGarbage(accountId);
+    }
     const recoveredLiveSession = await activePlayer.init();
     if (!lifetime.active) return;
 
@@ -175,6 +188,18 @@ export function useAppRuntime(isMiniPlayerRoute: Readonly<Ref<boolean>>) {
     }
     void refreshPlugins();
     share.scheduleClipboardShareCheck();
+    // 预热私人 FM 画像：真实账号歌单拉取较慢，提前缓存后首次进入 FM 就能带完整 client_playlist
+    if (userStore.isLoggedIn) {
+      const timer = window.setTimeout(() => {
+        // 调度时已登录不代表现在仍登录：2 秒内退出的话不能再用未登录状态去拉歌单列表，
+        // 否则画像会写到匿名账号（"0"）的键下。
+        if (!userStore.isLoggedIn) return;
+        const accountId = resolveAccountId(userStore);
+        void ensurePersonalFmProfile(accountId);
+        void loadPersonalFmGarbage(accountId);
+      }, 2000);
+      lifetime.add(() => window.clearTimeout(timer));
+    }
   });
 
   watch(
@@ -189,6 +214,12 @@ export function useAppRuntime(isMiniPlayerRoute: Readonly<Ref<boolean>>) {
     () => userStore.accountRevision,
     () => {
       void historyStore.hydrate();
+      // 切号后按新账号重新读取/刷新私人 FM 画像缓存
+      if (userStore.isLoggedIn) {
+        const accountId = resolveAccountId(userStore);
+        void ensurePersonalFmProfile(accountId);
+        void loadPersonalFmGarbage(accountId);
+      }
     },
   );
   watch(

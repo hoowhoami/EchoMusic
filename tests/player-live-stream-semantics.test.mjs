@@ -255,6 +255,10 @@ function playbackFixture({ live }) {
     '../../../shared/playbackQueueExecution': { consumePlayedQueuedNextTrack: () => null },
     '@/utils/song': { isPlayableSong: () => true },
     '@/utils/player': { normalizePlayerErrorPayload: (error) => error },
+    '@/utils/historySource': {
+      HISTORY_SOURCE_BIT: { personalFm: 128 },
+      resolveHistorySourceBit: () => 0,
+    },
     ...playlistMocks,
     './utils': {
       buildMediaMeta: (track) => ({ title: track?.name }),

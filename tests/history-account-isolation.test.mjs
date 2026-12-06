@@ -71,6 +71,7 @@ const createStorage = ({ entriesByAccount = {}, totalsByAccount = {} } = {}) => 
         playCount: 1,
         historyKey: `${payload.song.id}:${payload.playedAt}`,
         listenedMs: 0,
+        source: payload.source ?? 0,
       };
     },
     async addHistoryListenTime(payload) {
@@ -201,4 +202,17 @@ test('first hydrate in flight when switching accounts never exposes the old acco
     ['2'],
   );
   assert.equal(store.listenedTotalMs, 3_400);
+});
+
+test('recordPlay forwards the playback source bit and keeps it on the local entry', async () => {
+  const user = vue.reactive(userSession(101, 1));
+  const storage = createStorage({ entriesByAccount: { 101: [] }, totalsByAccount: { 101: 0 } });
+  const store = setup(storage, user);
+  await store.hydrate();
+
+  await store.recordPlay({ id: '9', mixSongId: 9, name: 'Song 9' }, { source: 128 });
+
+  const record = storage.calls.find(([type]) => type === 'record')?.[1];
+  assert.equal(record?.source, 128);
+  assert.equal(store.entries[0]?.source, 128);
 });

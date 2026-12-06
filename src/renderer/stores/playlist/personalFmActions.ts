@@ -2,11 +2,25 @@ import { getPersonalFm, type PersonalFmParams } from '@/api/music';
 import type { Song } from '@/models/song';
 import { extractList } from '@/utils/extractors';
 import logger from '@/utils/logger';
-import { captureUserSession } from '@/utils/userSession';
+import { captureUserSession, resolveAccountId } from '@/utils/userSession';
 import { useUserStore } from '@/stores/user';
+import { useHistoryStore } from '@/stores/historyStore';
 import { isPlayableSong } from '@/utils/song';
 import { mapTopSong } from '@/utils/mappers';
 import { PERSONAL_FM_MODE, PERSONAL_FM_QUEUE_ID } from './constants';
+import {
+  buildPersonalFmClientPlaylist,
+  DEFAULT_HISTORY_LIMIT,
+  toPersonalFmCollectTracks,
+} from './personalFmClientPlaylist';
+import {
+  ensurePersonalFmProfile,
+  getPersonalFmCollectPlaylists,
+  getPersonalFmGarbageSnapshot,
+  getPersonalFmProfileSnapshot,
+  loadPersonalFmGarbage,
+  updatePersonalFmGarbage,
+} from './personalFmProfile';
 import {
   appendQueueSong,
   dedupeSongs,
@@ -17,6 +31,14 @@ import {
   resolveSongQueueKey,
   toRawSongList,
 } from './helpers';
+import {
+  applyPersonalFmFeedback,
+  applyPersonalFmSyncResponse,
+  ensurePersonalFmSyncState,
+  nextPersonalFmRequestSeq,
+  withPersonalFmSyncParams,
+  type PersonalFmSyncState,
+} from './personalFmSync';
 import type {
   PersonalFmAction,
   PersonalFmMode,
@@ -54,6 +76,33 @@ const rememberOnce = (ledger: WeakMap<object, Set<string>>, store: object, key: 
   return true;
 };
 
+/** 插件/自定义曲目没有酷狗 hash 语义，不进入官方 client_playlist。 */
+const isCustomSong = (song: Song): boolean => Boolean(song.sourceId || song.pluginSource);
+
+/** 读取最近 500 条本地播放历史，作为官方 A=3/4 来源。 */
+const readHistoryTracks = () => {
+  try {
+    return useHistoryStore()
+      .getAllEntries()
+      .filter((entry) => !isCustomSong(entry.song))
+      .slice(0, DEFAULT_HISTORY_LIMIT)
+      .map((entry) => ({
+        hash: entry.song.hash,
+        mixSongId: entry.song.mixSongId,
+        lastPlayedAt: entry.lastPlayedAt,
+        listenedMs: entry.listenedMs,
+        // 歌曲时长（秒转毫秒）与播放次数用于按“单次平均实听”判定完整播放
+        durationMs: entry.song.duration * 1000,
+        playCount: entry.playCount,
+        source: entry.source,
+      }));
+  } catch (error) {
+    // 测试或应用初始化早期 Pinia 尚未就绪时不影响 FM 主流程
+    logger.warn('PlaylistStore', 'Read local history for client playlist failed:', error);
+    return [];
+  }
+};
+
 type PersonalFmStoreShape = {
   activeQueueId: string;
   ensurePlaybackQueue: (
@@ -70,8 +119,12 @@ type PersonalFmStoreShape = {
     },
   ) => PlaybackQueueState;
   fetchPersonalFmSongs: (params?: PersonalFmParams) => Promise<Song[]>;
+  favorites?: Song[];
+  /** 收藏是否已全量加载；未加载时回退到画像缓存里的“我喜欢”歌单 */
+  favoritesLoaded?: boolean;
   personalFmBuffer: Song[];
   personalFmSessionEpoch: number;
+  personalFmSync: PersonalFmSyncState;
   personalFmMode: PersonalFmMode;
   personalFmSongPoolId: PersonalFmSongPoolId;
   playbackQueues: PlaybackQueueState[];
@@ -161,6 +214,57 @@ const buildPersonalFmParams = (
 
   return params;
 };
+
+/**
+ * 官方 client_playlist 的 A=5 来源：把 garbage / cancel_garbage 记进本地垃圾桶（账号隔离，异步落 KV）。
+ * 播放器的「不喜欢」经 reportPersonalFmAdvance 上报，红心类反馈经 reportPersonalFmFeedback 上报，
+ * 两条路径共用这一处，避免只挂在其中一条上而另一条漏记。
+ */
+const recordPersonalFmGarbage = (action: PersonalFmAction | undefined, track?: Song | null) => {
+  if (action !== 'garbage' && action !== 'cancel_garbage') return;
+  void updatePersonalFmGarbage(track, action === 'cancel_garbage');
+};
+
+/**
+ * FM 会话启动（login / change_song_pool）时用真实数据构造官方 client_playlist，
+ * 数据来自账号歌单 + 我喜欢 + 本地播放历史 + FM 垃圾桶；调用方显式传入时不参与。
+ * 它只是推荐画像：任何一步出错都降级为不带，绝不能让会话启动请求发不出去。
+ */
+const buildSessionClientPlaylist = (
+  store: Pick<PersonalFmStoreShape, 'favorites' | 'favoritesLoaded'>,
+  params: PersonalFmParams,
+): ReturnType<typeof buildPersonalFmClientPlaylist> | null => {
+  if (params.client_playlist !== undefined) return null;
+  if (params.action !== 'login' && params.action !== 'change_song_pool') return null;
+  if (!useUserStore().isLoggedIn) return null;
+  try {
+    const accountId = resolveAccountId(useUserStore());
+    // 只读内存快照，绝不在发请求前 await：保持 FM 会话启动的既有请求时序。
+    // 启动预热与应用启动时的 hint 负责把 KV 缓存载入内存；缺失时后台补拉。
+    const profile = getPersonalFmProfileSnapshot(accountId);
+    void ensurePersonalFmProfile(accountId);
+    void loadPersonalFmGarbage(accountId);
+    const favoriteSongs = (store.favorites ?? []).filter((song) => !isCustomSong(song));
+    const playlist = buildPersonalFmClientPlaylist({
+      playlists: getPersonalFmCollectPlaylists(profile),
+      // 收藏已全量加载时用实时数据替换缓存里的“我喜欢”；未加载时沿用缓存
+      likedTracks: store.favoritesLoaded ? toPersonalFmCollectTracks(favoriteSongs) : undefined,
+      history: readHistoryTracks(),
+      garbage: getPersonalFmGarbageSnapshot(accountId),
+    });
+    return playlist.length > 0 ? playlist : null;
+  } catch (error) {
+    // 画像缓存形状异常等构造失败只影响推荐质量，降级为不带 client_playlist 继续
+    logger.warn('PlaylistStore', 'Build client playlist failed:', error);
+    return null;
+  }
+};
+
+const createPersonalFmTimeoutError = () =>
+  Object.assign(new Error('Personal FM request timed out'), { name: 'PersonalFmTimeoutError' });
+
+const isPersonalFmTimeoutError = (error: unknown): boolean =>
+  error instanceof Error && error.name === 'PersonalFmTimeoutError';
 
 export const personalFmActions = {
   peekNextPersonalFmCandidate(
@@ -282,6 +386,7 @@ export const personalFmActions = {
     if (!rememberOnce(fmFeedback, this, `${epoch}|${occurrence}`)) return Promise.resolve(0);
     const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
     if (!queue) return Promise.resolve(0);
+    recordPersonalFmGarbage(options.action, options.track);
     return this.fetchPersonalFmSongs(
       buildPersonalFmParams(queue, options.track, this.personalFmBuffer.length, options),
     )
@@ -306,6 +411,10 @@ export const personalFmActions = {
       queue?.songs.find((song) => String(song.id) === String(queue.currentTrackId ?? '')) ??
       null;
     if (!queue || !target || !isCurrentPersonalFmTrack(queue, target)) return Promise.resolve(0);
+    // 只有当前 FM 曲目的红心/取消红心才计入本会话 hash_like_list；
+    // 普通歌单收藏会因上面的归属校验直接返回，不会污染 FM 同步态。
+    applyPersonalFmFeedback(ensurePersonalFmSyncState(this, useUserStore()), action, target);
+    recordPersonalFmGarbage(action, target);
     const current =
       queue.songs.find((song) => String(song.id) === String(queue.currentTrackId ?? '')) ?? target;
     const marked = resolvePersonalFmCurMark(target)
@@ -362,7 +471,9 @@ export const personalFmActions = {
   },
   updatePersonalFmMode(this: PersonalFmStoreShape, mode: PersonalFmMode) {
     const presentation = getPersonalFmModePresentation(mode);
-    if (this.personalFmMode !== presentation.mode) this.personalFmSessionEpoch++;
+    if (this.personalFmMode !== presentation.mode) {
+      this.personalFmSessionEpoch++;
+    }
     this.personalFmMode = presentation.mode;
     this.persistPersonalFmPreferences();
     const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
@@ -378,7 +489,9 @@ export const personalFmActions = {
   },
   updatePersonalFmSongPool(this: PersonalFmStoreShape, songPoolId?: PersonalFmSongPoolId | number) {
     const presentation = getPersonalFmSongPoolPresentation(songPoolId);
-    if (this.personalFmSongPoolId !== presentation.songPoolId) this.personalFmSessionEpoch++;
+    if (this.personalFmSongPoolId !== presentation.songPoolId) {
+      this.personalFmSessionEpoch++;
+    }
     this.personalFmSongPoolId = presentation.songPoolId;
     this.persistPersonalFmPreferences();
     const queue = this.playbackQueues.find((item) => item.id === PERSONAL_FM_QUEUE_ID);
@@ -497,15 +610,69 @@ export const personalFmActions = {
   },
   async fetchPersonalFmSongs(this: PersonalFmStoreShape, params: PersonalFmParams = {}) {
     const isCurrent = captureFmRequest(this);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const response = await Promise.race([
-      getPersonalFm(params),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Personal FM request timed out')), 10_000);
-      }),
-    ]).finally(() => clearTimeout(timer));
+    // 所有 FM 请求统一在这里合并会话同步态，避免遗漏 login / 模式切换等直接调用点。
+    const syncParams = withPersonalFmSyncParams(
+      params,
+      ensurePersonalFmSyncState(this, useUserStore()),
+    );
+    const clientPlaylist = buildSessionClientPlaylist(this, params);
+    // 每次真正发出的请求（含降级重试）各取一个序号，最终采用的响应属于最后发出的那一次
+    let responseSeq: number | undefined;
+    const request = async (withPlaylist: boolean) => {
+      responseSeq = nextPersonalFmRequestSeq();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          getPersonalFm(
+            withPlaylist && clientPlaylist
+              ? { ...syncParams, client_playlist: clientPlaylist }
+              : syncParams,
+          ),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(createPersonalFmTimeoutError()), 10_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    let response: unknown;
+    if (!clientPlaylist) {
+      response = await request(false);
+    } else {
+      // client_playlist 只是推荐画像：携带它失败或换不来任何推荐时降级为不带，重试一次，
+      // 不让画像问题拖垮 FM 会话启动。超时说明网络本身有问题，与画像无关，不重试。
+      try {
+        response = await request(true);
+      } catch (error) {
+        // 会话已失效时与迟到响应同样按空结果处理，不再补发请求
+        if (!isCurrent()) return [];
+        if (isPersonalFmTimeoutError(error)) throw error;
+        logger.warn(
+          'PlaylistStore',
+          'Personal FM session start failed with client_playlist, retrying without it:',
+          error,
+        );
+        response = await request(false);
+      }
+      if (isCurrent() && extractList(response).length === 0) {
+        logger.warn(
+          'PlaylistStore',
+          'Personal FM session start returned no songs with client_playlist, retrying without it',
+        );
+        response = await request(false);
+      }
+    }
     if (!isCurrent()) return [];
 
+    // 旧账号/旧会话的迟到响应不能覆盖当前同步态；
+    // 同一会话内先发出而后返回的旧响应也由请求序号挡下，不能盖掉较新的 mark_list / sync_point。
+    applyPersonalFmSyncResponse(
+      ensurePersonalFmSyncState(this, useUserStore()),
+      response,
+      responseSeq,
+    );
     return extractList(response).map((item) => mapTopSong(item));
   },
   async startPersonalFm(

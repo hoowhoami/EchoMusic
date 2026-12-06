@@ -57,3 +57,15 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+      # echo-sqlite-store 的 Rust 单测此前从未在 CI 里执行。runner 预装 Rust 稳定工具链，
+      # 这里只测这一个 crate，不引入打包步骤（打包仍由 build.yml 负责）。
+      # 用例共用全局数据库连接，必须串行执行。
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/echo-sqlite-store
+
+      - name: Test echo-sqlite-store (Rust)
+        working-directory: native/echo-sqlite-store
+        run: cargo test --lib -- --test-threads=1

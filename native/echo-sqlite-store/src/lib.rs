@@ -103,6 +103,7 @@ const PLAY_HISTORY_BODY: &str = r#"
           last_played_at INTEGER NOT NULL,
           play_count INTEGER NOT NULL DEFAULT 1,
           listened_ms INTEGER NOT NULL DEFAULT 0,
+          source INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (account_id, song_key),
           UNIQUE (account_id, history_key),
           FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
@@ -206,6 +207,18 @@ fn ensure_play_history_columns(connection: &Connection) -> NativeResult<()> {
             [],
         ))?;
     }
+    // source 保存官方私 FM 的播放入口来源位（s 字段），老数据统一为 0。
+    let has_source: i64 = map_sql(connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('play_history') WHERE name = 'source'",
+        [],
+        |row| row.get(0),
+    ))?;
+    if has_source == 0 {
+        map_sql(connection.execute(
+            "ALTER TABLE play_history ADD COLUMN source INTEGER NOT NULL DEFAULT 0",
+            [],
+        ))?;
+    }
     Ok(())
 }
 
@@ -227,9 +240,9 @@ fn ensure_play_history_accounts(connection: &Connection) -> NativeResult<()> {
         map_sql(tx.execute_batch(
             r#"
             INSERT INTO play_history_by_account (
-              account_id, song_key, history_key, last_played_at, play_count, listened_ms
+              account_id, song_key, history_key, last_played_at, play_count, listened_ms, source
             )
-            SELECT '', song_key, history_key, last_played_at, play_count, listened_ms
+            SELECT '', song_key, history_key, last_played_at, play_count, listened_ms, source
             FROM play_history;
             DROP TABLE play_history;
             ALTER TABLE play_history_by_account RENAME TO play_history;
@@ -1053,6 +1066,7 @@ fn history_entry_from_row(
     last_played_at: i64,
     play_count: i64,
     listened_ms: i64,
+    source: i64,
     payload_json: String,
 ) -> Value {
     let mut song = parse_json_fallback(&payload_json, json!({}));
@@ -1070,6 +1084,7 @@ fn history_entry_from_row(
         "lastPlayedAt": last_played_at,
         "playCount": play_count,
         "listenedMs": listened_ms,
+        "source": source,
         "historyKey": history_key,
     })
 }
@@ -1085,7 +1100,8 @@ fn history_entries_json(
     let mut stmt = map_sql(connection.prepare(
         r#"
         SELECT play_history.history_key, play_history.last_played_at,
-               play_history.play_count, play_history.listened_ms, songs.payload_json
+               play_history.play_count, play_history.listened_ms, play_history.source,
+               songs.payload_json
         FROM play_history
         INNER JOIN songs ON songs.song_key = play_history.song_key
         WHERE play_history.account_id = ?
@@ -1101,6 +1117,7 @@ fn history_entries_json(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         }),
     )?;
@@ -1122,7 +1139,8 @@ fn history_entry_json_by_song_key(
             .query_row(
                 r#"
                 SELECT play_history.history_key, play_history.last_played_at,
-                       play_history.play_count, play_history.listened_ms, songs.payload_json
+                       play_history.play_count, play_history.listened_ms, play_history.source,
+                       songs.payload_json
                 FROM play_history
                 INNER JOIN songs ON songs.song_key = play_history.song_key
                 WHERE play_history.account_id = ? AND play_history.song_key = ?
@@ -1135,6 +1153,7 @@ fn history_entry_json_by_song_key(
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
@@ -1614,6 +1633,9 @@ pub fn history_record_play(payload_json: String) -> NativeResult<String> {
         .clone();
     let played_at = int_prop(&payload, "playedAt", now_ms());
     let max_entries = int_prop(&payload, "maxEntries", 500);
+    // 官方私 FM 来源位是位掩码（1=搜索、8=最近播放、128=私人FM、256=每日推荐…），
+    // 0 表示来源未知；未知来源不覆盖已记录的已知来源。
+    let source = int_prop(&payload, "source", 0).clamp(0, 0xffff);
     let history_key = history_key_for_song(&song, played_at);
 
     with_connection_mut(|connection| {
@@ -1631,20 +1653,25 @@ pub fn history_record_play(payload_json: String) -> NativeResult<String> {
         map_sql(tx.execute(
             r#"
             INSERT INTO play_history (
-              account_id, song_key, history_key, last_played_at, play_count
+              account_id, song_key, history_key, last_played_at, play_count, source
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, song_key) DO UPDATE SET
               history_key = excluded.history_key,
               last_played_at = excluded.last_played_at,
-              play_count = excluded.play_count
+              play_count = excluded.play_count,
+              source = CASE
+                WHEN excluded.source != 0 THEN excluded.source
+                ELSE play_history.source
+              END
             "#,
             params![
                 account.as_str(),
                 song_key.as_str(),
                 history_key,
                 played_at,
-                play_count
+                play_count,
+                source
             ],
         ))?;
         prune_history(&tx, &account, max_entries)?;
@@ -1797,12 +1824,15 @@ pub fn history_adopt_legacy(payload_json: Option<String>) -> NativeResult<String
         if pending_entries > 0 {
             // 合并而不是覆盖：同一首歌如果该账号已经有较新的条目（例如降级后再升级），
             // 累加次数与时长、保留较新的播放时间，history_key 也沿用账号现有条目。
+            // source 一并带出，保持与建表迁移、history_record_play 的列清单一致：
+            // 未归属旧行（account_id = ''）只由升级迁移产生，普通读写不会落到空账号，
+            // 其 source 恒为 0，带上该列不改变过户结果，也无需参与冲突合并。
             map_sql(tx.execute(
                 r#"
                 INSERT INTO play_history (
-                  account_id, song_key, history_key, last_played_at, play_count, listened_ms
+                  account_id, song_key, history_key, last_played_at, play_count, listened_ms, source
                 )
-                SELECT ?, song_key, history_key, last_played_at, play_count, listened_ms
+                SELECT ?, song_key, history_key, last_played_at, play_count, listened_ms, source
                 FROM play_history WHERE account_id = ''
                 ON CONFLICT(account_id, song_key) DO UPDATE SET
                   listened_ms = play_history.listened_ms + excluded.listened_ms,
@@ -2043,6 +2073,18 @@ mod tests {
         )
     }
 
+    fn record_play_payload_with_source(
+        account: &str,
+        mix_song_id: i64,
+        played_at: i64,
+        source: i64,
+    ) -> String {
+        format!(
+            r#"{{"accountId":"{account}","song":{},"playedAt":{played_at},"maxEntries":1000,"source":{source}}}"#,
+            song_payload(mix_song_id)
+        )
+    }
+
     fn add_listen_time_payload(mix_song_id: i64, listened_ms: i64) -> String {
         add_listen_time_payload_for("0", mix_song_id, listened_ms)
     }
@@ -2124,6 +2166,56 @@ mod tests {
                 "#,
             )
             .expect("write legacy schema");
+    }
+
+    /// 写入账号隔离早期版本的库结构：play_history 已带 account_id，但还没有 source 列。
+    /// 用于验证启动时的补列逻辑。
+    fn write_account_history_database_without_source(database_path: &std::path::Path) {
+        let previous = Connection::open(database_path).expect("open previous database");
+        previous
+            .execute_batch(
+                r#"
+                CREATE TABLE songs (
+                  song_key TEXT PRIMARY KEY,
+                  source_id TEXT,
+                  hash TEXT,
+                  title TEXT NOT NULL,
+                  artist TEXT NOT NULL DEFAULT '',
+                  album TEXT NOT NULL DEFAULT '',
+                  cover_url TEXT NOT NULL DEFAULT '',
+                  duration INTEGER NOT NULL DEFAULT 0,
+                  payload_json TEXT NOT NULL,
+                  updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE play_history (
+                  account_id TEXT NOT NULL DEFAULT '',
+                  song_key TEXT NOT NULL,
+                  history_key TEXT NOT NULL,
+                  last_played_at INTEGER NOT NULL,
+                  play_count INTEGER NOT NULL DEFAULT 1,
+                  listened_ms INTEGER NOT NULL DEFAULT 0,
+                  PRIMARY KEY (account_id, song_key),
+                  UNIQUE (account_id, history_key),
+                  FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
+                );
+                CREATE TABLE listen_totals (
+                  account_id TEXT PRIMARY KEY,
+                  listened_ms INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO songs (
+                  song_key, source_id, hash, title, artist, album, cover_url,
+                  duration, payload_json, updated_at
+                ) VALUES (
+                  'mx:21', '21', 'hash-21', 'Account Song', 'Tester', '', '',
+                  180, '{"id":"21","mixSongId":21,"name":"Account Song","artist":"Tester"}', 900
+                );
+                INSERT INTO play_history (
+                  account_id, song_key, history_key, last_played_at, play_count, listened_ms
+                ) VALUES ('101', 'mx:21', '21:900', 900, 4, 3_600);
+                INSERT INTO listen_totals (account_id, listened_ms) VALUES ('101', 3_600);
+                "#,
+            )
+            .expect("write previous schema");
     }
 
     #[test]
@@ -2305,6 +2397,33 @@ mod tests {
     }
 
     #[test]
+    fn history_record_play_keeps_known_source_and_unknown_does_not_overwrite() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-source");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        history_record_play(record_play_payload_with_source("0", 61, 1_000, 128))
+            .expect("record with source");
+        let entry = history_entries().as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["source"].as_i64(), Some(128));
+
+        // 未知来源（0）不能把已记录的已知来源覆盖掉
+        history_record_play(record_play_payload_with_source("0", 61, 2_000, 0))
+            .expect("record without source");
+        let entry = history_entries().as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["source"].as_i64(), Some(128));
+
+        history_record_play(record_play_payload_with_source("0", 61, 3_000, 2048))
+            .expect("record new source");
+        let entry = history_entries().as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["source"].as_i64(), Some(2048));
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
     fn initialize_migrates_legacy_history_without_listened_ms_column() {
         let _guard = test_db_lock();
         let root = temp_db_root("history-migrate");
@@ -2357,12 +2476,47 @@ mod tests {
         assert_eq!(entry["listenedMs"].as_i64(), Some(0));
         // 老库没有可回填的条目时长，终身累计从 0 起算
         assert_eq!(listen_total(), 0);
+        // source 列随迁移补出，老数据回填为 0（来源未知）
+        assert_eq!(entry["source"].as_i64(), Some(0));
         close();
 
         // 再次启动：补列逻辑幂等，不报错也不重置数据
         initialize(database_path.to_string_lossy().into_owned()).expect("reopen storage");
         assert_eq!(history_entries()[0]["listenedMs"].as_i64(), Some(0));
+        assert_eq!(history_entries()[0]["source"].as_i64(), Some(0));
         assert_eq!(listen_total(), 0);
+        close();
+
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn initialize_adds_source_column_to_account_isolated_history() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-source-column");
+        let database_path = root.join("storage.sqlite");
+        write_account_history_database_without_source(&database_path);
+
+        initialize(database_path.to_string_lossy().into_owned()).expect("migrate storage");
+        // 旧行原样可读，补出的 source 列按默认值回填为 0（来源未知）
+        let entries = history_entries_for("101");
+        let entry = entries.as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["playCount"].as_i64(), Some(4));
+        assert_eq!(entry["listenedMs"].as_i64(), Some(3_600));
+        assert_eq!(entry["source"].as_i64(), Some(0));
+
+        // 补列后的表可以正常记录已知来源
+        history_record_play(record_play_payload_with_source("101", 21, 1_500, 128))
+            .expect("record with source");
+        let entries = history_entries_for("101");
+        let entry = entries.as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["playCount"].as_i64(), Some(5));
+        assert_eq!(entry["source"].as_i64(), Some(128));
+        close();
+
+        // 再次启动：补列逻辑幂等，不会把已记录的来源重置为 0
+        initialize(database_path.to_string_lossy().into_owned()).expect("reopen storage");
+        assert_eq!(history_entries_for("101")[0]["source"].as_i64(), Some(128));
         close();
 
         fs::remove_dir_all(root).expect("cleanup test directory");

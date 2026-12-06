@@ -104,6 +104,7 @@ jobs:
             artifact_name: EchoMusic-Windows-arm64
             artifact_glob: |
               release/EchoMusic-*-Windows-Setup-arm64.exe
+              release/latest-win-arm64.yml
 
     steps:
       - name: Checkout code
@@ -377,6 +378,8 @@ jobs:
       - name: Verify Windows update metadata
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          RUNNER_ARCH_NAME: ${{ runner.arch }}
         run: |
           set -e
 
@@ -406,6 +409,17 @@ jobs:
             throw new Error('latest.yml is missing a positive files[0].size');
           }
 
+          // 每个构建任务只会产出本架构的安装包，清单指向的必须是本 runner 的架构；
+          // 否则发布时会合并出错误架构的清单。架构标识必须小写：electron-updater
+          // 的 findFile 用大小写敏感的 includes(process.arch) 匹配，大写会让 ARM64
+          // 客户端匹配失败并回退到第一个 .exe。
+          const expectedArch = process.env.RUNNER_ARCH_NAME === 'ARM64' ? 'arm64' : 'x64';
+          if (!path.basename(file.url).endsWith(`-${expectedArch}.exe`)) {
+            throw new Error(
+              `latest.yml points to ${file.url}, expected a lowercase -${expectedArch}.exe installer on the ${expectedArch} runner`,
+            );
+          }
+
           const artifactPath = path.join('release', file.url);
           if (!fs.existsSync(artifactPath)) {
             throw new Error(`latest.yml points to a missing installer: ${artifactPath}`);
@@ -418,6 +432,14 @@ jobs:
 
           console.log(`Windows update metadata verified: ${file.url} (${file.size} bytes)`);
           NODE
+
+      # electron-builder 在 Windows 上不区分架构，x64 与 ARM64 构建都会生成同名的
+      # latest.yml。ARM64 任务先改名为 latest-win-arm64.yml 再上传，避免发布任务
+      # merge-multiple 下载时被 x64 的同名清单覆盖；release 任务会合并两份清单。
+      - name: Stage Windows ARM64 update metadata
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: bash
+        run: cp release/latest.yml release/latest-win-arm64.yml
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -440,6 +462,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -448,6 +475,32 @@ jobs:
 
       - name: List downloaded artifacts
         run: find release-artifacts -maxdepth 2 -type f | sort
+
+      # Windows 的更新清单不带架构后缀（只有 Linux 才有 latest-linux-<arch>.yml），
+      # 两个 Windows 构建任务各自只会产出单架构清单。这里合并成一份同时列出
+      # x64/ARM64 安装包的 latest.yml：electron-updater 会优先选择 URL 中含
+      # process.arch 的安装包，缺少对应条目时才会退回第一个 .exe（即 beta.7
+      # ARM64 客户端误选 x64 安装包的原因）。
+      - name: Merge Windows update metadata
+        shell: bash
+        run: |
+          set -e
+          node scripts/merge-windows-update-metadata.mjs \
+            release-artifacts/latest.yml \
+            release-artifacts/latest-win-arm64.yml \
+            release-artifacts/latest.yml
+          # 合并结果必须同时列出双架构安装包。脚本的入口判定万一失效，它会静默以 0 退出
+          # 且不产出文件，这里独立复查，不能带着 x64 单架构清单发布。
+          for arch in x64 arm64; do
+            count=$(grep -c -E -- "^[[:space:]]*-?[[:space:]]*url:.*-${arch}\.exe" release-artifacts/latest.yml || true)
+            if [ "${count:-0}" != "1" ]; then
+              echo "ERROR: merged latest.yml must list exactly one -${arch}.exe installer, found ${count:-0}"
+              cat release-artifacts/latest.yml
+              exit 1
+            fi
+          done
+          # 中间文件不随 Release 发布
+          rm release-artifacts/latest-win-arm64.yml
 
       - name: Extract changelog for current version
         id: changelog

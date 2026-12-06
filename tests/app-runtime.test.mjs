@@ -75,6 +75,10 @@ function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {
     setPlayMode() {},
     refreshOutputDevices() {},
   });
+  // 登录态保持为同一个对象，便于用例在定时器触发前模拟退出登录
+  const user = { isLoggedIn: true, fetchUserInfoOnce: record('user.fetch') };
+  // 私人 FM 画像的调用记录：区分启动时的 KV 预读与 2s 定时器里的网络预热
+  const fmProfile = { ensure: [], loadGarbage: [] };
   const mocks = {
     vue: {
       ...vue,
@@ -99,10 +103,20 @@ function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {
         hydratePersonalFmPreferences: record('fm.hydrate'),
       }),
     },
-    '@/stores/historyStore': { useHistoryStore: () => ({ hydrate: record('history.hydrate') }) },
-    '@/stores/user': {
-      useUserStore: () => ({ isLoggedIn: true, fetchUserInfoOnce: record('user.fetch') }),
+    '@/stores/playlist/personalFmProfile': {
+      ensurePersonalFmProfile: (accountId) => {
+        fmProfile.ensure.push(accountId);
+        return Promise.resolve(null);
+      },
+      loadPersonalFmProfile: async () => null,
+      loadPersonalFmGarbage: (accountId) => {
+        fmProfile.loadGarbage.push(accountId);
+        return Promise.resolve([]);
+      },
     },
+    '@/utils/userSession': { resolveAccountId: () => '0' },
+    '@/stores/historyStore': { useHistoryStore: () => ({ hydrate: record('history.hydrate') }) },
+    '@/stores/user': { useUserStore: () => user },
     '@/stores/sqlitePersist': {
       waitForSqlitePersistHydration: async () => {
         events.push('hydrate');
@@ -183,6 +197,8 @@ function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {
     stop,
     player,
     activePlayer,
+    user,
+    fmProfile,
     events,
     disposals,
     timers,
@@ -317,7 +333,7 @@ test('late lyric initializer is disposed after unmount and delayed autoplay is c
   await f.mount();
   assert.deepEqual(
     [...f.timers.values()].map(({ delay }) => delay),
-    [300, 4000],
+    [300, 4000, 2000],
   );
   f.stop();
   desktopSync.resolve();
@@ -325,6 +341,31 @@ test('late lyric initializer is disposed after unmount and delayed autoplay is c
   assert.equal(f.disposals.filter((name) => name === 'desktop.sync').length, 1);
   assert.equal(f.timers.size, 0);
   assert.equal(f.events.includes('player.play'), false);
+});
+
+test('FM profile warm-up is skipped when the user logs out before the timer fires', async (t) => {
+  const f = setup(t);
+  await f.mount();
+  // 启动阶段只读一次 KV；拉歌单列表的预热在 2s 定时器里
+  assert.deepEqual(f.fmProfile.ensure, []);
+  assert.deepEqual(f.fmProfile.loadGarbage, ['0']);
+
+  // 定时器触发前退出登录
+  f.user.isLoggedIn = false;
+  for (const timer of f.timers.values()) timer.fn();
+
+  // 不能用未登录状态去拉歌单列表，并把画像写到匿名账号（"0"）的键下
+  assert.deepEqual(f.fmProfile.ensure, []);
+  assert.deepEqual(f.fmProfile.loadGarbage, ['0']);
+});
+
+test('FM profile warm-up runs after startup while the user stays logged in', async (t) => {
+  const f = setup(t);
+  await f.mount();
+  [...f.timers.values()].find(({ delay }) => delay === 2000).fn();
+
+  assert.deepEqual(f.fmProfile.ensure, ['0']);
+  assert.deepEqual(f.fmProfile.loadGarbage, ['0', '0']);
 });
 
 test('cleanup continues after a disposer fails and remains idempotent', () => {
