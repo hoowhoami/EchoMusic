@@ -1,4 +1,4 @@
-import { clipboard, screen, BrowserWindow } from 'electron';
+import { clipboard, screen, BrowserWindow, type NativeImage } from 'electron';
 import type { ShareCaptureRect } from '../../shared/share';
 import { ipcRegistry } from './registry';
 
@@ -26,6 +26,52 @@ const normalizeCaptureRect = (rect: ShareCaptureRect | undefined) => {
 };
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+/** 粘贴前回读校验：尺寸与像素必须和刚写入的图完全一致。 */
+const imagesMatch = (written: NativeImage, expected: NativeImage) => {
+  const writtenSize = written.getSize();
+  const expectedSize = expected.getSize();
+  if (writtenSize.width !== expectedSize.width || writtenSize.height !== expectedSize.height) {
+    return false;
+  }
+  return written.toBitmap().equals(expected.toBitmap());
+};
+
+const CLIPBOARD_WRITE_ATTEMPTS = 4;
+
+/**
+ * Windows 上剪贴板被其它进程短暂占用时，clipboard.writeImage 会静默失败且不抛错。
+ * 若直接返回成功，用户粘贴到的其实是上一次的旧图（听歌统计分享曾因此偶尔粘贴出
+ * 整窗截图等无关内容）。这里写入后回读校验，必要时重试；确认失败才报错。
+ */
+const writeClipboardImageVerified = async (image: NativeImage) => {
+  const matchesClipboard = () => {
+    try {
+      const written = clipboard.readImage();
+      return !written.isEmpty() && imagesMatch(written, image);
+    } catch {
+      // 剪贴板被占用时读取也可能抛错，按本次未确认处理
+      return false;
+    }
+  };
+
+  for (let attempt = 0; attempt < CLIPBOARD_WRITE_ATTEMPTS; attempt += 1) {
+    try {
+      clipboard.writeImage(image);
+    } catch {
+      // 写入抛错与静默失败同样按本次失败处理
+    }
+    if (matchesClipboard()) return true;
+    if (attempt < CLIPBOARD_WRITE_ATTEMPTS - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
+    }
+  }
+
+  // 最后一次重试后剪贴板可能刚被其它进程（如剪贴板管理器）短暂接管：
+  // 只补一次回读，不再重复写入，避免把已成功的图误报成失败。
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  return matchesClipboard();
+};
 
 export const registerShareHandlers = () => {
   ipcRegistry.registerHandler('share:copy', (_event, text: string) => {
@@ -58,8 +104,7 @@ export const registerShareHandlers = () => {
       const height = clamp(Math.round(captureRect.height * scale), 0, size.height - y);
       if (width <= 0 || height <= 0) return false;
 
-      clipboard.writeImage(image.crop({ x, y, width, height }));
-      return true;
+      return writeClipboardImageVerified(image.crop({ x, y, width, height }));
     },
   );
 };
