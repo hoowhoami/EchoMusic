@@ -220,9 +220,17 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
         apply_prepared_source(runtime, prepared);
         if frozen.was_playing {
             // 共享端点刚在 apply 中退役；打开独占流要等音频服务释放声卡。
-            let wait_for_release = !frozen.previous_config.exclusive_output
-                && frozen.next_config.exclusive_output;
-            resume_runtime_playback_with_release_wait(runtime, false, wait_for_release)?;
+            let wait_for_release =
+                !frozen.previous_config.exclusive_output && frozen.next_config.exclusive_output;
+            if let Err(error) =
+                resume_runtime_playback_with_release_wait(runtime, false, wait_for_release)
+            {
+                // 新输出起不来（独占不可用等）：配置回退到切换前，避免引擎与
+                // 前端设置不一致；新会话保留为暂停态，可继续用共享输出播放。
+                runtime.config = frozen.previous_config.clone();
+                let _ = restart_output_for_runtime(runtime, frozen.previous_config.clone(), false);
+                return Err(error);
+            }
         }
         Ok(())
     })?;

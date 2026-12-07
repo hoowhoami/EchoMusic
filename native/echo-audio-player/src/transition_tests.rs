@@ -1817,3 +1817,64 @@ fn output_mode_switch_rebuilds_exclusive_auto_source_rate() {
     assert_eq!(device, "__echo_test_missing_output__");
     destroy().unwrap();
 }
+
+#[test]
+fn failed_exclusive_restart_falls_back_to_previous_output_mode() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    let wav = TestWav::with_sample_rate(44_100, 2.0, 440.0, 120.0, 0.0, 0.0);
+    let old_shared = Arc::new(SharedAudio::new(
+        MixFormat::stereo_f32(48_000),
+        0.2,
+        8.0,
+        &DspSettings::default(),
+    ));
+    old_shared.paused.store(false, Ordering::Release);
+    let shared_for_core = old_shared.clone();
+    let url = wav.url();
+    call_core_command("install-playing-session-for-mode-switch", move |runtime| {
+        runtime.config.exclusive_output = false;
+        runtime.config.audio_samplerate = crate::config::AudioSampleratePolicy::Auto;
+        runtime.config.audio_device = "__echo_test_missing_output__".to_string();
+        runtime.current_url = Some(url.clone());
+        runtime.current_audio_stream_ordinal = None;
+        runtime.current_seq = 1;
+        runtime.latest_load_seq = 1;
+        runtime.state.duration = 2.0;
+        runtime.state.playing = true;
+        runtime.state.paused = false;
+        runtime.core_state = PlaybackCoreState::Playing;
+        runtime.session = Some(PlaybackSession {
+            shared: shared_for_core.clone(),
+            output_thread: None,
+            filter_thread: None,
+            decode_thread: None,
+            decode_commands: None,
+            position_thread: None,
+        });
+        set_current_shared(Some(shared_for_core.clone()));
+        Ok(())
+    })
+    .unwrap();
+
+    // 设备不存在：重建后的独占输出必然启动失败。
+    let error = crate::control::output_reconfigure::switch_output(
+        "__echo_test_missing_output__".to_string(),
+        true,
+    )
+    .expect_err("exclusive output must fail on a missing device");
+    assert!(!error.reason.contains("session ended"));
+    // 失败后配置必须回退，避免引擎留在独占模式而前端设置已回滚。
+    let (exclusive, device) = call_core_command_blocking("read-fallback-config", |runtime| {
+        Ok((
+            runtime.config.exclusive_output,
+            runtime.config.audio_device.clone(),
+        ))
+    })
+    .unwrap();
+    assert!(!exclusive);
+    assert_eq!(device, "__echo_test_missing_output__");
+    // 新会话已按音源采样率建立，只是输出不可用。
+    assert_eq!(current_shared().unwrap().mix_format.sample_rate, 44_100);
+    destroy().unwrap();
+}
