@@ -1,6 +1,6 @@
+use crate::device::alsa_pcm;
 use crate::device::selection::{
-    device_display_name, device_name_matches_key, is_default_device_name, parse_device_key,
-    DEVICE_KEY_SEPARATOR,
+    device_display_name, is_default_device_name, parse_device_key, DEVICE_KEY_SEPARATOR,
 };
 use crate::events::AudioDevice;
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -76,8 +76,63 @@ pub(crate) fn list_output_devices() -> Option<Vec<AudioDevice>> {
 }
 
 pub(crate) fn is_alsa_hardware_pcm(name: &str) -> bool {
-    let lower = strip_linux_host_namespace(name).trim().to_ascii_lowercase();
-    lower.starts_with("hw:") || lower.starts_with("plughw:")
+    alsa_pcm::is_hardware_pcm(strip_linux_host_namespace(name))
+}
+
+/// 取 cpal 设备的 ALSA PCM 标识（如 `hw:CARD=0,DEV=0`）。
+///
+/// cpal 0.18 起 `description().name()` 是 `sof-hda-dsp, ALC295 Analog` 这类友好描述，
+/// PCM 标识只保存在 `id()` 里；硬件判定、设备 key 与独占打开都必须基于 PCM 标识。
+pub(crate) fn alsa_pcm_id(device: &cpal::Device) -> Option<String> {
+    let pcm_id = device.id().ok()?.id().trim().to_string();
+    (!pcm_id.is_empty()).then_some(pcm_id)
+}
+
+/// 独占模式实际要打开的 PCM 标识。
+///
+/// 「自动选择」落到枚举顺序里的第一个硬件 PCM；显式指定的设备写成 cpal 枚举出的
+/// 规范形态（旧设置里的 `hw:0,0` 也能对上）。声音服务与其他 PCM 不走独占，返回 `None`。
+pub(crate) fn resolve_alsa_exclusive_device_name(device_name: &str) -> Option<String> {
+    let device_name = strip_linux_host_namespace(device_name);
+    let selector = parse_device_key(device_name);
+    if is_default_device_name(&selector.raw_name) {
+        let alsa_host = cpal::host_from_id(cpal::HostId::Alsa).ok()?;
+        return alsa_host
+            .output_devices()
+            .ok()?
+            .filter_map(|device| alsa_pcm_id(&device))
+            .find(|pcm_id| is_alsa_hardware_pcm(pcm_id));
+    }
+    if !is_alsa_hardware_pcm(&selector.raw_name) {
+        return None;
+    }
+    Some(
+        alsa_pcm::canonical_hardware_pcm_id(&selector.raw_name)
+            .unwrap_or_else(|| selector.raw_name.trim().to_string()),
+    )
+}
+
+/// 枚举出的 PCM 是否就是设置里选中的那个硬件设备。
+pub(crate) fn alsa_exclusive_pcm_matches(pcm_id: &str, device_name: &str) -> bool {
+    let selector = parse_device_key(strip_linux_host_namespace(device_name));
+    alsa_pcm::is_same_hardware_pcm(pcm_id, &selector.raw_name)
+}
+
+/// 校验硬件设备能否以独占方式打开。旧输出刚停、声卡还握在音频服务手里时，
+/// `wait_for_release` 让校验等它放手（见 `alsa_exclusive::probe_output`）。
+pub(crate) fn validate_alsa_exclusive_output(
+    device_name: &str,
+    sample_rate: u32,
+    wait_for_release: bool,
+) -> Result<(), String> {
+    let resolved = resolve_alsa_exclusive_device_name(device_name).ok_or_else(|| {
+        if is_default_device_name(device_name) {
+            "default ALSA hardware output is not available".to_string()
+        } else {
+            format!("ALSA hardware output not found: {device_name}")
+        }
+    })?;
+    crate::output::alsa_exclusive::probe_output(&resolved, sample_rate, wait_for_release)
 }
 
 pub(crate) fn output_host_candidates_for_device_name(
@@ -144,51 +199,6 @@ pub(crate) fn sound_server_exclusive_error(device_name: &str) -> String {
     format!(
         "exclusive audio output is only available for ALSA hardware devices; '{device_name}' is a PulseAudio/PipeWire output, disable exclusive audio output to use it"
     )
-}
-
-pub(crate) fn resolve_alsa_exclusive_device_name(device_name: &str) -> Option<String> {
-    let device_name = strip_linux_host_namespace(device_name);
-    if is_alsa_hardware_pcm(device_name) {
-        return Some(device_name.to_string());
-    }
-
-    let alsa_host = cpal::host_from_id(cpal::HostId::Alsa).ok()?;
-    if is_default_device_name(device_name) {
-        return alsa_host
-            .output_devices()
-            .ok()?
-            .filter_map(|device| device_display_name(&device))
-            .find(|name| is_alsa_hardware_pcm(name));
-    }
-
-    let selector = parse_device_key(device_name);
-    let mut occurrence = 0usize;
-    alsa_host
-        .output_devices()
-        .ok()?
-        .filter_map(|device| device_display_name(&device))
-        .find(|name| {
-            if !is_alsa_hardware_pcm(name) || !device_name_matches_key(name, &selector) {
-                return false;
-            }
-            let matched = occurrence == selector.occurrence;
-            occurrence += 1;
-            matched
-        })
-}
-
-pub(crate) fn validate_alsa_exclusive_output(
-    device_name: &str,
-    sample_rate: u32,
-) -> Result<(), String> {
-    let resolved = resolve_alsa_exclusive_device_name(device_name).ok_or_else(|| {
-        if is_default_device_name(device_name) {
-            "default ALSA hardware output is not available".to_string()
-        } else {
-            format!("ALSA hardware output not found: {device_name}")
-        }
-    })?;
-    crate::output::alsa_exclusive::probe_output(&resolved, sample_rate)
 }
 
 pub(crate) fn with_output_host<R>(
@@ -317,7 +327,14 @@ fn append_host_devices(
         return Err(());
     };
     for device in output_devices {
-        let Some(raw_name) = device_display_name(&device) else {
+        // ALSA 主机以 PCM 标识（`hw:CARD=0,DEV=0`）作 key，友好描述只进展示名：
+        // cpal 0.18 起 description 的名称是 `sof-hda-dsp, ALC295 Analog` 这类描述，
+        // 拿它既认不出硬件设备，同一块声卡的 `hw:` 与 `plughw:` 也无法区分。
+        let (key_name, friendly_name) = match host_kind {
+            LinuxOutputHost::Alsa => (alsa_pcm_id(&device), device_display_name(&device)),
+            _ => (device_display_name(&device), None),
+        };
+        let Some(raw_name) = key_name else {
             continue;
         };
         let raw_name = raw_name.trim().to_string();
@@ -342,7 +359,13 @@ fn append_host_devices(
         }
         devices.push(AudioDevice {
             name: key,
-            description: display_name(host_kind, &raw_name, is_hardware, *occurrence),
+            description: display_name(
+                host_kind,
+                &raw_name,
+                friendly_name.as_deref(),
+                is_hardware,
+                *occurrence,
+            ),
             is_default: Some(
                 host_kind != LinuxOutputHost::Alsa && default_name == Some(raw_name.as_str()),
             ),
@@ -420,13 +443,16 @@ fn is_generated_audio_device_name(normalized: &str) -> bool {
 fn display_name(
     host_kind: LinuxOutputHost,
     raw_name: &str,
+    friendly_name: Option<&str>,
     is_hardware: bool,
     occurrence: usize,
 ) -> String {
     let base = match host_kind {
         LinuxOutputHost::PipeWire => format!("PipeWire ({raw_name})"),
         LinuxOutputHost::PulseAudio => format!("PulseAudio ({raw_name})"),
-        LinuxOutputHost::Alsa if is_hardware => format!("ALSA Hardware ({raw_name})"),
+        LinuxOutputHost::Alsa if is_hardware => {
+            alsa_pcm::hardware_display_name(raw_name, friendly_name)
+        }
         LinuxOutputHost::Alsa => raw_name.to_string(),
     };
     if occurrence <= 1 {

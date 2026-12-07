@@ -23,17 +23,13 @@ impl Task for SetAudioOutputTask {
                 device_name.as_str()
             }
         ));
-        call_core_command_blocking("set-audio-output", move |runtime| {
-            let mut config = runtime.config.clone();
-            config.set_audio_device(&device_name);
-            config.exclusive_output = exclusive;
-            let result = restart_output_for_runtime(runtime, config, true);
-            match &result {
-                Ok(()) => echo_native_log::info("audio output switch completed"),
-                Err(err) => echo_native_log::warn(format!("audio output switch failed: {err}")),
-            }
-            result
-        })
+        // 独占开关变化且采样率策略为自动时，切换过程可能按音源采样率重建会话。
+        let result = super::output_reconfigure::switch_output(device_name, exclusive);
+        match &result {
+            Ok(()) => echo_native_log::info("audio output switch completed"),
+            Err(err) => echo_native_log::warn(format!("audio output switch failed: {err}")),
+        }
+        result
     }
 
     fn resolve(&mut self, _env: Env, _output: Self::Output) -> napi::Result<Self::JsValue> {

@@ -1,6 +1,8 @@
 pub mod selection;
 pub mod watcher;
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod alsa_pcm;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
 #[cfg(target_os = "macos")]

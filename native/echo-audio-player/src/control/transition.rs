@@ -431,6 +431,15 @@ pub(crate) fn prepare_transition_audio(
         )
     };
     let mut decoder = open()?;
+    if !inputs
+        .config
+        .can_reuse_mix_sample_rate(decoder.source_sample_rate(), sample_rate)
+    {
+        return Err(format!(
+            "exclusive auto sample rate requires output restart: source_sample_rate={}, mix_sample_rate={sample_rate}",
+            decoder.source_sample_rate()
+        ));
+    }
     let settings = current_transition_settings();
     let needs_analysis = settings.mode == TransitionMode::Gapless || settings.mode.is_automix();
     let plan = if settings.mode != TransitionMode::None && inputs.current_url.is_some() {
