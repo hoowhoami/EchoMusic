@@ -1724,7 +1724,7 @@ fn probe_http_flac_seek_behaviour() {
 }
 
 #[test]
-fn exclusive_auto_http_source_rebuilds_output_when_rate_changes() {
+fn exclusive_auto_streaming_source_rebuilds_output_when_rate_changes() {
     let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     initialize(None).unwrap();
     call_core_command("http-rate-config", |runtime| {
