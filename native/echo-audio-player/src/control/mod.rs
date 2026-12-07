@@ -5,6 +5,7 @@ mod fade;
 mod graph;
 mod output;
 mod output_lifecycle;
+pub(crate) mod output_reconfigure;
 mod provider;
 mod seek;
 mod spectrum;
@@ -37,7 +38,8 @@ pub use output::{
 };
 pub(crate) use output_lifecycle::{
     handle_output_device_list_change, handle_playback_output_device_event, output_needs_restart,
-    request_output_recovery, restart_output_for_runtime, schedule_idle_output_release_for_runtime,
+    request_output_recovery, restart_output_for_runtime,
+    restart_output_for_runtime_with_release_wait, schedule_idle_output_release_for_runtime,
     spawn_output_thread_confirmed,
 };
 pub use provider::inspect_dsp_provider;

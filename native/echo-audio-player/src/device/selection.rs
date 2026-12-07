@@ -81,14 +81,33 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
 
 pub fn preferred_output_sample_rate(device_name: &str, exclusive: bool) -> Option<u32> {
     let device_name = normalize_device_name(device_name);
-    let cache_key = (device_name.clone(), exclusive);
-    if let Ok(cache) = preferred_sample_rate_cache().lock() {
+    preferred_output_sample_rate_with_cache(
+        preferred_sample_rate_cache(),
+        &device_name,
+        exclusive,
+        || preferred_output_sample_rate_uncached(&device_name, exclusive),
+    )
+}
+
+fn preferred_output_sample_rate_with_cache(
+    cache: &Mutex<SampleRateCache>,
+    device_name: &str,
+    exclusive: bool,
+    resolve: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    // 共享输出跟随系统当前混音率：默认设备与路由可能在运行中变化（切换设备、
+    // 断开重连），这里不缓存，避免新会话沿用旧设备/旧会话的采样率。
+    if !exclusive {
+        return resolve();
+    }
+    let cache_key = (device_name.to_string(), exclusive);
+    if let Ok(cache) = cache.lock() {
         if let Some(cached) = cache.get(&cache_key) {
             return *cached;
         }
     }
-    let resolved = preferred_output_sample_rate_uncached(&device_name, exclusive);
-    if let Ok(mut cache) = preferred_sample_rate_cache().lock() {
+    let resolved = resolve();
+    if let Ok(mut cache) = cache.lock() {
         cache.insert(cache_key, resolved);
     }
     resolved
@@ -164,6 +183,7 @@ pub fn validate_output_device(device_name: &str, exclusive: bool) -> Result<(), 
         return crate::device::platform_linux::validate_alsa_exclusive_output(
             device_name,
             sample_rate,
+            false,
         );
     }
 
@@ -269,25 +289,12 @@ fn select_output_device(host: &cpal::Host, name: &str, _exclusive: bool) -> Opti
 #[cfg(target_os = "linux")]
 fn select_alsa_exclusive_output_device(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
     let name = crate::device::platform_linux::linux_device_selector(name);
-    let wants_default = is_default_device_name(name);
-    let selector = parse_device_key(name);
-    let mut occurrence = 0usize;
+    // 与 `resolve_alsa_exclusive_device_name` 落到同一个 PCM，探测出的采样率才是实际打开设备的。
+    let resolved = crate::device::platform_linux::resolve_alsa_exclusive_device_name(name)?;
     host.output_devices().ok()?.find(|device| {
-        let Some(device_name) = device_display_name(device) else {
-            return false;
-        };
-        if !crate::device::platform_linux::is_alsa_hardware_pcm(&device_name) {
-            return false;
-        }
-        if wants_default {
-            return device.default_output_config().is_ok();
-        }
-        if !device_name_matches_key(&device_name, &selector) {
-            return false;
-        }
-        let matched = occurrence == selector.occurrence && device.default_output_config().is_ok();
-        occurrence += 1;
-        matched
+        crate::device::platform_linux::alsa_pcm_id(device).is_some_and(|pcm_id| {
+            crate::device::platform_linux::alsa_exclusive_pcm_matches(&pcm_id, &resolved)
+        })
     })
 }
 
@@ -507,20 +514,49 @@ mod tests {
     }
 
     #[test]
-    fn preferred_sample_rate_cache_can_be_cleared() {
-        clear_preferred_output_sample_rate_cache();
-        let missing = preferred_output_sample_rate("__missing_echo_music_device__", false);
-        assert_eq!(missing, None);
-        assert!(preferred_sample_rate_cache()
-            .lock()
-            .expect("cache lock should not be poisoned")
-            .contains_key(&("__missing_echo_music_device__".to_string(), false)));
+    fn shared_rate_hints_are_never_cached_and_follow_the_current_route() {
+        let cache = Mutex::new(SampleRateCache::new());
+        // 设备断开（None）与同一设备换采样率都必须立即生效。
+        for rate in [Some(44_100), Some(48_000), None, Some(48_000), Some(96_000)] {
+            assert_eq!(
+                preferred_output_sample_rate_with_cache(&cache, "auto", false, || rate),
+                rate
+            );
+        }
+        assert!(cache.lock().expect("cache lock").is_empty());
+    }
 
-        clear_preferred_output_sample_rate_cache();
-        assert!(preferred_sample_rate_cache()
+    #[test]
+    fn exclusive_rate_cache_remains_separate_from_shared_hints() {
+        let cache = Mutex::new(SampleRateCache::new());
+        assert_eq!(
+            preferred_output_sample_rate_with_cache(&cache, "auto", true, || Some(96_000)),
+            Some(96_000)
+        );
+        assert_eq!(
+            preferred_output_sample_rate_with_cache(&cache, "auto", false, || Some(48_000)),
+            Some(48_000)
+        );
+        assert_eq!(
+            preferred_output_sample_rate_with_cache(&cache, "auto", true, || panic!(
+                "exclusive cache must be retained"
+            )),
+            Some(96_000)
+        );
+    }
+
+    #[test]
+    fn preferred_sample_rate_cache_can_be_cleared() {
+        let key = ("__rate_cache_clear_test__".to_string(), true);
+        preferred_sample_rate_cache()
             .lock()
             .expect("cache lock should not be poisoned")
-            .is_empty());
+            .insert(key.clone(), Some(44_100));
+        clear_preferred_output_sample_rate_cache();
+        assert!(!preferred_sample_rate_cache()
+            .lock()
+            .expect("cache lock should not be poisoned")
+            .contains_key(&key));
     }
 
     #[test]

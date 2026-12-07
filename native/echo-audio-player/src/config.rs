@@ -308,8 +308,16 @@ impl PlayerConfig {
         source_sample_rate: u32,
         output_sample_rate: Option<u32>,
     ) -> u32 {
+        // 独占输出自行协商硬件采样率，不能把设备默认值当成音源的目标采样率。
+        let output_sample_rate = output_sample_rate.filter(|_| !self.exclusive_output);
         self.audio_samplerate
             .resolve(source_sample_rate, output_sample_rate)
+    }
+
+    pub fn can_reuse_mix_sample_rate(&self, source_sample_rate: u32, mix_sample_rate: u32) -> bool {
+        !self.exclusive_output
+            || self.audio_samplerate != AudioSampleratePolicy::Auto
+            || source_sample_rate == mix_sample_rate
     }
 
     pub fn resolve_mix_channels(&self, source_channels: usize, requires_stereo: bool) -> usize {
@@ -776,6 +784,35 @@ mod tests {
         assert_eq!(
             config.resolve_initial_mix_sample_rate(48_000, Some(16_000)),
             48_000
+        );
+    }
+
+    #[test]
+    fn audio_samplerate_auto_exclusive_follows_source_instead_of_device_default() {
+        let config = PlayerConfig {
+            exclusive_output: true,
+            ..PlayerConfig::default()
+        };
+        for source_rate in [16_000, 44_100, 48_000, 88_200, 96_000, 192_000] {
+            for output_rate in [None, Some(16_000), Some(48_000), Some(192_000)] {
+                assert_eq!(
+                    config.resolve_initial_mix_sample_rate(source_rate, output_rate),
+                    source_rate
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audio_samplerate_fixed_exclusive_keeps_explicit_rate() {
+        let config = PlayerConfig {
+            exclusive_output: true,
+            audio_samplerate: AudioSampleratePolicy::Fixed(96_000),
+            ..PlayerConfig::default()
+        };
+        assert_eq!(
+            config.resolve_initial_mix_sample_rate(44_100, Some(48_000)),
+            96_000
         );
     }
 

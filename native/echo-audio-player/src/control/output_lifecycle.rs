@@ -395,10 +395,27 @@ pub(crate) fn restart_output_for_runtime(
     next_config: PlayerConfig,
     restore_previous_on_failure: bool,
 ) -> napi::Result<()> {
+    restart_output_for_runtime_with_release_wait(
+        runtime,
+        next_config,
+        restore_previous_on_failure,
+        false,
+    )
+}
+
+/// `force_release_wait`：调用方刚在别处停掉了共享输出（旧会话已退役、没有
+/// 输出句柄可判断），需要显式等音频服务释放声卡后再校验独占打开。
+pub(crate) fn restart_output_for_runtime_with_release_wait(
+    runtime: &mut PlayerRuntime,
+    next_config: PlayerConfig,
+    restore_previous_on_failure: bool,
+    force_release_wait: bool,
+) -> napi::Result<()> {
     runtime.cancel_idle_output_release();
     let previous_config = runtime.config.clone();
     if runtime.session.is_none() {
-        validate_output_restart_config(&next_config, None).map_err(napi::Error::from_reason)?;
+        validate_output_restart_config(&next_config, None, false)
+            .map_err(napi::Error::from_reason)?;
         runtime.config = next_config;
         return Ok(());
     }
@@ -412,6 +429,18 @@ pub(crate) fn restart_output_for_runtime(
             OutputPlaybackSnapshot::capture(previous_state, previous_core_state, &shared);
         (shared, playback, session.output_thread.take())
     };
+    // 经音频服务的共享输出刚停、马上要切独占：声卡多半还握在音频服务手里，
+    // ALSA 独占的校验要等它挂起放手。只有真的停掉了一条在播的共享输出才值得等。
+    #[cfg(target_os = "linux")]
+    let wait_for_audio_server_release = force_release_wait
+        || (previous_output.is_some()
+            && !previous_config.exclusive_output
+            && shared.output_has_started());
+    #[cfg(not(target_os = "linux"))]
+    let wait_for_audio_server_release = {
+        let _ = force_release_wait;
+        false
+    };
     set_runtime_core_state(runtime, PlaybackCoreState::OutputReconfig, "output-restart");
     if let Some(output) = previous_output {
         if shared.output_has_started() {
@@ -421,7 +450,9 @@ pub(crate) fn restart_output_for_runtime(
         }
     }
 
-    if let Err(err) = validate_output_restart_config(&next_config, Some(&shared)) {
+    if let Err(err) =
+        validate_output_restart_config(&next_config, Some(&shared), wait_for_audio_server_release)
+    {
         emit_shared_event(
             &shared,
             PlayerEvent::log(
@@ -556,10 +587,15 @@ fn restore_output_restart_playback_state(
     emit_runtime_event(runtime, PlayerEvent::state_change(runtime.state.clone()));
 }
 
+/// 校验输出重启后的配置。`wait_for_audio_server_release` 只对 Linux 独占有意义：
+/// 表示刚停掉共享输出，声卡可能要等音频服务挂起后才拿得到。
 fn validate_output_restart_config(
     config: &PlayerConfig,
     shared: Option<&SharedAudio>,
+    wait_for_audio_server_release: bool,
 ) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = wait_for_audio_server_release;
     #[cfg(target_os = "windows")]
     if config.exclusive_output {
         let _ = shared;
@@ -587,6 +623,7 @@ fn validate_output_restart_config(
         return device::platform_linux::validate_alsa_exclusive_output(
             &config.audio_device,
             sample_rate,
+            wait_for_audio_server_release,
         );
     }
 
