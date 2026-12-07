@@ -87,11 +87,7 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
                     "audio output mode rate probe failed; keeping current engine mix rate: {error}"
                 ),
             ));
-            let next = plan.next_config.clone();
-            return call_core_command_blocking(
-                "apply-output-mode-without-rate-change",
-                move |runtime| restart_output_for_runtime(runtime, next, true),
-            );
+            return apply_output_mode_without_rebuild(plan.next_config.clone());
         }
     };
     let source_sample_rate = probe.source_sample_rate();
@@ -106,10 +102,7 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
     if target_mix_sample_rate == plan.shared.mix_format.sample_rate {
         // 采样率不变：保持现有会话与缓冲，只重启输出线程。
         drop(probe);
-        let next = plan.next_config.clone();
-        return call_core_command_blocking("apply-output-mode-same-sample-rate", move |runtime| {
-            restart_output_for_runtime(runtime, next, true)
-        });
+        return apply_output_mode_without_rebuild(plan.next_config.clone());
     }
 
     let request_seq = next_source_open_request_seq();
@@ -160,7 +153,9 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
         }
     })?;
     let Some(frozen) = frozen else {
-        return Ok(());
+        // 探测期间状态被新的加载/切源改变：不能声称成功却没应用模式，
+        // 退回只重启输出的旧行为，保证引擎配置与前端设置一致。
+        return apply_output_mode_without_rebuild(plan.next_config.clone());
     };
 
     emit_event(PlayerEvent::log(
@@ -197,12 +192,15 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
 
     let mut prepared = Some(prepared);
     let interrupt_for_commit = interrupt.clone();
+    let fallback_config = plan.next_config.clone();
     call_core_command_blocking("commit-output-mode-rebuild", move |runtime| {
         if !runtime.clear_source_open_if_current(request_seq, &interrupt_for_commit) {
             if let Some(prepared) = prepared.take() {
                 prepared.session.stop_background();
             }
-            return Ok(());
+            // 已被新的源请求取代：仍要落盘新的输出模式配置，避免前端与引擎
+            // 设置不一致；复用旧会话按现有采样率重启输出。
+            return restart_output_for_runtime(runtime, fallback_config, true);
         }
         let Some(prepared) = prepared.take() else {
             return Ok(());
@@ -214,7 +212,7 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
                 .is_some_and(|session| Arc::ptr_eq(&session.shared, &frozen.shared));
         if stale {
             prepared.session.stop_background();
-            return Ok(());
+            return restart_output_for_runtime(runtime, fallback_config, true);
         }
         runtime.config = frozen.next_config.clone();
         apply_prepared_source(runtime, prepared);
@@ -235,6 +233,13 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
         Ok(())
     })?;
     Ok(())
+}
+
+/// 不重建会话，只应用新的输出设备/模式（旧行为）。
+fn apply_output_mode_without_rebuild(next_config: PlayerConfig) -> napi::Result<()> {
+    call_core_command_blocking("apply-output-mode-without-rebuild", move |runtime| {
+        restart_output_for_runtime(runtime, next_config, true)
+    })
 }
 
 /// 重建失败：恢复旧配置并解冻原会话，保证探测失败不打断现有播放。
