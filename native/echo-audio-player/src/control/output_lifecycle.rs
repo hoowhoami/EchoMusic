@@ -395,6 +395,22 @@ pub(crate) fn restart_output_for_runtime(
     next_config: PlayerConfig,
     restore_previous_on_failure: bool,
 ) -> napi::Result<()> {
+    restart_output_for_runtime_with_release_wait(
+        runtime,
+        next_config,
+        restore_previous_on_failure,
+        false,
+    )
+}
+
+/// `force_release_wait`：调用方刚在别处停掉了共享输出（旧会话已退役、没有
+/// 输出句柄可判断），需要显式等音频服务释放声卡后再校验独占打开。
+pub(crate) fn restart_output_for_runtime_with_release_wait(
+    runtime: &mut PlayerRuntime,
+    next_config: PlayerConfig,
+    restore_previous_on_failure: bool,
+    force_release_wait: bool,
+) -> napi::Result<()> {
     runtime.cancel_idle_output_release();
     let previous_config = runtime.config.clone();
     if runtime.session.is_none() {
@@ -416,11 +432,15 @@ pub(crate) fn restart_output_for_runtime(
     // 经音频服务的共享输出刚停、马上要切独占：声卡多半还握在音频服务手里，
     // ALSA 独占的校验要等它挂起放手。只有真的停掉了一条在播的共享输出才值得等。
     #[cfg(target_os = "linux")]
-    let wait_for_audio_server_release = previous_output.is_some()
-        && !previous_config.exclusive_output
-        && shared.output_has_started();
+    let wait_for_audio_server_release = force_release_wait
+        || (previous_output.is_some()
+            && !previous_config.exclusive_output
+            && shared.output_has_started());
     #[cfg(not(target_os = "linux"))]
-    let wait_for_audio_server_release = false;
+    let wait_for_audio_server_release = {
+        let _ = force_release_wait;
+        false
+    };
     set_runtime_core_state(runtime, PlaybackCoreState::OutputReconfig, "output-restart");
     if let Some(output) = previous_output {
         if shared.output_has_started() {

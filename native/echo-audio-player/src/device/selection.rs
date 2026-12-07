@@ -81,14 +81,33 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
 
 pub fn preferred_output_sample_rate(device_name: &str, exclusive: bool) -> Option<u32> {
     let device_name = normalize_device_name(device_name);
-    let cache_key = (device_name.clone(), exclusive);
-    if let Ok(cache) = preferred_sample_rate_cache().lock() {
+    preferred_output_sample_rate_with_cache(
+        preferred_sample_rate_cache(),
+        &device_name,
+        exclusive,
+        || preferred_output_sample_rate_uncached(&device_name, exclusive),
+    )
+}
+
+fn preferred_output_sample_rate_with_cache(
+    cache: &Mutex<SampleRateCache>,
+    device_name: &str,
+    exclusive: bool,
+    resolve: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    // 共享输出跟随系统当前混音率：默认设备与路由可能在运行中变化（切换设备、
+    // 断开重连），这里不缓存，避免新会话沿用旧设备/旧会话的采样率。
+    if !exclusive {
+        return resolve();
+    }
+    let cache_key = (device_name.to_string(), exclusive);
+    if let Ok(cache) = cache.lock() {
         if let Some(cached) = cache.get(&cache_key) {
             return *cached;
         }
     }
-    let resolved = preferred_output_sample_rate_uncached(&device_name, exclusive);
-    if let Ok(mut cache) = preferred_sample_rate_cache().lock() {
+    let resolved = resolve();
+    if let Ok(mut cache) = cache.lock() {
         cache.insert(cache_key, resolved);
     }
     resolved
@@ -495,20 +514,49 @@ mod tests {
     }
 
     #[test]
-    fn preferred_sample_rate_cache_can_be_cleared() {
-        clear_preferred_output_sample_rate_cache();
-        let missing = preferred_output_sample_rate("__missing_echo_music_device__", false);
-        assert_eq!(missing, None);
-        assert!(preferred_sample_rate_cache()
-            .lock()
-            .expect("cache lock should not be poisoned")
-            .contains_key(&("__missing_echo_music_device__".to_string(), false)));
+    fn shared_rate_hints_are_never_cached_and_follow_the_current_route() {
+        let cache = Mutex::new(SampleRateCache::new());
+        // 设备断开（None）与同一设备换采样率都必须立即生效。
+        for rate in [Some(44_100), Some(48_000), None, Some(48_000), Some(96_000)] {
+            assert_eq!(
+                preferred_output_sample_rate_with_cache(&cache, "auto", false, || rate),
+                rate
+            );
+        }
+        assert!(cache.lock().expect("cache lock").is_empty());
+    }
 
-        clear_preferred_output_sample_rate_cache();
-        assert!(preferred_sample_rate_cache()
+    #[test]
+    fn exclusive_rate_cache_remains_separate_from_shared_hints() {
+        let cache = Mutex::new(SampleRateCache::new());
+        assert_eq!(
+            preferred_output_sample_rate_with_cache(&cache, "auto", true, || Some(96_000)),
+            Some(96_000)
+        );
+        assert_eq!(
+            preferred_output_sample_rate_with_cache(&cache, "auto", false, || Some(48_000)),
+            Some(48_000)
+        );
+        assert_eq!(
+            preferred_output_sample_rate_with_cache(&cache, "auto", true, || panic!(
+                "exclusive cache must be retained"
+            )),
+            Some(96_000)
+        );
+    }
+
+    #[test]
+    fn preferred_sample_rate_cache_can_be_cleared() {
+        let key = ("__rate_cache_clear_test__".to_string(), true);
+        preferred_sample_rate_cache()
             .lock()
             .expect("cache lock should not be poisoned")
-            .is_empty());
+            .insert(key.clone(), Some(44_100));
+        clear_preferred_output_sample_rate_cache();
+        assert!(!preferred_sample_rate_cache()
+            .lock()
+            .expect("cache lock should not be poisoned")
+            .contains_key(&key));
     }
 
     #[test]

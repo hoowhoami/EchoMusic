@@ -1722,3 +1722,98 @@ fn probe_http_flac_seek_behaviour() {
     let r = local_decoder.prepare_seamless_seek(110.0);
     eprintln!("LOCAL seek 110: {:?}", r.as_ref().map(|_| ()));
 }
+
+#[test]
+fn exclusive_auto_http_source_rebuilds_output_when_rate_changes() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    call_core_command("http-rate-config", |runtime| {
+        runtime.config.exclusive_output = true;
+        runtime.config.gapless_audio = GaplessAudioPolicy::Weak;
+        runtime.config.audio_device = "__echo_test_missing_output__".to_string();
+        Ok(())
+    })
+    .unwrap();
+    // 先用 96k 本地源建立会话（模拟高采样率本地曲目）。
+    let wav96 = TestWav::with_sample_rate(96_000, 1.0, 440.0, 120.0, 0.0, 0.0);
+    begin_source_change().unwrap();
+    load_file_task_for_test(wav96.url(), 1).compute().unwrap();
+    assert_eq!(current_shared().unwrap().mix_format.sample_rate, 96_000);
+
+    // 在线源按 HTTP 拉流：44.1k 应重建输出并跟随音源采样率。
+    let wav44 = TestWav::with_sample_rate(44_100, 1.5, 440.0, 120.0, 0.0, 0.0);
+    let server = RangeServer::start(std::env::temp_dir());
+    let name = std::path::Path::new(&wav44.url())
+        .file_name()
+        .expect("fixture name")
+        .to_string_lossy()
+        .into_owned();
+    begin_source_change().unwrap();
+    load_file_task_for_test(server.url(&name), 2)
+        .compute()
+        .unwrap();
+    assert_eq!(current_shared().unwrap().mix_format.sample_rate, 44_100);
+    destroy().unwrap();
+}
+
+#[test]
+fn output_mode_switch_rebuilds_exclusive_auto_source_rate() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    let wav = TestWav::with_sample_rate(44_100, 2.0, 440.0, 120.0, 0.0, 0.0);
+    // 旧会话模拟共享输出的 48 kHz 设备混音率，播放中打开独占。
+    let old_shared = Arc::new(SharedAudio::new(
+        MixFormat::stereo_f32(48_000),
+        0.2,
+        8.0,
+        &DspSettings::default(),
+    ));
+    old_shared.paused.store(true, Ordering::Release);
+    let shared_for_core = old_shared.clone();
+    let url = wav.url();
+    call_core_command("install-shared-session-for-mode-switch", move |runtime| {
+        runtime.config.exclusive_output = false;
+        runtime.config.audio_samplerate = crate::config::AudioSampleratePolicy::Auto;
+        runtime.config.audio_device = "__echo_test_missing_output__".to_string();
+        runtime.current_url = Some(url.clone());
+        runtime.current_audio_stream_ordinal = None;
+        runtime.current_seq = 1;
+        runtime.latest_load_seq = 1;
+        runtime.state.duration = 2.0;
+        runtime.state.playing = false;
+        runtime.state.paused = true;
+        runtime.core_state = PlaybackCoreState::Paused;
+        runtime.session = Some(PlaybackSession {
+            shared: shared_for_core.clone(),
+            output_thread: None,
+            filter_thread: None,
+            decode_thread: None,
+            decode_commands: None,
+            position_thread: None,
+        });
+        set_current_shared(Some(shared_for_core.clone()));
+        Ok(())
+    })
+    .unwrap();
+
+    crate::control::output_reconfigure::switch_output(
+        "__echo_test_missing_output__".to_string(),
+        true,
+    )
+    .unwrap();
+
+    let current = current_shared().expect("rebuilt session");
+    assert_eq!(current.mix_format.sample_rate, 44_100);
+    assert!(!Arc::ptr_eq(&old_shared, &current));
+    assert!(!current.should_stop_decoding());
+    let (exclusive, device) = call_core_command_blocking("read-mode-config", |runtime| {
+        Ok((
+            runtime.config.exclusive_output,
+            runtime.config.audio_device.clone(),
+        ))
+    })
+    .unwrap();
+    assert!(exclusive);
+    assert_eq!(device, "__echo_test_missing_output__");
+    destroy().unwrap();
+}
