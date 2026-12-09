@@ -26,7 +26,7 @@ const makeImage = (width, height, seed) => {
   };
 };
 
-const loadShare = ({ captureImage, clipboard }) => {
+const loadShare = ({ captureImage, clipboard, nativeImage }) => {
   const handlers = new Map();
   const registry = {
     ipcRegistry: {
@@ -35,6 +35,7 @@ const loadShare = ({ captureImage, clipboard }) => {
   };
   const electron = {
     clipboard,
+    nativeImage,
     screen: { getDisplayMatching: () => ({ scaleFactor: 1 }) },
     BrowserWindow: {
       fromWebContents: () => ({ getBounds: () => ({ x: 0, y: 0, width: 100, height: 100 }) }),
@@ -58,7 +59,9 @@ const loadShare = ({ captureImage, clipboard }) => {
     getZoomFactor: () => 1,
   };
   const capture = (rect) => handlers.get('share:capture-rect-to-clipboard')({ sender }, rect);
-  return { capture, handlers };
+  const copyImageToClipboard = (dataUrl) =>
+    handlers.get('share:copy-image-to-clipboard')({}, dataUrl);
+  return { capture, copyImageToClipboard, handlers };
 };
 
 const captureRect = { x: 0, y: 0, width: 40, height: 30 };
@@ -133,4 +136,201 @@ test('回读内容与目标不一致时同样判失败', async () => {
   const { capture } = loadShare({ captureImage: makeImage(100, 80, 0x11), clipboard });
   assert.equal(await capture(captureRect), false);
   assert.equal(clipboard.writes, 4);
+});
+
+const pngBase64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+const pngBuffer = Buffer.from(pngBase64, 'base64');
+const pngDataUrl = `data:image/png;base64,${pngBase64}`;
+const toPngDataUrl = (buffer) => `data:image/png;base64,${buffer.toString('base64')}`;
+
+test('PNG 数据 URL 解码后直接复制，回读一致返回 true', async () => {
+  const image = makeImage(1, 1, 0x11);
+  const clipboard = { current: makeImage(1, 1, 0x99), writes: 0, reads: 0 };
+  clipboard.writeImage = (value) => {
+    clipboard.writes += 1;
+    clipboard.current = value;
+  };
+  clipboard.readImage = () => {
+    clipboard.reads += 1;
+    return clipboard.current;
+  };
+  let decodes = 0;
+  const nativeImage = {
+    createFromBuffer: (buffer) => {
+      decodes += 1;
+      assert.deepEqual(buffer, pngBuffer);
+      return image;
+    },
+  };
+
+  const { copyImageToClipboard } = loadShare({ clipboard, nativeImage });
+  assert.equal(await copyImageToClipboard(pngDataUrl), true);
+  assert.equal(decodes, 1);
+  assert.equal(clipboard.writes, 1);
+  assert.equal(clipboard.reads, 1);
+  assert.equal(clipboard.current, image);
+});
+
+test('PNG 复制回读到同尺寸旧图或读取抛错时重试', async () => {
+  const image = makeImage(1, 1, 0x11);
+  const clipboard = { current: makeImage(1, 1, 0x99), writes: 0, reads: 0 };
+  clipboard.writeImage = (value) => {
+    clipboard.writes += 1;
+    if (clipboard.writes >= 3) clipboard.current = value;
+  };
+  clipboard.readImage = () => {
+    clipboard.reads += 1;
+    if (clipboard.reads === 2) throw new Error('剪贴板被占用');
+    return clipboard.current;
+  };
+  let decodes = 0;
+  const nativeImage = {
+    createFromBuffer: () => {
+      decodes += 1;
+      return image;
+    },
+  };
+
+  const { copyImageToClipboard } = loadShare({ clipboard, nativeImage });
+  assert.equal(await copyImageToClipboard(pngDataUrl), true);
+  assert.equal(decodes, 1);
+  assert.equal(clipboard.writes, 3);
+  assert.equal(clipboard.reads, 3);
+  assert.equal(clipboard.current, image);
+});
+
+test('PNG 复制持续写入失败时返回 false 并保留旧图', async () => {
+  const oldImage = makeImage(1, 1, 0x99);
+  const clipboard = { writes: 0, reads: 0 };
+  clipboard.writeImage = () => {
+    clipboard.writes += 1;
+    throw new Error('剪贴板被占用');
+  };
+  clipboard.readImage = () => {
+    clipboard.reads += 1;
+    return oldImage;
+  };
+  const nativeImage = { createFromBuffer: () => makeImage(1, 1, 0x11) };
+
+  const { copyImageToClipboard } = loadShare({ clipboard, nativeImage });
+  assert.equal(await copyImageToClipboard(pngDataUrl), false);
+  assert.equal(clipboard.writes, 4);
+  assert.equal(clipboard.reads, 5);
+});
+
+test('PNG 复制拒绝非法类型、数据 URL、base64 和 PNG 头部', async () => {
+  let decodes = 0;
+  let writes = 0;
+  const { copyImageToClipboard } = loadShare({
+    clipboard: { writeImage: () => (writes += 1) },
+    nativeImage: {
+      createFromBuffer: () => {
+        decodes += 1;
+        return makeImage(1, 1, 0x11);
+      },
+    },
+  });
+  const badSignature = Buffer.from(pngBuffer);
+  badSignature[0] = 0;
+  const badHeaderLength = Buffer.from(pngBuffer);
+  badHeaderLength.writeUInt32BE(12, 8);
+  const badHeaderType = Buffer.from(pngBuffer);
+  badHeaderType.write('IDAT', 12, 'ascii');
+  const cases = [
+    ['未传参数', undefined],
+    ['空值', null],
+    ['数字', 42],
+    ['对象', { dataUrl: pngDataUrl }],
+    ['数组', [pngDataUrl]],
+    ['二进制数据', pngBuffer],
+    ['空字符串', ''],
+    ['空数据', 'data:image/png;base64,'],
+    ['文件路径', 'file:///share.png'],
+    ['远程地址', 'https://example.com/share.png'],
+    ['其他 MIME', `data:image/jpeg;base64,${pngBase64}`],
+    ['附加参数', `data:image/png;charset=utf-8;base64,${pngBase64}`],
+    ['非法字符', `data:image/png;base64,!${pngBase64}`],
+    ['空白字符', `${pngDataUrl}\n`],
+    ['缺少填充', pngDataUrl.slice(0, -1)],
+    ['多余填充', `${pngDataUrl}=`],
+    ['非规范填充位', `data:image/png;base64,${pngBase64.slice(0, -2)}J=`],
+    ['非 PNG 内容', toPngDataUrl(Buffer.from('<svg></svg>'))],
+    ['不完整头部', toPngDataUrl(pngBuffer.subarray(0, 32))],
+    ['错误签名', toPngDataUrl(badSignature)],
+    ['错误头部长度', toPngDataUrl(badHeaderLength)],
+    ['错误头部类型', toPngDataUrl(badHeaderType)],
+  ];
+
+  for (const [label, input] of cases) {
+    assert.equal(await copyImageToClipboard(input), false, label);
+  }
+  assert.equal(decodes, 0);
+  assert.equal(writes, 0);
+});
+
+test('PNG 数据 URL 超过 32 MiB 字符或头部尺寸超限时在原生解码前返回 false', async () => {
+  let decodes = 0;
+  let writes = 0;
+  const { copyImageToClipboard } = loadShare({
+    clipboard: { writeImage: () => (writes += 1) },
+    nativeImage: {
+      createFromBuffer: () => {
+        decodes += 1;
+        return makeImage(1, 1, 0x11);
+      },
+    },
+  });
+  const oversizedDataUrl = pngDataUrl + 'A'.repeat(32 * 1024 * 1024 + 1 - pngDataUrl.length);
+  assert.equal(await copyImageToClipboard(oversizedDataUrl), false);
+
+  for (const [width, height] of [
+    [0, 1],
+    [1, 0],
+    [8193, 1],
+    [1, 8193],
+    [4096, 4097],
+    [8192, 8192],
+    [0xffffffff, 0xffffffff],
+  ]) {
+    const buffer = Buffer.from(pngBuffer);
+    buffer.writeUInt32BE(width, 16);
+    buffer.writeUInt32BE(height, 20);
+    assert.equal(await copyImageToClipboard(toPngDataUrl(buffer)), false, `${width} × ${height}`);
+  }
+  assert.equal(decodes, 0);
+  assert.equal(writes, 0);
+});
+
+test('PNG 解码失败、空图或解码尺寸与头部不一致时不写入剪贴板', async () => {
+  const cases = [
+    [
+      '解码异常',
+      () => {
+        throw new Error('PNG 解码失败');
+      },
+    ],
+    ['空图', () => makeImage(0, 0, 0)],
+    ['宽度超限', () => makeImage(8193, 1, 0)],
+    ['高度超限', () => makeImage(1, 8193, 0)],
+    ['像素总数超限', () => makeImage(4096, 4097, 0)],
+    ['尺寸不一致', () => makeImage(2, 1, 0)],
+  ];
+
+  for (const [label, decode] of cases) {
+    let decodes = 0;
+    let writes = 0;
+    const { copyImageToClipboard } = loadShare({
+      clipboard: { writeImage: () => (writes += 1) },
+      nativeImage: {
+        createFromBuffer: () => {
+          decodes += 1;
+          return decode();
+        },
+      },
+    });
+    assert.equal(await copyImageToClipboard(pngDataUrl), false, label);
+    assert.equal(decodes, 1, label);
+    assert.equal(writes, 0, label);
+  }
 });

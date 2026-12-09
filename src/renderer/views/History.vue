@@ -47,6 +47,11 @@ import { useToastStore } from '@/stores/toast';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import { filterSongsByQuery, sortSongs } from '@/utils/songList';
 import { getCurrentSharerName } from '@/utils/share';
+import {
+  prepareStatsClone,
+  waitForStatsImages,
+  rasterizeStatsStage,
+} from '@/utils/historyStatsShare';
 import Tabs from '@/components/ui/Tabs.vue';
 import TabsList from '@/components/ui/TabsList.vue';
 import TabsTrigger from '@/components/ui/TabsTrigger.vue';
@@ -271,24 +276,6 @@ const waitForPaint = async () => {
   await waitForAnimationFrame();
 };
 
-const waitForImages = async (root: HTMLElement) => {
-  const images = Array.from(root.querySelectorAll('img')).filter((image) => !image.complete);
-  if (images.length === 0) return;
-
-  await Promise.race([
-    Promise.all(
-      images.map(
-        (image) =>
-          new Promise<void>((resolve) => {
-            image.addEventListener('load', () => resolve(), { once: true });
-            image.addEventListener('error', () => resolve(), { once: true });
-          }),
-      ),
-    ),
-    new Promise<void>((resolve) => window.setTimeout(resolve, 800)),
-  ]);
-};
-
 const buildHistoryStatsShareText = () => {
   const sharer = getCurrentSharerName();
   const updatedAt = formatShareTimestamp();
@@ -306,16 +293,18 @@ const createStatsCaptureStage = (shareText: ReturnType<typeof buildHistoryStatsS
   stage.className = 'history-share-capture-stage';
   Object.assign(stage.style, {
     position: 'fixed',
-    left: '16px',
-    top: '16px',
+    // 高清导出只借助离屏节点布局，不覆盖当前页面，也不按视口高度缩小。
+    left: '-100000px',
+    top: '0',
     zIndex: '2147483647',
+    boxSizing: 'border-box',
     width: `${Math.min(1180, Math.max(760, window.innerWidth - 32))}px`,
     padding: '16px',
     // 导出背景独立于窗口透明度；主题底色即使带 alpha，也有实色底板承接。
     background: `linear-gradient(var(--surface-main-base), var(--surface-main-base)), ${themeStore.isDark ? '#18181b' : '#ffffff'}`,
     pointerEvents: 'none',
     transformOrigin: 'top left',
-    visibility: 'hidden',
+    visibility: 'visible',
   });
 
   const header = document.createElement('div');
@@ -355,6 +344,7 @@ const createStatsCaptureStage = (shareText: ReturnType<typeof buildHistoryStatsS
 
   const clone = statsRootEl.cloneNode(true) as HTMLElement;
   clone.classList.add('is-share-capture');
+  prepareStatsClone(clone);
   stage.appendChild(clone);
   document.body.appendChild(stage);
   return stage;
@@ -367,12 +357,15 @@ const captureStageToClipboard = async (stage: HTMLElement) => {
   const margin = 16;
   const viewportWidth = Math.max(1, window.innerWidth || document.documentElement.clientWidth);
   const viewportHeight = Math.max(1, window.innerHeight || document.documentElement.clientHeight);
+  if (viewportWidth <= margin * 2 || viewportHeight <= margin * 2) return false;
   const scale = Math.min(
     1,
     (viewportWidth - margin * 2) / Math.max(1, stage.offsetWidth),
     (viewportHeight - margin * 2) / Math.max(1, stage.offsetHeight),
   );
 
+  stage.style.left = `${margin}px`;
+  stage.style.top = `${margin}px`;
   stage.style.transform = `scale(${scale})`;
   stage.style.visibility = 'visible';
   await waitForPaint();
@@ -386,9 +379,26 @@ const captureStageToClipboard = async (stage: HTMLElement) => {
   return capture({ x, y, width, height });
 };
 
+const copyStatsStageToClipboard = async (stage: HTMLElement) => {
+  const copyImage = window.electron?.share?.copyImageToClipboard;
+  if (copyImage) {
+    try {
+      const raster = await rasterizeStatsStage(stage);
+      // 写入交由主进程回读校验，避免系统剪贴板被占用时误报成功。
+      if (await copyImage(raster.dataUrl)) return true;
+    } catch (error) {
+      console.warn('[history-share] 高清图片生成失败，回退为统计区域截图', error);
+    }
+  }
+  return captureStageToClipboard(stage);
+};
+
 const handleShareStats = async () => {
   if (sharingStats.value) return;
-  if (!window.electron?.share?.captureRectToClipboard) {
+  if (
+    !window.electron?.share?.copyImageToClipboard &&
+    !window.electron?.share?.captureRectToClipboard
+  ) {
     toastStore.unavailable('听歌统计');
     return;
   }
@@ -404,9 +414,9 @@ const handleShareStats = async () => {
       return;
     }
 
-    await waitForImages(stage);
+    await waitForStatsImages(stage);
     await waitForPaint();
-    const copied = await captureStageToClipboard(stage);
+    const copied = await copyStatsStageToClipboard(stage);
     if (copied) {
       toastStore.actionCompleted('听歌统计已复制');
     } else {
@@ -716,7 +726,7 @@ onUnmounted(() => {
   animation: historyListScrollIn 280ms cubic-bezier(0.33, 0, 0.2, 1);
 }
 
-/* ── 分享导出（对齐 Next HistoryStatsCapture：禁入场动画、隐藏播放按钮） ── */
+/* 分享导出固定动画最终态，避免离屏布局与栅格化时读到过渡中的样式。 */
 .stats-content.is-share-capture {
   padding-bottom: 0;
 }
@@ -731,7 +741,13 @@ onUnmounted(() => {
   animation: none !important;
 }
 
-.stats-content.is-share-capture :deep(.hero-play) {
+.stats-content.is-share-capture :deep(*) {
+  animation: none !important;
+  transition: none !important;
+}
+
+.stats-content.is-share-capture :deep(.hero-play),
+.stats-content.is-share-capture :deep(.tile-hover-play) {
   display: none;
 }
 

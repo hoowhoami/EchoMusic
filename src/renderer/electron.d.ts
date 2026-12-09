@@ -290,6 +290,7 @@ export interface IElectronAPI {
   share?: {
     copy: (text: string) => Promise<boolean>;
     readClipboard: () => Promise<string>;
+    copyImageToClipboard: (dataUrl: string) => Promise<boolean>;
     captureRectToClipboard: (rect: ShareCaptureRect) => Promise<boolean>;
     onOpen: (func: (target: ShareTarget) => void) => () => void;
   };
