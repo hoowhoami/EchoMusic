@@ -14,7 +14,7 @@ import type {
 import type { Song } from '@/models/song';
 
 export const SEARCH_PAGE_SIZE = 30;
-export const TAB_SEARCH_TYPES = ['song', 'special', 'album', 'author', 'lyric', 'mv'] as const;
+export const TAB_SEARCH_TYPES = ['song', 'special', 'album', 'author', 'mv'] as const;
 export type SearchTabType = (typeof TAB_SEARCH_TYPES)[number];
 
 export const createSearchPaginationState = (): SearchPaginationState => ({
@@ -182,7 +182,6 @@ export const replaceResultsByType = (
     playlistResults: { value: PlaylistMeta[] };
     albumResults: { value: AlbumMeta[] };
     artistResults: { value: ArtistMeta[] };
-    lyricResults: { value: Song[] };
     mvResults: { value: SearchMvCardProps[] };
   },
 ) => {
@@ -196,10 +195,6 @@ export const replaceResultsByType = (
   }
   if (type === 'album') {
     target.albumResults.value = lists.map((item) => mapAlbumMeta(item));
-    return;
-  }
-  if (type === 'lyric') {
-    target.lyricResults.value = lists.map((item) => mapSearchSong(item));
     return;
   }
   if (type === 'mv') {
@@ -217,7 +212,6 @@ export const appendResultsByType = (
     playlistResults: { value: PlaylistMeta[] };
     albumResults: { value: AlbumMeta[] };
     artistResults: { value: ArtistMeta[] };
-    lyricResults: { value: Song[] };
     mvResults: { value: SearchMvCardProps[] };
   },
 ) => {
@@ -236,12 +230,6 @@ export const appendResultsByType = (
   if (type === 'album') {
     target.albumResults.value = target.albumResults.value.concat(
       lists.map((item) => mapAlbumMeta(item)),
-    );
-    return;
-  }
-  if (type === 'lyric') {
-    target.lyricResults.value = target.lyricResults.value.concat(
-      lists.map((item) => mapSearchSong(item)),
     );
     return;
   }

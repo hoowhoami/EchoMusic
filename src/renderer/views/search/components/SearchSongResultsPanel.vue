@@ -21,7 +21,6 @@ const props = defineProps<{
   enableSearchQuery?: boolean;
   queueIdPrefix: string;
   searchQuery?: string;
-  showLyricColumn?: boolean;
   songs: Song[];
   sortField: SortField | null;
   sortOrder: SortOrder;
@@ -63,9 +62,7 @@ defineExpose({ scrollToActive });
           <div class="search-song-badge-icon">
             <Icon :icon="iconSparkles" width="16" height="16" />
           </div>
-          <span class="text-[15px] font-semibold text-text-main">{{
-            showLyricColumn ? '搜索歌词' : '搜索单曲'
-          }}</span>
+          <span class="text-[15px] font-semibold text-text-main">搜索单曲</span>
         </div>
         <ActionRow
           :play-disabled="sortedSongs.length === 0"
@@ -109,8 +106,6 @@ defineExpose({ scrollToActive });
         :sortField="sortField"
         :sortOrder="sortOrder"
         :showCover="true"
-        :lyricColumn="showLyricColumn"
-        :albumLabel="showLyricColumn ? '歌词' : '专辑'"
         paddingClass="px-0"
         @sort="emit('sort', $event)"
       />
@@ -129,7 +124,6 @@ defineExpose({ scrollToActive });
         :activeId="activeSongId"
         :showCover="true"
         :showAuxiliary="true"
-        :showLyricColumn="showLyricColumn"
         :enableDefaultDoubleTapPlay="true"
         rowPaddingClass="px-0"
       />

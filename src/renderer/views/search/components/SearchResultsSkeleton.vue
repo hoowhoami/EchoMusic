@@ -10,7 +10,6 @@ interface Props {
   showCover?: boolean;
   showAlbum?: boolean;
   showDuration?: boolean;
-  lyricColumn?: boolean;
   rowPaddingClass?: string;
 }
 
@@ -22,7 +21,6 @@ withDefaults(defineProps<Props>(), {
   showCover: true,
   showAlbum: true,
   showDuration: true,
-  lyricColumn: false,
   rowPaddingClass: '',
 });
 </script>
@@ -52,7 +50,6 @@ withDefaults(defineProps<Props>(), {
         :show-cover="showCover"
         :show-album="showAlbum"
         :show-duration="showDuration"
-        :lyric-column="lyricColumn"
         :row-padding-class="rowPaddingClass"
       />
     </template>
