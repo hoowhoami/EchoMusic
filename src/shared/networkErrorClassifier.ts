@@ -5,6 +5,7 @@
 export type MarketplaceNetworkErrorCategory =
   | 'offline'
   | 'dns'
+  | 'address'
   | 'timeout'
   | 'reset'
   | 'refused'
@@ -65,6 +66,11 @@ const CATEGORY_MESSAGES: Record<
     label: '域名解析失败',
     title: '无法解析插件源地址',
     hint: '域名解析失败，可能是 DNS 异常或当前网络无法访问 GitHub，可在 设置 → 网络 中配置代理或 GitHub 加速地址。',
+  },
+  address: {
+    label: '地址无效',
+    title: '插件源地址无效或不可达',
+    hint: '目标地址无效或不可达，可能是 DNS 污染、hosts 文件拦截或代理/加速服务返回了错误地址，请检查 设置 → 网络 中的代理与 GitHub 加速地址。',
   },
   timeout: {
     label: '连接超时',
@@ -128,6 +134,10 @@ const CATEGORY_PATTERNS: Array<{
       /\bEAI_AGAIN\b/,
       /getaddrinfo/i,
     ],
+  },
+  {
+    category: 'address',
+    patterns: [/ERR_ADDRESS_INVALID/i, /ERR_ADDRESS_UNREACHABLE/i],
   },
   {
     category: 'timeout',

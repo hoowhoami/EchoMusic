@@ -40,6 +40,17 @@ test('超时消息（含既有中文文案）归类为连接超时', () => {
   assert.equal(detail.category, 'timeout');
 });
 
+test('Chromium 地址无效/不可达错误归类为地址无效', () => {
+  const invalid = classifyNetworkError(new Error('net::ERR_ADDRESS_INVALID'), {
+    url: 'https://raw.githubusercontent.com/a/b/main/echo-plugins.json',
+  });
+  assert.equal(invalid.category, 'address');
+  assert.equal(invalid.categoryLabel, '地址无效');
+  assert.ok(invalid.title.length > 0);
+  assert.ok(invalid.hint.length > 0);
+  assert.equal(classifyNetworkError(new Error('net::ERR_ADDRESS_UNREACHABLE')).category, 'address');
+});
+
 test('代理与断网类别', () => {
   assert.equal(
     classifyNetworkError(new Error('net::ERR_TUNNEL_CONNECTION_FAILED')).category,
