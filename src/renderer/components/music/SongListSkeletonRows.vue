@@ -9,7 +9,6 @@ interface Props {
   showCover?: boolean;
   showAlbum?: boolean;
   showDuration?: boolean;
-  lyricColumn?: boolean;
   rowPaddingClass?: string;
 }
 
@@ -19,7 +18,6 @@ const props = withDefaults(defineProps<Props>(), {
   showCover: true,
   showAlbum: true,
   showDuration: true,
-  lyricColumn: false,
   rowPaddingClass: '',
 });
 
@@ -32,7 +30,6 @@ const rowGridTemplate = computed(() =>
     showIndex: props.showIndex,
     showAlbum: props.showAlbum,
     showDuration: props.showDuration,
-    lyricColumn: props.lyricColumn,
   }),
 );
 </script>

@@ -16,7 +16,6 @@ interface Props {
   sortOrder?: SortOrder;
   paddingClass?: string;
   albumLabel?: string;
-  lyricColumn?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -27,7 +26,6 @@ const props = withDefaults(defineProps<Props>(), {
   sortOrder: null,
   paddingClass: '',
   albumLabel: '专辑',
-  lyricColumn: false,
 });
 
 const emit = defineEmits<{
@@ -43,7 +41,6 @@ const gridTemplate = computed(() =>
     showIndex: props.showIndex,
     showAlbum: props.showAlbum,
     showDuration: true,
-    lyricColumn: props.lyricColumn,
   }),
 );
 </script>
