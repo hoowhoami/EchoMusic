@@ -4,7 +4,12 @@ import log from './logger';
 import { startEventLoopMonitor, stopEventLoopMonitor } from './eventLoopMonitor';
 import { initApiServer } from './server';
 import { registerIpcHandlers } from './ipc';
-import { createWindow, getMainWindow, requestMainWindowClose } from './window';
+import {
+  createWindow,
+  getMainWindow,
+  requestMainWindowClose,
+  waitForMainWindowReady,
+} from './window';
 import { restoreActiveWindowMode, showMainWindowMode } from './window/modeController';
 import { setActiveWindowMode } from './window/mode';
 import { createDockMenu, destroyTray, initTray, refreshTray } from './tray';
@@ -43,8 +48,9 @@ import {
 } from './share';
 import { isUpdateInstallQuitRequested } from './updateInstallQuit';
 import type { PlayerController } from './player/controller';
-import { initializeNetworkSettings } from './networkSettings';
+import { getNetworkSettings, initializeNetworkSettings } from './networkSettings';
 import { installNetworkPolicyLifecycle, recoverNetworkAfterWake } from './networkPolicy';
+import { checkDohConnectivity } from './dohResolver';
 
 const WM_TASKBARCREATED = 0x031a;
 const playerRef: { current: PlayerController | null } = { current: null };
@@ -153,6 +159,8 @@ if (!gotTheLock) {
       app.quit();
       return;
     }
+    // DoH 联通检测与窗口创建并行执行；失败时只提示，不自动降级或修改配置。
+    const dohConnectivity = checkDohConnectivity();
     configureApplicationMenu({
       openSettings: openSettingsFromNativeShell,
       closeWindow: closeWindowFromShortcut,
@@ -219,6 +227,23 @@ if (!gotTheLock) {
     applyTaskbarShortcutIcon();
     await logMainMemory('after app icons');
     await createWindow();
+    void (async () => {
+      const result = await dohConnectivity;
+      if (result.ok) return;
+      await waitForMainWindowReady();
+      const mainWindow = getMainWindow();
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const settings = getNetworkSettings();
+      log.warn('[DoH] Startup connectivity check failed', {
+        provider: settings.dohProvider,
+        error: result.error,
+      });
+      mainWindow.webContents.send('app:startup-notice', {
+        kind: 'doh-unreachable',
+        provider: settings.dohProvider,
+        error: result.error,
+      });
+    })();
     restoreTaskbarPlayer();
     await logMainMemory('after main window');
     openShareUrlFromArgv(process.argv);

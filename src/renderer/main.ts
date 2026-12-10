@@ -8,10 +8,12 @@ import { isAbortError } from '../shared/abortError';
 import { logger } from '@/utils/logger';
 import { sqlitePersistPlugin } from '@/stores/sqlitePersist';
 import { useSettingStore } from '@/stores/setting';
+import { useToastStore } from '@/stores/toast';
 import { installPluginRuntime } from '@/plugins/runtime';
 import { installInputBehaviorGuard } from '@/utils/inputBehaviorGuard';
 import { startRendererMemoryDiagnostics } from '@/utils/rendererMemoryDiagnostics';
 import { openSettingsDialog } from '@/composables/useSettingsDialog';
+import { NETWORK_DOH_PROVIDERS } from '../shared/network';
 import './style.css';
 import { markStartup } from '@/utils/startupTiming';
 
@@ -235,6 +237,23 @@ window.electron?.appInfo?.onOpenSettings?.((section) => {
 });
 
 app.use(pinia);
+const toastStore = useToastStore(pinia);
+window.electron?.appInfo?.onStartupNotice?.((notice) => {
+  if (notice.kind !== 'doh-unreachable') return;
+  const providerLabel =
+    notice.provider === 'custom'
+      ? '自定义 DoH'
+      : (NETWORK_DOH_PROVIDERS as Record<string, { label: string }>)[notice.provider]?.label ||
+        notice.provider;
+  // 只提示、不自动降级；DoH 失败时保持当前设置，由用户决定是否关闭或更换。
+  toastStore.standard(
+    `无法通过「${providerLabel}」解析域名。已保持当前安全 DNS 设置，不会自动改用明文 DNS；请检查网络连接，或在「设置 → 网络」中更换 DoH 服务商/关闭安全 DNS。`,
+    'warning',
+    0,
+    { label: '打开网络设置', handler: () => openSettingsDialog('network') },
+    '安全 DNS 不可用',
+  );
+});
 app.use(router);
 app.component('Icon', Icon);
 installPluginRuntime({ app, router, pinia });

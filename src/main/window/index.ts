@@ -87,6 +87,9 @@ if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: initialSettings.auto
 
 let win: BrowserWindow | null = null;
 let mainWindowStartup: Promise<void> | null = null;
+
+/** 等待主窗口完成 Vue 挂载并发出 page-mounted 信号。 */
+export const waitForMainWindowReady = (): Promise<void> => mainWindowStartup ?? Promise.resolve();
 let initialMaximizePending = false;
 const applyInitialMaximize = () => {
   if (!initialMaximizePending || !canUseMainWindow(win)) return;

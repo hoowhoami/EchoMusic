@@ -2,7 +2,12 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import { pluginResourcesNative, managePluginGrants } from './pluginResources';
 import log from 'electron-log/renderer';
 import type { ApiServerStatus } from '../shared/apiServer';
-import type { AppInfoResult, UpdateDownloadResult, UpdateState } from '../shared/app';
+import type {
+  AppInfoResult,
+  AppStartupNotice,
+  UpdateDownloadResult,
+  UpdateState,
+} from '../shared/app';
 import type { PlayMode } from '../shared/playback';
 import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playerSession';
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
@@ -383,6 +388,12 @@ contextBridge.exposeInMainWorld('electron', {
         func(typeof section === 'string' ? section : undefined);
       ipcRenderer.on('app:open-settings', listener);
       return () => ipcRenderer.removeListener('app:open-settings', listener);
+    },
+    onStartupNotice: (func: (notice: AppStartupNotice) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, notice: AppStartupNotice) =>
+        func(notice);
+      ipcRenderer.on('app:startup-notice', listener);
+      return () => ipcRenderer.removeListener('app:startup-notice', listener);
     },
   },
   share: {

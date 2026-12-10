@@ -70,3 +70,12 @@ export type AppInfoResult = {
   isPrerelease: boolean;
   isPackaged: boolean;
 };
+
+/** 主进程在启动阶段发现、需要在渲染层展示的一次性通知。 */
+export type AppStartupNotice = {
+  kind: 'doh-unreachable';
+  /** 当前 DoH 服务商标识；custom 表示自定义地址。 */
+  provider: string;
+  /** 底层失败原因，供日志/详情使用。 */
+  error?: string;
+};

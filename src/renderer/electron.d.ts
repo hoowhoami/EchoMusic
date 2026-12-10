@@ -8,6 +8,7 @@ import type { ApiServerStatus } from '../shared/apiServer';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
 import type {
   AppInfoResult,
+  AppStartupNotice,
   UpdateDownloadResult,
   UpdateInstallResult,
   UpdateState,
@@ -286,6 +287,7 @@ export interface IElectronAPI {
     getChangelog: () => Promise<string>;
     relaunch: () => Promise<boolean>;
     onOpenSettings: (func: (section?: string) => void) => () => void;
+    onStartupNotice: (func: (notice: AppStartupNotice) => void) => () => void;
   };
   share?: {
     copy: (text: string) => Promise<boolean>;
