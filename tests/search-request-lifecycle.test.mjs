@@ -759,76 +759,76 @@ test('search keeps its original empty-result and nullable-alias parsing', () => 
 });
 
 test('移除歌词分类后单曲结果仍支持筛选、计数、排序、播放和定位', async (t) => {
-  const songList = evaluate(read('../src/renderer/utils/songList.ts'))
-  const queues = []
+  const songList = evaluate(read('../src/renderer/utils/songList.ts'));
+  const queues = [];
   const f = fixture(t, 'Search', {
     '@/utils/songList': songList,
     '@/utils/playback': { replaceQueueAndPlay: async (...args) => queues.push(args) },
-  })
+  });
   f.view.songResults.value = [
     { id: '1', name: '晨光', artist: '甲', album: 'B' },
     { id: '2', name: '晚风', artist: '乙', album: 'A' },
-  ]
-  f.view.songSearchQuery.value = ' 晚风 '
-  assert.equal(f.view.songCountLabel.value, '1 / 2')
+  ];
+  f.view.songSearchQuery.value = ' 晚风 ';
+  assert.equal(f.view.songCountLabel.value, '1 / 2');
   assert.deepEqual(
     f.view.filteredSongResults.value.map((song) => song.id),
     ['2'],
-  )
-  await f.view.playSearchSongs()
+  );
+  await f.view.playSearchSongs();
   assert.deepEqual(
     queues[0][2].map((song) => song.id),
     ['2'],
-  )
-  assert.equal(queues[0][5].queueId, 'queue:search:default')
-  f.view.songSearchQuery.value = '不存在'
-  await f.view.playSearchSongs()
-  assert.equal(queues.length, 1)
-  f.view.songSearchQuery.value = ''
-  f.view.handleSongSort('album')
+  );
+  assert.equal(queues[0][5].queueId, 'queue:search:default');
+  f.view.songSearchQuery.value = '不存在';
+  await f.view.playSearchSongs();
+  assert.equal(queues.length, 1);
+  f.view.songSearchQuery.value = '';
+  f.view.handleSongSort('album');
   assert.deepEqual(
     f.view.filteredSongResults.value.map((song) => song.id),
     ['2', '1'],
-  )
-  assert.equal(f.view.songCountLabel.value, '2')
-  let located = 0
-  f.view.songResultsPanelRef.value = { scrollToActive: () => located++ }
-  f.view.handleSongLocate()
-  assert.equal(located, 1)
-  f.view.songSearchQuery.value = '晚风'
-  f.respond(() => page([], 0))
-  await f.view.runSearch('新关键词')
-  assert.equal(f.view.songSearchQuery.value, '')
-})
+  );
+  assert.equal(f.view.songCountLabel.value, '2');
+  let located = 0;
+  f.view.songResultsPanelRef.value = { scrollToActive: () => located++ };
+  f.view.handleSongLocate();
+  assert.equal(located, 1);
+  f.view.songSearchQuery.value = '晚风';
+  f.respond(() => page([], 0));
+  await f.view.runSearch('新关键词');
+  assert.equal(f.view.songSearchQuery.value, '');
+});
 
 test('搜索页仅保留五个分类且第五项正确激活 MV 面板', async (t) => {
-  assert.deepEqual(helpers.TAB_SEARCH_TYPES, ['song', 'special', 'album', 'author', 'mv'])
-  const f = fixture(t)
-  f.route.query.q = 'keyword'
-  f.view.selectSearchTab(4)
-  await flush()
-  assert.equal(f.view.activeTabIndex.value, 4)
-  assert.equal(f.view.activeSearchType.value, 'mv')
-  assert.equal(f.view.searchSkeletonMode.value, 'video')
-  assert.equal(f.calls.length, 1)
-  assert.equal(f.calls[0][1], 'mv')
-  assert.deepEqual(Object.keys(f.view.paginationState), helpers.TAB_SEARCH_TYPES)
+  assert.deepEqual(helpers.TAB_SEARCH_TYPES, ['song', 'special', 'album', 'author', 'mv']);
+  const f = fixture(t);
+  f.route.query.q = 'keyword';
+  f.view.selectSearchTab(4);
+  await flush();
+  assert.equal(f.view.activeTabIndex.value, 4);
+  assert.equal(f.view.activeSearchType.value, 'mv');
+  assert.equal(f.view.searchSkeletonMode.value, 'video');
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0][1], 'mv');
+  assert.deepEqual(Object.keys(f.view.paginationState), helpers.TAB_SEARCH_TYPES);
 
-  const { render } = renderScript('../src/renderer/views/Search.vue')
-  const nodes = []
+  const { render } = renderScript('../src/renderer/views/Search.vue');
+  const nodes = [];
   const visit = (node) => {
-    nodes.push(node)
+    nodes.push(node);
     // 只检查网格面板的绑定，卡片插槽需要由面板传入真实数据。
-    if (node?.type === f.view.SearchGridResultsPanel) return
+    if (node?.type === f.view.SearchGridResultsPanel) return;
     const children = Array.isArray(node?.children)
       ? node.children
-      : (node?.children?.default?.() ?? [])
-    children.forEach(visit)
-  }
-  visit(render({}, [], {}, vue.proxyRefs(f.view), {}, {}))
-  const header = nodes.find((node) => node?.type === f.view.SearchHeader)
-  assert.deepEqual(header.props.tabs, ['单曲', '歌单', '专辑', '歌手', 'MV'])
-  const panel = nodes.find((node) => node?.type === f.view.SearchGridResultsPanel)
-  assert.equal(panel.props.active, true)
-  assert.equal(panel.props.items, f.view.mvCards.value)
-})
+      : (node?.children?.default?.() ?? []);
+    children.forEach(visit);
+  };
+  visit(render({}, [], {}, vue.proxyRefs(f.view), {}, {}));
+  const header = nodes.find((node) => node?.type === f.view.SearchHeader);
+  assert.deepEqual(header.props.tabs, ['单曲', '歌单', '专辑', '歌手', 'MV']);
+  const panel = nodes.find((node) => node?.type === f.view.SearchGridResultsPanel);
+  assert.equal(panel.props.active, true);
+  assert.equal(panel.props.items, f.view.mvCards.value);
+});
