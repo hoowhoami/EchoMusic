@@ -1,10 +1,210 @@
-import axios from 'axios';
-
 const EXPORT_TARGET_HEIGHT = 2048;
 const EXPORT_MAX_RATIO = 3;
 const EXPORT_MAX_SIDE = 8192;
 const EXPORT_MAX_PIXELS = 16 * 1024 * 1024;
 const RESOURCE_TIMEOUT = 6000;
+
+/**
+ * 分享导出只固化会影响静态渲染的计算样式。
+ * 全量遍历计算样式会给每个节点序列化数百个长属性，XML 体积与 CPU 随节点数线性放大；
+ * 白名单覆盖盒模型、弹性/网格布局、字体文本、背景边框与 SVG 图标所需属性。
+ */
+const SHARE_STYLE_PROPERTIES = [
+  // 盒模型与定位
+  'display',
+  'position',
+  'top',
+  'right',
+  'bottom',
+  'left',
+  'inset-block-start',
+  'inset-block-end',
+  'inset-inline-start',
+  'inset-inline-end',
+  'z-index',
+  'float',
+  'clear',
+  'box-sizing',
+  'width',
+  'height',
+  'min-width',
+  'min-height',
+  'max-width',
+  'max-height',
+  'aspect-ratio',
+  'block-size',
+  'inline-size',
+  'min-block-size',
+  'min-inline-size',
+  'max-block-size',
+  'max-inline-size',
+  'margin-top',
+  'margin-right',
+  'margin-bottom',
+  'margin-left',
+  'margin-block-start',
+  'margin-block-end',
+  'margin-inline-start',
+  'margin-inline-end',
+  'padding-top',
+  'padding-right',
+  'padding-bottom',
+  'padding-left',
+  'padding-block-start',
+  'padding-block-end',
+  'padding-inline-start',
+  'padding-inline-end',
+  'border-top-width',
+  'border-right-width',
+  'border-bottom-width',
+  'border-left-width',
+  'border-top-style',
+  'border-right-style',
+  'border-bottom-style',
+  'border-left-style',
+  'border-top-color',
+  'border-right-color',
+  'border-bottom-color',
+  'border-left-color',
+  'border-top-left-radius',
+  'border-top-right-radius',
+  'border-bottom-right-radius',
+  'border-bottom-left-radius',
+  'outline-width',
+  'outline-style',
+  'outline-color',
+  'outline-offset',
+  'overflow-x',
+  'overflow-y',
+  'overflow-wrap',
+  'word-break',
+  'white-space',
+  'text-overflow',
+  // 弹性与网格布局
+  'flex-direction',
+  'flex-wrap',
+  'flex-grow',
+  'flex-shrink',
+  'flex-basis',
+  'justify-content',
+  'justify-items',
+  'justify-self',
+  'align-items',
+  'align-content',
+  'align-self',
+  'place-items',
+  'place-content',
+  'place-self',
+  'gap',
+  'row-gap',
+  'column-gap',
+  'grid-template-columns',
+  'grid-template-rows',
+  'grid-template-areas',
+  'grid-auto-columns',
+  'grid-auto-rows',
+  'grid-auto-flow',
+  'grid-column-start',
+  'grid-column-end',
+  'grid-row-start',
+  'grid-row-end',
+  'order',
+  // 字体与文本
+  'font-family',
+  'font-size',
+  'font-style',
+  'font-weight',
+  'font-variant',
+  'font-variant-numeric',
+  'font-stretch',
+  'line-height',
+  'letter-spacing',
+  'word-spacing',
+  'text-align',
+  'text-transform',
+  'text-decoration-line',
+  'text-decoration-color',
+  'text-decoration-style',
+  'text-indent',
+  'text-shadow',
+  'vertical-align',
+  'direction',
+  'unicode-bidi',
+  'tab-size',
+  'color',
+  // 背景与视觉效果
+  'background-color',
+  'background-image',
+  'background-repeat',
+  'background-position-x',
+  'background-position-y',
+  'background-size',
+  'background-attachment',
+  'background-clip',
+  'background-origin',
+  'background-blend-mode',
+  'border-collapse',
+  'border-spacing',
+  'table-layout',
+  'box-shadow',
+  'opacity',
+  'visibility',
+  'transform',
+  'transform-origin',
+  'transform-style',
+  'backface-visibility',
+  'filter',
+  'backdrop-filter',
+  'mix-blend-mode',
+  'isolation',
+  'object-fit',
+  'object-position',
+  // SVG 图标
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'clip-path',
+  'clip-rule',
+  'paint-order',
+  // 其他
+  'content',
+  'list-style-type',
+  'list-style-position',
+  'list-style-image',
+];
+
+const ALLOWED_RESOURCE_PROTOCOLS = new Set(['http:', 'https:', 'data:', 'blob:']);
+/** 非白名单资源用透明占位替换，既保留布局又不把 file: 等地址写进导出 SVG。 */
+const TRANSPARENT_IMAGE_DATA_URL =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+
+/** 分享图片资源只允许常见网络/内联协议，避免 file: 等本地资源被带入导出。 */
+export const isAllowedShareResourceUrl = (url: string) => {
+  if (!url) return false;
+  try {
+    const base = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
+    return ALLOWED_RESOURCE_PROTOCOLS.has(new URL(url, base).protocol);
+  } catch {
+    return false;
+  }
+};
+
+const resolveShareResourceUrl = (url: string) => {
+  if (!url) return '';
+  try {
+    const base = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
+    return new URL(url, base).href;
+  } catch {
+    return '';
+  }
+};
 
 /** 克隆节点不携带数字组件的影子树，改用其无障碍文本保留完整统计值。 */
 export const prepareStatsClone = (root: HTMLElement) => {
@@ -56,6 +256,26 @@ const blobToDataUrl = (blob: Blob) =>
     reader.onerror = () => reject(new Error('无法读取分享图片资源'));
     reader.readAsDataURL(blob);
   });
+
+/** 使用原生 fetch 获取分享资源，保持不发送 Referer 与超时中断语义。 */
+const fetchShareResource = async (url: string): Promise<Blob> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RESOURCE_TIMEOUT);
+  try {
+    const response = await fetch(resolveShareResourceUrl(url), {
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`无法访问分享图片资源（HTTP ${response.status}）`);
+    const blob = await response.blob();
+    if (!blob.size || !blob.type.startsWith('image/')) {
+      throw new Error('无法内联分享图片资源');
+    }
+    return blob;
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 const loadImage = (url: string) =>
   new Promise<HTMLImageElement>((resolve, reject) => {
@@ -130,28 +350,32 @@ export const rasterizeStatsStage = async (stage: HTMLElement) => {
   sources.forEach((source, index) => {
     const target = targets[index]!;
     const computed = getComputedStyle(source);
-    // 计算样式已解析主题变量，排除自定义变量以免重复序列化整套主题。
-    for (const property of Array.from(computed)) {
-      if (!property.startsWith('--'))
-        target.style.setProperty(property, computed.getPropertyValue(property));
+    // 仅复制白名单内的已解析计算值，主题变量因此不会以 var() 形式残留。
+    for (const property of SHARE_STYLE_PROPERTIES) {
+      const value = computed.getPropertyValue(property);
+      if (value) target.style.setProperty(property, value);
     }
     target.style.animation = 'none';
     target.style.transition = 'none';
     for (const match of target.style.cssText.matchAll(cssUrls)) {
-      if (match[2] && !match[2].startsWith('#') && !match[2].startsWith('data:'))
-        resources.set(match[2], '');
+      const url = match[2];
+      if (url && !url.startsWith('#') && !url.startsWith('data:') && isAllowedShareResourceUrl(url))
+        resources.set(url, '');
     }
     if (source instanceof HTMLImageElement && target instanceof HTMLImageElement) {
       const url = source.currentSrc || source.src;
       target.removeAttribute('srcset');
       target.removeAttribute('sizes');
       target.removeAttribute('loading');
-      if (url) {
+      if (url && isAllowedShareResourceUrl(url)) {
         target.src = url;
         if (!url.startsWith('data:')) {
           resources.set(url, '');
           imageSources.set(url, source);
         }
+      } else if (url) {
+        // 非白名单协议不发起请求，用透明占位保持原有占位层可见。
+        target.src = TRANSPARENT_IMAGE_DATA_URL;
       }
     }
   });
@@ -169,16 +393,7 @@ export const rasterizeStatsStage = async (stage: HTMLElement) => {
           resources.set(url, loaded);
           continue;
         }
-        const response = await axios.get<Blob>(url, {
-          responseType: 'blob',
-          timeout: RESOURCE_TIMEOUT,
-          adapter: 'fetch',
-          fetchOptions: { referrerPolicy: 'no-referrer' },
-        });
-        if (!response.data.size || !response.data.type.startsWith('image/')) {
-          throw new Error('无法内联分享图片资源');
-        }
-        resources.set(url, await blobToDataUrl(response.data));
+        resources.set(url, await blobToDataUrl(await fetchShareResource(url)));
       }
     }),
   );
@@ -186,7 +401,10 @@ export const rasterizeStatsStage = async (stage: HTMLElement) => {
   for (const target of targets) {
     target.style.cssText = target.style.cssText.replace(cssUrls, (match, _quote, url: string) => {
       const dataUrl = resources.get(url);
-      return dataUrl ? `url("${dataUrl}")` : match;
+      if (dataUrl) return `url("${dataUrl}")`;
+      if (url.startsWith('#') || url.startsWith('data:') || isAllowedShareResourceUrl(url))
+        return match;
+      return `url("${TRANSPARENT_IMAGE_DATA_URL}")`;
     });
     if (target instanceof HTMLImageElement) {
       const inlined = resources.get(target.src);

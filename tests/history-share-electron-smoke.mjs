@@ -11,8 +11,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { build } from 'esbuild';
 import { parse, compileScript, compileStyleAsync } from 'vue/compiler-sfc';
-import { compile as compileTailwind } from '@tailwindcss/node';
-import ts from 'typescript';
+import { compile as compileTailwind } from 'tailwindcss';
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,45 +22,6 @@ const history = parse(historySource, { filename: historyPath }).descriptor;
 const scopeId = (filename) =>
   `data-v-${createHash('sha256').update(path.relative(root, filename)).digest('hex').slice(0, 8)}`;
 const historyScope = scopeId(historyPath);
-
-// 从语法树提取当前页面函数，不复制实现，也不加载整个页面及其业务仓库。
-const sourceFile = ts.createSourceFile(
-  historyPath + '.ts',
-  history.scriptSetup.content,
-  ts.ScriptTarget.Latest,
-  true,
-);
-const functionNames = [
-  'waitForAnimationFrame',
-  'waitForPaint',
-  'buildHistoryStatsShareText',
-  'createStatsCaptureStage',
-  'captureStageToClipboard',
-  'copyStatsStageToClipboard',
-  'handleShareStats',
-];
-const declarations = new Map();
-for (const statement of sourceFile.statements) {
-  if (!ts.isVariableStatement(statement)) continue;
-  for (const declaration of statement.declarationList.declarations) {
-    declarations.set(
-      declaration.name.getText(sourceFile),
-      `const ${declaration.getText(sourceFile)};`,
-    );
-  }
-}
-for (const name of functionNames) {
-  assert.ok(
-    declarations.has(name),
-    `History.vue 尚未完成新导出接口：缺少 ${name}；请等待页面改动完成后重跑`,
-  );
-}
-assert.match(
-  declarations.get('handleShareStats'),
-  /waitForStatsImages\(stage\)/,
-  '页面尚未接入 waitForStatsImages',
-);
-const captureCode = functionNames.map((name) => declarations.get(name)).join('\n');
 
 const styles = new Map();
 const candidates = new Set();
@@ -153,9 +113,17 @@ async function browserTests(deps) {
     if (!value) throw new Error(message);
   };
   const warnings = [];
-  const state = { calls: [], notices: [], scenario: {}, result: null, metadata: null, xml: '' };
+  const state = {
+    calls: [],
+    notices: [],
+    scenario: {},
+    result: null,
+    metadata: null,
+    xml: '',
+    fetchCalls: [],
+    rootWidth: 0,
+  };
   const historyStatsRef = ref(null);
-  const sharingStats = ref(false);
   const stats = {
     totalSongs: 500,
     totalPlays: 4533,
@@ -221,6 +189,36 @@ async function browserTests(deps) {
     const root = stage.querySelector('.stats-content');
     check(root, '没有挂载真实统计根节点');
     check(root.hasAttribute(historyScope), '缺少 History 父级作用域，分享样式不会生效');
+    const expectedStageWidth = Math.round(state.rootWidth) + 32;
+    check(
+      Math.abs(stage.offsetWidth - expectedStageWidth) <= 1,
+      `导出舞台宽度 ${stage.offsetWidth} 与真实统计宽度 ${state.rootWidth} 不匹配`,
+    );
+    check(
+      Math.abs(root.getBoundingClientRect().width - state.rootWidth) <= 1,
+      '克隆节点宽度未还原真实容器宽度',
+    );
+    check(
+      root.querySelector('.portrait-grid')?.classList.contains('narrow') === state.rootWidth < 760,
+      '概览并排断点与真实容器宽度不一致',
+    );
+    const activity = root.querySelector('.stats-activity');
+    check(
+      activity?.classList.contains('stacked') === state.rootWidth < 700,
+      '活动区并排断点与真实容器宽度不一致',
+    );
+    const rankings = root.querySelector('.stats-rankings');
+    check(
+      rankings?.classList.contains('stacked') === state.rootWidth < 700,
+      '榜单区并排断点与真实容器宽度不一致',
+    );
+    const expectedMetricColumns = state.rootWidth >= 640 ? 4 : state.rootWidth >= 300 ? 2 : 1;
+    check(
+      root
+        .querySelector('.metrics-grid')
+        ?.style.gridTemplateColumns.startsWith(`repeat(${expectedMetricColumns}`),
+      '指标卡列数与真实容器宽度不一致',
+    );
     check(root.querySelectorAll('.calendar-day').length === 35, '热力图没有真实渲染');
     check(root.querySelectorAll('.hour-spoke').length === 24, '音乐时钟没有真实渲染');
     check(
@@ -344,7 +342,6 @@ async function browserTests(deps) {
   };
   const capture = bindCapture({
     historyStatsRef,
-    sharingStats,
     themeStore: theme,
     rasterizeStatsStage: async (stage) => {
       try {
@@ -361,6 +358,8 @@ async function browserTests(deps) {
       ]),
     ),
   });
+  const { sharingStats } = capture;
+  const baseFetch = window.fetch.bind(window);
   const configure = async (dark, scenario = {}) => {
     state.calls = [];
     state.notices = [];
@@ -368,7 +367,13 @@ async function browserTests(deps) {
     state.metadata = null;
     state.xml = '';
     state.error = '';
+    state.fetchCalls = [];
     state.scenario = scenario;
+    // 记录分享导出期间的资源请求，用于断言非白名单协议不会发起 fetch。
+    window.fetch = (...args) => {
+      state.fetchCalls.push(String(args[0]));
+      return baseFetch(...args);
+    };
     theme.isDark = dark;
     document.documentElement.classList.toggle('dark', dark);
     document.documentElement.style.setProperty(
@@ -395,6 +400,9 @@ async function browserTests(deps) {
       'width:96px;height:32px;flex:none;background-image:url("/background.svg");background-size:100% 100%';
     realRoot.append(background);
     if (scenario.resourceFailure) background.style.backgroundImage = 'url("/invalid-image")';
+    if (scenario.disallowedResource)
+      background.style.backgroundImage = 'url("file:///C:/share-secret.png")';
+    state.rootWidth = realRoot.getBoundingClientRect().width;
     const share = {};
     if (!scenario.noCopy)
       share.copyImageToClipboard = async (dataUrl) => {
@@ -431,6 +439,9 @@ async function browserTests(deps) {
         result: state.result,
         metadata: state.metadata,
         error: state.error,
+        fetchCalls: state.fetchCalls,
+        rootWidth: state.rootWidth,
+        xml: state.xml,
       };
     },
     async missingRoot() {
@@ -510,11 +521,18 @@ import { Icon } from '@iconify/vue';
 import Stats from '@/components/history/stats/HistoryStatsContent.vue';
 import { theme } from '@/stores/theme';
 import { prepareStatsClone, waitForStatsImages, rasterizeStatsStage as realRasterize } from '@/utils/historyStatsShare';
-function bindCapture({ historyStatsRef, sharingStats, themeStore, rasterizeStatsStage, toastStore }) {
-  const getCurrentSharerName = () => '测试用户';
-  const formatShareTimestamp = () => '2026-11-04 20:45';
-  ${captureCode}
-  return { handleShareStats };
+import { createHistoryStatsShare } from '@/composables/useHistoryStatsShare';
+function bindCapture({ historyStatsRef, themeStore, rasterizeStatsStage, toastStore }) {
+  return createHistoryStatsShare({
+    historyStatsRef,
+    themeStore,
+    rasterizeStatsStage,
+    toastStore,
+    getSharerName: () => '测试用户',
+    formatTimestamp: () => '2026-11-04 20:45',
+    prepareStatsClone,
+    waitForStatsImages,
+  });
 }
 window.smokeReady = (${browserTests.toString()})({ createApp, h, ref, nextTick, Icon, Stats, theme, bindCapture,
   rasterize: realRasterize, prepare: prepareStatsClone, waitImages: waitForStatsImages,
@@ -534,11 +552,19 @@ const bundle = await build({
     __VUE_PROD_DEVTOOLS__: 'false',
   },
 });
+// 使用已在 devDependencies 声明的 tailwindcss compile API，避免额外依赖 @tailwindcss/node。
+// tailwindcss 的 compile 不内置文件加载，需要按 base 解析 @import 并读取样式表。
 const tailwind = await compileTailwind(
   await readFile(path.join(rendererRoot, 'style.css'), 'utf8'),
   {
     base: rendererRoot,
-    onDependency() {},
+    loadStylesheet: async (id, base) => {
+      const file =
+        id === 'tailwindcss' || id === 'tailwindcss/index.css'
+          ? require.resolve('tailwindcss/index.css')
+          : path.resolve(base || rendererRoot, id);
+      return { path: file, base: path.dirname(file), content: await readFile(file, 'utf8') };
+    },
   },
 );
 const css = tailwind.build([...candidates]) + '\n' + [...styles.values()].join('\n');
@@ -788,6 +814,13 @@ async function electronTests(config) {
         0,
       ],
       ['copy-only', { noCapture: true }, ['rasterize', 'copy'], 'actionCompleted', 0],
+      [
+        'disallowed-resource',
+        { disallowedResource: true, noCapture: true },
+        ['rasterize', 'copy'],
+        'actionCompleted',
+        0,
+      ],
       ['capture-only', { noCopy: true }, ['capture'], 'actionCompleted', 1],
       [
         'no-fallback',
@@ -806,6 +839,16 @@ async function electronTests(config) {
         assert.deepEqual(observation.calls, calls, name);
         assert.deepEqual(observation.notices, [notice], name);
         assert.equal(captures, expectedCaptures, name);
+        if (scenario.disallowedResource) {
+          assert.ok(
+            observation.fetchCalls.every((url) => !url.startsWith('file:')),
+            `${name} 不应请求非白名单协议：${observation.fetchCalls.join(',')}`,
+          );
+          assert.ok(
+            !observation.xml.includes('file:'),
+            `${name} 导出 XML 不应残留非白名单协议地址`,
+          );
+        }
         console.log(`PASS ${name} 桥接分支、通知及 stage 清理`);
       });
     }

@@ -27,14 +27,21 @@ const normalizeCaptureRect = (rect: ShareCaptureRect | undefined) => {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
-/** 粘贴前回读校验：尺寸与像素必须和刚写入的图完全一致。 */
-const imagesMatch = (written: NativeImage, expected: NativeImage) => {
-  const writtenSize = written.getSize();
+/**
+ * 粘贴前回读校验：尺寸与压缩后的像素内容必须和刚写入的图完全一致。
+ * 比较 toPNG() 而不是 toBitmap()，避免 16MP 图片每次校验各分配约 64MB 位图；
+ * 期望图片的 PNG 只编码一次，重试与最终补读都复用同一份数据。
+ */
+const createImageMatcher = (expected: NativeImage) => {
   const expectedSize = expected.getSize();
-  if (writtenSize.width !== expectedSize.width || writtenSize.height !== expectedSize.height) {
-    return false;
-  }
-  return written.toBitmap().equals(expected.toBitmap());
+  const expectedPng = expected.toPNG();
+  return (written: NativeImage) => {
+    const writtenSize = written.getSize();
+    if (writtenSize.width !== expectedSize.width || writtenSize.height !== expectedSize.height) {
+      return false;
+    }
+    return written.toPNG().equals(expectedPng);
+  };
 };
 
 const CLIPBOARD_WRITE_ATTEMPTS = 4;
@@ -50,10 +57,11 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
  * 整窗截图等无关内容）。这里写入后回读校验，必要时重试；确认失败才报错。
  */
 const writeClipboardImageVerified = async (image: NativeImage) => {
+  const matches = createImageMatcher(image);
   const matchesClipboard = () => {
     try {
       const written = clipboard.readImage();
-      return !written.isEmpty() && imagesMatch(written, image);
+      return !written.isEmpty() && matches(written);
     } catch {
       // 剪贴板被占用时读取也可能抛错，按本次未确认处理
       return false;
@@ -78,7 +86,7 @@ const writeClipboardImageVerified = async (image: NativeImage) => {
   return matchesClipboard();
 };
 
-export const registerShareHandlers = () => {
+export const registerShareHandlers = (getMainWindow: () => BrowserWindow | null) => {
   ipcRegistry.registerHandler('share:copy', (_event, text: string) => {
     clipboard.writeText(String(text ?? ''));
     return true;
@@ -86,7 +94,16 @@ export const registerShareHandlers = () => {
   ipcRegistry.registerHandler('share:read-clipboard', () => clipboard.readText());
   ipcRegistry.registerHandler(
     'share:copy-image-to-clipboard',
-    async (_event, dataUrl: unknown): Promise<boolean> => {
+    async (event, dataUrl: unknown): Promise<boolean> => {
+      // 该通道会解码大图并写系统剪贴板，只允许主窗口调用，避免子窗口/插件滥用。
+      const mainWindow = getMainWindow();
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        return false;
+      }
       if (
         typeof dataUrl !== 'string' ||
         dataUrl.length > MAX_IMAGE_DATA_URL_LENGTH ||

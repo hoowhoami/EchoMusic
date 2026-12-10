@@ -15,15 +15,23 @@ const code = transformSync(
 ).code;
 
 const makeImage = (width, height, seed) => {
-  const size = Math.max(1, width * height * 4);
-  return {
+  const bitmapSize = Math.max(1, width * height * 4);
+  let toPngCalls = 0;
+  const image = {
     width,
     height,
     getSize: () => ({ width, height }),
-    toBitmap: () => Buffer.alloc(size, seed),
+    toBitmap: () => Buffer.alloc(bitmapSize, seed),
+    // 用尺寸+种子生成稳定且互不相同的伪 PNG 字节，验证比较逻辑不依赖位图。
+    toPNG: () => {
+      toPngCalls += 1;
+      return Buffer.alloc(Math.max(1, width * height), seed);
+    },
+    pngCalls: () => toPngCalls,
     isEmpty: () => width <= 0 || height <= 0,
     crop: ({ width: cropWidth, height: cropHeight }) => makeImage(cropWidth, cropHeight, seed),
   };
+  return image;
 };
 
 const loadShare = ({ captureImage, clipboard, nativeImage }) => {
@@ -51,17 +59,19 @@ const loadShare = ({ captureImage, clipboard, nativeImage }) => {
     module,
     module.exports,
   );
-  module.exports.registerShareHandlers();
-
   const sender = {
+    id: 1,
     isDestroyed: () => false,
     capturePage: async () => captureImage,
     getZoomFactor: () => 1,
   };
+  const mainWindow = { webContents: sender, isDestroyed: () => false };
+  module.exports.registerShareHandlers(() => mainWindow);
+
   const capture = (rect) => handlers.get('share:capture-rect-to-clipboard')({ sender }, rect);
-  const copyImageToClipboard = (dataUrl) =>
-    handlers.get('share:copy-image-to-clipboard')({}, dataUrl);
-  return { capture, copyImageToClipboard, handlers };
+  const copyImageToClipboard = (dataUrl, event = { sender }) =>
+    handlers.get('share:copy-image-to-clipboard')(event, dataUrl);
+  return { capture, copyImageToClipboard, handlers, sender };
 };
 
 const captureRect = { x: 0, y: 0, width: 40, height: 30 };
@@ -136,6 +146,49 @@ test('回读内容与目标不一致时同样判失败', async () => {
   const { capture } = loadShare({ captureImage: makeImage(100, 80, 0x11), clipboard });
   assert.equal(await capture(captureRect), false);
   assert.equal(clipboard.writes, 4);
+});
+
+test('回读校验使用 PNG 比较，不分配两份大位图', async () => {
+  const strictImage = (width, height, seed) => {
+    const image = makeImage(width, height, seed);
+    image.toBitmap = () => {
+      throw new Error('回读校验不应调用 toBitmap');
+    };
+    const crop = image.crop;
+    image.crop = (rect) => {
+      const cropped = crop(rect);
+      cropped.toBitmap = image.toBitmap;
+      return cropped;
+    };
+    return image;
+  };
+  const clipboard = { current: strictImage(40, 30, 0x11), writes: 0 };
+  clipboard.writeImage = (image) => {
+    clipboard.writes += 1;
+    clipboard.current = image;
+  };
+  clipboard.readImage = () => clipboard.current;
+
+  const { capture } = loadShare({ captureImage: strictImage(100, 80, 0x11), clipboard });
+  assert.equal(await capture(captureRect), true);
+  assert.equal(clipboard.writes, 1);
+});
+
+test('图片复制只接受主窗口 sender', async () => {
+  let decodes = 0;
+  let writes = 0;
+  const { copyImageToClipboard } = loadShare({
+    clipboard: { writeImage: () => (writes += 1) },
+    nativeImage: {
+      createFromBuffer: () => {
+        decodes += 1;
+        return makeImage(1, 1, 0x11);
+      },
+    },
+  });
+  assert.equal(await copyImageToClipboard(pngDataUrl, { sender: { id: 2 } }), false);
+  assert.equal(decodes, 0);
+  assert.equal(writes, 0);
 });
 
 const pngBase64 =

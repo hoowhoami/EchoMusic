@@ -85,6 +85,12 @@ function fixture(t) {
     '@/utils/songList': { sortSongs: (songs) => songs, filterSongsByQuery: (songs) => songs },
     '@/utils/share': {},
     '@/utils/historyStatsShare': {},
+    '@/composables/useHistoryStatsShare': {
+      createHistoryStatsShare: () => ({
+        sharingStats: vue.ref(false),
+        handleShareStats: async () => {},
+      }),
+    },
     '@/composables/useStickyTabsLayout': { useStickyTabsLayout: () => ({}) },
     '@/composables/useRouteTabs': {
       useRouteTabs: () => ({ state: { tab: vue.ref('songs') }, select: async () => {} }),

@@ -44,7 +44,7 @@ export const registerIpcHandlers = (context: IpcContext) => {
   registerStorageHandlers();
   registerPluginHandlers(context);
   registerPluginWindowHandlers();
-  registerShareHandlers();
+  registerShareHandlers(context.getMainWindow);
   registerDiagnosticsHandlers();
   registerCloudHandlers();
   registerSettingsBackupHandlers();
