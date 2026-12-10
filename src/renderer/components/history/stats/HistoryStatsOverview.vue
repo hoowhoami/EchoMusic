@@ -133,18 +133,18 @@ const metricText = (card: { value: string; unit: string }) =>
         <div class="album-label">反复翻开的专辑</div>
         <div class="vinyl-scene">
           <div class="vinyl-disc" :style="{ background: vinylColor }">
-            <div class="vinyl-ring" style="width: 98px; height: 98px"></div>
-            <div class="vinyl-ring" style="width: 82px; height: 82px"></div>
-            <div class="vinyl-ring" style="width: 66px; height: 66px"></div>
-            <div class="vinyl-ring" style="width: 50px; height: 50px"></div>
+            <div class="vinyl-ring vinyl-ring-outer"></div>
+            <div class="vinyl-ring vinyl-ring-middle"></div>
+            <div class="vinyl-ring vinyl-ring-inner"></div>
+            <div class="vinyl-ring vinyl-ring-core"></div>
             <div class="vinyl-core"></div>
           </div>
           <Cover
             class="vinyl-cover"
             :url="album?.cover"
             :size="240"
-            width="116"
-            height="116"
+            :width="116"
+            :height="116"
             border-radius="3px"
             :alt="album?.name || '未知专辑'"
           />
@@ -359,10 +359,10 @@ const metricText = (card: { value: string; unit: string }) =>
 
 .vinyl-disc {
   position: absolute;
-  top: 8px;
+  top: 16px;
   left: 50%;
-  width: 112px;
-  height: 112px;
+  width: 96px;
+  height: 96px;
   border-radius: 50%;
   transform: translateX(calc(-50% + 34px));
 }
@@ -376,12 +376,34 @@ const metricText = (card: { value: string; unit: string }) =>
   transform: translate(-50%, -50%);
 }
 
+/* 圆环与中心孔按唱片直径的原始比例（98/82/66/50/30 之于 112）换算，
+   唱片尺寸变化时整体等比缩放，避免内外圈比例失真。 */
+.vinyl-ring-outer {
+  width: 87.5%;
+  height: 87.5%;
+}
+
+.vinyl-ring-middle {
+  width: 73.214%;
+  height: 73.214%;
+}
+
+.vinyl-ring-inner {
+  width: 58.929%;
+  height: 58.929%;
+}
+
+.vinyl-ring-core {
+  width: 44.643%;
+  height: 44.643%;
+}
+
 .vinyl-core {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 30px;
-  height: 30px;
+  width: 26.786%;
+  height: 26.786%;
   border-radius: 50%;
   background: var(--color-primary);
   transform: translate(-50%, -50%);
