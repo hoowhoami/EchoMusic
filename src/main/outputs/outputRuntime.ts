@@ -18,6 +18,7 @@ import {
 } from '../mediaTransport/discovery';
 import { GenaReceiver } from '../mediaTransport/genaReceiver';
 import { MediaServer, pickLanIpv4 } from '../mediaTransport/mediaServer';
+import { getDohLookup } from '../dohResolver';
 import type { UpnpNativeLike } from '../mediaTransport/dlnaAdapter';
 import {
   argsToXml,
@@ -542,6 +543,7 @@ export function initOutputRuntime(getController: () => PlayerController | null):
   const media = new MediaServer({
     bindHost,
     log: outputLog,
+    lookupProvider: getDohLookup,
     onUpstreamStatus: (status) => getOutputHost()?.notifySourceStale(status),
   });
   const gena = new GenaReceiver({

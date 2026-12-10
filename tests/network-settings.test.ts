@@ -6,11 +6,13 @@ import {
   getNetworkSettingsValidationError,
   isKugouHost,
   isKugouRequestUrl,
+  normalizeDohUrl,
   normalizeNetworkSettings,
   normalizeProxyPacScript,
   normalizeProxyRules,
   normalizeUserAgent,
   parseElectronResolvedProxy,
+  resolveNetworkDohUrl,
   writeUserAgentHeader,
 } from '../src/shared/network.ts';
 
@@ -20,6 +22,40 @@ test('defaults to direct connection and keeps timeouts independent', () => {
     normalizeNetworkSettings({ kugouApiTimeoutSecs: 17, playerNetworkTimeoutSecs: 41 }),
     { ...DEFAULT_NETWORK_SETTINGS, kugouApiTimeoutSecs: 17, playerNetworkTimeoutSecs: 41 },
   );
+});
+
+test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
+  assert.equal(DEFAULT_NETWORK_SETTINGS.dohProvider, 'alidns');
+  assert.equal(DEFAULT_NETWORK_SETTINGS.dohCustomUrl, '');
+  assert.equal(resolveNetworkDohUrl(DEFAULT_NETWORK_SETTINGS), 'https://dns.alidns.com/dns-query');
+  assert.equal(
+    normalizeDohUrl('https://dns.example.com/dns-query'),
+    'https://dns.example.com/dns-query',
+  );
+  assert.equal(normalizeDohUrl('http://dns.example.com/dns-query'), '');
+  assert.equal(normalizeDohUrl('https://user:pass@dns.example.com/dns-query'), '');
+  assert.equal(normalizeDohUrl('https://dns.example.com/dns-query#fragment'), '');
+  assert.equal(normalizeDohUrl('not a url'), '');
+
+  const cloudflare = normalizeNetworkSettings({ dohProvider: 'cloudflare' });
+  assert.equal(cloudflare.dohProvider, 'cloudflare');
+  assert.equal(resolveNetworkDohUrl(cloudflare), 'https://cloudflare-dns.com/dns-query');
+  assert.equal(resolveNetworkDohUrl(normalizeNetworkSettings({ dohProvider: 'system' })), null);
+
+  const custom = normalizeNetworkSettings({
+    dohProvider: 'custom',
+    dohCustomUrl: ' https://dns.example.com/dns-query ',
+  });
+  assert.equal(custom.dohCustomUrl, 'https://dns.example.com/dns-query');
+  assert.equal(resolveNetworkDohUrl(custom), 'https://dns.example.com/dns-query');
+  assert.equal(getNetworkSettingsValidationError(custom), null);
+
+  const invalidCustom = normalizeNetworkSettings({
+    dohProvider: 'custom',
+    dohCustomUrl: 'http://x',
+  });
+  assert.ok(getNetworkSettingsValidationError(invalidCustom)?.includes('HTTPS'));
+  assert.equal(normalizeNetworkSettings({ dohProvider: 'unknown' }).dohProvider, 'alidns');
 });
 
 test('preserves all Electron proxy modes and mode-specific fields', () => {

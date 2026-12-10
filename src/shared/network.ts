@@ -1,11 +1,30 @@
 export type NetworkProxyMode = 'system' | 'direct' | 'auto_detect' | 'pac_script' | 'fixed_servers';
 
+/** 安全 DNS 服务商；system 表示跟随系统（不强制 DoH），custom 使用自定义 DoH 地址 */
+export type NetworkDohProvider =
+  'system' | 'cloudflare' | 'google' | 'quad9' | 'alidns' | 'dnspod' | 'custom';
+
+/** 内置 DoH 服务商列表（仅加密 DNS，不支持明文配置） */
+export const NETWORK_DOH_PROVIDERS = {
+  cloudflare: { label: 'Cloudflare', url: 'https://cloudflare-dns.com/dns-query' },
+  google: { label: 'Google', url: 'https://dns.google/dns-query' },
+  quad9: { label: 'Quad9', url: 'https://dns.quad9.net/dns-query' },
+  alidns: { label: '阿里云 DNS', url: 'https://dns.alidns.com/dns-query' },
+  dnspod: { label: 'DNSPod', url: 'https://doh.pub/dns-query' },
+} as const;
+
+export type NetworkBuiltinDohProvider = keyof typeof NETWORK_DOH_PROVIDERS;
+
 export interface NetworkSettings {
   proxyMode: NetworkProxyMode;
   proxyPacScript: string;
   proxyRules: string;
   proxyUsername: string;
   proxyBypassRules: string;
+  /** 安全 DNS 服务商；system 表示跟随系统（不强制 DoH） */
+  dohProvider: NetworkDohProvider;
+  /** 自定义 DoH 地址，仅当 dohProvider 为 custom 时生效 */
+  dohCustomUrl: string;
   /** 全局自定义 User-Agent，作用于窗口/插件等全局网络栈；留空使用 Electron 默认值 */
   userAgent: string;
   /** 酷狗 API 专用 User-Agent，仅覆盖酷狗接口请求；留空保持上游默认行为 */
@@ -38,6 +57,8 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
   proxyRules: '',
   proxyUsername: '',
   proxyBypassRules: '<local>',
+  dohProvider: 'alidns',
+  dohCustomUrl: '',
   userAgent: '',
   kugouUserAgent: '',
   playerUserAgent: '',
@@ -149,6 +170,36 @@ export const normalizeUserAgent = (value: unknown): string => {
   return raw;
 };
 
+const normalizeDohProvider = (value: unknown): NetworkDohProvider => {
+  const raw = String(value ?? '').trim();
+  if (raw === 'system' || raw === 'custom') return raw;
+  if (Object.hasOwn(NETWORK_DOH_PROVIDERS, raw)) return raw as NetworkBuiltinDohProvider;
+  return DEFAULT_NETWORK_SETTINGS.dohProvider;
+};
+
+/** 校验并归一化自定义 DoH 地址：只接受 HTTPS，拒绝明文 DNS 与带凭据/片段的地址 */
+export const normalizeDohUrl = (value: unknown): string => {
+  const raw = String(value ?? '').trim();
+  if (!raw || raw.length > 2048 || /[\u0000-\u001f\u007f]/.test(raw)) return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:') return '';
+    if (!url.hostname || url.username || url.password || url.hash) return '';
+    return url.toString();
+  } catch {
+    return '';
+  }
+};
+
+/** 解析当前设置对应的 DoH 地址；null 表示跟随系统，不强制 DoH */
+export const resolveNetworkDohUrl = (
+  settings: Pick<NetworkSettings, 'dohProvider' | 'dohCustomUrl'>,
+): string | null => {
+  if (settings.dohProvider === 'system') return null;
+  if (settings.dohProvider === 'custom') return normalizeDohUrl(settings.dohCustomUrl) || null;
+  return NETWORK_DOH_PROVIDERS[settings.dohProvider]?.url ?? null;
+};
+
 /** 将自定义 UA 写入请求头对象，兼容 AxiosHeaders.set 与普通对象 */
 export const writeUserAgentHeader = (headers: unknown, userAgent: string): void => {
   if (!userAgent || !headers || typeof headers !== 'object') return;
@@ -188,6 +239,8 @@ export const normalizeNetworkSettings = (
     proxyRules: normalizeProxyRules(Reflect.get(source, 'proxyRules')),
     proxyUsername: String(Reflect.get(source, 'proxyUsername') ?? '').trim(),
     proxyBypassRules: normalizeProxyBypassRules(Reflect.get(source, 'proxyBypassRules')),
+    dohProvider: normalizeDohProvider(Reflect.get(source, 'dohProvider')),
+    dohCustomUrl: normalizeDohUrl(Reflect.get(source, 'dohCustomUrl')),
     userAgent: normalizeUserAgent(Reflect.get(source, 'userAgent')),
     kugouUserAgent: normalizeUserAgent(Reflect.get(source, 'kugouUserAgent')),
     playerUserAgent: normalizeUserAgent(Reflect.get(source, 'playerUserAgent')),
@@ -212,6 +265,9 @@ export const getNetworkSettingsValidationError = (settings: NetworkSettings): st
   }
   if (settings.proxyMode === 'fixed_servers' && !settings.proxyRules) {
     return '手动代理规则无效';
+  }
+  if (settings.dohProvider === 'custom' && !normalizeDohUrl(settings.dohCustomUrl)) {
+    return '自定义 DoH 地址无效：仅支持 HTTPS 的 RFC 8484 地址，不支持明文 DNS';
   }
   return null;
 };

@@ -139,6 +139,16 @@ pub fn set_http_proxies(proxies: Vec<String>) -> napi::Result<()> {
 }
 
 #[napi]
+pub fn set_doh_url(url: String) -> napi::Result<()> {
+    // 空值表示跟随系统 DNS；非空时播放器的所有 HTTP/HTTPS 域名解析只走该 DoH
+    let url = (!url.trim().is_empty()).then(|| url.trim().to_string());
+    call_core_command("set-doh-url", move |runtime| {
+        runtime.config.doh_url = url;
+        Ok(())
+    })
+}
+
+#[napi]
 pub fn set_user_agent(user_agent: String) -> napi::Result<()> {
     // 空值表示未配置，HTTP 层回退上游默认 User-Agent
     let user_agent = (!user_agent.trim().is_empty()).then(|| user_agent.trim().to_string());

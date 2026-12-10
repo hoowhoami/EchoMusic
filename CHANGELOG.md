@@ -6,7 +6,7 @@
 
 ### 新增
 
-- 暂无
+- 网络设置新增安全 DNS（DoH）：默认启用阿里云 DoH，可选内置 Cloudflare / Google / Quad9 / 阿里云 / DNSPod 或自定义 DoH 地址，统一覆盖 Chromium、Node 与原生播放器的全部网络出口，仅支持加密 DNS、不回退明文 DNS
 
 ### 优化
 

@@ -127,6 +127,7 @@ impl DecoderData {
                 recv_timeout: stream_options.network_timeout,
                 proxy_url: stream_options.http_proxies.first().cloned().flatten(),
                 user_agent: stream_options.user_agent.clone(),
+                doh_url: stream_options.doh_url.clone(),
             };
             drop(source);
             let session = ffmpeg_audio::core::http_resource::HttpResourceSession::new(

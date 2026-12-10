@@ -292,6 +292,8 @@ export const useSettingStore = defineStore('setting', {
     proxyRules: DEFAULT_NETWORK_SETTINGS.proxyRules,
     proxyUsername: DEFAULT_NETWORK_SETTINGS.proxyUsername,
     proxyBypassRules: DEFAULT_NETWORK_SETTINGS.proxyBypassRules,
+    dohProvider: DEFAULT_NETWORK_SETTINGS.dohProvider,
+    dohCustomUrl: DEFAULT_NETWORK_SETTINGS.dohCustomUrl,
     userAgent: DEFAULT_NETWORK_SETTINGS.userAgent,
     kugouUserAgent: DEFAULT_NETWORK_SETTINGS.kugouUserAgent,
     playerUserAgent: DEFAULT_NETWORK_SETTINGS.playerUserAgent,
@@ -620,6 +622,8 @@ export const useSettingStore = defineStore('setting', {
         proxyRules: this.proxyRules,
         proxyUsername: this.proxyUsername,
         proxyBypassRules: this.proxyBypassRules,
+        dohProvider: this.dohProvider,
+        dohCustomUrl: this.dohCustomUrl,
         userAgent: this.userAgent,
         kugouUserAgent: this.kugouUserAgent,
         playerUserAgent: this.playerUserAgent,
@@ -633,6 +637,8 @@ export const useSettingStore = defineStore('setting', {
       this.proxyRules = settings.proxyRules;
       this.proxyUsername = settings.proxyUsername;
       this.proxyBypassRules = settings.proxyBypassRules;
+      this.dohProvider = settings.dohProvider;
+      this.dohCustomUrl = settings.dohCustomUrl;
       this.userAgent = settings.userAgent;
       this.kugouUserAgent = settings.kugouUserAgent;
       this.playerUserAgent = settings.playerUserAgent;

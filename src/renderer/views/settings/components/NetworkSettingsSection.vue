@@ -8,9 +8,13 @@ import Input from '@/components/ui/Input.vue';
 import InputNumber from '@/components/ui/InputNumber.vue';
 import Select from '@/components/ui/Select.vue';
 import {
+  DEFAULT_NETWORK_SETTINGS,
+  NETWORK_DOH_PROVIDERS,
+  normalizeDohUrl,
   normalizeProxyPacScript,
   normalizeProxyRules,
   normalizeUserAgent,
+  type NetworkDohProvider,
   type NetworkProxyMode,
 } from '../../../../shared/network';
 import SettingsSectionShell from './SettingsSectionShell.vue';
@@ -25,12 +29,23 @@ const proxyModeOptions = [
   { label: 'PAC 脚本', value: 'pac_script' },
   { label: '手动代理', value: 'fixed_servers' },
 ];
+const dohProviderOptions = [
+  { label: '跟随系统', value: 'system' },
+  ...Object.entries(NETWORK_DOH_PROVIDERS).map(([value, provider]) => ({
+    label:
+      value === DEFAULT_NETWORK_SETTINGS.dohProvider ? `${provider.label}（默认）` : provider.label,
+    value,
+  })),
+  { label: '自定义 DoH', value: 'custom' },
+];
 const proxyModeDraft = ref<NetworkProxyMode>(settingStore.proxyMode);
 const proxyPacScriptDraft = ref(settingStore.proxyPacScript);
 const proxyRulesDraft = ref(settingStore.proxyRules);
 const proxyUsernameDraft = ref(settingStore.proxyUsername);
 const proxyPasswordDraft = ref('');
 const proxyBypassRulesDraft = ref(settingStore.proxyBypassRules);
+const dohProviderDraft = ref<NetworkDohProvider>(settingStore.dohProvider);
+const dohCustomUrlDraft = ref(settingStore.dohCustomUrl);
 const userAgentDraft = ref(settingStore.userAgent);
 const kugouUserAgentDraft = ref(settingStore.kugouUserAgent);
 const playerUserAgentDraft = ref(settingStore.playerUserAgent);
@@ -55,6 +70,13 @@ const updateProxyModeDraft = (value: string | number | Array<string | number>) =
     : 'direct';
 };
 
+const updateDohProviderDraft = (value: string | number | Array<string | number>) => {
+  const next = String(Array.isArray(value) ? value[0] : value);
+  dohProviderDraft.value = dohProviderOptions.some((item) => item.value === next)
+    ? (next as NetworkDohProvider)
+    : 'system';
+};
+
 const updateKugouApiTimeout = (value: string | number) => {
   kugouApiTimeoutDraft.value = clampNumber(value, 0, 0, 300);
 };
@@ -70,12 +92,17 @@ const applyProxySettings = async () => {
   const userAgent = normalizeUserAgent(userAgentDraft.value);
   const kugouUserAgent = normalizeUserAgent(kugouUserAgentDraft.value);
   const playerUserAgent = normalizeUserAgent(playerUserAgentDraft.value);
+  const dohCustomUrl = normalizeDohUrl(dohCustomUrlDraft.value);
   if (proxyModeDraft.value === 'pac_script' && !proxyPacScript) {
     toastStore.warning('请输入有效的 HTTP、HTTPS 或本地文件 PAC 地址');
     return;
   }
   if (proxyModeDraft.value === 'fixed_servers' && !proxyRules) {
     toastStore.warning('请输入有效的 Electron 代理规则');
+    return;
+  }
+  if (dohProviderDraft.value === 'custom' && !dohCustomUrl) {
+    toastStore.warning('请输入有效的 HTTPS DoH 地址（RFC 8484），不支持明文 DNS');
     return;
   }
   if (userAgentDraft.value.trim() && !userAgent) {
@@ -102,6 +129,8 @@ const applyProxySettings = async () => {
         proxyRules,
         proxyUsername: proxyUsernameDraft.value.trim(),
         proxyBypassRules: proxyBypassRulesDraft.value,
+        dohProvider: dohProviderDraft.value,
+        dohCustomUrl,
         userAgent,
         kugouUserAgent,
         playerUserAgent,
@@ -117,6 +146,8 @@ const applyProxySettings = async () => {
     proxyRulesDraft.value = result.settings.proxyRules;
     proxyUsernameDraft.value = result.settings.proxyUsername;
     proxyBypassRulesDraft.value = result.settings.proxyBypassRules;
+    dohProviderDraft.value = result.settings.dohProvider;
+    dohCustomUrlDraft.value = result.settings.dohCustomUrl;
     userAgentDraft.value = result.settings.userAgent;
     kugouUserAgentDraft.value = result.settings.kugouUserAgent;
     playerUserAgentDraft.value = result.settings.playerUserAgent;
@@ -153,6 +184,8 @@ onMounted(async () => {
     proxyRulesDraft.value = result.settings.proxyRules;
     proxyUsernameDraft.value = result.settings.proxyUsername;
     proxyBypassRulesDraft.value = result.settings.proxyBypassRules;
+    dohProviderDraft.value = result.settings.dohProvider;
+    dohCustomUrlDraft.value = result.settings.dohCustomUrl;
     userAgentDraft.value = result.settings.userAgent;
     kugouUserAgentDraft.value = result.settings.kugouUserAgent;
     playerUserAgentDraft.value = result.settings.playerUserAgent;
@@ -178,7 +211,10 @@ onMounted(async () => {
     </template>
 
     <div class="settings-notice">
-      <p>代理与 User-Agent 点击“应用”后立即用于新连接；加速站是否直连由 bypass、系统或 PAC 决定</p>
+      <p>
+        代理、安全 DNS 与 User-Agent 点击“应用”后立即用于新连接；加速站是否直连由 bypass、系统或 PAC
+        决定
+      </p>
     </div>
     <div class="settings-divider"></div>
     <div class="settings-item">
@@ -285,6 +321,41 @@ onMounted(async () => {
           class="w-60! rounded-lg"
           @update:model-value="proxyBypassRulesDraft = String($event ?? '')"
           @clear="proxyBypassRulesDraft = ''"
+        />
+      </div>
+    </template>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
+        <h3 class="font-semibold">安全 DNS（DoH）</h3>
+        <p class="text-sm text-text-secondary">
+          选中任一 DoH 服务后，所有应用网络出口强制经加密 DNS 解析；仅支持 HTTPS 的 DoH
+          地址，不回退明文 DNS
+        </p>
+      </div>
+      <Select
+        class="w-45 shrink-0"
+        :model-value="dohProviderDraft"
+        :options="dohProviderOptions"
+        aria-label="安全 DNS 服务商"
+        @update:model-value="updateDohProviderDraft"
+      />
+    </div>
+    <template v-if="dohProviderDraft === 'custom'">
+      <div class="settings-divider"></div>
+      <div class="settings-item">
+        <div class="space-y-1">
+          <h3 class="font-semibold">自定义 DoH 地址</h3>
+          <p class="text-sm text-text-secondary">
+            仅接受 https:// 的 RFC 8484 地址；DoH 不可用时域名将无法解析
+          </p>
+        </div>
+        <Input
+          :model-value="dohCustomUrlDraft"
+          placeholder="https://dns.example.com/dns-query"
+          class="w-60! rounded-lg"
+          @update:model-value="dohCustomUrlDraft = String($event ?? '')"
+          @clear="dohCustomUrlDraft = ''"
         />
       </div>
     </template>

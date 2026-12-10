@@ -63,6 +63,9 @@ async function fixture() {
   };
   const shared = load('src/shared/network.ts', {});
   const app = new EventEmitter();
+  app.configureHostResolver = (...args) => {
+    app.hostResolverCalls = [...(app.hostResolverCalls ?? []), args];
+  };
   const policy = load('src/main/networkPolicy.ts', {
     electron: {
       app,
@@ -70,6 +73,7 @@ async function fixture() {
       webContents: { getAllWebContents: () => webContentsList },
     },
     '../shared/network': shared,
+    './dohResolver': { setDohResolverConfig: () => {}, clearDohResolverCache: () => {} },
     './logger': {
       info: (...args) => logs.push(['info', ...args]),
       warn: (...args) => logs.push(['warn', ...args]),
@@ -272,4 +276,21 @@ test('failed proxy apply leaves the previous user agent untouched for rollback',
   );
   assert.equal(target.userAgent, previousUserAgent);
   assert.ok(!target.calls.some(([name]) => name === 'setUserAgent'));
+});
+
+test('DoH settings switch Chromium to secure DNS and clear resolver caches', async () => {
+  const s = await fixture();
+  for (const session of s.sessions.values()) session.calls.length = 0;
+
+  await s.policy.updateNetworkPolicy({ ...s.settings, dohProvider: 'cloudflare' });
+
+  assert.deepEqual(s.app.hostResolverCalls.at(-1), [
+    { secureDnsMode: 'secure', secureDnsServers: ['https://cloudflare-dns.com/dns-query'] },
+  ]);
+  for (const session of s.sessions.values()) {
+    assert.ok(
+      session.calls.some(([name]) => name === 'dns'),
+      '切换 DoH 后应清空 DNS 缓存',
+    );
+  }
 });

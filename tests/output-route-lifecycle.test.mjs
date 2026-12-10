@@ -742,6 +742,7 @@ function runtimeHarness(options = {}) {
       },
     },
     '../mediaTransport/upnpClient': {},
+    '../dohResolver': { getDohLookup: () => undefined },
     './airplayBonjourDiagnostics': {},
     './outputHost': {
       getOutputHost: () => host,

@@ -10,6 +10,7 @@ import type { NetworkSettings } from '../../shared/network';
 import type { TrackTransitionPlaybackInfo } from '../../shared/trackTransition';
 import type { MediaCapabilitiesInfo } from '../../shared/mediaCapabilities';
 import { resolveNativeProxyUrls } from '../networkPolicy';
+import { getDohResolverUrl } from '../dohResolver';
 import type { AudioEffectPlaybackOptions } from '../../shared/audio';
 import { normalizeConvolutionMix } from '../../shared/audioEffectSupport';
 import { registerNativeLogHandler } from '../native/logging';
@@ -386,6 +387,8 @@ interface PlayerAddon {
   setHttpProxy(proxy: string): void;
   setHttpProxies(proxies: string[]): void;
   /** 旧 .node 产物无此方法，可选调用 */
+  setDohUrl?(url: string): void;
+  /** 旧 .node 产物无此方法，可选调用 */
   setUserAgent?(userAgent: string): void;
   configureSpectrum(options?: unknown): { available: boolean; running: boolean; reason?: string };
   getSpectrumStatus(): { available: boolean; running: boolean; reason?: string };
@@ -649,6 +652,7 @@ export class PlayerController extends EventEmitter {
       (this.activeTrackSeq === 0 || this.activeTrackSeq === seq);
     const proxies = await resolveNativeProxyUrls(url);
     if (!isCurrent()) throw new Error('Source switch was superseded');
+    this.getAddonOrThrow().setDohUrl?.(getDohResolverUrl() ?? '');
     this.getAddonOrThrow().setHttpProxies(proxies);
     let result: [number, number];
     try {
@@ -895,12 +899,14 @@ export class PlayerController extends EventEmitter {
     const targetUrl = /^https?:\/\//i.test(this.state.path || '')
       ? String(this.state.path)
       : 'https://gateway.kugou.com/';
+    addon.setDohUrl?.(getDohResolverUrl() ?? '');
     addon.setHttpProxies(await resolveNativeProxyUrls(targetUrl));
     addon.setNetworkTimeout(settings.playerNetworkTimeoutSecs);
     addon.setUserAgent?.(settings.playerUserAgent);
   }
 
   private async applyProxyForUrl(url: string): Promise<void> {
+    this.getAddonOrThrow().setDohUrl?.(getDohResolverUrl() ?? '');
     this.getAddonOrThrow().setHttpProxies(await resolveNativeProxyUrls(url));
   }
 
@@ -908,6 +914,7 @@ export class PlayerController extends EventEmitter {
     const proxies = await resolveNativeProxyUrls(url);
     if (this.pendingLoadSeq !== seq) return;
     const addon = this.getAddonOrThrow();
+    addon.setDohUrl?.(getDohResolverUrl() ?? '');
     addon.setHttpProxies(proxies);
     await addon.loadFile(url, seq);
     this.acceptCompletedLoad(seq);
@@ -917,6 +924,7 @@ export class PlayerController extends EventEmitter {
     const proxies = await resolveNativeProxyUrls(url);
     if (this.pendingLoadSeq !== seq) return;
     const addon = this.getAddonOrThrow();
+    addon.setDohUrl?.(getDohResolverUrl() ?? '');
     addon.setHttpProxies(proxies);
     await addon.loadMkvTrack(url, trackId, seq);
     this.acceptCompletedLoad(seq);

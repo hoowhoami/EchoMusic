@@ -4,8 +4,10 @@ import {
   addProxyCredentialsToUrl,
   DEFAULT_NETWORK_SETTINGS,
   parseElectronResolvedProxy,
+  resolveNetworkDohUrl,
   type NetworkSettings,
 } from '../shared/network';
+import { clearDohResolverCache, setDohResolverConfig } from './dohResolver';
 
 export const APP_NETWORK_SESSION_PARTITION = 'echo-app-network';
 export const KUGOU_API_SESSION_PARTITION = 'echo-kugou-api';
@@ -34,6 +36,7 @@ const registeredSessions = new Set<Session>();
 const appliedKeys = new WeakMap<Session, string>();
 const appliedProxyKeys = new WeakMap<Session, string>();
 const appliedUserAgents = new WeakMap<Session, string>();
+let appliedDohUrl: string | null = null;
 
 const getProxyConfig = (settings: NetworkSettings): Electron.ProxyConfig => {
   if (settings.proxyMode === 'pac_script') {
@@ -68,6 +71,25 @@ const getSessionUserAgent = (networkSession: Session): string | undefined => {
 
 const getPolicyKey = (proxyKey: string, userAgent: string | undefined) =>
   `${proxyKey}\0${userAgent ?? ''}`;
+
+/** 应用安全 DNS：Chromium 全网络栈强制 DoH，并同步 Node 直连出口的解析器配置。 */
+const applyDohPolicy = async (settings: NetworkSettings) => {
+  const dohUrl = resolveNetworkDohUrl(settings);
+  if (dohUrl === appliedDohUrl) return;
+  if (dohUrl) {
+    app.configureHostResolver({ secureDnsMode: 'secure', secureDnsServers: [dohUrl] });
+  } else {
+    // 跟随系统时恢复 Chromium 默认的自动模式（系统支持 DoH 时仍可自动使用）
+    app.configureHostResolver({ secureDnsMode: 'automatic', secureDnsServers: [] });
+  }
+  appliedDohUrl = dohUrl;
+  setDohResolverConfig(dohUrl);
+  // 切换 DNS 出口后清空各 session 的解析缓存，避免旧结果继续生效
+  await Promise.allSettled(
+    [...registeredSessions].map((networkSession) => networkSession.clearHostResolverCache()),
+  );
+  log.info('[Network] Safe DNS policy applied', { doh: dohUrl ?? 'system' });
+};
 
 const applyToSession = async (networkSession: Session, closeExistingConnections: boolean) => {
   const desiredProxyKey = getProxyKey(currentSettings);
@@ -145,6 +167,7 @@ export const initializeNetworkPolicy = async (settings: NetworkSettings, proxyPa
   await Promise.all(
     initialSessions.map((networkSession) => registerNetworkSession(networkSession)),
   );
+  await applyDohPolicy(settings);
 };
 
 export const updateNetworkPolicy = async (
@@ -160,6 +183,7 @@ export const updateNetworkPolicy = async (
   currentSettings = settings;
   currentProxyPassword = proxyPassword;
   const task = applyQueue.then(async () => {
+    await applyDohPolicy(settings);
     await Promise.all(
       [...registeredSessions].map((networkSession) => applyToSession(networkSession, true)),
     );
@@ -199,6 +223,7 @@ export const recoverNetworkAfterWake = (): Promise<void> => {
       }),
     );
     const failedSessions = results.filter((result) => result.status === 'rejected').length;
+    clearDohResolverCache();
     log.info('[Network] Wake recovery finished', {
       sessionCount: sessions.length,
       failedSessions,

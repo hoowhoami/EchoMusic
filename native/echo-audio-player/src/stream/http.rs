@@ -37,6 +37,7 @@ pub(super) fn open_with_route(
                 recv_timeout: options.network_timeout,
                 proxy_url: proxy_url.clone(),
                 user_agent: options.user_agent.clone(),
+                doh_url: options.doh_url.clone(),
             },
             interrupt.clone(),
         ) {

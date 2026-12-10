@@ -47,6 +47,7 @@ function controllerFixture(proxy = async () => [], adoptCover = async () => unde
     '../networkSettings': {},
     '../storage/persistedStores': {},
     '../networkPolicy': { resolveNativeProxyUrls: proxy },
+    '../dohResolver': { getDohResolverUrl: () => null },
     '../../shared/audioEffectSupport': {},
   });
   const controller = new PlayerController();

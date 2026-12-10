@@ -178,6 +178,7 @@ test('audio player registers the bridge before initialization, including after r
     '../networkSettings': { refreshNetworkSettingsFromStorage: () => ({}) },
     '../storage/persistedStores': { getPersistedRendererSettings: () => ({}) },
     '../networkPolicy': {},
+    '../dohResolver': { getDohResolverUrl: () => null },
     '../../shared/audioEffectSupport': {},
   });
   const controller = new PlayerController();
@@ -278,6 +279,7 @@ test('AirPlay logs are wired before connect and output initialization does not d
     '../mediaTransport/genaReceiver': { GenaReceiver: class {} },
     '../mediaTransport/mediaServer': { MediaServer: class {}, pickLanIpv4: () => '127.0.0.1' },
     '../mediaTransport/upnpClient': {},
+    '../dohResolver': { getDohLookup: () => undefined },
     './outputHost': {
       getOutputHost: () => host,
       initOutputHost: (value) => {
