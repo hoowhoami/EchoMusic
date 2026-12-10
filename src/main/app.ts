@@ -1,4 +1,11 @@
-import { app, BrowserWindow, dialog, globalShortcut, type BaseWindow } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  net as electronNet,
+  type BaseWindow,
+} from 'electron';
 import { initLogger, setDiagnosticStateListener } from './logger';
 import log from './logger';
 import { startEventLoopMonitor, stopEventLoopMonitor } from './eventLoopMonitor';
@@ -51,10 +58,17 @@ import type { PlayerController } from './player/controller';
 import { getNetworkSettings, initializeNetworkSettings } from './networkSettings';
 import { installNetworkPolicyLifecycle, recoverNetworkAfterWake } from './networkPolicy';
 import { checkDohConnectivity } from './dohResolver';
+import { probeTcpReachability } from './networkReachability';
 
 const WM_TASKBARCREATED = 0x031a;
 const playerRef: { current: PlayerController | null } = { current: null };
 let disposePowerMonitor: (() => void) | null = null;
+
+type StartupDohStatus =
+  | { status: 'ok' }
+  | { status: 'offline' }
+  | { status: 'network-unreachable'; error?: string }
+  | { status: 'doh-unreachable'; provider: string; error?: string };
 
 // --- 初始化日志 ---
 initLogger();
@@ -160,7 +174,24 @@ if (!gotTheLock) {
       return;
     }
     // DoH 联通检测与窗口创建并行执行；失败时只提示，不自动降级或修改配置。
-    const dohConnectivity = checkDohConnectivity();
+    const dohConnectivity = (async (): Promise<StartupDohStatus> => {
+      if (!electronNet.isOnline()) {
+        log.info('[DoH] Startup connectivity check skipped: system offline');
+        return { status: 'offline' };
+      }
+      const result = await checkDohConnectivity();
+      if (result.ok) return { status: 'ok' };
+      if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i.test(result.error ?? '')) {
+        return { status: 'network-unreachable', error: result.error };
+      }
+      const settings = getNetworkSettings();
+      // 直连模式下再做一次不依赖 DNS/DoH 的公网 TCP 探测；全失败更可能是整机/上游网络问题。
+      if (settings.proxyMode === 'direct') {
+        const reachable = await probeTcpReachability();
+        if (!reachable) return { status: 'network-unreachable', error: result.error };
+      }
+      return { status: 'doh-unreachable', provider: settings.dohProvider, error: result.error };
+    })();
     configureApplicationMenu({
       openSettings: openSettingsFromNativeShell,
       closeWindow: closeWindowFromShortcut,
@@ -229,18 +260,29 @@ if (!gotTheLock) {
     await createWindow();
     void (async () => {
       const result = await dohConnectivity;
-      if (result.ok) return;
+      if (result.status === 'ok') return;
       await waitForMainWindowReady();
       const mainWindow = getMainWindow();
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      const settings = getNetworkSettings();
+      if (result.status === 'offline') {
+        mainWindow.webContents.send('app:startup-notice', { kind: 'network-offline' });
+        return;
+      }
+      if (result.status === 'network-unreachable') {
+        log.warn('[Network] Startup connectivity probe failed', { error: result.error });
+        mainWindow.webContents.send('app:startup-notice', {
+          kind: 'network-unreachable',
+          error: result.error,
+        });
+        return;
+      }
       log.warn('[DoH] Startup connectivity check failed', {
-        provider: settings.dohProvider,
+        provider: result.provider,
         error: result.error,
       });
       mainWindow.webContents.send('app:startup-notice', {
         kind: 'doh-unreachable',
-        provider: settings.dohProvider,
+        provider: result.provider,
         error: result.error,
       });
     })();

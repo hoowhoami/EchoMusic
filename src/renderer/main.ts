@@ -239,7 +239,26 @@ window.electron?.appInfo?.onOpenSettings?.((section) => {
 app.use(pinia);
 const toastStore = useToastStore(pinia);
 window.electron?.appInfo?.onStartupNotice?.((notice) => {
-  if (notice.kind !== 'doh-unreachable') return;
+  if (notice.kind === 'network-offline') {
+    toastStore.standard(
+      '当前设备未连接网络，安全 DNS 联通检测已跳过；联网后将按当前设置继续使用。',
+      'info',
+      8000,
+      undefined,
+      '网络未连接',
+    );
+    return;
+  }
+  if (notice.kind === 'network-unreachable') {
+    toastStore.standard(
+      '当前设备无法连接外部网络，暂时无法确认安全 DNS 状态；请检查网络连接后重试。',
+      'warning',
+      8000,
+      undefined,
+      '网络连接异常',
+    );
+    return;
+  }
   const providerLabel =
     notice.provider === 'custom'
       ? '自定义 DoH'
