@@ -96,8 +96,9 @@ import { createPluginFileApi } from './fs';
 import { createPluginProcessApi } from './process';
 import { createPluginInstaller } from './installer';
 import { requestPluginNetwork } from './network';
-import { PluginTcpError, pluginTcpManager } from './tcp';
+import { PluginTcpError, pluginTcpManager, setPluginTcpLookupProvider } from './tcp';
 import { networkFetch } from '../networkPolicy';
+import { getDohLookup } from '../dohResolver';
 import {
   closePluginWebServer,
   closePluginWebServers,
@@ -125,6 +126,9 @@ import {
 } from './sqlite';
 
 export { normalizePluginId } from './common';
+
+// 插件 TCP 的 host 解析与应用级 DoH 共用同一解析器；未启用 DoH 时保持系统 DNS。
+setPluginTcpLookupProvider(getDohLookup);
 
 type PluginEnabledState = Record<string, boolean>;
 type PluginRuntimeSession = {

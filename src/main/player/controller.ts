@@ -571,6 +571,8 @@ export class PlayerController extends EventEmitter {
     log.info('[PlayerController]', 'native audio cache configured', {
       ...audioConfig,
     });
+    // 首次 getTrackList 可能早于任何 loadFile，需要在初始化时立即下发 DoH。
+    this.addon.setDohUrl?.(getDohResolverUrl() ?? '');
     if (this.transitionSettings) {
       try {
         this.addon.setTransitionSettings(this.transitionSettings);
