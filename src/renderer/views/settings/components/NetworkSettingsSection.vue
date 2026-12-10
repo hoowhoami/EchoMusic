@@ -30,7 +30,8 @@ const proxyModeOptions = [
   { label: '手动代理', value: 'fixed_servers' },
 ];
 const dohProviderOptions = [
-  { label: '跟随系统', value: 'system' },
+  { label: '关闭（使用系统 DNS）', value: 'off' },
+  { label: '跟随系统（自动尝试 DoH）', value: 'system' },
   ...Object.entries(NETWORK_DOH_PROVIDERS).map(([value, provider]) => ({
     label:
       value === DEFAULT_NETWORK_SETTINGS.dohProvider ? `${provider.label}（默认）` : provider.label,

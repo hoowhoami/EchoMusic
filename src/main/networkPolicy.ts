@@ -36,7 +36,7 @@ const registeredSessions = new Set<Session>();
 const appliedKeys = new WeakMap<Session, string>();
 const appliedProxyKeys = new WeakMap<Session, string>();
 const appliedUserAgents = new WeakMap<Session, string>();
-let appliedDohUrl: string | null = null;
+let appliedDohPolicyKey: string | null = null;
 
 const getProxyConfig = (settings: NetworkSettings): Electron.ProxyConfig => {
   if (settings.proxyMode === 'pac_script') {
@@ -75,20 +75,24 @@ const getPolicyKey = (proxyKey: string, userAgent: string | undefined) =>
 /** 应用安全 DNS：Chromium 全网络栈强制 DoH，并同步 Node 直连出口的解析器配置。 */
 const applyDohPolicy = async (settings: NetworkSettings) => {
   const dohUrl = resolveNetworkDohUrl(settings);
-  if (dohUrl === appliedDohUrl) return;
-  if (dohUrl) {
-    app.configureHostResolver({ secureDnsMode: 'secure', secureDnsServers: [dohUrl] });
-  } else {
-    // 跟随系统时恢复 Chromium 默认的自动模式（系统支持 DoH 时仍可自动使用）
-    app.configureHostResolver({ secureDnsMode: 'automatic', secureDnsServers: [] });
-  }
-  appliedDohUrl = dohUrl;
+  const secureDnsMode: 'off' | 'automatic' | 'secure' =
+    settings.dohProvider === 'off' ? 'off' : dohUrl ? 'secure' : 'automatic';
+  const policyKey = `${secureDnsMode}\0${dohUrl ?? ''}`;
+  if (policyKey === appliedDohPolicyKey) return;
+  app.configureHostResolver({
+    secureDnsMode,
+    secureDnsServers: dohUrl ? [dohUrl] : [],
+  });
+  appliedDohPolicyKey = policyKey;
   setDohResolverConfig(dohUrl);
   // 切换 DNS 出口后清空各 session 的解析缓存，避免旧结果继续生效
   await Promise.allSettled(
     [...registeredSessions].map((networkSession) => networkSession.clearHostResolverCache()),
   );
-  log.info('[Network] Safe DNS policy applied', { doh: dohUrl ?? 'system' });
+  log.info('[Network] Safe DNS policy applied', {
+    mode: secureDnsMode,
+    doh: dohUrl ?? null,
+  });
 };
 
 const applyToSession = async (networkSession: Session, closeExistingConnections: boolean) => {

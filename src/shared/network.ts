@@ -1,8 +1,8 @@
 export type NetworkProxyMode = 'system' | 'direct' | 'auto_detect' | 'pac_script' | 'fixed_servers';
 
-/** 安全 DNS 服务商；system 表示跟随系统（不强制 DoH），custom 使用自定义 DoH 地址 */
+/** 安全 DNS 模式；off 表示完全关闭 DoH，system 表示跟随系统（自动尝试 DoH） */
 export type NetworkDohProvider =
-  'system' | 'cloudflare' | 'google' | 'quad9' | 'alidns' | 'dnspod' | 'custom';
+  'off' | 'system' | 'cloudflare' | 'google' | 'quad9' | 'alidns' | 'dnspod' | 'custom';
 
 /** 内置 DoH 服务商列表（仅加密 DNS，不支持明文配置） */
 export const NETWORK_DOH_PROVIDERS = {
@@ -172,7 +172,7 @@ export const normalizeUserAgent = (value: unknown): string => {
 
 const normalizeDohProvider = (value: unknown): NetworkDohProvider => {
   const raw = String(value ?? '').trim();
-  if (raw === 'system' || raw === 'custom') return raw;
+  if (raw === 'off' || raw === 'system' || raw === 'custom') return raw;
   if (Object.hasOwn(NETWORK_DOH_PROVIDERS, raw)) return raw as NetworkBuiltinDohProvider;
   return DEFAULT_NETWORK_SETTINGS.dohProvider;
 };
@@ -191,11 +191,11 @@ export const normalizeDohUrl = (value: unknown): string => {
   }
 };
 
-/** 解析当前设置对应的 DoH 地址；null 表示跟随系统，不强制 DoH */
+/** 解析当前设置对应的 DoH 地址；null 表示不使用自定义 DoH（关闭或跟随系统） */
 export const resolveNetworkDohUrl = (
   settings: Pick<NetworkSettings, 'dohProvider' | 'dohCustomUrl'>,
 ): string | null => {
-  if (settings.dohProvider === 'system') return null;
+  if (settings.dohProvider === 'off' || settings.dohProvider === 'system') return null;
   if (settings.dohProvider === 'custom') return normalizeDohUrl(settings.dohCustomUrl) || null;
   return NETWORK_DOH_PROVIDERS[settings.dohProvider]?.url ?? null;
 };

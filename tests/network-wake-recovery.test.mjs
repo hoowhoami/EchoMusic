@@ -293,4 +293,9 @@ test('DoH settings switch Chromium to secure DNS and clear resolver caches', asy
       '切换 DoH 后应清空 DNS 缓存',
     );
   }
+
+  await s.policy.updateNetworkPolicy({ ...s.settings, dohProvider: 'off' });
+  assert.deepEqual(s.app.hostResolverCalls.at(-1), [
+    { secureDnsMode: 'off', secureDnsServers: [] },
+  ]);
 });

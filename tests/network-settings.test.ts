@@ -41,6 +41,9 @@ test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
   assert.equal(cloudflare.dohProvider, 'cloudflare');
   assert.equal(resolveNetworkDohUrl(cloudflare), 'https://cloudflare-dns.com/dns-query');
   assert.equal(resolveNetworkDohUrl(normalizeNetworkSettings({ dohProvider: 'system' })), null);
+  const disabled = normalizeNetworkSettings({ dohProvider: 'off' });
+  assert.equal(disabled.dohProvider, 'off');
+  assert.equal(resolveNetworkDohUrl(disabled), null);
 
   const custom = normalizeNetworkSettings({
     dohProvider: 'custom',
