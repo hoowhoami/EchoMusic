@@ -6,16 +6,22 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 const DOH_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const DOH_URL_MAX_LENGTH: usize = 2048;
 const CACHE_MIN_TTL: Duration = Duration::from_secs(30);
 const CACHE_MAX_TTL: Duration = Duration::from_secs(3600);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
+const CACHE_MAX_ENTRIES: usize = 512;
 const DNS_TYPE_A: u16 = 1;
 const DNS_TYPE_AAAA: u16 = 28;
 const DNS_CLASS_IN: u16 = 1;
@@ -24,6 +30,8 @@ const DNS_CLASS_IN: u16 = 1;
 struct CacheEntry {
     addresses: Vec<SocketAddr>,
     expires_at: Instant,
+    /// NXDOMAIN/NODATA 的占位缓存：命中后直接按解析失败处理，不再发起查询。
+    negative: bool,
 }
 
 struct DohEndpoint {
@@ -37,29 +45,62 @@ pub(crate) struct DohResolver {
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
 }
 
+#[derive(Debug)]
 struct DohAnswer {
     addresses: Vec<IpAddr>,
     ttl_seconds: u32,
 }
 
-fn encode_query(name: &str, query_type: u16) -> Result<Vec<u8>, String> {
+enum CacheLookup {
+    Hit(Vec<SocketAddr>),
+    Negative,
+    Miss,
+}
+
+/// 生成递增且带时间噪声的事务 ID；避免所有查询都使用固定 ID 0。
+fn next_query_id() -> u16 {
+    static COUNTER: AtomicU16 = AtomicU16::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u16)
+        .unwrap_or(0);
+    counter ^ nanos ^ (std::process::id() as u16)
+}
+
+/// 将域名编码为 DNS wire format 的 QNAME（不含根标签后的类型/类字段）。
+fn encode_query_name(name: &str) -> Result<Vec<u8>, String> {
     let name = name.trim_end_matches('.').to_ascii_lowercase();
     if name.is_empty() || name.len() > 253 {
         return Err(format!("DNS 域名非法：{name}"));
     }
-    let mut packet = Vec::with_capacity(12 + name.len() + 6);
-    packet.extend_from_slice(&[0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let mut encoded = Vec::with_capacity(name.len() + 2);
     for label in name.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(format!("DNS 标签非法：{name}"));
         }
-        packet.push(label.len() as u8);
-        packet.extend_from_slice(label.as_bytes());
+        encoded.push(label.len() as u8);
+        encoded.extend_from_slice(label.as_bytes());
     }
-    packet.push(0);
+    encoded.push(0);
+    Ok(encoded)
+}
+
+fn encode_query_with_id(name: &str, query_type: u16, id: u16) -> Result<Vec<u8>, String> {
+    let encoded_name = encode_query_name(name)?;
+    let mut packet = Vec::with_capacity(12 + encoded_name.len() + 4);
+    packet.extend_from_slice(&id.to_be_bytes());
+    packet.extend_from_slice(&[0x01, 0x00]); // RD=1：递归查询
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    packet.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/AR COUNT
+    packet.extend_from_slice(&encoded_name);
     packet.extend_from_slice(&query_type.to_be_bytes());
     packet.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
     Ok(packet)
+}
+
+fn encode_query(name: &str, query_type: u16) -> Result<Vec<u8>, String> {
+    encode_query_with_id(name, query_type, next_query_id())
 }
 
 fn read_u16(buffer: &[u8], offset: usize) -> Result<u16, String> {
@@ -95,31 +136,117 @@ fn skip_dns_name(buffer: &[u8], offset: usize) -> Result<usize, String> {
     }
 }
 
-fn parse_response(buffer: &[u8]) -> Result<DohAnswer, String> {
+/// 读取完整域名并解压压缩指针，返回小写域名与问题段之后的位置。
+fn read_dns_name(buffer: &[u8], offset: usize) -> Result<(String, usize), String> {
+    let mut labels = Vec::new();
+    let mut cursor = offset;
+    let mut next_offset = None;
+    let mut jumps = 0usize;
+    loop {
+        let length = *buffer
+            .get(cursor)
+            .ok_or_else(|| "DNS 响应截断".to_string())?;
+        if length == 0 {
+            if next_offset.is_none() {
+                next_offset = Some(cursor + 1);
+            }
+            break;
+        }
+        if length & 0xc0 == 0xc0 {
+            let second = *buffer
+                .get(cursor + 1)
+                .ok_or_else(|| "DNS 响应截断".to_string())?;
+            let pointer = (((length & 0x3f) as usize) << 8) | second as usize;
+            if next_offset.is_none() {
+                next_offset = Some(cursor + 2);
+            }
+            jumps += 1;
+            if jumps > 32 || pointer >= buffer.len() {
+                return Err("DNS 响应指针非法".to_string());
+            }
+            cursor = pointer;
+            continue;
+        }
+        if length & 0xc0 != 0 {
+            return Err("DNS 响应标签非法".to_string());
+        }
+        let label_end = cursor + 1 + length as usize;
+        if label_end > buffer.len() {
+            return Err("DNS 响应截断".to_string());
+        }
+        // DNS 名称比较不区分大小写；这里统一转小写后拼接。
+        labels.push(String::from_utf8_lossy(&buffer[cursor + 1..label_end]).to_ascii_lowercase());
+        cursor = label_end;
+    }
+    Ok((labels.join("."), next_offset.unwrap_or(cursor + 1)))
+}
+
+/// 解析 DoH 响应；必须与查询事务 ID、问题 QNAME/QTYPE 完全匹配。
+fn parse_response(
+    buffer: &[u8],
+    expected_id: u16,
+    expected_name: &str,
+    expected_type: u16,
+) -> Result<DohAnswer, String> {
     if buffer.len() < 12 {
         return Err("DNS 响应过短".to_string());
+    }
+    let actual_id = read_u16(buffer, 0)?;
+    if actual_id != expected_id {
+        return Err(format!(
+            "DoH 响应事务 ID 不匹配（期望 {expected_id}，实际 {actual_id}）"
+        ));
     }
     let flags = read_u16(buffer, 2)?;
     if flags & 0x8000 == 0 {
         return Err("DNS 响应缺少 QR 标志".to_string());
     }
+    if flags & 0x0200 != 0 {
+        return Err("DNS 响应被截断（TC 标志）".to_string());
+    }
+    let question_count = read_u16(buffer, 4)? as usize;
+    let answer_count = read_u16(buffer, 6)? as usize;
+    if question_count == 0 {
+        return Err("DNS 响应缺少问题段".to_string());
+    }
+    let mut offset = 12;
+    let (first_name, first_next) = read_dns_name(buffer, offset)?;
+    let first_type = read_u16(buffer, first_next)?;
+    if first_next + 4 > buffer.len() {
+        return Err("DNS 响应截断".to_string());
+    }
+    let expected_name = expected_name.trim_end_matches('.').to_ascii_lowercase();
+    if first_name != expected_name {
+        return Err(format!(
+            "DoH 响应问题域名不匹配（期望 {expected_name}，实际 {first_name}）"
+        ));
+    }
+    if first_type != expected_type {
+        return Err(format!(
+            "DoH 响应问题类型不匹配（期望 {expected_type}，实际 {first_type}）"
+        ));
+    }
+    offset = first_next + 4;
+    for _ in 1..question_count {
+        let (_, next) = read_dns_name(buffer, offset)?;
+        if next + 4 > buffer.len() {
+            return Err("DNS 响应截断".to_string());
+        }
+        offset = next + 4;
+    }
+
     let rcode = flags & 0x000f;
     if rcode == 3 {
-        // NXDOMAIN 由调用方转成空结果，不缓存成功地址
+        // NXDOMAIN 由调用方写入负缓存，不缓存成功地址。
         return Ok(DohAnswer {
             addresses: Vec::new(),
-            ttl_seconds: 15,
+            ttl_seconds: NEGATIVE_CACHE_TTL.as_secs() as u32,
         });
     }
     if rcode != 0 {
         return Err(format!("DoH 查询失败（RCODE {rcode}）"));
     }
-    let question_count = read_u16(buffer, 4)? as usize;
-    let answer_count = read_u16(buffer, 6)? as usize;
-    let mut offset = 12;
-    for _ in 0..question_count {
-        offset = skip_dns_name(buffer, offset)? + 4;
-    }
+
     let mut addresses = Vec::new();
     let mut ttl_seconds = CACHE_MAX_TTL.as_secs() as u32;
     for _ in 0..answer_count {
@@ -134,7 +261,9 @@ fn parse_response(buffer: &[u8]) -> Result<DohAnswer, String> {
             .ok_or_else(|| "DNS 响应截断".to_string())?;
         if record_class == DNS_CLASS_IN {
             if record_type == DNS_TYPE_A && data.len() == 4 {
-                addresses.push(IpAddr::V4(Ipv4Addr::new(data[0], data[1], data[2], data[3])));
+                addresses.push(IpAddr::V4(Ipv4Addr::new(
+                    data[0], data[1], data[2], data[3],
+                )));
                 ttl_seconds = ttl_seconds.min(ttl);
             } else if record_type == DNS_TYPE_AAAA && data.len() == 16 {
                 let mut octets = [0u8; 16];
@@ -151,21 +280,91 @@ fn parse_response(buffer: &[u8]) -> Result<DohAnswer, String> {
     })
 }
 
+/// 与 `src/shared/network.ts` 的 normalizeDohUrl 保持一致：只接受 HTTPS，
+/// 拒绝模板、用户信息、片段、控制字符与超长地址。
+fn validate_doh_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("DoH 地址不能为空".to_string());
+    }
+    if trimmed.len() > DOH_URL_MAX_LENGTH {
+        return Err("DoH 地址过长".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch as u32, 0..=0x1f | 0x7f))
+    {
+        return Err("DoH 地址包含控制字符".to_string());
+    }
+    if trimmed.contains('{') || trimmed.contains('}') {
+        return Err("DoH 地址不支持模板".to_string());
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|error| format!("DoH 地址无效：{error}"))?;
+    if url.scheme() != "https" {
+        return Err("DoH 地址必须是 HTTPS 地址".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("DoH 地址缺少主机名".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("DoH 地址不能包含用户信息".to_string());
+    }
+    if url.fragment().is_some() {
+        return Err("DoH 地址不能包含片段".to_string());
+    }
+    Ok(url)
+}
+
+fn read_cache(
+    cache: &Mutex<HashMap<String, CacheEntry>>,
+    name: &str,
+) -> Result<CacheLookup, String> {
+    let mut cache = cache.lock().map_err(|_| "DoH 缓存不可用".to_string())?;
+    let cached = cache.get(name).cloned();
+    match cached {
+        Some(entry) if entry.expires_at > Instant::now() => {
+            if entry.negative {
+                Ok(CacheLookup::Negative)
+            } else {
+                Ok(CacheLookup::Hit(entry.addresses))
+            }
+        }
+        Some(_) => {
+            cache.remove(name);
+            Ok(CacheLookup::Miss)
+        }
+        None => Ok(CacheLookup::Miss),
+    }
+}
+
+fn write_cache(cache: &Mutex<HashMap<String, CacheEntry>>, name: String, entry: CacheEntry) {
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(name, entry);
+        // 简单上限保护：超过阈值时淘汰哈希表中的第一个条目，避免无限增长。
+        while cache.len() > CACHE_MAX_ENTRIES {
+            let Some(oldest) = cache.keys().next().cloned() else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+    }
+}
+
 impl DohResolver {
     pub(crate) fn new(url: &str, proxy_url: Option<&str>) -> Result<Self, String> {
-        let endpoint_url = reqwest::Url::parse(url).map_err(|error| format!("DoH 地址无效：{error}"))?;
-        if endpoint_url.scheme() != "https" || endpoint_url.host_str().is_none() {
-            return Err("DoH 地址必须是 HTTPS 地址".to_string());
-        }
+        let endpoint_url = validate_doh_url(url)?;
         let mut builder = reqwest::Client::builder().timeout(DOH_TIMEOUT);
         if let Some(proxy_url) = proxy_url {
-            builder = builder
-                .proxy(reqwest::Proxy::all(proxy_url).map_err(|error| format!("代理地址无效：{error}"))?);
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy_url).map_err(|error| format!("代理地址无效：{error}"))?,
+            );
         } else {
             // DoH 服务器自身域名的 bootstrap 使用系统解析，避免递归依赖自定义解析器
             builder = builder.no_proxy();
         }
-        let client = builder.build().map_err(|error| format!("DoH 客户端创建失败：{error}"))?;
+        let client = builder
+            .build()
+            .map_err(|error| format!("DoH 客户端创建失败：{error}"))?;
         Ok(Self {
             client,
             endpoint: Arc::new(DohEndpoint { url: endpoint_url }),
@@ -175,6 +374,7 @@ impl DohResolver {
 
     async fn query(&self, name: &str, query_type: u16) -> Result<DohAnswer, String> {
         let body = encode_query(name, query_type)?;
+        let expected_id = read_u16(&body, 0)?;
         let response = self
             .client
             .post(self.endpoint.url.clone())
@@ -185,7 +385,10 @@ impl DohResolver {
             .await
             .map_err(|error| format!("DoH 请求失败：{error}"))?;
         if !response.status().is_success() {
-            return Err(format!("DoH 服务器返回 HTTP {}", response.status().as_u16()));
+            return Err(format!(
+                "DoH 服务器返回 HTTP {}",
+                response.status().as_u16()
+            ));
         }
         let bytes = response
             .bytes()
@@ -194,7 +397,7 @@ impl DohResolver {
         if bytes.len() > DOH_MAX_RESPONSE_BYTES {
             return Err("DoH 响应过大".to_string());
         }
-        parse_response(&bytes)
+        parse_response(&bytes, expected_id, name, query_type)
     }
 
     async fn lookup(&self, hostname: &str) -> Result<Vec<SocketAddr>, String> {
@@ -208,15 +411,10 @@ impl DohResolver {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
             ]);
         }
-        if let Some(entry) = self
-            .cache
-            .lock()
-            .map_err(|_| "DoH 缓存不可用".to_string())?
-            .get(&name)
-        {
-            if entry.expires_at > Instant::now() {
-                return Ok(entry.addresses.clone());
-            }
+        match read_cache(&self.cache, &name)? {
+            CacheLookup::Hit(addresses) => return Ok(addresses),
+            CacheLookup::Negative => return Err(format!("DoH 未解析到地址：{name}")),
+            CacheLookup::Miss => {}
         }
 
         let (a, aaaa) = tokio::join!(
@@ -241,19 +439,31 @@ impl DohResolver {
             }
         }
         if addresses.is_empty() {
-            return Err(first_error.unwrap_or_else(|| format!("DoH 未解析到地址：{name}")));
-        }
-        let ttl = Duration::from_secs(u64::from(ttl_seconds))
-            .clamp(CACHE_MIN_TTL, CACHE_MAX_TTL);
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(
-                name,
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            // A/AAAA 均成功但无地址（NXDOMAIN/NODATA）：写短 TTL 负缓存，避免每请求重复查询。
+            write_cache(
+                &self.cache,
+                name.clone(),
                 CacheEntry {
-                    addresses: addresses.clone(),
-                    expires_at: Instant::now() + ttl,
+                    addresses: Vec::new(),
+                    expires_at: Instant::now() + NEGATIVE_CACHE_TTL,
+                    negative: true,
                 },
             );
+            return Err(format!("DoH 未解析到地址：{name}"));
         }
+        let ttl = Duration::from_secs(u64::from(ttl_seconds)).clamp(CACHE_MIN_TTL, CACHE_MAX_TTL);
+        write_cache(
+            &self.cache,
+            name,
+            CacheEntry {
+                addresses: addresses.clone(),
+                expires_at: Instant::now() + ttl,
+                negative: false,
+            },
+        );
         Ok(addresses)
     }
 }
@@ -263,12 +473,11 @@ impl Resolve for DohResolver {
         let resolver = self.clone();
         let hostname = name.as_str().to_string();
         Box::pin(async move {
-            let addresses = resolver
-                .lookup(&hostname)
-                .await
-                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+            let addresses = resolver.lookup(&hostname).await.map_err(
+                |error| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(error))
-                })?;
+                },
+            )?;
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
@@ -276,12 +485,40 @@ impl Resolve for DohResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_query, parse_response, DNS_TYPE_A};
+    use super::{
+        CacheEntry, CacheLookup, DNS_TYPE_A, DohResolver, NEGATIVE_CACHE_TTL, encode_query,
+        encode_query_name, encode_query_with_id, parse_response, read_cache, validate_doh_url,
+        write_cache,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    fn build_response(id: u16, name: &str, qtype: u16, records: &[(u16, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&id.to_be_bytes());
+        buffer.extend_from_slice(&0x8180u16.to_be_bytes());
+        buffer.extend_from_slice(&1u16.to_be_bytes());
+        buffer.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        buffer.extend_from_slice(&[0, 0, 0, 0]);
+        buffer.extend_from_slice(&encode_query_name(name).expect("name"));
+        buffer.extend_from_slice(&qtype.to_be_bytes());
+        buffer.extend_from_slice(&1u16.to_be_bytes());
+        for (record_type, ttl, data) in records {
+            buffer.extend_from_slice(&[0xc0, 0x0c]);
+            buffer.extend_from_slice(&record_type.to_be_bytes());
+            buffer.extend_from_slice(&1u16.to_be_bytes());
+            buffer.extend_from_slice(&ttl.to_be_bytes());
+            buffer.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            buffer.extend_from_slice(data);
+        }
+        buffer
+    }
 
     #[test]
-    fn encodes_single_question_query() {
-        let query = encode_query("example.com", DNS_TYPE_A).expect("query");
-        assert_eq!(&query[..2], &[0, 0]);
+    fn encodes_single_question_query_with_id() {
+        let query = encode_query_with_id("example.com", DNS_TYPE_A, 0x1234).expect("query");
+        assert_eq!(&query[..2], &[0x12, 0x34]);
         assert_eq!(&query[2..4], &[0x01, 0x00]);
         assert_eq!(&query[4..6], &[0, 1]);
         assert_eq!(query[12], 7);
@@ -294,34 +531,173 @@ mod tests {
     }
 
     #[test]
+    fn generated_query_ids_are_not_fixed_zero() {
+        let first = encode_query("example.com", DNS_TYPE_A).expect("query");
+        let second = encode_query("example.com", DNS_TYPE_A).expect("query");
+        assert_ne!(
+            &first[..2],
+            &second[..2],
+            "连续查询必须使用不同事务 ID，不能固定为 0"
+        );
+    }
+
+    #[test]
     fn parses_a_and_aaaa_answers() {
-        let mut buffer = Vec::new();
-        buffer.extend_from_slice(&[0, 0, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
-        buffer.extend_from_slice(&[7]);
-        buffer.extend_from_slice(b"example");
-        buffer.extend_from_slice(&[3]);
-        buffer.extend_from_slice(b"com");
-        buffer.push(0);
-        buffer.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
-        buffer.extend_from_slice(&1u16.to_be_bytes());
-        // 第一条 A 记录
-        buffer.extend_from_slice(&[0xc0, 0x0c]);
-        buffer.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
-        buffer.extend_from_slice(&1u16.to_be_bytes());
-        buffer.extend_from_slice(&60u32.to_be_bytes());
-        buffer.extend_from_slice(&4u16.to_be_bytes());
-        buffer.extend_from_slice(&[93, 184, 216, 34]);
-        // 第二条 AAAA 记录
-        buffer.extend_from_slice(&[0xc0, 0x0c]);
-        buffer.extend_from_slice(&28u16.to_be_bytes());
-        buffer.extend_from_slice(&1u16.to_be_bytes());
-        buffer.extend_from_slice(&120u32.to_be_bytes());
-        buffer.extend_from_slice(&16u16.to_be_bytes());
-        buffer.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        let answer = parse_response(&buffer).expect("parse");
+        let response = build_response(
+            0x1234,
+            "example.com",
+            DNS_TYPE_A,
+            &[
+                (DNS_TYPE_A, 60, vec![93, 184, 216, 34]),
+                (
+                    28,
+                    120,
+                    vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                ),
+            ],
+        );
+        let answer = parse_response(&response, 0x1234, "example.com", DNS_TYPE_A).expect("parse");
         assert_eq!(answer.addresses.len(), 2);
         assert_eq!(answer.addresses[0].to_string(), "93.184.216.34");
         assert_eq!(answer.addresses[1].to_string(), "2001:db8::1");
         assert_eq!(answer.ttl_seconds, 60);
+    }
+
+    #[test]
+    fn parses_nxdomain_with_negative_ttl() {
+        let mut response = build_response(3, "missing.example", DNS_TYPE_A, &[]);
+        response[2] = 0x81;
+        response[3] = 0x83;
+        let answer = parse_response(&response, 3, "missing.example", DNS_TYPE_A).expect("parse");
+        assert!(answer.addresses.is_empty());
+        assert_eq!(answer.ttl_seconds, NEGATIVE_CACHE_TTL.as_secs() as u32);
+    }
+
+    #[test]
+    fn rejects_response_id_mismatch() {
+        let response = build_response(1, "example.com", DNS_TYPE_A, &[]);
+        let error = parse_response(&response, 2, "example.com", DNS_TYPE_A).expect_err("must fail");
+        assert!(error.contains("事务 ID 不匹配"), "{error}");
+    }
+
+    #[test]
+    fn rejects_response_question_name_mismatch() {
+        let response = build_response(1, "example.com", DNS_TYPE_A, &[]);
+        let error =
+            parse_response(&response, 1, "other.example", DNS_TYPE_A).expect_err("must fail");
+        assert!(error.contains("问题域名不匹配"), "{error}");
+    }
+
+    #[test]
+    fn rejects_response_question_type_mismatch() {
+        let response = build_response(1, "example.com", DNS_TYPE_A, &[]);
+        let error = parse_response(&response, 1, "example.com", 28).expect_err("must fail");
+        assert!(error.contains("问题类型不匹配"), "{error}");
+    }
+
+    #[test]
+    fn parses_cname_then_a_answer() {
+        let cname = encode_query_name("cdn.example.net").expect("cname");
+        let response = build_response(
+            7,
+            "www.example.com",
+            DNS_TYPE_A,
+            &[(5, 300, cname), (DNS_TYPE_A, 45, vec![203, 0, 113, 7])],
+        );
+        let answer = parse_response(&response, 7, "www.example.com", DNS_TYPE_A).expect("parse");
+        assert_eq!(answer.addresses.len(), 1);
+        assert_eq!(answer.addresses[0].to_string(), "203.0.113.7");
+        assert_eq!(answer.ttl_seconds, 45);
+    }
+
+    #[test]
+    fn rejects_truncated_and_tc_responses() {
+        assert!(parse_response(&[0, 0], 0, "example.com", DNS_TYPE_A).is_err());
+
+        let response = build_response(
+            1,
+            "example.com",
+            DNS_TYPE_A,
+            &[(DNS_TYPE_A, 60, vec![1, 2, 3, 4])],
+        );
+        assert!(
+            parse_response(
+                &response[..response.len() - 2],
+                1,
+                "example.com",
+                DNS_TYPE_A
+            )
+            .is_err()
+        );
+
+        let mut tc_response = build_response(1, "example.com", DNS_TYPE_A, &[]);
+        tc_response[2] = 0x83;
+        tc_response[3] = 0x80;
+        let error =
+            parse_response(&tc_response, 1, "example.com", DNS_TYPE_A).expect_err("must fail");
+        assert!(error.contains("TC 标志"), "{error}");
+    }
+
+    #[test]
+    fn negative_cache_entry_is_returned_without_query() {
+        let cache = Mutex::new(HashMap::new());
+        write_cache(
+            &cache,
+            "missing.example".to_string(),
+            CacheEntry {
+                addresses: Vec::new(),
+                expires_at: Instant::now() + NEGATIVE_CACHE_TTL,
+                negative: true,
+            },
+        );
+        match read_cache(&cache, "missing.example").expect("read cache") {
+            CacheLookup::Negative => {}
+            _ => panic!("负缓存应返回 Negative"),
+        }
+    }
+
+    #[test]
+    fn expired_negative_cache_entry_is_evicted() {
+        let cache = Mutex::new(HashMap::new());
+        write_cache(
+            &cache,
+            "missing.example".to_string(),
+            CacheEntry {
+                addresses: Vec::new(),
+                expires_at: Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("时间回退"),
+                negative: true,
+            },
+        );
+        assert!(matches!(
+            read_cache(&cache, "missing.example").expect("read cache"),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn accepts_valid_https_doh_url() {
+        assert!(validate_doh_url("https://dns.example/dns-query").is_ok());
+        assert!(DohResolver::new("https://dns.example/dns-query", None).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_doh_urls() {
+        let invalid = [
+            "http://dns.example/dns-query",
+            "https://user:pass@dns.example/dns-query",
+            "https://dns.example/dns-query#fragment",
+            "https://dns.example/dns-query{?dns}",
+            "https://dns.example/dns-\u{1}query",
+            "",
+        ];
+        for url in invalid {
+            assert!(validate_doh_url(url).is_err(), "URL 应被拒绝：{url:?}");
+            assert!(
+                DohResolver::new(url, None).is_err(),
+                "DohResolver 应拒绝 URL：{url:?}"
+            );
+        }
     }
 }

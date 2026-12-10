@@ -1,21 +1,30 @@
 import dns from 'node:dns';
 import https from 'node:https';
 import log from './logger';
-import { encodeDohQuery, normalizeDohHost, parseDohResponse, type DohAddress } from './dohProtocol';
+import {
+  encodeDohQuery,
+  NEGATIVE_CACHE_TTL_SECONDS,
+  normalizeDohHost,
+  parseDohResponse,
+  type DohAddress,
+} from './dohProtocol';
 
 // 应用级 DoH 解析器：为 Chromium 之外的 Node 直连出口提供与 Chromium
 // 一致的加密 DNS 行为。每个请求都使用 RFC 8484 wire format，绝不回退明文 DNS。
 
-const DOH_TIMEOUT_MS = 5000;
+const DOH_DEFAULT_TIMEOUT_MS = 5000;
 const DOH_MAX_RESPONSE_BYTES = 64 * 1024;
 const CACHE_MIN_TTL_SECONDS = 30;
 const CACHE_MAX_TTL_SECONDS = 3600;
+const DOH_CACHE_MAX_ENTRIES = 512;
 const DNS_TYPE_A = 1;
 const DNS_TYPE_AAAA = 28;
 
 interface CacheEntry {
   addresses: DohAddress[];
   expiresAt: number;
+  /** NXDOMAIN/NODATA 的占位缓存：命中后直接按 ENOTFOUND 处理，不再发起查询。 */
+  negative: boolean;
 }
 
 interface DohEndpoint {
@@ -34,6 +43,7 @@ let endpointKey = '';
 /** 每次配置/缓存失效递增，用于丢弃切换前仍在途的查询结果。 */
 let configGeneration = 0;
 let httpTransport: DohHttpTransport | null = null;
+let dohTimeoutMs = DOH_DEFAULT_TIMEOUT_MS;
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<DohAddress[]>>();
 const dohAgent = new https.Agent({ keepAlive: true, maxSockets: 6 });
@@ -41,6 +51,12 @@ const dohAgent = new https.Agent({ keepAlive: true, maxSockets: 6 });
 /** 设置 DoH 查询的 HTTP 传输层；null 表示使用内置直连 https 实现。 */
 export const setDohHttpTransport = (transport: DohHttpTransport | null): void => {
   httpTransport = transport;
+};
+
+/** 仅供测试注入超时时间；生产环境保持默认 5000ms。 */
+export const setDohTimeoutForTesting = (timeoutMs: number): void => {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('DoH 超时时间非法');
+  dohTimeoutMs = timeoutMs;
 };
 
 const createLookupError = (
@@ -54,13 +70,39 @@ const createLookupError = (
   return error;
 };
 
-/** 只记录 DoH 地址的 origin + pathname，避免自定义 URL 的 query 中可能包含的 token 落日志。 */
-const safeLogDohUrl = (raw: string): string => {
+/** 只保留 DoH 地址的 origin + pathname，避免自定义 URL 的 query 中可能包含的 token 落日志。 */
+export const redactDohUrlForLog = (raw: string | null): string | null => {
+  if (!raw) return null;
   try {
     const url = new URL(raw);
     return `${url.origin}${url.pathname}`;
   } catch {
     return '(invalid)';
+  }
+};
+
+/** 读取缓存并按 LRU 刷新顺序；过期条目即时移除。 */
+const readCacheEntry = (name: string): CacheEntry | null => {
+  const entry = cache.get(name);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(name);
+    return null;
+  }
+  // Map 以插入顺序迭代：删除后重新插入即可把最近命中的条目移到队尾。
+  cache.delete(name);
+  cache.set(name, entry);
+  return entry;
+};
+
+/** 写入缓存并淘汰最久未使用的条目，避免长期运行后无限增长。 */
+const writeCacheEntry = (name: string, entry: CacheEntry): void => {
+  cache.delete(name);
+  cache.set(name, entry);
+  while (cache.size > DOH_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
   }
 };
 
@@ -78,11 +120,11 @@ export const setDohResolverConfig = (url: string | null): void => {
   try {
     parsed = new URL(url);
   } catch {
-    log.warn('[DoH] Ignoring invalid resolver URL', { host: safeLogDohUrl(url) });
+    log.warn('[DoH] Ignoring invalid resolver URL', { host: redactDohUrlForLog(url) });
     return;
   }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-    log.warn('[DoH] Ignoring non-HTTPS resolver URL', { host: safeLogDohUrl(url) });
+    log.warn('[DoH] Ignoring non-HTTPS resolver URL', { host: redactDohUrlForLog(url) });
     return;
   }
   const nextKey = parsed.toString();
@@ -90,7 +132,7 @@ export const setDohResolverConfig = (url: string | null): void => {
     endpoint = { url: parsed };
     endpointKey = nextKey;
     cache.clear();
-    log.info('[DoH] Resolver configured', { host: safeLogDohUrl(nextKey) });
+    log.info('[DoH] Resolver configured', { host: redactDohUrlForLog(nextKey) });
   }
 };
 
@@ -107,6 +149,7 @@ const queryDohOverHttps = (
   endpointUrl: URL,
   body: Buffer,
   signal: AbortSignal,
+  expected: { id: number; name: string; type: number },
 ): Promise<ReturnType<typeof parseDohResponse>> =>
   new Promise((resolve, reject) => {
     const request = https.request(
@@ -143,7 +186,7 @@ const queryDohOverHttps = (
         response.on('error', reject);
         response.on('end', () => {
           try {
-            resolve(parseDohResponse(Buffer.concat(chunks)));
+            resolve(parseDohResponse(Buffer.concat(chunks), expected));
           } catch (error) {
             reject(error);
           }
@@ -160,25 +203,37 @@ const queryDoh = async (
   type: number,
 ): Promise<ReturnType<typeof parseDohResponse>> => {
   const body = encodeDohQuery(name, type);
+  const expected = { id: body.readUInt16BE(0), name, type };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('DoH 查询超时')), DOH_TIMEOUT_MS);
+  let timer: NodeJS.Timeout | undefined;
+  const requestPromise = httpTransport
+    ? (async () => {
+        const response = await httpTransport(endpointUrl, body, controller.signal);
+        if (response.status !== 200) {
+          throw new Error(`DoH 服务器返回 HTTP ${response.status}`);
+        }
+        if (response.body.length > DOH_MAX_RESPONSE_BYTES) {
+          throw new Error('DoH 响应过大');
+        }
+        return parseDohResponse(response.body, expected);
+      })()
+    : queryDohOverHttps(endpointUrl, body, controller.signal, expected);
+  // 用 Promise.race 实现真正的总超时：即使注入的传输层忽略 AbortSignal，
+  // 查询也会在截止时间失败，避免连接卡死拖住整个解析流程。
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error('DoH 查询超时');
+      controller.abort(error);
+      reject(error);
+    }, dohTimeoutMs);
+  });
   try {
-    if (httpTransport) {
-      const response = await httpTransport(endpointUrl, body, controller.signal);
-      if (response.status !== 200) {
-        throw new Error(`DoH 服务器返回 HTTP ${response.status}`);
-      }
-      if (response.body.length > DOH_MAX_RESPONSE_BYTES) {
-        throw new Error('DoH 响应过大');
-      }
-      return parseDohResponse(response.body);
-    }
-    return await queryDohOverHttps(endpointUrl, body, controller.signal);
+    return await Promise.race([requestPromise, timeoutPromise]);
   } catch (error) {
     if (controller.signal.aborted) throw new Error('DoH 查询超时');
     throw error;
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 };
 
@@ -196,8 +251,11 @@ const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
     ];
   }
   if (!endpoint) throw createLookupError('ENOTFOUND', hostname, 'DoH 未启用');
-  const cached = cache.get(name);
-  if (cached && cached.expiresAt > Date.now()) return cached.addresses;
+  const cached = readCacheEntry(name);
+  if (cached) {
+    if (cached.negative) throw createLookupError('ENOTFOUND', hostname);
+    return cached.addresses;
+  }
   const generation = configGeneration;
   const inflightKey = `${generation}\0${name}`;
   const pending = inflight.get(inflightKey);
@@ -209,6 +267,10 @@ const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
       queryDoh(endpointUrl, name, DNS_TYPE_A),
       queryDoh(endpointUrl, name, DNS_TYPE_AAAA),
     ]);
+    // 配置在查询期间变化时，旧 provider 的结果（包括负缓存）都不得生效。
+    if (generation !== configGeneration) {
+      throw createLookupError('EAI_AGAIN', hostname, 'DoH 配置已变更，请重试');
+    }
     const addresses: DohAddress[] = [];
     let ttlSeconds = CACHE_MAX_TTL_SECONDS;
     let firstError: unknown = null;
@@ -226,17 +288,19 @@ const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
     }
     if (addresses.length === 0) {
       if (firstError) throw firstError;
+      // NXDOMAIN/NODATA：写入短 TTL 负缓存，重复查询不再请求 DoH。
+      writeCacheEntry(name, {
+        addresses: [],
+        expiresAt: Date.now() + NEGATIVE_CACHE_TTL_SECONDS * 1000,
+        negative: true,
+      });
       throw createLookupError('ENOTFOUND', hostname);
-    }
-    // 配置在查询期间变化时，旧 provider 的结果不得写入新缓存。
-    if (generation !== configGeneration) {
-      throw createLookupError('EAI_AGAIN', hostname, 'DoH 配置已变更，请重试');
     }
     const ttl = Math.min(
       CACHE_MAX_TTL_SECONDS,
       Math.max(CACHE_MIN_TTL_SECONDS, Number.isFinite(ttlSeconds) ? ttlSeconds : 300),
     );
-    cache.set(name, { addresses, expiresAt: Date.now() + ttl * 1000 });
+    writeCacheEntry(name, { addresses, expiresAt: Date.now() + ttl * 1000, negative: false });
     return addresses;
   })().finally(() => {
     inflight.delete(inflightKey);

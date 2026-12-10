@@ -29,6 +29,16 @@ async function fixture() {
   const sessions = new Map();
   const logs = [];
   const webContentsList = [];
+  const dohResolverCalls = [];
+  const redactDohUrlForLog = (raw) => {
+    if (!raw) return null;
+    try {
+      const url = new URL(raw);
+      return `${url.origin}${url.pathname}`;
+    } catch {
+      return '(invalid)';
+    }
+  };
   const createSession = (partition) => ({
     calls: [],
     userAgent: undefined,
@@ -74,9 +84,10 @@ async function fixture() {
     },
     '../shared/network': shared,
     './dohResolver': {
-      setDohResolverConfig: () => {},
+      setDohResolverConfig: (url) => dohResolverCalls.push(url),
       setDohHttpTransport: () => {},
       clearDohResolverCache: () => {},
+      redactDohUrlForLog,
     },
     './logger': {
       info: (...args) => logs.push(['info', ...args]),
@@ -93,6 +104,7 @@ async function fixture() {
     settings: shared.DEFAULT_NETWORK_SETTINGS,
     app,
     webContentsList,
+    dohResolverCalls,
   };
 }
 
@@ -285,12 +297,14 @@ test('failed proxy apply leaves the previous user agent untouched for rollback',
 test('DoH settings switch Chromium to secure DNS and clear resolver caches', async () => {
   const s = await fixture();
   for (const session of s.sessions.values()) session.calls.length = 0;
+  s.dohResolverCalls.length = 0;
 
   await s.policy.updateNetworkPolicy({ ...s.settings, dohProvider: 'cloudflare' });
 
   assert.deepEqual(s.app.hostResolverCalls.at(-1), [
     { secureDnsMode: 'secure', secureDnsServers: ['https://cloudflare-dns.com/dns-query'] },
   ]);
+  assert.deepEqual(s.dohResolverCalls, ['https://cloudflare-dns.com/dns-query']);
   for (const session of s.sessions.values()) {
     assert.ok(
       session.calls.some(([name]) => name === 'dns'),
@@ -302,4 +316,28 @@ test('DoH settings switch Chromium to secure DNS and clear resolver caches', asy
   assert.deepEqual(s.app.hostResolverCalls.at(-1), [
     { secureDnsMode: 'off', secureDnsServers: [] },
   ]);
+  assert.deepEqual(s.dohResolverCalls, ['https://cloudflare-dns.com/dns-query', null]);
+});
+
+test('DoH 日志只记录脱敏后的 origin + pathname', async () => {
+  const s = await fixture();
+  s.logs.length = 0;
+  s.dohResolverCalls.length = 0;
+
+  await s.policy.updateNetworkPolicy({
+    ...s.settings,
+    dohProvider: 'custom',
+    dohCustomUrl: 'https://dns.example/dns-query?token=super-secret',
+  });
+
+  assert.deepEqual(s.dohResolverCalls, ['https://dns.example/dns-query?token=super-secret']);
+  const entry = s.logs.find(
+    ([level, message]) => level === 'info' && message === '[Network] Safe DNS policy applied',
+  );
+  assert.ok(entry, '应输出安全 DNS 策略日志');
+  assert.equal(entry[2].doh, 'https://dns.example/dns-query');
+  assert.ok(
+    !JSON.stringify(entry).includes('super-secret'),
+    '日志中不得出现 DoH URL 的 query token',
+  );
 });

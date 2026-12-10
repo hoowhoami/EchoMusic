@@ -7,7 +7,12 @@ import {
   resolveNetworkDohUrl,
   type NetworkSettings,
 } from '../shared/network';
-import { clearDohResolverCache, setDohHttpTransport, setDohResolverConfig } from './dohResolver';
+import {
+  clearDohResolverCache,
+  redactDohUrlForLog,
+  setDohHttpTransport,
+  setDohResolverConfig,
+} from './dohResolver';
 
 export const APP_NETWORK_SESSION_PARTITION = 'echo-app-network';
 export const KUGOU_API_SESSION_PARTITION = 'echo-kugou-api';
@@ -117,7 +122,8 @@ const applyDohPolicy = async (settings: NetworkSettings) => {
   );
   log.info('[Network] Safe DNS policy applied', {
     mode: secureDnsMode,
-    doh: dohUrl ?? null,
+    // 只记录脱敏后的 origin + pathname，避免自定义 DoH URL 的 query token 进入日志。
+    doh: redactDohUrlForLog(dohUrl),
   });
 };
 

@@ -33,20 +33,39 @@ const bundle = await build({
     },
   ],
 });
-const module = { exports: {} };
-new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(
-  require,
-  module,
-  module.exports,
-);
-const { checkDohConnectivity, getDohLookup, setDohHttpTransport, setDohResolverConfig } =
-  module.exports;
 
-// 构造一个与请求同 ID、问题为 name/type 的 A/AAAA 响应，供 fake transport 使用。
-const buildResponse = (id, name, type, addresses) => {
-  const labels = name.split('.');
+// 每个测试重新求值 bundle，避免模块级 endpoint/cache 状态互相污染。
+const loadResolver = () => {
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(
+    require,
+    module,
+    module.exports,
+  );
+  return module.exports;
+};
+
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+const readQuestion = (query) => {
+  let offset = 12;
+  const labels = [];
+  for (;;) {
+    const length = query[offset];
+    if (length === 0) {
+      offset += 1;
+      break;
+    }
+    labels.push(query.subarray(offset + 1, offset + 1 + length).toString('ascii'));
+    offset += 1 + length;
+  }
+  return { name: labels.join('.'), type: query.readUInt16BE(offset) };
+};
+
+// 构造与查询同 ID、问题为 name/type 的响应；rcode=3 表示 NXDOMAIN。
+const buildResponse = (id, name, type, addresses, options = {}) => {
   const question = [];
-  for (const label of labels) question.push(label.length, ...Buffer.from(label));
+  for (const label of name.split('.')) question.push(label.length, ...Buffer.from(label));
   question.push(0, (type >> 8) & 0xff, type & 0xff, 0, 1);
   const answers = [];
   for (const address of addresses) {
@@ -66,11 +85,12 @@ const buildResponse = (id, name, type, addresses) => {
       ...address,
     );
   }
+  const flags = 0x8180 | (options.rcode ?? 0);
   return Buffer.from([
     (id >> 8) & 0xff,
     id & 0xff,
-    0x81,
-    0x80,
+    (flags >> 8) & 0xff,
+    flags & 0xff,
     0,
     1,
     0,
@@ -84,39 +104,236 @@ const buildResponse = (id, name, type, addresses) => {
   ]);
 };
 
-test('启动检测在 DoH 返回地址时通过', async () => {
-  setDohResolverConfig('https://dns.example/dns-query');
-  setDohHttpTransport(async (_endpoint, body) => {
-    const id = body.readUInt16BE(0);
-    return { status: 200, body: buildResponse(id, 'www.kugou.com', 1, [[93, 184, 216, 34]]) };
-  });
-  assert.deepEqual(await checkDohConnectivity(), { ok: true });
-});
+const createTransport = (handler) => {
+  const calls = [];
+  const transport = async (endpoint, body, signal) => {
+    calls.push({ endpoint: endpoint.toString(), body, signal });
+    return handler(endpoint, body, signal);
+  };
+  return { transport, calls };
+};
 
-test('启动检测在 DoH 失败时返回错误且不修改配置', async () => {
-  setDohResolverConfig('https://dns.example/dns-query');
-  setDohHttpTransport(async () => ({ status: 503, body: Buffer.alloc(0) }));
-  const result = await checkDohConnectivity();
-  assert.equal(result.ok, false);
-  assert.match(result.error ?? '', /HTTP 503/);
-});
+const answeringHandler =
+  (addressesByType = { 1: [[93, 184, 216, 34]], 28: [] }) =>
+  async (_endpoint, body) => {
+    const { name, type } = readQuestion(body);
+    return {
+      status: 200,
+      body: buildResponse(body.readUInt16BE(0), name, type, addressesByType[type] ?? []),
+    };
+  };
 
-test('IPv6 字面量不经过 DoH 查询', async () => {
-  setDohResolverConfig('https://dns.example/dns-query');
-  let queried = false;
-  setDohHttpTransport(async () => {
-    queried = true;
-    return { status: 200, body: Buffer.alloc(0) };
-  });
-  const lookup = getDohLookup();
-  assert.ok(lookup);
-  const addresses = await new Promise((resolve, reject) => {
-    lookup('[::1]', {}, (error, address, family) => {
+const lookup = (resolver, hostname, options = {}) =>
+  new Promise((resolve, reject) => {
+    const fn = resolver.getDohLookup();
+    assert.ok(fn, 'DoH lookup 应已启用');
+    fn(hostname, options, (error, address, family) => {
       if (error) reject(error);
       else resolve({ address, family });
     });
   });
-  assert.deepEqual(addresses, { address: '::1', family: 6 });
-  assert.equal(queried, false);
-  setDohHttpTransport(null);
+
+test('启动检测在 DoH 返回地址时通过', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  resolver.setDohHttpTransport(answeringHandler());
+  assert.deepEqual(await resolver.checkDohConnectivity(), { ok: true });
+});
+
+test('启动检测在 DoH 失败时返回错误且不修改配置', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  resolver.setDohHttpTransport(async () => ({ status: 503, body: Buffer.alloc(0) }));
+  const urlBefore = resolver.getDohResolverUrl();
+  const result = await resolver.checkDohConnectivity();
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /HTTP 503/);
+  assert.equal(resolver.getDohResolverUrl(), urlBefore);
+});
+
+test('IPv6 字面量不经过 DoH 查询', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const { transport, calls } = createTransport(answeringHandler());
+  resolver.setDohHttpTransport(transport);
+  const result = await lookup(resolver, '[::1]');
+  assert.deepEqual(result, { address: '::1', family: 6 });
+  assert.equal(calls.length, 0);
+});
+
+test('缓存命中：同一域名第二次查询不再访问 DoH 传输层', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const { transport, calls } = createTransport(answeringHandler());
+  resolver.setDohHttpTransport(transport);
+
+  const first = await lookup(resolver, 'cache.example');
+  assert.deepEqual(first, { address: '93.184.216.34', family: 4 });
+  assert.equal(calls.length, 2, '首次查询应发出 A 与 AAAA 两个请求');
+
+  const second = await lookup(resolver, 'cache.example');
+  assert.deepEqual(second, first);
+  assert.equal(calls.length, 2, '缓存命中不应再发出请求');
+});
+
+test('NXDOMAIN 负缓存：重复查询直接 ENOTFOUND 且不再请求 DoH', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const { transport, calls } = createTransport(async (_endpoint, body) => {
+    const { name, type } = readQuestion(body);
+    return {
+      status: 200,
+      body: buildResponse(body.readUInt16BE(0), name, type, [], { rcode: 3 }),
+    };
+  });
+  resolver.setDohHttpTransport(transport);
+
+  await assert.rejects(
+    lookup(resolver, 'missing.example'),
+    (error) => error.code === 'ENOTFOUND',
+    'NXDOMAIN 应转换为 ENOTFOUND',
+  );
+  assert.equal(calls.length, 2, '首次 NXDOMAIN 应发出 A 与 AAAA 两个请求');
+
+  await assert.rejects(
+    lookup(resolver, 'missing.example'),
+    (error) => error.code === 'ENOTFOUND',
+    '负缓存命中仍应返回 ENOTFOUND',
+  );
+  assert.equal(calls.length, 2, '负缓存命中不应再发出请求');
+});
+
+test('NOERROR 但无地址的响应同样写入负缓存', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const { transport, calls } = createTransport(async (_endpoint, body) => {
+    const { name, type } = readQuestion(body);
+    return {
+      status: 200,
+      body: buildResponse(body.readUInt16BE(0), name, type, []),
+    };
+  });
+  resolver.setDohHttpTransport(transport);
+
+  await assert.rejects(
+    lookup(resolver, 'nodata.example'),
+    (error) => error.code === 'ENOTFOUND',
+    '无地址结果应转换为 ENOTFOUND',
+  );
+  assert.equal(calls.length, 2);
+
+  await assert.rejects(lookup(resolver, 'nodata.example'), (error) => error.code === 'ENOTFOUND');
+  assert.equal(calls.length, 2, '无地址负缓存命中不应再发出请求');
+});
+
+test('并发 inflight 去重：同一域名的并发查询只发一轮请求', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const pending = [];
+  const { transport, calls } = createTransport(
+    (_endpoint, body) =>
+      new Promise((resolve) => {
+        pending.push({ body, resolve });
+      }),
+  );
+  resolver.setDohHttpTransport(transport);
+
+  const first = lookup(resolver, 'dedupe.example');
+  const second = lookup(resolver, 'dedupe.example');
+  await turn();
+  assert.equal(calls.length, 2, '并发查询应共享同一组 A/AAAA 请求');
+
+  for (const item of pending) {
+    const { name, type } = readQuestion(item.body);
+    const addresses =
+      type === 1 ? [[1, 2, 3, 4]] : [[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]];
+    item.resolve({
+      status: 200,
+      body: buildResponse(item.body.readUInt16BE(0), name, type, addresses),
+    });
+  }
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.deepEqual(firstResult, { address: '1.2.3.4', family: 4 });
+  assert.deepEqual(secondResult, firstResult);
+  assert.equal(calls.length, 2);
+});
+
+test('切换 DoH 配置会丢弃旧 endpoint 的并发结果并使用新地址', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://old.example/dns-query');
+  const pending = [];
+  let handler = (_endpoint, body) =>
+    new Promise((resolve) => {
+      pending.push({ body, resolve });
+    });
+  const { transport, calls } = createTransport((endpoint, body, signal) =>
+    handler(endpoint, body, signal),
+  );
+  resolver.setDohHttpTransport(transport);
+
+  const oldLookup = lookup(resolver, 'switch.example');
+  await turn();
+  assert.equal(pending.length, 2);
+  resolver.setDohResolverConfig('https://new.example/dns-query');
+  for (const item of pending) {
+    const { name, type } = readQuestion(item.body);
+    item.resolve({
+      status: 200,
+      body: buildResponse(item.body.readUInt16BE(0), name, type, [[5, 6, 7, 8]]),
+    });
+  }
+  await assert.rejects(
+    oldLookup,
+    (error) => error.code === 'EAI_AGAIN',
+    '切换配置后旧结果必须被丢弃',
+  );
+  assert.ok(calls.every((call) => call.endpoint === 'https://old.example/dns-query'));
+
+  handler = answeringHandler();
+  const result = await lookup(resolver, 'switch.example');
+  assert.deepEqual(result, { address: '93.184.216.34', family: 4 });
+  assert.equal(calls.at(-1).endpoint, 'https://new.example/dns-query');
+});
+
+test('DoH 总超时：即使传输层忽略 AbortSignal 也会在截止时间失败', async () => {
+  const resolver = loadResolver();
+  resolver.setDohTimeoutForTesting(40);
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  resolver.setDohHttpTransport(() => new Promise(() => {}));
+
+  const started = Date.now();
+  await assert.rejects(lookup(resolver, 'hang.example'), /DoH 查询超时/);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 20, `超时应至少等待注入的 40ms，实际 ${elapsed}ms`);
+  assert.ok(elapsed < 2000, `超时不应依赖默认 5000ms，实际 ${elapsed}ms`);
+});
+
+test('响应事务 ID 与查询不一致时拒绝', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  resolver.setDohHttpTransport(async (_endpoint, body) => {
+    const { name, type } = readQuestion(body);
+    return {
+      status: 200,
+      body: buildResponse((body.readUInt16BE(0) + 1) & 0xffff, name, type, [[9, 9, 9, 9]]),
+    };
+  });
+  await assert.rejects(lookup(resolver, 'wrong-id.example'), /事务 ID 不匹配/);
+});
+
+test('解析缓存有最大条目数并淘汰最久未使用的条目', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const { transport, calls } = createTransport(answeringHandler());
+  resolver.setDohHttpTransport(transport);
+
+  for (let index = 0; index < 520; index += 1) {
+    await lookup(resolver, `host-${index}.example`);
+  }
+  assert.equal(calls.length, 520 * 2);
+
+  await lookup(resolver, 'host-0.example');
+  assert.equal(calls.length, 520 * 2 + 2, '最早的条目应已被 LRU 淘汰');
+  await lookup(resolver, 'host-519.example');
+  assert.equal(calls.length, 520 * 2 + 2, '最近的条目应仍在缓存中');
 });

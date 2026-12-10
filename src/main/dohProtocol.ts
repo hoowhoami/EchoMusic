@@ -8,8 +8,9 @@ const DNS_TYPE_A = 1;
 const DNS_TYPE_AAAA = 28;
 const DNS_CLASS_IN = 1;
 const DNS_RCODE_NXDOMAIN = 3;
+const DNS_FLAG_TRUNCATED = 0x0200;
 const CACHE_MAX_TTL_SECONDS = 3600;
-const NEGATIVE_CACHE_TTL_SECONDS = 15;
+export const NEGATIVE_CACHE_TTL_SECONDS = 15;
 
 export interface DohAddress {
   address: string;
@@ -19,6 +20,13 @@ export interface DohAddress {
 export interface ParsedDnsResponse {
   addresses: DohAddress[];
   ttlSeconds: number;
+}
+
+/** 响应必须匹配的查询信息；encodeDohQuery 的随机事务 ID 用 buffer.readUInt16BE(0) 获取。 */
+export interface DohResponseExpectation {
+  id?: number;
+  name?: string;
+  type?: number;
 }
 
 export interface NormalizedDohHost {
@@ -83,6 +91,43 @@ const skipDnsName = (buffer: Buffer, offset: number): number => {
   }
 };
 
+/** 读取完整域名并解压压缩指针，返回小写域名与问题段之后的位置。 */
+const readDnsName = (buffer: Buffer, offset: number): { name: string; nextOffset: number } => {
+  const labels: string[] = [];
+  let cursor = offset;
+  let nextOffset = -1;
+  let jumps = 0;
+  const visited = new Set<number>();
+  for (;;) {
+    if (cursor >= buffer.length) throw new Error('DNS 响应截断');
+    const length = buffer[cursor];
+    if (length === 0) {
+      if (nextOffset < 0) nextOffset = cursor + 1;
+      break;
+    }
+    if ((length & 0xc0) === 0xc0) {
+      if (cursor + 2 > buffer.length) throw new Error('DNS 响应截断');
+      const pointer = ((length & 0x3f) << 8) | buffer[cursor + 1];
+      if (nextOffset < 0) nextOffset = cursor + 2;
+      jumps += 1;
+      if (jumps > 32 || pointer >= buffer.length || visited.has(pointer)) {
+        throw new Error('DNS 响应指针非法');
+      }
+      visited.add(pointer);
+      cursor = pointer;
+      continue;
+    }
+    if ((length & 0xc0) !== 0) throw new Error('DNS 响应标签非法');
+    if (cursor + 1 + length > buffer.length) throw new Error('DNS 响应截断');
+    labels.push(buffer.subarray(cursor + 1, cursor + 1 + length).toString('ascii'));
+    cursor += 1 + length;
+  }
+  return { name: labels.join('.').toLowerCase(), nextOffset };
+};
+
+const normalizeQuestionName = (name: string): string =>
+  domainToASCII(String(name).replace(/\.$/, '')).toLowerCase();
+
 const formatIpv6 = (bytes: Buffer): string => {
   const groups: number[] = [];
   for (let index = 0; index < 16; index += 2) groups.push(bytes.readUInt16BE(index));
@@ -110,23 +155,53 @@ const formatIpv6 = (bytes: Buffer): string => {
   return `${left}::${right}`;
 };
 
-/** 解析 DoH 响应，提取 A/AAAA 记录与最小 TTL。 */
-export const parseDohResponse = (buffer: Buffer): ParsedDnsResponse => {
+/** 解析 DoH 响应，提取 A/AAAA 记录与最小 TTL；传入 expected 时会严格校验事务 ID 与问题段。 */
+export const parseDohResponse = (
+  buffer: Buffer,
+  expected?: DohResponseExpectation,
+): ParsedDnsResponse => {
   if (buffer.length < 12) throw new Error('DNS 响应过短');
+  const id = buffer.readUInt16BE(0);
+  if (expected?.id !== undefined && id !== expected.id) {
+    throw new Error(`DoH 响应事务 ID 不匹配（期望 ${expected.id}，实际 ${id}）`);
+  }
   const flags = buffer.readUInt16BE(2);
   if ((flags & 0x8000) === 0) throw new Error('DNS 响应缺少 QR 标志');
+  if ((flags & DNS_FLAG_TRUNCATED) !== 0) throw new Error('DNS 响应被截断（TC 标志）');
+
+  const questionCount = buffer.readUInt16BE(4);
+  const answerCount = buffer.readUInt16BE(6);
+  let offset = 12;
+  let firstQuestion: { name: string; type: number } | null = null;
+  for (let index = 0; index < questionCount; index += 1) {
+    const question = readDnsName(buffer, offset);
+    if (question.nextOffset + 4 > buffer.length) throw new Error('DNS 响应截断');
+    const questionType = buffer.readUInt16BE(question.nextOffset);
+    if (index === 0) firstQuestion = { name: question.name, type: questionType };
+    offset = question.nextOffset + 4;
+  }
+  if (expected && (expected.name !== undefined || expected.type !== undefined)) {
+    if (!firstQuestion) throw new Error('DNS 响应缺少问题段');
+    if (expected.name !== undefined) {
+      const expectedName = normalizeQuestionName(expected.name);
+      if (firstQuestion.name !== expectedName) {
+        throw new Error(
+          `DoH 响应问题域名不匹配（期望 ${expectedName}，实际 ${firstQuestion.name}）`,
+        );
+      }
+    }
+    if (expected.type !== undefined && firstQuestion.type !== expected.type) {
+      throw new Error(
+        `DoH 响应问题类型不匹配（期望 ${expected.type}，实际 ${firstQuestion.type}）`,
+      );
+    }
+  }
+
   const rcode = flags & 0x000f;
   if (rcode === DNS_RCODE_NXDOMAIN) {
     return { addresses: [], ttlSeconds: NEGATIVE_CACHE_TTL_SECONDS };
   }
   if (rcode !== 0) throw new Error(`DoH 查询失败（RCODE ${rcode}）`);
-
-  const questionCount = buffer.readUInt16BE(4);
-  const answerCount = buffer.readUInt16BE(6);
-  let offset = 12;
-  for (let index = 0; index < questionCount; index += 1) {
-    offset = skipDnsName(buffer, offset) + 4;
-  }
 
   const addresses: DohAddress[] = [];
   let ttlSeconds = CACHE_MAX_TTL_SECONDS;
