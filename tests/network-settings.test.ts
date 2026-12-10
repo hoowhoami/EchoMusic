@@ -35,6 +35,7 @@ test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
   assert.equal(normalizeDohUrl('http://dns.example.com/dns-query'), '');
   assert.equal(normalizeDohUrl('https://user:pass@dns.example.com/dns-query'), '');
   assert.equal(normalizeDohUrl('https://dns.example.com/dns-query#fragment'), '');
+  assert.equal(normalizeDohUrl('https://dns.example.com/dns-query{?dns}'), '');
   assert.equal(normalizeDohUrl('not a url'), '');
 
   const cloudflare = normalizeNetworkSettings({ dohProvider: 'cloudflare' });

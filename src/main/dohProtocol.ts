@@ -1,4 +1,5 @@
 import { randomInt } from 'node:crypto';
+import net from 'node:net';
 import { domainToASCII } from 'node:url';
 
 // RFC 8484 DNS 报文的编解码。保持纯函数，便于 node --test 直接验证。
@@ -19,6 +20,24 @@ export interface ParsedDnsResponse {
   addresses: DohAddress[];
   ttlSeconds: number;
 }
+
+export interface NormalizedDohHost {
+  /** 统一为小写 ASCII/Punycode 的域名；IP 字面量时为其规范化文本。 */
+  name: string;
+  /** 0 表示域名；4/6 表示 IPv4/IPv6 字面量。 */
+  literalFamily: number;
+}
+
+/** 归一化 DoH 查询目标：先剥离 IPv6 方括号，避免把 [::1] 当成域名查询。 */
+export const normalizeDohHost = (hostname: string): NormalizedDohHost => {
+  const raw = String(hostname ?? '')
+    .trim()
+    .replace(/\.$/, '');
+  const unbracketed = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  const literalFamily = net.isIP(unbracketed);
+  if (literalFamily) return { name: unbracketed, literalFamily };
+  return { name: domainToASCII(raw).toLowerCase(), literalFamily: 0 };
+};
 
 const writeDnsName = (buffer: Buffer, offset: number, name: string): number => {
   let cursor = offset;

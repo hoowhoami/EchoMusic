@@ -73,7 +73,11 @@ async function fixture() {
       webContents: { getAllWebContents: () => webContentsList },
     },
     '../shared/network': shared,
-    './dohResolver': { setDohResolverConfig: () => {}, clearDohResolverCache: () => {} },
+    './dohResolver': {
+      setDohResolverConfig: () => {},
+      setDohHttpTransport: () => {},
+      clearDohResolverCache: () => {},
+    },
     './logger': {
       info: (...args) => logs.push(['info', ...args]),
       warn: (...args) => logs.push(['warn', ...args]),

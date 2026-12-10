@@ -7,7 +7,7 @@ import {
   resolveNetworkDohUrl,
   type NetworkSettings,
 } from '../shared/network';
-import { clearDohResolverCache, setDohResolverConfig } from './dohResolver';
+import { clearDohResolverCache, setDohHttpTransport, setDohResolverConfig } from './dohResolver';
 
 export const APP_NETWORK_SESSION_PARTITION = 'echo-app-network';
 export const KUGOU_API_SESSION_PARTITION = 'echo-kugou-api';
@@ -72,6 +72,31 @@ const getSessionUserAgent = (networkSession: Session): string | undefined => {
 const getPolicyKey = (proxyKey: string, userAgent: string | undefined) =>
   `${proxyKey}\0${userAgent ?? ''}`;
 
+let dohTransportInstalled = false;
+
+/**
+ * DoH 查询本身也走 Chromium session：这样自定义代理、PAC 与系统网络策略
+ * 对 DoH 服务器域名同样生效，而不会像裸 https.request 一样绕过用户代理。
+ */
+const ensureDohHttpTransport = () => {
+  if (dohTransportInstalled) return;
+  const appSession = session.fromPartition(APP_NETWORK_SESSION_PARTITION);
+  setDohHttpTransport(async (endpoint, body, signal) => {
+    const response = await appSession.fetch(endpoint.toString(), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/dns-message',
+        'Content-Type': 'application/dns-message',
+      },
+      body: new Uint8Array(body),
+      signal,
+    });
+    const data = Buffer.from(await response.arrayBuffer());
+    return { status: response.status, body: data };
+  });
+  dohTransportInstalled = true;
+};
+
 /** 应用安全 DNS：Chromium 全网络栈强制 DoH，并同步 Node 直连出口的解析器配置。 */
 const applyDohPolicy = async (settings: NetworkSettings) => {
   const dohUrl = resolveNetworkDohUrl(settings);
@@ -79,6 +104,7 @@ const applyDohPolicy = async (settings: NetworkSettings) => {
     settings.dohProvider === 'off' ? 'off' : dohUrl ? 'secure' : 'automatic';
   const policyKey = `${secureDnsMode}\0${dohUrl ?? ''}`;
   if (policyKey === appliedDohPolicyKey) return;
+  ensureDohHttpTransport();
   app.configureHostResolver({
     secureDnsMode,
     secureDnsServers: dohUrl ? [dohUrl] : [],
@@ -187,10 +213,11 @@ export const updateNetworkPolicy = async (
   currentSettings = settings;
   currentProxyPassword = proxyPassword;
   const task = applyQueue.then(async () => {
-    await applyDohPolicy(settings);
+    // 先应用代理再切换 DoH：DoH 查询由 Chromium session 发出，需要读到新的代理配置。
     await Promise.all(
       [...registeredSessions].map((networkSession) => applyToSession(networkSession, true)),
     );
+    await applyDohPolicy(settings);
   });
   applyQueue = task.catch(() => undefined);
   await task;

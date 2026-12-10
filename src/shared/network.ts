@@ -177,10 +177,13 @@ const normalizeDohProvider = (value: unknown): NetworkDohProvider => {
   return DEFAULT_NETWORK_SETTINGS.dohProvider;
 };
 
-/** 校验并归一化自定义 DoH 地址：只接受 HTTPS，拒绝明文 DNS 与带凭据/片段的地址 */
+/** 校验并归一化自定义 DoH 地址：只接受 HTTPS，拒绝明文 DNS、模板与带凭据/片段的地址 */
 export const normalizeDohUrl = (value: unknown): string => {
   const raw = String(value ?? '').trim();
   if (!raw || raw.length > 2048 || /[\u0000-\u001f\u007f]/.test(raw)) return '';
+  // Node/原生端只支持 POST 固定地址；RFC 8484 的 GET 模板（{?dns}）会被 URL 解析器
+  // 编码成错误路径，导致 Chromium 能用而 Node/Rust 静默失效，因此直接拒绝。
+  if (raw.includes('{') || raw.includes('}')) return '';
   try {
     const url = new URL(raw);
     if (url.protocol !== 'https:') return '';

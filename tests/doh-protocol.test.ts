@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { encodeDohQuery, parseDohResponse } from '../src/main/dohProtocol.ts';
+import { encodeDohQuery, normalizeDohHost, parseDohResponse } from '../src/main/dohProtocol.ts';
 
 const buildResponse = (records: Array<{ type: number; ttl: number; data: number[] }>) => {
   const buffer: number[] = [0, 0, 0x81, 0x80, 0, 1, 0, records.length, 0, 0, 0, 0];
@@ -57,4 +57,11 @@ test('NXDOMAIN 返回空地址与负缓存 TTL', () => {
   const parsed = parseDohResponse(response);
   assert.deepEqual(parsed.addresses, []);
   assert.equal(parsed.ttlSeconds, 15);
+});
+
+test('IPv6 字面量剥离方括号并识别为字面量而非域名', () => {
+  assert.deepEqual(normalizeDohHost('[::1]'), { name: '::1', literalFamily: 6 });
+  assert.deepEqual(normalizeDohHost('::1'), { name: '::1', literalFamily: 6 });
+  assert.deepEqual(normalizeDohHost('127.0.0.1'), { name: '127.0.0.1', literalFamily: 4 });
+  assert.deepEqual(normalizeDohHost('Example.COM.'), { name: 'example.com', literalFamily: 0 });
 });
