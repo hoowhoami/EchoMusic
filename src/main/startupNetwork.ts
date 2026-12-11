@@ -1,7 +1,7 @@
 import { net as electronNet } from 'electron';
 import type { StartupNetworkStatus } from '../shared/app';
 import { checkDohConnectivity, isDohEnabled } from './dohResolver';
-import { getNetworkSettings, getStartupDohFallback } from './networkSettings';
+import { getEffectiveNetworkSettings, getStartupDohFallback } from './networkSettings';
 import {
   areProxyEndpointsIpLiteral,
   probeProxyEndpointReachability,
@@ -45,7 +45,8 @@ const classifyFailure = async (
   if (/ERR_INTERNET_DISCONNECTED/i.test(error ?? '') || isNetworkChangedError(error)) {
     return { status: 'network-unreachable', error };
   }
-  const settings = getNetworkSettings();
+  // 启动时 DoH 配置可能被临时回退到默认服务商，提示必须描述本次运行实际生效的设置
+  const settings = getEffectiveNetworkSettings();
   // 代理模式下两路探测都失败时，问题在代理链路而不是 DoH；
   // 网关地址被规则绕行（实际为直连）时仍按直连判断。
   if (settings.proxyMode !== 'direct') {

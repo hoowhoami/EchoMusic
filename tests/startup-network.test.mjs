@@ -40,6 +40,8 @@ function fixture({
   proxyRoute = null,
   proxyEndpointReachable = false,
   dohFallback = null,
+  // 本次运行实际生效的 DoH 服务商；启动时配置被临时回退的情况下与 provider 不同
+  effectiveProvider = provider,
 } = {}) {
   const calls = { doh: 0, tcp: 0, service: 0, route: 0, proxyEndpoint: 0, proxyEndpointArgs: [] };
   const api = load({
@@ -55,7 +57,7 @@ function fixture({
       isDohEnabled: () => dohEnabled,
     },
     './networkSettings': {
-      getNetworkSettings: () => ({ proxyMode, dohProvider: provider }),
+      getEffectiveNetworkSettings: () => ({ proxyMode, dohProvider: effectiveProvider }),
       getStartupDohFallback: () => dohFallback,
     },
     './networkReachability': {
@@ -181,6 +183,20 @@ test('DoH 失败但公网 TCP 可达时判定为 DoH 服务故障', async () => 
   assert.deepEqual(await api.checkStartupNetwork(), {
     status: 'doh-unreachable',
     provider: 'custom',
+    error: 'doh down',
+  });
+});
+
+test('启动时 DoH 配置被临时回退后，故障提示使用实际生效的服务商', async () => {
+  const { api } = fixture({
+    dohResult: { ok: false, error: 'doh down' },
+    provider: 'custom',
+    effectiveProvider: 'alidns',
+    reachable: true,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'doh-unreachable',
+    provider: 'alidns',
     error: 'doh down',
   });
 });
