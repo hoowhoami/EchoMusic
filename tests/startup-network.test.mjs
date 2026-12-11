@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import { areProxyEndpointsIpLiteral } from '../src/main/networkReachability.ts';
 
 function load(mocks) {
   const code = transformSync(
@@ -58,6 +59,8 @@ function fixture({
       getStartupDohFallback: () => dohFallback,
     },
     './networkReachability': {
+      // 判断代理地址是否为 IP 的辅助函数用真实实现，探测本身才替换为桩
+      areProxyEndpointsIpLiteral,
       probeTcpReachability: async () => {
         calls.tcp += 1;
         return reachable;
@@ -199,6 +202,56 @@ test('非直连模式连不上代理服务器时判定为代理不可用', async
     calls.proxyEndpointArgs.map(([proxies]) => proxies),
     [['http://127.0.0.1:7890']],
   );
+});
+
+test('代理地址为域名且 DoH 不可用时判定为安全 DNS 故障，不探测代理端点', async () => {
+  const { api, calls } = fixture({
+    dohResult: { ok: false, error: 'doh down' },
+    proxyMode: 'fixed_servers',
+    proxyRoute: ['http://proxy.example:7890'],
+    reachable: true,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'doh-unreachable',
+    provider: 'alidns',
+    error: 'doh down',
+  });
+  assert.equal(
+    calls.proxyEndpoint,
+    0,
+    'DoH 已不可用时，域名形式的代理地址无法解析，不应据此判断代理未启动',
+  );
+  assert.equal(calls.tcp, 1, '仍通过公网 TCP 探测区分整机断网');
+});
+
+test('代理地址为域名且公网不可达时判定为网络异常', async () => {
+  const { api, calls } = fixture({
+    dohResult: { ok: false, error: 'doh down' },
+    proxyMode: 'system',
+    proxyRoute: ['http://127.0.0.1:7890', 'http://proxy.example:7890'],
+    reachable: false,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'network-unreachable',
+    error: 'doh down',
+  });
+  assert.equal(calls.proxyEndpoint, 0, '候选中只要含有域名地址就按域名处理');
+});
+
+test('未启用 DoH 时代理地址为域名仍正常探测代理端点', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceReachable: false,
+    proxyMode: 'fixed_servers',
+    proxyRoute: ['http://proxy.example:7890'],
+    proxyEndpointReachable: true,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'proxy-unreachable',
+    detail: 'upstream',
+    error: undefined,
+  });
+  assert.equal(calls.proxyEndpoint, 1, '未启用 DoH 时代理域名由系统解析，端点探测不受影响');
 });
 
 test('代理服务器可连接但业务不通时提示节点或规则问题', async () => {

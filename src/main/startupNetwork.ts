@@ -1,8 +1,12 @@
 import { net as electronNet } from 'electron';
 import type { StartupNetworkStatus } from '../shared/app';
-import { checkDohConnectivity, getDohLookup, isDohEnabled } from './dohResolver';
+import { checkDohConnectivity, isDohEnabled } from './dohResolver';
 import { getNetworkSettings, getStartupDohFallback } from './networkSettings';
-import { probeProxyEndpointReachability, probeTcpReachability } from './networkReachability';
+import {
+  areProxyEndpointsIpLiteral,
+  probeProxyEndpointReachability,
+  probeTcpReachability,
+} from './networkReachability';
 import {
   probeKugouServiceReachability,
   resolveKugouServiceProxyRoute,
@@ -48,11 +52,13 @@ const classifyFailure = async (
     const route = await resolveKugouServiceProxyRoute().catch(() => null);
     if (route === null) return { status: 'proxy-unreachable', detail: 'config', error };
     const proxies = route.filter(Boolean);
-    if (proxies.length > 0) {
+    // 代理地址为域名时，应用对它的解析同样依赖 DoH。走到这里说明 DoH 已不可用，应用连不上
+    // 该代理的根因是域名解析而不是代理服务器；此时端点探测同样解析不了，会把安全 DNS
+    // 故障误报成代理未启动，因此只在代理地址全部为 IP 时探测端点。
+    if (proxies.length > 0 && (!dohEnabled || areProxyEndpointsIpLiteral(proxies))) {
       const endpointReachable = await probeProxyEndpointReachability(
         proxies,
         PROXY_ENDPOINT_PROBE_TIMEOUT_MS,
-        getDohLookup(),
       );
       return {
         status: 'proxy-unreachable',
