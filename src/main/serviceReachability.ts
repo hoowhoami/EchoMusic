@@ -32,13 +32,28 @@ export const probeKugouServiceReachability = async (
   }
 };
 
+// PAC 脚本下载缓慢时代理规则解析可能长时间不返回，启动检测不能无限等待
+const PROXY_RESOLVE_TIMEOUT_MS = 5000;
+
 /**
  * 解析酷狗网关地址实际使用的代理候选，顺序与 Chromium 回退顺序一致；空串表示直连。
- * PAC 下载失败等情况会抛出，由调用方归类为代理配置问题。
+ * PAC 下载失败或解析超时会抛出，由调用方归类为代理配置问题。
  */
-export const resolveKugouServiceProxyRoute = async (): Promise<string[]> => {
-  const resolved = await session
-    .fromPartition(KUGOU_API_SESSION_PARTITION)
-    .resolveProxy(KUGOU_SERVICE_PROBE_URL);
-  return parseElectronResolvedProxy(resolved);
+export const resolveKugouServiceProxyRoute = async (
+  timeoutMs = PROXY_RESOLVE_TIMEOUT_MS,
+): Promise<string[]> => {
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('获取代理规则超时')), timeoutMs);
+  });
+  try {
+    // resolveProxy 本身无法取消，超时后只是放弃等待
+    const resolved = await Promise.race([
+      session.fromPartition(KUGOU_API_SESSION_PARTITION).resolveProxy(KUGOU_SERVICE_PROBE_URL),
+      timeoutPromise,
+    ]);
+    return parseElectronResolvedProxy(resolved);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 };

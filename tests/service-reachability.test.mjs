@@ -106,3 +106,18 @@ test('解析网关地址的代理候选：保持 Chromium 顺序，直连保留�
   ]);
   assert.equal(captured, 'https://gateway.kugou.com/');
 });
+
+test('代理规则解析长时间不返回时按超时报错，不拖住启动检测', async () => {
+  const api = load({
+    electron: {
+      session: {
+        fromPartition: () => ({
+          resolveProxy: () => new Promise(() => {}),
+        }),
+      },
+    },
+    './networkPolicy': { KUGOU_API_SESSION_PARTITION: 'echo-kugou-api' },
+    '../shared/network': sharedNetwork,
+  });
+  await assert.rejects(api.resolveKugouServiceProxyRoute(20), /获取代理规则超时/);
+});
