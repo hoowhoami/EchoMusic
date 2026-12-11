@@ -1,11 +1,12 @@
 import { net as electronNet } from 'electron';
 import type { StartupNetworkStatus } from '../shared/app';
-import { checkDohConnectivity, getDohLookup } from './dohResolver';
+import { checkDohConnectivity, getDohLookup, isDohEnabled } from './dohResolver';
 import { getNetworkSettings, getStartupDohFallback } from './networkSettings';
 import { probeProxyEndpointReachability, probeTcpReachability } from './networkReachability';
 import {
   probeKugouServiceReachability,
   resolveKugouServiceProxyRoute,
+  type KugouServiceProbeResult,
 } from './serviceReachability';
 
 // 启动瞬间常伴随网卡切换（Wi-Fi 关联、VPN 拨号）；网络变化类瞬时错误等待后重测一次再下结论。
@@ -23,12 +24,20 @@ const isNetworkChangedError = (error?: string): boolean => /ERR_NETWORK_CHANGED/
 
 /** 真实业务链路探测与 DoH 检测并行：代理会代理解析域名，DoH 被屏蔽不代表酷狗服务不可达。 */
 const runProbes = async () => {
-  const serviceReachable = probeKugouServiceReachability();
-  const result = await checkDohConnectivity();
-  return { result, serviceReachable };
+  const service = probeKugouServiceReachability();
+  // 未启用 DoH 时没有可检测的对象，网络是否可用完全由业务链路决定
+  const result = isDohEnabled() ? await checkDohConnectivity() : { ok: false };
+  return { result, service };
 };
 
-const classifyFailure = async (error: string | undefined): Promise<StartupNetworkStatus> => {
+/**
+ * 探测均已失败后的故障归类。`error` 取最终判定所依据的底层错误：
+ * 启用 DoH 时是 DoH 探测的错误，未启用时是业务链路的错误。
+ */
+const classifyFailure = async (
+  error: string | undefined,
+  dohEnabled: boolean,
+): Promise<StartupNetworkStatus> => {
   if (/ERR_INTERNET_DISCONNECTED/i.test(error ?? '') || isNetworkChangedError(error)) {
     return { status: 'network-unreachable', error };
   }
@@ -54,9 +63,11 @@ const classifyFailure = async (error: string | undefined): Promise<StartupNetwor
   }
   // 直连模式下再做一次不依赖 DNS/DoH 的公网 TCP 探测；全失败更可能是整机/上游网络问题。
   const reachable = await probeTcpReachability();
-  return reachable
-    ? { status: 'doh-unreachable', provider: settings.dohProvider, error }
-    : { status: 'network-unreachable', error };
+  // 未启用 DoH 时业务不可达但公网可达，同样按网络异常提示，避免引导用户调整未启用的安全 DNS。
+  if (dohEnabled && reachable) {
+    return { status: 'doh-unreachable', provider: settings.dohProvider, error };
+  }
+  return { status: 'network-unreachable', error };
 };
 
 /** 执行一次启动阶段网络联通检测；启动流程与「重试启动」共用同一套判定。 */
@@ -65,14 +76,23 @@ export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
     if (!electronNet.isOnline()) {
       return { status: 'offline' };
     }
-    let { result, serviceReachable } = await runProbes();
-    if (!result.ok && isNetworkChangedError(result.error) && !(await serviceReachable)) {
-      await new Promise((resolve) => setTimeout(resolve, networkChangedRetryDelayMs));
-      ({ result, serviceReachable } = await runProbes());
+    const dohEnabled = isDohEnabled();
+    let probes = await runProbes();
+    let retried = false;
+    for (;;) {
+      if (dohEnabled && probes.result.ok) return { status: 'ok' };
+      const serviceResult: KugouServiceProbeResult = await probes.service;
+      const error = dohEnabled ? probes.result.error : serviceResult.error;
+      // 网络变化类瞬时错误等待后重测一次再下结论。
+      if (!retried && !serviceResult.reachable && isNetworkChangedError(error)) {
+        retried = true;
+        await new Promise((resolve) => setTimeout(resolve, networkChangedRetryDelayMs));
+        probes = await runProbes();
+        continue;
+      }
+      if (serviceResult.reachable) return { status: 'ok' };
+      return await classifyFailure(error, dohEnabled);
     }
-    if (result.ok) return { status: 'ok' };
-    if (await serviceReachable) return { status: 'ok' };
-    return await classifyFailure(result.error);
   } catch (error) {
     // 检测本身异常时按网络不可达处理，启动页仍能给出可操作的强提示。
     return {

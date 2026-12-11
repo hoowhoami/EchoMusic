@@ -28,6 +28,11 @@ function fixture({
   proxyMode = 'direct',
   reachable = true,
   serviceReachable = false,
+  // 业务链路不可达时的底层错误；未启用 DoH 时它替代 DoH 探测错误参与归类
+  serviceError = undefined,
+  // 依次作为每次业务探测的结果返回；'hang' 表示探测一直不结束
+  serviceResults = null,
+  dohEnabled = true,
   provider = 'alidns',
   throwDoh = false,
   // resolveKugouServiceProxyRoute 的返回值；'throw' 表示获取代理规则失败
@@ -46,6 +51,7 @@ function fixture({
         return dohResult;
       },
       getDohLookup: () => undefined,
+      isDohEnabled: () => dohEnabled,
     },
     './networkSettings': {
       getNetworkSettings: () => ({ proxyMode, dohProvider: provider }),
@@ -65,7 +71,10 @@ function fixture({
     './serviceReachability': {
       probeKugouServiceReachability: async () => {
         calls.service += 1;
-        return serviceReachable;
+        const result = serviceResults
+          ? serviceResults[Math.min(calls.service, serviceResults.length) - 1]
+          : { reachable: serviceReachable, error: serviceError };
+        return result === 'hang' ? new Promise(() => {}) : result;
       },
       resolveKugouServiceProxyRoute: async () => {
         calls.route += 1;
@@ -87,6 +96,59 @@ test('系统离线时直接返回 offline，不发起 DoH 检测', async () => {
 test('DoH 可用时返回 ok', async () => {
   const { api } = fixture();
   assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+});
+
+test('DoH 可用时直接判定正常，不等待业务链路探测结束', async () => {
+  const { api } = fixture({ serviceResults: ['hang'] });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+});
+
+test('未启用 DoH 时不发起 DoH 探测，业务链路可达即判定正常', async () => {
+  const { api, calls } = fixture({ dohEnabled: false, serviceReachable: true });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.doh, 0, '未启用 DoH 时不应发起 DoH 探测');
+  assert.equal(calls.service, 1);
+});
+
+test('未启用 DoH 且业务不可达时，按业务链路的错误判定为网络异常', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceReachable: false,
+    serviceError: 'net::ERR_CONNECTION_TIMED_OUT',
+    reachable: true,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'network-unreachable',
+    error: 'net::ERR_CONNECTION_TIMED_OUT',
+  });
+  assert.equal(calls.doh, 0);
+  assert.equal(calls.tcp, 1, '直连模式下仍通过公网 TCP 探测区分整机断网');
+});
+
+test('未启用 DoH 且代理服务器连不上时提示代理不可用', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceReachable: false,
+    serviceError: 'net::ERR_PROXY_CONNECTION_FAILED',
+    proxyMode: 'fixed_servers',
+    proxyRoute: ['http://127.0.0.1:7890'],
+    proxyEndpointReachable: false,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'proxy-unreachable',
+    detail: 'endpoint',
+    error: 'net::ERR_PROXY_CONNECTION_FAILED',
+  });
+  assert.equal(calls.tcp, 0);
+});
+
+test('未启用 DoH 时业务链路的网络变化类错误同样先重测一次', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceResults: [{ reachable: false, error: 'net::ERR_NETWORK_CHANGED' }, { reachable: true }],
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.service, 2, '应重测一次');
 });
 
 test('DoH 失败但真实酷狗业务链路可达时判定网络正常', async () => {

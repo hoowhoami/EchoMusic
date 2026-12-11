@@ -192,6 +192,9 @@ export const setDohResolverConfig = (urls: string | string[] | null): void => {
 export const getDohResolverUrls = (): string[] =>
   endpoints.map((endpoint) => endpoint.url.toString());
 
+/** 当前是否启用了 DoH；关闭或跟随系统时为 false，此时域名解析全部交给系统。 */
+export const isDohEnabled = (): boolean => endpoints.length > 0;
+
 /** 兼容旧调用：返回首个 DoH 地址；完整回退列表请使用 getDohResolverUrls。 */
 export const getDohResolverUrl = (): string | null => getDohResolverUrls()[0] ?? null;
 
