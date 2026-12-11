@@ -1,22 +1,10 @@
-import {
-  app,
-  BrowserWindow,
-  dialog,
-  globalShortcut,
-  net as electronNet,
-  type BaseWindow,
-} from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, type BaseWindow } from 'electron';
 import { initLogger, setDiagnosticStateListener } from './logger';
 import log from './logger';
 import { startEventLoopMonitor, stopEventLoopMonitor } from './eventLoopMonitor';
 import { initApiServer } from './server';
 import { registerIpcHandlers } from './ipc';
-import {
-  createWindow,
-  getMainWindow,
-  requestMainWindowClose,
-  waitForMainWindowReady,
-} from './window';
+import { createWindow, getMainWindow, requestMainWindowClose } from './window';
 import { restoreActiveWindowMode, showMainWindowMode } from './window/modeController';
 import { setActiveWindowMode } from './window/mode';
 import { createDockMenu, destroyTray, initTray, refreshTray } from './tray';
@@ -55,20 +43,13 @@ import {
 } from './share';
 import { isUpdateInstallQuitRequested } from './updateInstallQuit';
 import type { PlayerController } from './player/controller';
-import { getNetworkSettings, initializeNetworkSettings } from './networkSettings';
+import { initializeNetworkSettings } from './networkSettings';
 import { installNetworkPolicyLifecycle, recoverNetworkAfterWake } from './networkPolicy';
-import { checkDohConnectivity } from './dohResolver';
-import { probeTcpReachability } from './networkReachability';
+import { checkStartupNetwork, trackStartupNetworkCheck } from './startupNetwork';
 
 const WM_TASKBARCREATED = 0x031a;
 const playerRef: { current: PlayerController | null } = { current: null };
 let disposePowerMonitor: (() => void) | null = null;
-
-type StartupDohStatus =
-  | { status: 'ok' }
-  | { status: 'offline' }
-  | { status: 'network-unreachable'; error?: string }
-  | { status: 'doh-unreachable'; provider: string; error?: string };
 
 // --- 初始化日志 ---
 initLogger();
@@ -173,25 +154,25 @@ if (!gotTheLock) {
       app.quit();
       return;
     }
-    // DoH 联通检测与窗口创建并行执行；失败时只提示，不自动降级或修改配置。
-    const dohConnectivity = (async (): Promise<StartupDohStatus> => {
-      if (!electronNet.isOnline()) {
+    // 启动网络检测与窗口创建并行执行；结果由启动页读取，失败时展示启动异常强提示。
+    const startupNetworkCheck = checkStartupNetwork();
+    trackStartupNetworkCheck(startupNetworkCheck);
+    void startupNetworkCheck.then((result) => {
+      if (result.status === 'offline') {
         log.info('[DoH] Startup connectivity check skipped: system offline');
-        return { status: 'offline' };
+        return;
       }
-      const result = await checkDohConnectivity();
-      if (result.ok) return { status: 'ok' };
-      if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i.test(result.error ?? '')) {
-        return { status: 'network-unreachable', error: result.error };
+      if (result.status === 'network-unreachable') {
+        log.warn('[Network] Startup connectivity probe failed', { error: result.error });
+        return;
       }
-      const settings = getNetworkSettings();
-      // 直连模式下再做一次不依赖 DNS/DoH 的公网 TCP 探测；全失败更可能是整机/上游网络问题。
-      if (settings.proxyMode === 'direct') {
-        const reachable = await probeTcpReachability();
-        if (!reachable) return { status: 'network-unreachable', error: result.error };
+      if (result.status === 'doh-unreachable') {
+        log.warn('[DoH] Startup connectivity check failed', {
+          provider: result.provider,
+          error: result.error,
+        });
       }
-      return { status: 'doh-unreachable', provider: settings.dohProvider, error: result.error };
-    })();
+    });
     configureApplicationMenu({
       openSettings: openSettingsFromNativeShell,
       closeWindow: closeWindowFromShortcut,
@@ -258,34 +239,6 @@ if (!gotTheLock) {
     applyTaskbarShortcutIcon();
     await logMainMemory('after app icons');
     await createWindow();
-    void (async () => {
-      const result = await dohConnectivity;
-      if (result.status === 'ok') return;
-      await waitForMainWindowReady();
-      const mainWindow = getMainWindow();
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (result.status === 'offline') {
-        mainWindow.webContents.send('app:startup-notice', { kind: 'network-offline' });
-        return;
-      }
-      if (result.status === 'network-unreachable') {
-        log.warn('[Network] Startup connectivity probe failed', { error: result.error });
-        mainWindow.webContents.send('app:startup-notice', {
-          kind: 'network-unreachable',
-          error: result.error,
-        });
-        return;
-      }
-      log.warn('[DoH] Startup connectivity check failed', {
-        provider: result.provider,
-        error: result.error,
-      });
-      mainWindow.webContents.send('app:startup-notice', {
-        kind: 'doh-unreachable',
-        provider: result.provider,
-        error: result.error,
-      });
-    })();
     restoreTaskbarPlayer();
     await logMainMemory('after main window');
     openShareUrlFromArgv(process.argv);

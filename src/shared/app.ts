@@ -71,14 +71,15 @@ export type AppInfoResult = {
   isPackaged: boolean;
 };
 
-/** 主进程在启动阶段发现、需要在渲染层展示的一次性通知。 */
-export type AppStartupNotice =
+/** 主进程启动阶段网络联通检测结果，供启动页决定是否展示启动异常强提示。 */
+export type StartupNetworkStatus =
+  | { status: 'ok' }
+  | { status: 'offline' }
+  | { status: 'network-unreachable'; error?: string }
   | {
-      kind: 'doh-unreachable';
+      status: 'doh-unreachable';
       /** 当前 DoH 服务商标识；custom 表示自定义地址。 */
       provider: string;
       /** 底层失败原因，供日志/详情使用。 */
       error?: string;
-    }
-  | { kind: 'network-offline' }
-  | { kind: 'network-unreachable'; error?: string };
+    };

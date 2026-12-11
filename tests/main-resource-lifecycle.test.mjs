@@ -184,6 +184,10 @@ test('application shutdown waits for output resources and plugin processes befor
     },
     './eventLoopMonitor': { stopEventLoopMonitor() {} },
     './networkPolicy': { installNetworkPolicyLifecycle() {} },
+    './startupNetwork': {
+      checkStartupNetwork: async () => ({ status: 'ok' }),
+      trackStartupNetworkCheck() {},
+    },
     './dohResolver': { checkDohConnectivity: async () => ({ ok: true }) },
     './networkReachability': { probeTcpReachability: async () => true },
     './window': { getMainWindow: () => null, waitForMainWindowReady: async () => {} },

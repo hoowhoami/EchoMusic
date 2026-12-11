@@ -4,7 +4,7 @@ import log from 'electron-log/renderer';
 import type { ApiServerStatus } from '../shared/apiServer';
 import type {
   AppInfoResult,
-  AppStartupNotice,
+  StartupNetworkStatus,
   UpdateDownloadResult,
   UpdateState,
 } from '../shared/app';
@@ -389,12 +389,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('app:open-settings', listener);
       return () => ipcRenderer.removeListener('app:open-settings', listener);
     },
-    onStartupNotice: (func: (notice: AppStartupNotice) => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, notice: AppStartupNotice) =>
-        func(notice);
-      ipcRenderer.on('app:startup-notice', listener);
-      return () => ipcRenderer.removeListener('app:startup-notice', listener);
-    },
+    getStartupNetworkStatus: () =>
+      ipcRenderer.invoke('app:get-startup-network-status') as Promise<StartupNetworkStatus>,
   },
   share: {
     copy: (text: string) => ipcRenderer.invoke('share:copy', text) as Promise<boolean>,
