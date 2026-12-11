@@ -1,6 +1,7 @@
 import type { BrowserWindow } from 'electron';
 import { nativeTheme } from 'electron';
 import { getNativePlatform } from '../native/platform';
+import { nativeWindowHandle } from '../native/handle';
 import { syncWindowsBackgroundMaterial } from './backgroundMaterial';
 import type { WindowBackground } from '../../shared/windowBackground';
 
@@ -11,10 +12,7 @@ type CompositionMode =
 
 const active = new WeakMap<BrowserWindow, { mode: CompositionMode; tint: number | undefined }>();
 
-const nativeWindowAddress = (win: BrowserWindow) => {
-  const handle = win.getNativeWindowHandle();
-  return handle.length === 8 ? handle.readBigUInt64LE().toString() : String(handle.readUInt32LE());
-};
+const nativeWindowAddress = nativeWindowHandle;
 
 export function readWindowsCompositionDiagnostics(win: BrowserWindow) {
   const native = getNativePlatform();
