@@ -120,22 +120,38 @@ const withStartupNotice = (result: StartupNetworkStatus): StartupNetworkStatus =
   return { status: 'doh-fallback', ...fallback };
 };
 
-let pendingStartupCheck: Promise<StartupNetworkStatus> | null = null;
+// 检测结果在完成后这段时间内仍可直接复用；超过后视为过时，改为重新检测
+const STARTUP_CHECK_FRESH_MS = 10_000;
+
+interface TrackedStartupCheck {
+  promise: Promise<StartupNetworkStatus>;
+  // 检测结束的时间戳；检测仍在进行中时为 null
+  completedAt: number | null;
+}
+
+let trackedStartupCheck: TrackedStartupCheck | null = null;
 
 /** 登记启动流程中并行执行的检测，供渲染层首次读取时复用，避免重复检测。 */
 export const trackStartupNetworkCheck = (check: Promise<StartupNetworkStatus>): void => {
-  pendingStartupCheck = check;
+  const tracked: TrackedStartupCheck = { promise: check, completedAt: null };
+  trackedStartupCheck = tracked;
+  const markCompleted = () => {
+    if (trackedStartupCheck === tracked) tracked.completedAt = Date.now();
+  };
+  void check.then(markCompleted, markCompleted);
 };
 
 /**
- * 获取启动网络检测结果：首次读取复用启动流程中的在途检测，
- * 之后（例如用户点击「重试启动」）重新执行一次检测。
+ * 获取启动网络检测结果：首次读取时，启动流程中的检测若仍在进行或刚结束不久，则直接复用；
+ * 否则（例如接口服务启动失败，用户很久之后才点击「重试启动」）重新检测，避免沿用过时的结论。
  */
 export const getStartupNetworkStatus = async (): Promise<StartupNetworkStatus> => {
-  const current = pendingStartupCheck;
-  if (current) {
-    pendingStartupCheck = null;
-    return current.then(withStartupNotice);
-  }
+  const tracked = trackedStartupCheck;
+  // 登记的检测只被读取一次
+  trackedStartupCheck = null;
+  const isFresh =
+    tracked !== null &&
+    (tracked.completedAt === null || Date.now() - tracked.completedAt <= STARTUP_CHECK_FRESH_MS);
+  if (isFresh) return tracked.promise.then(withStartupNotice);
   return withStartupNotice(await checkStartupNetwork());
 };

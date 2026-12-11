@@ -364,6 +364,27 @@ test('首次读取复用启动流程登记的在途检测，重试时重新检�
   assert.equal(calls.doh, 1, '重试时应重新检测');
 });
 
+test('登记的检测刚结束不久时仍直接复用', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { api, calls } = fixture();
+  api.trackStartupNetworkCheck(Promise.resolve({ status: 'network-unreachable' }));
+  // 等待登记的检测结束并记下完成时间
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(3_000);
+  assert.deepEqual(await api.getStartupNetworkStatus(), { status: 'network-unreachable' });
+  assert.equal(calls.doh, 0, '刚结束的检测结果仍应复用');
+});
+
+test('登记的检测结束较久后才被读取时重新检测，不沿用过时的结论', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { api, calls } = fixture();
+  api.trackStartupNetworkCheck(Promise.resolve({ status: 'network-unreachable' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await api.getStartupNetworkStatus(), { status: 'ok' });
+  assert.equal(calls.doh, 1, '过时的检测结果不应被复用');
+});
+
 test('网络正常但启动时发生过 DoH 回退，返回回退提示', async () => {
   const { api } = fixture({
     dohFallback: { provider: 'custom', appliedProvider: 'alidns', error: 'invalid custom url' },
