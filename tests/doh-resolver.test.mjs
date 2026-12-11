@@ -192,6 +192,97 @@ test('多 DoH 地址全部失败时返回首个错误', async () => {
   assert.match(result.error ?? '', /blocked first\.example/);
 });
 
+// 模拟无响应的 DoH 地址：一直挂起，直到查询被取消
+const hangUntilAborted = async (signal) =>
+  new Promise((_resolve, reject) => {
+    const cancel = () => reject(new Error('cancelled'));
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  });
+
+const singleAddressHandler = async (_endpoint, body) => {
+  const { name, type } = readQuestion(body);
+  return {
+    status: 200,
+    body: buildResponse(body.readUInt16BE(0), name, type, type === 1 ? [[93, 184, 216, 34]] : []),
+  };
+};
+
+test('首地址无响应时后续地址提前加入竞争，并取消仍在途的首地址查询', async () => {
+  const resolver = loadResolver();
+  resolver.setDohTimeoutForTesting(600);
+  resolver.setDohEndpointStaggerForTesting(50);
+  resolver.setDohResolverConfig([
+    'https://first.example/dns-query',
+    'https://second.example/dns-query',
+    'https://third.example/dns-query',
+  ]);
+  let firstSignal = null;
+  const { transport, calls } = createTransport(async (endpoint, body, signal) => {
+    if (endpoint.hostname === 'first.example') {
+      firstSignal = signal;
+      return hangUntilAborted(signal);
+    }
+    return singleAddressHandler(endpoint, body);
+  });
+  resolver.setDohHttpTransport(transport);
+
+  assert.deepEqual(await resolver.checkDohConnectivity(), { ok: true });
+  assert.deepEqual(
+    calls.map(({ endpoint }) => new URL(endpoint).hostname),
+    ['first.example', 'second.example'],
+    '第二个地址得出结论后不应再查询第三个地址',
+  );
+  assert.equal(firstSignal?.aborted, true, '已有结论后应取消仍在途的首地址查询');
+});
+
+test('全部地址无响应时总耗时不超过单次超时', async () => {
+  const resolver = loadResolver();
+  resolver.setDohTimeoutForTesting(300);
+  resolver.setDohEndpointStaggerForTesting(50);
+  resolver.setDohResolverConfig([
+    'https://first.example/dns-query',
+    'https://second.example/dns-query',
+    'https://third.example/dns-query',
+  ]);
+  const { transport, calls } = createTransport((_endpoint, _body, signal) =>
+    hangUntilAborted(signal),
+  );
+  resolver.setDohHttpTransport(transport);
+
+  const started = Date.now();
+  const result = await resolver.checkDohConnectivity();
+  const elapsed = Date.now() - started;
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /DoH 查询超时/);
+  assert.equal(calls.length, 3, '三个地址都应被尝试');
+  assert.ok(elapsed >= 280, `应等待到共享截止时间，实际 ${elapsed}ms`);
+  assert.ok(
+    elapsed < 800,
+    `总耗时应接近单次超时 300ms，而不是逐个地址累加到 900ms，实际 ${elapsed}ms`,
+  );
+});
+
+test('后续地址先失败时，全部失败后仍返回地址顺序最靠前的错误', async () => {
+  const resolver = loadResolver();
+  resolver.setDohTimeoutForTesting(200);
+  resolver.setDohEndpointStaggerForTesting(20);
+  resolver.setDohResolverConfig([
+    'https://first.example/dns-query',
+    'https://second.example/dns-query',
+  ]);
+  const { transport } = createTransport(async (endpoint, _body, signal) => {
+    if (endpoint.hostname === 'first.example') return hangUntilAborted(signal);
+    throw new Error('blocked second.example');
+  });
+  resolver.setDohHttpTransport(transport);
+
+  const result = await resolver.checkDohConnectivity();
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /DoH 查询超时/);
+  assert.doesNotMatch(result.error ?? '', /blocked second\.example/);
+});
+
 test('IPv6 字面量不经过 DoH 查询', async () => {
   const resolver = loadResolver();
   resolver.setDohResolverConfig('https://dns.example/dns-query');

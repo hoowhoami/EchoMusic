@@ -14,6 +14,8 @@ import {
 // 只有公共 DoH 无法解析的私有/局域网名称交给系统解析。
 
 const DOH_DEFAULT_TIMEOUT_MS = 5000;
+// 多地址竞争时，当前地址超过该间隔仍没有结果，就让下一个地址提前加入
+const DOH_DEFAULT_ENDPOINT_STAGGER_MS = 1000;
 const DOH_MAX_RESPONSE_BYTES = 64 * 1024;
 const CACHE_MIN_TTL_SECONDS = 30;
 const CACHE_MAX_TTL_SECONDS = 3600;
@@ -77,6 +79,7 @@ let endpointsKey = '';
 let configGeneration = 0;
 let httpTransport: DohHttpTransport | null = null;
 let dohTimeoutMs = DOH_DEFAULT_TIMEOUT_MS;
+let dohEndpointStaggerMs = DOH_DEFAULT_ENDPOINT_STAGGER_MS;
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<DohAddress[]>>();
 const dohAgent = new https.Agent({ keepAlive: true, maxSockets: 6 });
@@ -90,6 +93,12 @@ export const setDohHttpTransport = (transport: DohHttpTransport | null): void =>
 export const setDohTimeoutForTesting = (timeoutMs: number): void => {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('DoH 超时时间非法');
   dohTimeoutMs = timeoutMs;
+};
+
+/** 仅供测试缩短多地址交错间隔；生产环境保持默认 1000ms。 */
+export const setDohEndpointStaggerForTesting = (staggerMs: number): void => {
+  if (!Number.isFinite(staggerMs) || staggerMs < 0) throw new Error('DoH 交错间隔非法');
+  dohEndpointStaggerMs = staggerMs;
 };
 
 const createLookupError = (
@@ -244,15 +253,27 @@ const queryDohOverHttps = (
     request.end(body);
   });
 
+interface DohQueryOptions {
+  /** 本次查询的超时时间；多地址竞争时取共享截止时间的剩余部分。 */
+  timeoutMs: number;
+  /** 多地址竞争中已有地址率先得出结论时，用于取消本次查询。 */
+  signal?: AbortSignal;
+}
+
 const queryDohOnce = async (
   endpointUrl: URL,
   name: string,
   type: number,
+  { timeoutMs, signal }: DohQueryOptions,
 ): Promise<ReturnType<typeof parseDohResponse>> => {
   const body = encodeDohQuery(name, type);
   const expected = { id: body.readUInt16BE(0), name, type };
   const controller = new AbortController();
+  const cancelForExternalSignal = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  signal?.addEventListener('abort', cancelForExternalSignal);
   let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
   const requestPromise = httpTransport
     ? (async () => {
         const response = await httpTransport(endpointUrl, body, controller.signal);
@@ -269,36 +290,87 @@ const queryDohOnce = async (
   // 查询也会在截止时间失败，避免连接卡死拖住整个解析流程。
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
+      timedOut = true;
       const error = new Error('DoH 查询超时');
       controller.abort(error);
       reject(error);
-    }, dohTimeoutMs);
+    }, timeoutMs);
   });
   try {
     return await Promise.race([requestPromise, timeoutPromise]);
   } catch (error) {
-    if (controller.signal.aborted) throw new Error('DoH 查询超时');
+    if (timedOut) throw new Error('DoH 查询超时');
     throw error;
   } finally {
     if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', cancelForExternalSignal);
   }
 };
 
-/** 按配置顺序尝试所有 DoH 地址；任一成功即返回，全部失败时抛出首个错误。 */
-const queryDoh = async (
-  name: string,
-  type: number,
-): Promise<ReturnType<typeof parseDohResponse>> => {
-  let firstError: unknown = null;
-  for (const endpoint of endpoints) {
-    try {
-      return await queryDohOnce(endpoint.url, name, type);
-    } catch (error) {
-      firstError ??= error;
+/**
+ * 多地址以竞争方式查询：首个地址立即发起，它失败后下一个地址立即加入；
+ * 它迟迟没有结果时，后续地址按固定间隔提前加入。任一地址成功即返回，其余在途查询被取消。
+ * 所有地址共用同一个截止时间，因此总耗时不超过单次超时，不会随地址数量成倍增加。
+ */
+const queryDoh = (name: string, type: number): Promise<ReturnType<typeof parseDohResponse>> =>
+  new Promise((resolve, reject) => {
+    if (endpoints.length === 0) {
+      reject(new Error('DoH 未配置'));
+      return;
     }
-  }
-  throw firstError ?? new Error('DoH 未配置');
-};
+    const controller = new AbortController();
+    const deadline = Date.now() + dohTimeoutMs;
+    let nextIndex = 0;
+    // 尚未结束的查询数；成功、失败与被取消都算结束
+    let inflightCount = 0;
+    let firstError: { index: number; error: unknown } | null = null;
+    let staggerTimer: NodeJS.Timeout | undefined;
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(staggerTimer);
+      // 已有结论，取消其余仍在途的查询，避免它们继续占用连接
+      controller.abort();
+      settle();
+    };
+    const onFailed = (index: number, error: unknown) => {
+      if (settled) return;
+      // 全部失败时报告地址顺序最靠前的错误，与逐个回退时的行为一致
+      if (!firstError || index < firstError.index) firstError = { index, error };
+      inflightCount -= 1;
+      if (inflightCount === 0 && nextIndex >= endpoints.length) {
+        finish(() => reject(firstError?.error ?? new Error('DoH 查询失败')));
+        return;
+      }
+      // 当前地址已失败：下一个地址立即加入，不再等待交错间隔
+      startNext();
+    };
+    const startNext = () => {
+      if (nextIndex >= endpoints.length) return;
+      clearTimeout(staggerTimer);
+      const index = nextIndex;
+      nextIndex += 1;
+      inflightCount += 1;
+      const timeoutMs = deadline - Date.now();
+      if (timeoutMs <= 0) {
+        onFailed(index, new Error('DoH 查询超时'));
+        return;
+      }
+      queryDohOnce(endpoints[index].url, name, type, {
+        timeoutMs,
+        signal: controller.signal,
+      }).then(
+        (value) => finish(() => resolve(value)),
+        (error) => onFailed(index, error),
+      );
+      // 当前地址迟迟没有结果时，让下一个地址提前加入竞争
+      if (nextIndex < endpoints.length) {
+        staggerTimer = setTimeout(startNext, dohEndpointStaggerMs);
+      }
+    };
+    startNext();
+  });
 
 const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
   const normalized = normalizeDohHost(hostname);

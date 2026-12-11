@@ -5,17 +5,22 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU16, AtomicU64, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
+// 多地址竞争时，当前地址超过该间隔仍没有结果，就让下一个地址提前加入
+const DOH_ENDPOINT_STAGGER: Duration = Duration::from_secs(1);
 const DOH_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const DOH_URL_MAX_LENGTH: usize = 2048;
 const CACHE_MIN_TTL: Duration = Duration::from_secs(30);
@@ -409,6 +414,107 @@ async fn resolve_with_system(name: &str) -> Result<Vec<SocketAddr>, String> {
         .map_err(|error| format!("系统解析失败：{name}：{error}"))
 }
 
+/// 记录地址顺序最靠前的错误，供多地址全部失败时报告。
+fn note_earliest_error(slot: &mut Option<(usize, String)>, index: usize, error: String) {
+    if slot.as_ref().is_none_or(|(current, _)| index < *current) {
+        *slot = Some((index, error));
+    }
+}
+
+/// 取出已记录的错误；没有任何地址留下错误时返回通用提示。
+fn take_earliest_error(slot: Option<(usize, String)>) -> String {
+    slot.map_or_else(|| "DoH 查询失败".to_string(), |(_, error)| error)
+}
+
+/// 多地址以竞争方式完成同一次查询：首个地址立即发起，它失败后下一个地址立即加入；
+/// 它迟迟没有结果时，后续地址按 `stagger` 间隔提前加入。任一地址成功即返回，
+/// 其余在途查询随 future 一起丢弃。所有地址共用同一个截止时间 `timeout`，
+/// 因此总耗时不超过单次超时，不会随地址数量成倍增加。
+///
+/// `launch` 以地址序号和剩余时间构造一次查询，便于测试注入不依赖网络的实现。
+async fn race_endpoints<F, Fut>(
+    count: usize,
+    timeout: Duration,
+    stagger: Duration,
+    mut launch: F,
+) -> Result<DohAnswer, String>
+where
+    F: FnMut(usize, Duration) -> Fut,
+    Fut: Future<Output = Result<DohAnswer, String>>,
+{
+    if count == 0 {
+        return Err("DoH 未配置".to_string());
+    }
+    let deadline = Instant::now() + timeout;
+    let mut attempts: Vec<Option<Pin<Box<Fut>>>> = (0..count).map(|_| None).collect();
+    let mut next_index = 0;
+    // 全部失败时返回地址顺序最靠前的错误，与逐个回退时的行为一致
+    let mut first_error: Option<(usize, String)> = None;
+    let mut stagger_delay: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut deadline_delay: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    // 自上次加入地址以来是否有地址失败；有时下一个地址立即加入，不等待交错间隔
+    let mut launch_now = false;
+    std::future::poll_fn(move |cx| {
+        loop {
+            let mut in_flight = 0usize;
+            for (index, attempt) in attempts.iter_mut().enumerate() {
+                let outcome = attempt.as_mut().map(|attempt| attempt.as_mut().poll(cx));
+                match outcome {
+                    Some(Poll::Ready(Ok(answer))) => return Poll::Ready(Ok(answer)),
+                    Some(Poll::Ready(Err(error))) => {
+                        *attempt = None;
+                        note_earliest_error(&mut first_error, index, error);
+                        stagger_delay = None;
+                        launch_now = true;
+                    }
+                    Some(Poll::Pending) => in_flight += 1,
+                    None => {}
+                }
+            }
+            // 交错定时器只负责「在途的地址迟迟没有结果」；刚创建时尚未轮询，需立即轮询一次开始计时
+            let stagger_elapsed = if next_index < count && in_flight > 0 && !launch_now {
+                let delay =
+                    stagger_delay.get_or_insert_with(|| Box::pin(tokio::time::sleep(stagger)));
+                delay.as_mut().poll(cx).is_ready()
+            } else {
+                false
+            };
+            if next_index < count && (in_flight == 0 || launch_now || stagger_elapsed) {
+                stagger_delay = None;
+                launch_now = false;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                // 截止时间已到时不再发起新查询，留给下方的截止判定收尾
+                if !remaining.is_zero() {
+                    attempts[next_index] = Some(Box::pin(launch(next_index, remaining)));
+                    next_index += 1;
+                    // 新加入的地址尚未轮询过，立即回到循环开头轮询一次以注册唤醒
+                    continue;
+                }
+            }
+            // 截止时间由调度器自己保证：仍在途或尚未发起的地址一律按超时计，不依赖单次查询自行超时
+            let deadline_elapsed = deadline_delay
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline.into())))
+                .as_mut()
+                .poll(cx)
+                .is_ready();
+            if deadline_elapsed {
+                for (index, attempt) in attempts.iter().enumerate() {
+                    if attempt.is_some() || index >= next_index {
+                        note_earliest_error(&mut first_error, index, "DoH 查询超时".to_string());
+                    }
+                }
+                // 到点即结束，在途查询随 future 一起丢弃
+                return Poll::Ready(Err(take_earliest_error(first_error.take())));
+            }
+            if next_index >= count && in_flight == 0 {
+                return Poll::Ready(Err(take_earliest_error(first_error.take())));
+            }
+            return Poll::Pending;
+        }
+    })
+    .await
+}
+
 impl DohResolver {
     pub(crate) fn new(urls: &[String], proxy_url: Option<&str>) -> Result<Self, String> {
         Self::with_cache(urls, proxy_url, shared_cache())
@@ -452,10 +558,12 @@ impl DohResolver {
         query_type: u16,
         body: &[u8],
         expected_id: u16,
+        timeout: Duration,
     ) -> Result<DohAnswer, String> {
         let response = self
             .client
             .post(endpoint.clone())
+            .timeout(timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/dns-message")
             .header(reqwest::header::ACCEPT, "application/dns-message")
             .body(body.to_vec())
@@ -481,21 +589,26 @@ impl DohResolver {
     async fn query(&self, name: &str, query_type: u16) -> Result<DohAnswer, String> {
         let body = encode_query(name, query_type)?;
         let expected_id = read_u16(&body, 0)?;
-        let mut first_error = None;
-        for endpoint in self.endpoints.iter() {
-            match self
-                .query_endpoint(endpoint, name, query_type, &body, expected_id)
-                .await
-            {
-                Ok(answer) => return Ok(answer),
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
+        let resolver = self.clone();
+        let endpoints = Arc::clone(&self.endpoints);
+        let name = name.to_string();
+        race_endpoints(
+            endpoints.len(),
+            DOH_TIMEOUT,
+            DOH_ENDPOINT_STAGGER,
+            move |index, timeout| {
+                let resolver = resolver.clone();
+                let endpoint = endpoints[index].clone();
+                let name = name.clone();
+                let body = body.clone();
+                async move {
+                    resolver
+                        .query_endpoint(&endpoint, &name, query_type, &body, expected_id, timeout)
+                        .await
                 }
-            }
-        }
-        Err(first_error.unwrap_or_else(|| "DoH 未配置".to_string()))
+            },
+        )
+        .await
     }
 
     async fn lookup(&self, hostname: &str) -> Result<Vec<SocketAddr>, String> {
@@ -592,14 +705,131 @@ impl Resolve for DohResolver {
 #[cfg(test)]
 mod tests {
     use super::{
-        CACHE_GENERATION, CacheEntry, CacheLookup, DNS_TYPE_A, DohResolver, NEGATIVE_CACHE_TTL,
-        clear_shared_cache, encode_query, encode_query_name, encode_query_with_id,
-        is_private_hostname, parse_response, read_cache, validate_doh_url, write_cache,
+        CACHE_GENERATION, CacheEntry, CacheLookup, DNS_TYPE_A, DohAnswer, DohResolver,
+        NEGATIVE_CACHE_TTL, clear_shared_cache, encode_query, encode_query_name,
+        encode_query_with_id, is_private_hostname, parse_response, race_endpoints, read_cache,
+        validate_doh_url, write_cache,
     };
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    fn empty_answer() -> DohAnswer {
+        DohAnswer {
+            addresses: Vec::new(),
+            ttl_seconds: 60,
+        }
+    }
+
+    #[tokio::test]
+    async fn racing_endpoints_brings_in_later_addresses_when_the_first_stalls() {
+        let started = Instant::now();
+        let answer = race_endpoints(
+            3,
+            Duration::from_millis(600),
+            Duration::from_millis(50),
+            |index, _timeout| async move {
+                if index == 0 {
+                    std::future::pending().await
+                } else {
+                    Ok(empty_answer())
+                }
+            },
+        )
+        .await
+        .expect("后续地址应成功");
+        assert_eq!(answer.ttl_seconds, 60);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "首地址无响应时应在交错间隔后成功，实际耗时 {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn racing_endpoints_launches_the_next_address_right_after_a_failure() {
+        let started = Instant::now();
+        race_endpoints(
+            2,
+            Duration::from_millis(600),
+            Duration::from_millis(500),
+            |index, _timeout| async move {
+                if index == 0 {
+                    Err("blocked first".to_string())
+                } else {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(empty_answer())
+                }
+            },
+        )
+        .await
+        .expect("首地址失败后下一个地址应成功");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "首地址失败后下一个地址应立即加入，不应等待交错间隔，实际耗时 {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn racing_endpoints_shares_one_deadline_across_all_addresses() {
+        let started = Instant::now();
+        let error = race_endpoints(
+            3,
+            Duration::from_millis(300),
+            Duration::from_millis(50),
+            |_index, _timeout| std::future::pending::<Result<DohAnswer, String>>(),
+        )
+        .await
+        .expect_err("全部地址无响应时应失败");
+        assert!(error.contains("超时"), "{error}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(280),
+            "应等待到共享截止时间，实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "总耗时应接近单次超时 300ms，而不是逐个地址累加到 900ms，实际 {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn racing_endpoints_reports_the_earliest_address_error() {
+        let error = race_endpoints(
+            2,
+            Duration::from_millis(200),
+            Duration::from_millis(20),
+            |index, _timeout| async move {
+                if index == 0 {
+                    std::future::pending().await
+                } else {
+                    Err("blocked second".to_string())
+                }
+            },
+        )
+        .await
+        .expect_err("全部地址失败时应返回错误");
+        assert!(
+            error.contains("超时"),
+            "应返回地址顺序最靠前的错误，实际 {error}"
+        );
+        assert!(!error.contains("blocked second"), "实际 {error}");
+    }
+
+    #[tokio::test]
+    async fn racing_endpoints_without_any_endpoint_fails() {
+        let error = race_endpoints(
+            0,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            |index, _timeout| std::future::ready(Err(format!("unexpected launch {index}"))),
+        )
+        .await
+        .expect_err("没有地址时应失败");
+        assert!(error.contains("DoH 未配置"), "实际 {error}");
+    }
 
     fn current_generation() -> u64 {
         CACHE_GENERATION.load(Ordering::Acquire)

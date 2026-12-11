@@ -41,7 +41,10 @@ This directory vendors `ffmpeg-audio` as ordinary source files, not as a Git sub
   `doh_urls` field on `HttpAudioSourceOptions`. `HttpAudioSource` and
   `HttpResourceSession` install it as the reqwest `dns_resolver` so media hosts are
   resolved through the configured DoH servers instead of the system resolver.
-  `doh_urls` is an ordered fallback list; an empty list keeps system DNS. Public
+  `doh_urls` is a list of servers queried in order; an empty list keeps system DNS.
+  The first server is queried immediately, the next one joins as soon as the
+  previous one fails or after a short delay without a result, and the first success
+  wins, so the total wait never exceeds a single timeout. Public
   names resolve only through DoH and never fall back to plaintext DNS, while
   single-label names and private suffixes use the system resolver. The suffix list
   must stay identical to `PRIVATE_HOSTNAME_SUFFIXES` in `src/main/dohResolver.ts`.
