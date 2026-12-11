@@ -558,3 +558,35 @@ test('私有域名后缀清单与原生 doh.rs 保持一致', () => {
     'Node 与原生解析器的私有域名后缀清单必须一致',
   );
 });
+
+test('DoH 响应体超过上限时流式读取会提前中止', async () => {
+  const resolver = loadResolver();
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      // 恰好等于上限的内容允许通过，这里多出一个字节以触发截断
+      controller.enqueue(new Uint8Array(64 * 1024 + 1));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(resolver.readDohBodyWithLimit(new Response(stream)), /DoH 响应过大/);
+  assert.equal(cancelled, true, '超过上限后应中止读取，不继续接收数据');
+});
+
+test('未超过上限的 DoH 响应体按顺序拼接，空响应体返回空内容', async () => {
+  const resolver = loadResolver();
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2]));
+      controller.enqueue(new Uint8Array([3]));
+      controller.close();
+    },
+  });
+  assert.deepEqual(
+    await resolver.readDohBodyWithLimit(new Response(stream)),
+    Buffer.from([1, 2, 3]),
+  );
+  assert.deepEqual(await resolver.readDohBodyWithLimit(new Response(null)), Buffer.alloc(0));
+});

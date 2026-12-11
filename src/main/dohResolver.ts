@@ -90,6 +90,31 @@ export const setDohHttpTransport = (transport: DohHttpTransport | null): void =>
   httpTransport = transport;
 };
 
+/**
+ * 流式读取 DoH 响应体，累计超过上限时立即中止读取。
+ * 相比完整读入后再判断大小，异常大的响应不会先占用内存。
+ */
+export const readDohBodyWithLimit = async (
+  response: Response,
+  maxBytes = DOH_MAX_RESPONSE_BYTES,
+): Promise<Buffer> => {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel(new Error('DoH 响应过大'));
+      throw new Error('DoH 响应过大');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+};
+
 /** 仅供测试注入超时时间；生产环境保持默认 5000ms。 */
 export const setDohTimeoutForTesting = (timeoutMs: number): void => {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('DoH 超时时间非法');

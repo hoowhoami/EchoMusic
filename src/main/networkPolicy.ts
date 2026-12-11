@@ -9,6 +9,7 @@ import {
 } from '../shared/network';
 import {
   clearDohResolverCache,
+  readDohBodyWithLimit,
   redactDohUrlForLog,
   setDohHttpTransport,
   setDohResolverConfig,
@@ -96,7 +97,7 @@ const ensureDohHttpTransport = () => {
       body: new Uint8Array(body),
       signal,
     });
-    const data = Buffer.from(await response.arrayBuffer());
+    const data = await readDohBodyWithLimit(response);
     return { status: response.status, body: data };
   });
   dohTransportInstalled = true;
