@@ -3,6 +3,7 @@ import type { StartupNetworkStatus } from '../shared/app';
 import { checkDohConnectivity } from './dohResolver';
 import { getNetworkSettings } from './networkSettings';
 import { probeTcpReachability } from './networkReachability';
+import { probeKugouServiceReachability } from './serviceReachability';
 
 /** 执行一次启动阶段网络联通检测；启动流程与「重试启动」共用同一套判定。 */
 export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
@@ -10,8 +11,11 @@ export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
     if (!electronNet.isOnline()) {
       return { status: 'offline' };
     }
+    // 真实业务链路探测与 DoH 检测并行：代理会代理解析域名，DoH 被屏蔽不代表酷狗服务不可达。
+    const serviceReachable = probeKugouServiceReachability();
     const result = await checkDohConnectivity();
     if (result.ok) return { status: 'ok' };
+    if (await serviceReachable) return { status: 'ok' };
     if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i.test(result.error ?? '')) {
       return { status: 'network-unreachable', error: result.error };
     }

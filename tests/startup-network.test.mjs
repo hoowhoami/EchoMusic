@@ -25,10 +25,11 @@ function fixture({
   dohResult = { ok: true },
   proxyMode = 'direct',
   reachable = true,
+  serviceReachable = false,
   provider = 'alidns',
   throwDoh = false,
 } = {}) {
-  const calls = { doh: 0, tcp: 0 };
+  const calls = { doh: 0, tcp: 0, service: 0 };
   const api = load({
     electron: { net: { isOnline: () => online } },
     './dohResolver': {
@@ -43,6 +44,12 @@ function fixture({
       probeTcpReachability: async () => {
         calls.tcp += 1;
         return reachable;
+      },
+    },
+    './serviceReachability': {
+      probeKugouServiceReachability: async () => {
+        calls.service += 1;
+        return serviceReachable;
       },
     },
   });
@@ -60,7 +67,17 @@ test('DoH 可用时返回 ok', async () => {
   assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
 });
 
-test('DoH 失败且直连公网 TCP 不可达时判定整机网络异常', async () => {
+test('DoH 失败但真实酷狗业务链路可达时判定网络正常', async () => {
+  const { api, calls } = fixture({
+    dohResult: { ok: false, error: 'net::ERR_CONNECTION_CLOSED' },
+    serviceReachable: true,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.service, 1, '应通过真实业务会话探测可达性');
+  assert.equal(calls.tcp, 0, '业务可达时不需要 TCP 兜底探测');
+});
+
+test('DoH 失败且真实业务链路不可达时判定整机网络异常', async () => {
   const { api, calls } = fixture({
     dohResult: { ok: false, error: 'net::ERR_CONNECTION_REFUSED' },
     reachable: false,
