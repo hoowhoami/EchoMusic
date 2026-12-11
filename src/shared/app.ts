@@ -82,4 +82,22 @@ export type StartupNetworkStatus =
       provider: string;
       /** 底层失败原因，供日志/详情使用。 */
       error?: string;
+    }
+  | {
+      /** 非直连模式下无法通过代理访问网络。 */
+      status: 'proxy-unreachable';
+      /** endpoint：连不上代理服务器；upstream：代理可连接但无法经它访问网络；config：无法获取代理规则。 */
+      detail: 'endpoint' | 'upstream' | 'config';
+      /** 底层失败原因，供日志/详情使用。 */
+      error?: string;
+    }
+  | {
+      /** 用户保存的 DoH 配置无效，本次运行已临时改用默认服务商。 */
+      status: 'doh-fallback';
+      /** 用户保存的 DoH 服务商标识。 */
+      provider: string;
+      /** 本次运行实际使用的 DoH 服务商标识。 */
+      appliedProvider: string;
+      /** 配置无效的原因，供日志/详情使用。 */
+      error?: string;
     };

@@ -37,6 +37,20 @@ This directory vendors `ffmpeg-audio` as ordinary source files, not as a Git sub
   source/component delta to all existing configurations without changing platform
   flags. The upstream bundle workflow applies `scripts/hls-custom-io.patch` too.
 
+- Keep EchoMusic's application-level DNS-over-HTTPS resolver in `core/doh.rs` and the
+  `doh_urls` field on `HttpAudioSourceOptions`. `HttpAudioSource` and
+  `HttpResourceSession` install it as the reqwest `dns_resolver` so media hosts are
+  resolved through the configured DoH servers instead of the system resolver.
+  `doh_urls` is an ordered fallback list; an empty list keeps system DNS. Public
+  names resolve only through DoH and never fall back to plaintext DNS, while
+  single-label names and private suffixes use the system resolver. The suffix list
+  must stay identical to `PRIVATE_HOSTNAME_SUFFIXES` in `src/main/dohResolver.ts`.
+- Keep the process-wide DoH cache shared by all sources and the
+  `ffmpeg_audio::core::clear_doh_cache()` hook. Each source still builds its own DoH
+  client because the proxy can differ per URL. The host clears the shared cache only
+  when the DoH URL list actually changes and on system wake; results of queries
+  started before a clear are dropped through a generation counter.
+
 ## Local Usage
 
 EchoMusic uses `crates/ffmpeg_audio` from this vendored tree in:

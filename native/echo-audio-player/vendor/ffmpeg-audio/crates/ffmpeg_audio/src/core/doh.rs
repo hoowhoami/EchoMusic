@@ -7,8 +7,8 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU16, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +32,28 @@ struct CacheEntry {
     expires_at: Instant,
     /// NXDOMAIN/NODATA 的占位缓存：命中后直接按解析失败处理，不再发起查询。
     negative: bool,
+}
+
+/// 多音源共享的解析缓存。每个音源各自持有 DoH 客户端（代理可能不同），但同一域名的
+/// 解析结果与经由哪个代理拉流无关，因此可以在音源之间复用。
+type DohCache = Arc<Mutex<HashMap<String, CacheEntry>>>;
+
+static SHARED_CACHE: OnceLock<DohCache> = OnceLock::new();
+/// 每次清空共享缓存时递增；清空前已在途的查询不得再把结果写回。
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn shared_cache() -> DohCache {
+    Arc::clone(SHARED_CACHE.get_or_init(|| Arc::new(Mutex::new(HashMap::new()))))
+}
+
+/// 清空进程级共享的 DoH 解析缓存。DoH 地址列表变化、系统唤醒或网络环境变化后调用。
+pub fn clear_shared_cache() {
+    CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if let Some(cache) = SHARED_CACHE.get() {
+        if let Ok(mut cache) = cache.lock() {
+            cache.clear();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -333,7 +355,17 @@ fn read_cache(
     }
 }
 
-fn write_cache(cache: &Mutex<HashMap<String, CacheEntry>>, name: String, entry: CacheEntry) {
+/// 写入缓存并淘汰超出上限的最旧条目。`generation` 是查询开始时取得的共享缓存代次；
+/// 查询期间缓存被清空则丢弃这份结果，避免过期地址在清空后又被写回。
+fn write_cache(
+    cache: &Mutex<HashMap<String, CacheEntry>>,
+    name: String,
+    entry: CacheEntry,
+    generation: u64,
+) {
+    if generation != CACHE_GENERATION.load(Ordering::Acquire) {
+        return;
+    }
     if let Ok(mut cache) = cache.lock() {
         cache.insert(name, entry);
         // 简单上限保护：超过阈值时淘汰哈希表中的第一个条目，避免无限增长。
@@ -346,8 +378,44 @@ fn write_cache(cache: &Mutex<HashMap<String, CacheEntry>>, name: String, entry: 
     }
 }
 
+/// 私有/局域网域名后缀；必须与 `src/main/dohResolver.ts` 的 PRIVATE_HOSTNAME_SUFFIXES 保持一致。
+const PRIVATE_HOSTNAME_SUFFIXES: [&str; 9] = [
+    ".local",
+    ".localdomain",
+    ".lan",
+    ".home.arpa",
+    ".internal",
+    ".home",
+    ".corp",
+    ".intranet",
+    ".private",
+];
+
+/// 判断是否为私有/局域网名称：不含点的单标签名，或以私有后缀结尾。
+fn is_private_hostname(name: &str) -> bool {
+    if !name.contains('.') {
+        return true;
+    }
+    PRIVATE_HOSTNAME_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// 使用系统解析（getaddrinfo）解析私有名称；结果不进入共享缓存。
+async fn resolve_with_system(name: &str) -> Result<Vec<SocketAddr>, String> {
+    tokio::net::lookup_host((name, 0))
+        .await
+        .map(|addresses| addresses.collect())
+        .map_err(|error| format!("系统解析失败：{name}：{error}"))
+}
+
 impl DohResolver {
     pub(crate) fn new(urls: &[String], proxy_url: Option<&str>) -> Result<Self, String> {
+        Self::with_cache(urls, proxy_url, shared_cache())
+    }
+
+    /// 使用调用方指定的缓存构造解析器；测试借助它在用例之间隔离缓存状态。
+    fn with_cache(urls: &[String], proxy_url: Option<&str>, cache: DohCache) -> Result<Self, String> {
         if urls.is_empty() {
             return Err("DoH 地址不能为空".to_string());
         }
@@ -373,7 +441,7 @@ impl DohResolver {
         Ok(Self {
             client,
             endpoints: Arc::new(endpoints),
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache,
         })
     }
 
@@ -441,12 +509,18 @@ impl DohResolver {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
             ]);
         }
+        // 私有/局域网名称（mDNS、路由器域名、内网搜索域）公共 DoH 无法解析，交给系统解析；
+        // 公共域名仍然只走 DoH，不回退明文 DNS。
+        if is_private_hostname(&name) {
+            return resolve_with_system(&name).await;
+        }
         match read_cache(&self.cache, &name)? {
             CacheLookup::Hit(addresses) => return Ok(addresses),
             CacheLookup::Negative => return Err(format!("DoH 未解析到地址：{name}")),
             CacheLookup::Miss => {}
         }
 
+        let generation = CACHE_GENERATION.load(Ordering::Acquire);
         let (a, aaaa) = tokio::join!(
             self.query(&name, DNS_TYPE_A),
             self.query(&name, DNS_TYPE_AAAA)
@@ -481,6 +555,7 @@ impl DohResolver {
                     expires_at: Instant::now() + NEGATIVE_CACHE_TTL,
                     negative: true,
                 },
+                generation,
             );
             return Err(format!("DoH 未解析到地址：{name}"));
         }
@@ -493,6 +568,7 @@ impl DohResolver {
                 expires_at: Instant::now() + ttl,
                 negative: false,
             },
+            generation,
         );
         Ok(addresses)
     }
@@ -516,13 +592,26 @@ impl Resolve for DohResolver {
 #[cfg(test)]
 mod tests {
     use super::{
-        CacheEntry, CacheLookup, DNS_TYPE_A, DohResolver, NEGATIVE_CACHE_TTL, encode_query,
-        encode_query_name, encode_query_with_id, parse_response, read_cache, validate_doh_url,
-        write_cache,
+        CACHE_GENERATION, CacheEntry, CacheLookup, DNS_TYPE_A, DohResolver, NEGATIVE_CACHE_TTL,
+        clear_shared_cache, encode_query, encode_query_name, encode_query_with_id,
+        is_private_hostname, parse_response, read_cache, validate_doh_url, write_cache,
     };
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    fn current_generation() -> u64 {
+        CACHE_GENERATION.load(Ordering::Acquire)
+    }
+
+    fn negative_entry(ttl: Duration) -> CacheEntry {
+        CacheEntry {
+            addresses: Vec::new(),
+            expires_at: Instant::now() + ttl,
+            negative: true,
+        }
+    }
 
     fn build_response(id: u16, name: &str, qtype: u16, records: &[(u16, u32, Vec<u8>)]) -> Vec<u8> {
         let mut buffer = Vec::new();
@@ -674,11 +763,8 @@ mod tests {
         write_cache(
             &cache,
             "missing.example".to_string(),
-            CacheEntry {
-                addresses: Vec::new(),
-                expires_at: Instant::now() + NEGATIVE_CACHE_TTL,
-                negative: true,
-            },
+            negative_entry(NEGATIVE_CACHE_TTL),
+            current_generation(),
         );
         match read_cache(&cache, "missing.example").expect("read cache") {
             CacheLookup::Negative => {}
@@ -692,18 +778,70 @@ mod tests {
         write_cache(
             &cache,
             "missing.example".to_string(),
-            CacheEntry {
-                addresses: Vec::new(),
-                expires_at: Instant::now()
-                    .checked_sub(Duration::from_secs(1))
-                    .expect("时间回退"),
-                negative: true,
-            },
+            negative_entry(Duration::ZERO),
+            current_generation(),
         );
         assert!(matches!(
             read_cache(&cache, "missing.example").expect("read cache"),
             CacheLookup::Miss
         ));
+    }
+
+    #[test]
+    fn resolvers_share_one_cache_and_clear_drops_in_flight_results() {
+        let urls = vec!["https://dns.example/dns-query".to_string()];
+        let first = DohResolver::new(&urls, None).expect("resolver");
+        let second = DohResolver::new(&urls, None).expect("resolver");
+        write_cache(
+            &first.cache,
+            "shared.example".to_string(),
+            negative_entry(NEGATIVE_CACHE_TTL),
+            current_generation(),
+        );
+        // 第二个解析器没有发起任何查询，却能读到第一个解析器写入的条目。
+        assert!(matches!(
+            read_cache(&second.cache, "shared.example").expect("read cache"),
+            CacheLookup::Negative
+        ));
+
+        let stale_generation = current_generation();
+        clear_shared_cache();
+        assert!(matches!(
+            read_cache(&second.cache, "shared.example").expect("read cache"),
+            CacheLookup::Miss
+        ));
+        // 清空前已经开始的查询不得把结果写回。
+        write_cache(
+            &second.cache,
+            "stale.example".to_string(),
+            negative_entry(NEGATIVE_CACHE_TTL),
+            stale_generation,
+        );
+        assert!(matches!(
+            read_cache(&second.cache, "stale.example").expect("read cache"),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn classifies_private_hostnames_for_system_resolution() {
+        for name in [
+            "nas",
+            "printer.local",
+            "router.lan",
+            "host.home.arpa",
+            "db.internal",
+            "portal.corp",
+            "box.intranet",
+            "disk.private",
+            "media.home",
+            "gateway.localdomain",
+        ] {
+            assert!(is_private_hostname(name), "{name} 应按私有名称处理");
+        }
+        for name in ["example.com", "www.kugou.com", "localhost.localdomain.example.com"] {
+            assert!(!is_private_hostname(name), "{name} 应继续只走 DoH");
+        }
     }
 
     #[test]

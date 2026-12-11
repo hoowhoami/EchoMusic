@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -376,4 +377,72 @@ test('解析缓存有最大条目数并淘汰最久未使用的条目', async ()
   assert.equal(calls.length, 520 * 2 + 2, '最早的条目应已被 LRU 淘汰');
   await lookup(resolver, 'host-519.example');
   assert.equal(calls.length, 520 * 2 + 2, '最近的条目应仍在缓存中');
+});
+
+// 临时替换系统解析（dns.lookup）；解析器 bundle 通过 require('node:dns') 拿到的是同一个模块对象。
+const stubSystemLookup = (t, handler) => {
+  const original = dns.lookup;
+  dns.lookup = handler;
+  t.after(() => {
+    dns.lookup = original;
+  });
+};
+
+test('私有/局域网名称改用系统解析，不经过 DoH 传输层', async (t) => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const { transport, calls } = createTransport(answeringHandler());
+  resolver.setDohHttpTransport(transport);
+  const systemCalls = [];
+  stubSystemLookup(t, (hostname, options, callback) => {
+    systemCalls.push({ hostname, options });
+    callback(null, [{ address: '192.168.1.20', family: 4 }]);
+  });
+
+  // 与原生 doh.rs 的 classifies_private_hostnames_for_system_resolution 使用同一份清单
+  const privateHosts = [
+    'nas',
+    'printer.local',
+    'router.lan',
+    'host.home.arpa',
+    'db.internal',
+    'portal.corp',
+    'box.intranet',
+    'disk.private',
+    'media.home',
+    'gateway.localdomain',
+  ];
+  for (const host of privateHosts) {
+    assert.deepEqual(await lookup(resolver, host), { address: '192.168.1.20', family: 4 });
+  }
+  assert.equal(calls.length, 0, '私有名称不得发往公共 DoH');
+  assert.equal(systemCalls.length, privateHosts.length);
+  assert.ok(systemCalls.every((item) => item.options.all === true));
+
+  // 公共域名仍然只走 DoH
+  assert.deepEqual(await lookup(resolver, 'www.kugou.com'), {
+    address: '93.184.216.34',
+    family: 4,
+  });
+  assert.equal(systemCalls.length, privateHosts.length, '公共域名不得使用系统解析');
+});
+
+test('系统解析私有名称失败时返回原始错误码且不做负缓存', async (t) => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig('https://dns.example/dns-query');
+  const { transport, calls } = createTransport(answeringHandler());
+  resolver.setDohHttpTransport(transport);
+  let attempts = 0;
+  stubSystemLookup(t, (_hostname, _options, callback) => {
+    attempts += 1;
+    const error = new Error('getaddrinfo ENOTFOUND missing.local');
+    error.code = 'ENOTFOUND';
+    callback(error);
+  });
+
+  for (let index = 0; index < 2; index += 1) {
+    await assert.rejects(lookup(resolver, 'missing.local'), (error) => error.code === 'ENOTFOUND');
+  }
+  assert.equal(attempts, 2, '系统解析失败不做负缓存，每次都重新交给系统');
+  assert.equal(calls.length, 0, '私有名称不得发往公共 DoH');
 });

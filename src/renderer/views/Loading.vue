@@ -40,6 +40,14 @@ const formatDohProvider = (provider: string) => {
   return NETWORK_DOH_PROVIDERS[provider as keyof typeof NETWORK_DOH_PROVIDERS]?.label || provider;
 };
 
+const PROXY_UNREACHABLE_HINTS = {
+  endpoint:
+    '代理软件可能未启动，或代理地址和端口有误。可继续进入，在「设置 → 网络」中检查代理配置或改为直连。',
+  upstream:
+    '已连上代理服务器，但无法通过它访问网络，代理节点或分流规则可能不可用。可继续进入，在「设置 → 网络」中检查代理或改为直连。',
+  config: '无法获取代理规则，例如 PAC 地址不可达。可继续进入，在「设置 → 网络」中检查代理配置。',
+} as const;
+
 /** 启动网络检测失败时，复用与设备注册失败一致的启动异常强提示。 */
 const applyNetworkStatus = (status: StartupNetworkStatus) => {
   if (status.status === 'ok') return true;
@@ -49,6 +57,14 @@ const applyNetworkStatus = (status: StartupNetworkStatus) => {
   } else if (status.status === 'network-unreachable') {
     statusMessage.value = '当前设备无法连接外部网络';
     allowForceEnter('可继续进入，部分在线功能受限。');
+  } else if (status.status === 'proxy-unreachable') {
+    statusMessage.value = '无法通过当前代理连接网络';
+    allowForceEnter(PROXY_UNREACHABLE_HINTS[status.detail]);
+  } else if (status.status === 'doh-fallback') {
+    statusMessage.value = '自定义安全 DNS 地址无效';
+    allowForceEnter(
+      `本次启动已临时改用「${formatDohProvider(status.appliedProvider)}」，设置未被修改。可继续进入，在「设置 → 网络」中修正自定义地址或改用其他服务商。`,
+    );
   } else {
     statusMessage.value = `无法通过「${formatDohProvider(status.provider)}」解析域名`;
     allowForceEnter(

@@ -1,9 +1,63 @@
 import { net as electronNet } from 'electron';
 import type { StartupNetworkStatus } from '../shared/app';
-import { checkDohConnectivity } from './dohResolver';
-import { getNetworkSettings } from './networkSettings';
-import { probeTcpReachability } from './networkReachability';
-import { probeKugouServiceReachability } from './serviceReachability';
+import { checkDohConnectivity, getDohLookup } from './dohResolver';
+import { getNetworkSettings, getStartupDohFallback } from './networkSettings';
+import { probeProxyEndpointReachability, probeTcpReachability } from './networkReachability';
+import {
+  probeKugouServiceReachability,
+  resolveKugouServiceProxyRoute,
+} from './serviceReachability';
+
+// 启动瞬间常伴随网卡切换（Wi-Fi 关联、VPN 拨号）；网络变化类瞬时错误等待后重测一次再下结论。
+const NETWORK_CHANGED_RETRY_DELAY_MS = 1000;
+const PROXY_ENDPOINT_PROBE_TIMEOUT_MS = 1500;
+
+let networkChangedRetryDelayMs = NETWORK_CHANGED_RETRY_DELAY_MS;
+
+/** 仅供测试缩短重测等待；生产环境保持默认 1000ms。 */
+export const setStartupNetworkRetryDelayForTesting = (delayMs: number): void => {
+  networkChangedRetryDelayMs = delayMs;
+};
+
+const isNetworkChangedError = (error?: string): boolean => /ERR_NETWORK_CHANGED/i.test(error ?? '');
+
+/** 真实业务链路探测与 DoH 检测并行：代理会代理解析域名，DoH 被屏蔽不代表酷狗服务不可达。 */
+const runProbes = async () => {
+  const serviceReachable = probeKugouServiceReachability();
+  const result = await checkDohConnectivity();
+  return { result, serviceReachable };
+};
+
+const classifyFailure = async (error: string | undefined): Promise<StartupNetworkStatus> => {
+  if (/ERR_INTERNET_DISCONNECTED/i.test(error ?? '') || isNetworkChangedError(error)) {
+    return { status: 'network-unreachable', error };
+  }
+  const settings = getNetworkSettings();
+  // 代理模式下两路探测都失败时，问题在代理链路而不是 DoH；
+  // 网关地址被规则绕行（实际为直连）时仍按直连判断。
+  if (settings.proxyMode !== 'direct') {
+    const route = await resolveKugouServiceProxyRoute().catch(() => null);
+    if (route === null) return { status: 'proxy-unreachable', detail: 'config', error };
+    const proxies = route.filter(Boolean);
+    if (proxies.length > 0) {
+      const endpointReachable = await probeProxyEndpointReachability(
+        proxies,
+        PROXY_ENDPOINT_PROBE_TIMEOUT_MS,
+        getDohLookup(),
+      );
+      return {
+        status: 'proxy-unreachable',
+        detail: endpointReachable ? 'upstream' : 'endpoint',
+        error,
+      };
+    }
+  }
+  // 直连模式下再做一次不依赖 DNS/DoH 的公网 TCP 探测；全失败更可能是整机/上游网络问题。
+  const reachable = await probeTcpReachability();
+  return reachable
+    ? { status: 'doh-unreachable', provider: settings.dohProvider, error }
+    : { status: 'network-unreachable', error };
+};
 
 /** 执行一次启动阶段网络联通检测；启动流程与「重试启动」共用同一套判定。 */
 export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
@@ -11,21 +65,14 @@ export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
     if (!electronNet.isOnline()) {
       return { status: 'offline' };
     }
-    // 真实业务链路探测与 DoH 检测并行：代理会代理解析域名，DoH 被屏蔽不代表酷狗服务不可达。
-    const serviceReachable = probeKugouServiceReachability();
-    const result = await checkDohConnectivity();
+    let { result, serviceReachable } = await runProbes();
+    if (!result.ok && isNetworkChangedError(result.error) && !(await serviceReachable)) {
+      await new Promise((resolve) => setTimeout(resolve, networkChangedRetryDelayMs));
+      ({ result, serviceReachable } = await runProbes());
+    }
     if (result.ok) return { status: 'ok' };
     if (await serviceReachable) return { status: 'ok' };
-    if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i.test(result.error ?? '')) {
-      return { status: 'network-unreachable', error: result.error };
-    }
-    const settings = getNetworkSettings();
-    // 直连模式下再做一次不依赖 DNS/DoH 的公网 TCP 探测；全失败更可能是整机/上游网络问题。
-    if (settings.proxyMode === 'direct') {
-      const reachable = await probeTcpReachability();
-      if (!reachable) return { status: 'network-unreachable', error: result.error };
-    }
-    return { status: 'doh-unreachable', provider: settings.dohProvider, error: result.error };
+    return await classifyFailure(result.error);
   } catch (error) {
     // 检测本身异常时按网络不可达处理，启动页仍能给出可操作的强提示。
     return {
@@ -33,6 +80,17 @@ export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
       error: error instanceof Error ? error.message : String(error),
     };
   }
+};
+
+/**
+ * 网络本身可用时，若启动阶段发生过 DoH 配置回退，改为提示用户修正；
+ * 断网、网络不可达等更严重的问题优先展示。
+ */
+const withStartupNotice = (result: StartupNetworkStatus): StartupNetworkStatus => {
+  if (result.status !== 'ok') return result;
+  const fallback = getStartupDohFallback();
+  if (!fallback) return result;
+  return { status: 'doh-fallback', ...fallback };
 };
 
 let pendingStartupCheck: Promise<StartupNetworkStatus> | null = null;
@@ -50,7 +108,7 @@ export const getStartupNetworkStatus = async (): Promise<StartupNetworkStatus> =
   const current = pendingStartupCheck;
   if (current) {
     pendingStartupCheck = null;
-    return current;
+    return current.then(withStartupNotice);
   }
-  return checkStartupNetwork();
+  return withStartupNotice(await checkStartupNetwork());
 };

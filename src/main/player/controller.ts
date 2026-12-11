@@ -390,6 +390,8 @@ interface PlayerAddon {
   setDohUrl?(url: string): void;
   /** 新版优先使用地址列表；旧 .node 产物回退到 setDohUrl 的首个地址 */
   setDohUrls?(urls: string[]): void;
+  /** 清空原生播放器共享的 DoH 解析缓存；旧 .node 产物无此方法，可选调用 */
+  clearDohCache?(): void;
   /** 旧 .node 产物无此方法，可选调用 */
   setUserAgent?(userAgent: string): void;
   configureSpectrum(options?: unknown): { available: boolean; running: boolean; reason?: string };
@@ -917,6 +919,15 @@ export class PlayerController extends EventEmitter {
       return;
     }
     addon.setDohUrl?.(urls[0] ?? '');
+  }
+
+  /** 清空原生播放器共享的 DoH 解析缓存；系统唤醒后调用，避免沿用睡眠前的解析结果。 */
+  clearNativeDohCache(): void {
+    try {
+      this.addon?.clearDohCache?.();
+    } catch (error) {
+      log.warn('[PlayerController] failed to clear native DoH cache', error);
+    }
   }
 
   private async applyProxyForUrl(url: string): Promise<void> {

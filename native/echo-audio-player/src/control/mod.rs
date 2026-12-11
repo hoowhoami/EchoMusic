@@ -32,9 +32,9 @@ pub use graph::{
     SetAudioGraphPlanTask,
 };
 pub use output::{
-    get_audio_devices, set_audio_output, set_doh_url, set_doh_urls, set_http_proxies,
-    set_http_proxy, set_network_timeout, set_pause_on_device_disconnect, set_stall_timeout,
-    set_user_agent, GetAudioDevicesTask, SetAudioOutputTask,
+    clear_doh_cache, get_audio_devices, set_audio_output, set_doh_url, set_doh_urls,
+    set_http_proxies, set_http_proxy, set_network_timeout, set_pause_on_device_disconnect,
+    set_stall_timeout, set_user_agent, GetAudioDevicesTask, SetAudioOutputTask,
 };
 pub(crate) use output_lifecycle::{
     handle_output_device_list_change, handle_playback_output_device_event, output_needs_restart,

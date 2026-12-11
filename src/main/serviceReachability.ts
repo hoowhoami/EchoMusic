@@ -1,4 +1,5 @@
 import { session } from 'electron';
+import { parseElectronResolvedProxy } from '../shared/network';
 import { KUGOU_API_SESSION_PARTITION } from './networkPolicy';
 
 const KUGOU_SERVICE_PROBE_URL = 'https://gateway.kugou.com/';
@@ -21,4 +22,15 @@ export const probeKugouServiceReachability = async (timeoutMs = 5000): Promise<b
   } finally {
     clearTimeout(timer);
   }
+};
+
+/**
+ * 解析酷狗网关地址实际使用的代理候选，顺序与 Chromium 回退顺序一致；空串表示直连。
+ * PAC 下载失败等情况会抛出，由调用方归类为代理配置问题。
+ */
+export const resolveKugouServiceProxyRoute = async (): Promise<string[]> => {
+  const resolved = await session
+    .fromPartition(KUGOU_API_SESSION_PARTITION)
+    .resolveProxy(KUGOU_SERVICE_PROBE_URL);
+  return parseElectronResolvedProxy(resolved);
 };

@@ -13,7 +13,7 @@ export const NETWORK_DOH_PROVIDERS = {
       'https://dns.alidns.com/dns-query',
       'https://223.6.6.6/dns-query',
     ],
-  }, 
+  },
   dnspod: {
     label: '腾讯云 DNSPod',
     urls: [
@@ -305,18 +305,27 @@ export const normalizeNetworkSettings = (
   };
 };
 
-export const getNetworkSettingsValidationError = (settings: NetworkSettings): string | null => {
+/** 仅校验代理相关字段；代理配置无效时应用无法按用户意图联网。 */
+export const getNetworkProxyValidationError = (settings: NetworkSettings): string | null => {
   if (settings.proxyMode === 'pac_script' && !settings.proxyPacScript) {
     return 'PAC 脚本地址无效';
   }
   if (settings.proxyMode === 'fixed_servers' && !settings.proxyRules) {
     return '手动代理规则无效';
   }
+  return null;
+};
+
+/** 仅校验安全 DNS 相关字段。 */
+export const getNetworkSettingsDohError = (settings: NetworkSettings): string | null => {
   if (settings.dohProvider === 'custom' && !normalizeDohUrl(settings.dohCustomUrl)) {
     return '自定义 DoH 地址无效：仅支持 HTTPS 的 RFC 8484 地址，不支持明文 DNS';
   }
   return null;
 };
+
+export const getNetworkSettingsValidationError = (settings: NetworkSettings): string | null =>
+  getNetworkProxyValidationError(settings) ?? getNetworkSettingsDohError(settings);
 
 export const parseElectronResolvedProxy = (value: string): string[] => {
   const candidates: string[] = [];

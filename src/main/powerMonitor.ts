@@ -135,6 +135,8 @@ export function initPowerMonitor(ctx: PowerMonitorContext): () => void {
       ? Promise.resolve()
           .then(() => {
             if (disposed || isSuspended) return;
+            // 原生播放器的 DoH 解析缓存跨音源共享，唤醒后必须先清空，避免沿用睡眠前的结果。
+            ctx.getController()?.clearNativeDohCache();
             return ctx.recoverNetwork?.();
           })
           .catch((error) => {

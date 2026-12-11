@@ -166,6 +166,13 @@ if (!gotTheLock) {
         log.warn('[Network] Startup connectivity probe failed', { error: result.error });
         return;
       }
+      if (result.status === 'proxy-unreachable') {
+        log.warn('[Network] Startup connectivity probe failed: proxy path unavailable', {
+          detail: result.detail,
+          error: result.error,
+        });
+        return;
+      }
       if (result.status === 'doh-unreachable') {
         log.warn('[DoH] Startup connectivity check failed', {
           provider: result.provider,

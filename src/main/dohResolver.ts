@@ -10,7 +10,8 @@ import {
 } from './dohProtocol';
 
 // 应用级 DoH 解析器：为 Chromium 之外的 Node 直连出口提供与 Chromium
-// 一致的加密 DNS 行为。每个请求都使用 RFC 8484 wire format，绝不回退明文 DNS。
+// 一致的加密 DNS 行为。公共域名的每个请求都使用 RFC 8484 wire format，绝不回退明文 DNS；
+// 只有公共 DoH 无法解析的私有/局域网名称交给系统解析。
 
 const DOH_DEFAULT_TIMEOUT_MS = 5000;
 const DOH_MAX_RESPONSE_BYTES = 64 * 1024;
@@ -19,6 +20,38 @@ const CACHE_MAX_TTL_SECONDS = 3600;
 const DOH_CACHE_MAX_ENTRIES = 512;
 const DNS_TYPE_A = 1;
 const DNS_TYPE_AAAA = 28;
+
+/**
+ * 私有/局域网域名后缀；必须与原生 doh.rs 的 PRIVATE_HOSTNAME_SUFFIXES 保持一致。
+ * 这类名称公共 DoH 无法解析，交给系统解析（hosts、mDNS、路由器域名、内网搜索域）。
+ */
+const PRIVATE_HOSTNAME_SUFFIXES = [
+  '.local',
+  '.localdomain',
+  '.lan',
+  '.home.arpa',
+  '.internal',
+  '.home',
+  '.corp',
+  '.intranet',
+  '.private',
+];
+
+/** 私有名称：不含点的单标签名，或以私有后缀结尾。 */
+const isPrivateHostname = (name: string): boolean =>
+  !name.includes('.') || PRIVATE_HOSTNAME_SUFFIXES.some((suffix) => name.endsWith(suffix));
+
+/** 使用系统解析私有名称；结果不进入 DoH 缓存，由系统自己的缓存负责。 */
+const resolveWithSystem = (hostname: string): Promise<DohAddress[]> =>
+  new Promise((resolve, reject) => {
+    dns.lookup(hostname, { all: true }, (error, addresses) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(addresses.map((item) => ({ address: item.address, family: Number(item.family) })));
+    });
+  });
 
 interface CacheEntry {
   addresses: DohAddress[];
@@ -280,6 +313,7 @@ const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
       { address: '::1', family: 6 },
     ];
   }
+  if (isPrivateHostname(name)) return resolveWithSystem(name);
   if (endpoints.length === 0) throw createLookupError('ENOTFOUND', hostname, 'DoH 未启用');
   const cached = readCacheEntry(name);
   if (cached) {

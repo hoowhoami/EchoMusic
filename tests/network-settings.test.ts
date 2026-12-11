@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import {
   addProxyCredentialsToUrl,
   DEFAULT_NETWORK_SETTINGS,
+  getNetworkProxyValidationError,
+  getNetworkSettingsDohError,
   getNetworkSettingsValidationError,
   isKugouHost,
   isKugouRequestUrl,
@@ -15,6 +17,7 @@ import {
   resolveNetworkDohUrl,
   resolveNetworkDohUrls,
   writeUserAgentHeader,
+  type NetworkSettings,
 } from '../src/shared/network.ts';
 
 test('defaults to direct connection and keeps timeouts independent', () => {
@@ -28,12 +31,13 @@ test('defaults to direct connection and keeps timeouts independent', () => {
 test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
   assert.equal(DEFAULT_NETWORK_SETTINGS.dohProvider, 'alidns');
   assert.equal(DEFAULT_NETWORK_SETTINGS.dohCustomUrl, '');
+  // 内置地址刻意把 IP 字面量排在域名前：首个地址不依赖系统 DNS 做引导解析。
   assert.deepEqual(resolveNetworkDohUrls(DEFAULT_NETWORK_SETTINGS), [
-    'https://dns.alidns.com/dns-query',
     'https://223.5.5.5/dns-query',
+    'https://dns.alidns.com/dns-query',
     'https://223.6.6.6/dns-query',
   ]);
-  assert.equal(resolveNetworkDohUrl(DEFAULT_NETWORK_SETTINGS), 'https://dns.alidns.com/dns-query');
+  assert.equal(resolveNetworkDohUrl(DEFAULT_NETWORK_SETTINGS), 'https://223.5.5.5/dns-query');
   assert.equal(
     normalizeDohUrl('https://dns.example.com/dns-query'),
     'https://dns.example.com/dns-query',
@@ -47,8 +51,8 @@ test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
   const cloudflare = normalizeNetworkSettings({ dohProvider: 'cloudflare' });
   assert.equal(cloudflare.dohProvider, 'cloudflare');
   assert.deepEqual(resolveNetworkDohUrls(cloudflare), [
-    'https://cloudflare-dns.com/dns-query',
     'https://1.1.1.1/dns-query',
+    'https://cloudflare-dns.com/dns-query',
     'https://1.0.0.1/dns-query',
   ]);
   assert.deepEqual(resolveNetworkDohUrls(normalizeNetworkSettings({ dohProvider: 'system' })), []);
@@ -173,6 +177,27 @@ test('requires the mode-specific PAC URL or manual rules', () => {
     }),
     null,
   );
+});
+
+test('代理与安全 DNS 的校验可以分别获取，组合校验仍以代理问题优先', () => {
+  const invalidBoth: NetworkSettings = {
+    ...DEFAULT_NETWORK_SETTINGS,
+    proxyMode: 'pac_script',
+    dohProvider: 'custom',
+  };
+  assert.equal(getNetworkProxyValidationError(invalidBoth), 'PAC 脚本地址无效');
+  assert.equal(
+    getNetworkSettingsDohError(invalidBoth),
+    '自定义 DoH 地址无效：仅支持 HTTPS 的 RFC 8484 地址，不支持明文 DNS',
+  );
+  assert.equal(getNetworkSettingsValidationError(invalidBoth), 'PAC 脚本地址无效');
+  const dohOnly: NetworkSettings = { ...DEFAULT_NETWORK_SETTINGS, dohProvider: 'custom' };
+  assert.equal(getNetworkProxyValidationError(dohOnly), null);
+  assert.equal(
+    getNetworkSettingsValidationError(dohOnly),
+    '自定义 DoH 地址无效：仅支持 HTTPS 的 RFC 8484 地址，不支持明文 DNS',
+  );
+  assert.equal(getNetworkSettingsDohError(DEFAULT_NETWORK_SETTINGS), null);
 });
 
 test('parses Chromium PAC results into ordered native proxy candidates', () => {

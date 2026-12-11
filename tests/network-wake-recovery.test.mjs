@@ -305,16 +305,16 @@ test('DoH settings switch Chromium to secure DNS and clear resolver caches', asy
     {
       secureDnsMode: 'secure',
       secureDnsServers: [
-        'https://cloudflare-dns.com/dns-query',
         'https://1.1.1.1/dns-query',
+        'https://cloudflare-dns.com/dns-query',
         'https://1.0.0.1/dns-query',
       ],
     },
   ]);
   assert.deepEqual(s.dohResolverCalls, [
     [
-      'https://cloudflare-dns.com/dns-query',
       'https://1.1.1.1/dns-query',
+      'https://cloudflare-dns.com/dns-query',
       'https://1.0.0.1/dns-query',
     ],
   ]);
@@ -331,8 +331,8 @@ test('DoH settings switch Chromium to secure DNS and clear resolver caches', asy
   ]);
   assert.deepEqual(s.dohResolverCalls, [
     [
-      'https://cloudflare-dns.com/dns-query',
       'https://1.1.1.1/dns-query',
+      'https://cloudflare-dns.com/dns-query',
       'https://1.0.0.1/dns-query',
     ],
     [],

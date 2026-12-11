@@ -23,27 +23,43 @@ function load(mocks) {
 function fixture({
   online = true,
   dohResult = { ok: true },
+  // 依次作为每次 DoH 检测的结果返回，用于「重测一次」的场景
+  dohResults = null,
   proxyMode = 'direct',
   reachable = true,
   serviceReachable = false,
   provider = 'alidns',
   throwDoh = false,
+  // resolveKugouServiceProxyRoute 的返回值；'throw' 表示获取代理规则失败
+  proxyRoute = null,
+  proxyEndpointReachable = false,
+  dohFallback = null,
 } = {}) {
-  const calls = { doh: 0, tcp: 0, service: 0 };
+  const calls = { doh: 0, tcp: 0, service: 0, route: 0, proxyEndpoint: 0, proxyEndpointArgs: [] };
   const api = load({
     electron: { net: { isOnline: () => online } },
     './dohResolver': {
       checkDohConnectivity: async () => {
         calls.doh += 1;
         if (throwDoh) throw new Error('doh crashed');
+        if (dohResults) return dohResults[Math.min(calls.doh, dohResults.length) - 1];
         return dohResult;
       },
+      getDohLookup: () => undefined,
     },
-    './networkSettings': { getNetworkSettings: () => ({ proxyMode, dohProvider: provider }) },
+    './networkSettings': {
+      getNetworkSettings: () => ({ proxyMode, dohProvider: provider }),
+      getStartupDohFallback: () => dohFallback,
+    },
     './networkReachability': {
       probeTcpReachability: async () => {
         calls.tcp += 1;
         return reachable;
+      },
+      probeProxyEndpointReachability: async (...args) => {
+        calls.proxyEndpoint += 1;
+        calls.proxyEndpointArgs.push(args);
+        return proxyEndpointReachable;
       },
     },
     './serviceReachability': {
@@ -51,8 +67,14 @@ function fixture({
         calls.service += 1;
         return serviceReachable;
       },
+      resolveKugouServiceProxyRoute: async () => {
+        calls.route += 1;
+        if (proxyRoute === 'throw') throw new Error('pac failed');
+        return proxyRoute ?? [];
+      },
     },
   });
+  api.setStartupNetworkRetryDelayForTesting(0);
   return { api, calls };
 }
 
@@ -98,13 +120,97 @@ test('DoH 失败但公网 TCP 可达时判定为 DoH 服务故障', async () => 
   });
 });
 
-test('非直连模式不做 TCP 探测，DoH 失败直接判定服务故障', async () => {
+test('非直连模式连不上代理服务器时判定为代理不可用', async () => {
+  const { api, calls } = fixture({
+    dohResult: { ok: false, error: 'doh down' },
+    proxyMode: 'fixed_servers',
+    proxyRoute: ['http://127.0.0.1:7890'],
+    proxyEndpointReachable: false,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'proxy-unreachable',
+    detail: 'endpoint',
+    error: 'doh down',
+  });
+  assert.equal(calls.tcp, 0, '代理模式下不做公网 TCP 探测');
+  assert.deepEqual(
+    calls.proxyEndpointArgs.map(([proxies]) => proxies),
+    [['http://127.0.0.1:7890']],
+  );
+});
+
+test('代理服务器可连接但业务不通时提示节点或规则问题', async () => {
+  const { api } = fixture({
+    dohResult: { ok: false, error: 'doh down' },
+    proxyMode: 'system',
+    proxyRoute: ['socks5h://127.0.0.1:1080', ''],
+    proxyEndpointReachable: true,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'proxy-unreachable',
+    detail: 'upstream',
+    error: 'doh down',
+  });
+});
+
+test('无法获取代理规则时提示检查代理配置', async () => {
+  const { api, calls } = fixture({
+    dohResult: { ok: false, error: 'doh down' },
+    proxyMode: 'pac_script',
+    proxyRoute: 'throw',
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'proxy-unreachable',
+    detail: 'config',
+    error: 'doh down',
+  });
+  assert.equal(calls.proxyEndpoint, 0, '没有代理地址时不做端点探测');
+});
+
+test('网关地址被代理规则绕行为直连时仍按直连判断', async () => {
   const { api, calls } = fixture({
     dohResult: { ok: false, error: 'doh down' },
     proxyMode: 'system',
+    proxyRoute: [''],
+    reachable: true,
   });
-  assert.equal((await api.checkStartupNetwork()).status, 'doh-unreachable');
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'doh-unreachable',
+    provider: 'alidns',
+    error: 'doh down',
+  });
+  assert.equal(calls.tcp, 1);
+  assert.equal(calls.proxyEndpoint, 0);
+});
+
+test('网络变化类瞬时错误先重测一次，重测可用即判定正常', async () => {
+  const { api, calls } = fixture({
+    dohResults: [{ ok: false, error: 'net::ERR_NETWORK_CHANGED' }, { ok: true }],
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.doh, 2, '应重测一次');
   assert.equal(calls.tcp, 0);
+});
+
+test('网络变化类错误重测后仍出现时判定网络不可达', async () => {
+  const { api, calls } = fixture({
+    dohResults: [
+      { ok: false, error: 'net::ERR_NETWORK_CHANGED' },
+      { ok: false, error: 'net::ERR_NETWORK_CHANGED' },
+    ],
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'network-unreachable',
+    error: 'net::ERR_NETWORK_CHANGED',
+  });
+  assert.equal(calls.doh, 2);
+  assert.equal(calls.tcp, 0, '网络变化错误不做公网 TCP 探测');
+});
+
+test('DoH 可用时不因业务探测结果触发重测', async () => {
+  const { api, calls } = fixture({ dohResult: { ok: true } });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.doh, 1);
 });
 
 test('检测本身异常时按网络不可达兜底', async () => {
@@ -125,4 +231,31 @@ test('首次读取复用启动流程登记的在途检测，重试时重新检�
   assert.equal(calls.doh, 0, '首次读取不应重复发起检测');
   assert.deepEqual(await api.getStartupNetworkStatus(), { status: 'ok' });
   assert.equal(calls.doh, 1, '重试时应重新检测');
+});
+
+test('网络正常但启动时发生过 DoH 回退，返回回退提示', async () => {
+  const { api } = fixture({
+    dohFallback: { provider: 'custom', appliedProvider: 'alidns', error: 'invalid custom url' },
+  });
+  assert.deepEqual(await api.getStartupNetworkStatus(), {
+    status: 'doh-fallback',
+    provider: 'custom',
+    appliedProvider: 'alidns',
+    error: 'invalid custom url',
+  });
+  // 在途检测结果同样会带上回退提示
+  api.trackStartupNetworkCheck(Promise.resolve({ status: 'ok' }));
+  assert.equal((await api.getStartupNetworkStatus()).status, 'doh-fallback');
+});
+
+test('网络问题优先于 DoH 回退提示展示', async () => {
+  const { api } = fixture({
+    dohResult: { ok: false, error: 'doh down' },
+    reachable: false,
+    dohFallback: { provider: 'custom', appliedProvider: 'alidns', error: 'invalid custom url' },
+  });
+  assert.deepEqual(await api.getStartupNetworkStatus(), {
+    status: 'network-unreachable',
+    error: 'doh down',
+  });
 });

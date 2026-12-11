@@ -12,3 +12,6 @@ pub mod http_resource;
 
 #[cfg(feature = "http")]
 pub(crate) mod doh;
+
+#[cfg(feature = "http")]
+pub use doh::clear_shared_cache as clear_doh_cache;

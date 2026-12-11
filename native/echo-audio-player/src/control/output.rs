@@ -235,7 +235,12 @@ pub fn set_doh_urls(urls: Vec<String>) -> napi::Result<()> {
     // 空列表表示跟随系统 DNS；非空时所有 HTTP/HTTPS 域名解析按顺序尝试这些 DoH 地址
     let urls = normalize_doh_urls(urls).map_err(napi::Error::from_reason)?;
     call_core_command("set-doh-urls", move |runtime| {
-        runtime.config.doh_urls = urls;
+        // 主进程每次加载都会重新下发同一份列表；只有列表真正变化时才清空共享缓存，
+        // 否则多个音源之间共享解析结果就失去意义。
+        if runtime.config.doh_urls != urls {
+            ffmpeg_audio::core::clear_doh_cache();
+            runtime.config.doh_urls = urls;
+        }
         Ok(())
     })
 }
@@ -244,6 +249,15 @@ pub fn set_doh_urls(urls: Vec<String>) -> napi::Result<()> {
 pub fn set_doh_url(url: String) -> napi::Result<()> {
     // 兼容旧接口：单地址等价于只包含一个地址的列表
     set_doh_urls(vec![url])
+}
+
+/// 清空原生播放器共享的 DoH 解析缓存；系统唤醒后由主进程调用，避免沿用睡眠前的解析结果。
+#[napi]
+pub fn clear_doh_cache() -> napi::Result<()> {
+    call_core_command("clear-doh-cache", |_runtime| {
+        ffmpeg_audio::core::clear_doh_cache();
+        Ok(())
+    })
 }
 
 #[napi]
