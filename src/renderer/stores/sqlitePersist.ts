@@ -2,6 +2,7 @@ import type { PiniaPluginContext, StateTree } from 'pinia';
 import { effectScope, watch } from 'vue';
 import { getStorePersistenceKey } from '../../shared/storePersistence';
 import logger from '@/utils/logger';
+import { isWallpaperSurface } from '@/utils/windowSurface';
 
 type PersistOptions =
   | boolean
@@ -103,6 +104,11 @@ export const sqlitePersistPlugin = ({ store, options }: PiniaPluginContext) => {
     };
   }
 
+  // 桌面壁纸窗口是只读镜像：它手里这份播放/歌词/皮肤状态全部来自主窗口广播，写入磁盘
+  // 只是把「打开那一刻的旧副本」整值盖回去（setKv 整份覆盖，不合并），续播记录、音量、
+  // 播放模式、均衡器都会被一起打回旧值。读（hydration）照常，写一律不订阅。
+  const readOnlyMirror = isWallpaperSurface();
+
   const storageKey = getStorePersistenceKey(store.$id);
   let hydrated = false;
   let pendingSave = 0;
@@ -129,6 +135,7 @@ export const sqlitePersistPlugin = ({ store, options }: PiniaPluginContext) => {
   hydrationPromises.add(hydration);
 
   const clearPersistedState = async () => {
+    if (readOnlyMirror) return;
     await hydration;
     if (pendingSave) {
       window.clearTimeout(pendingSave);
@@ -156,37 +163,40 @@ export const sqlitePersistPlugin = ({ store, options }: PiniaPluginContext) => {
       : persist.pick?.length
         ? persist.pick.filter((key) => stateKeys.includes(key))
         : stateKeys.filter((key) => !persist.omit?.includes(key));
-  persistScope.run(() => {
-    watch(
-      () => {
-        // Pinia 销毁会清空 pinia.state，此时 store.$state 为 undefined；
-        // 常驻 watch 仍可能在销毁后被触发（HMR、测试清理），需要防御性读取。
-        const state = store.$state as Record<string, unknown> | undefined;
-        return state ? watchedKeys.map((key) => state[key]) : [];
-      },
-      () => {
-        if (!hydrated || !window.electron?.storage) return;
-        if (pendingSave) return;
-        pendingSave = window.setTimeout(() => {
-          pendingSave = 0;
-          // 定时器触发时 store 可能已被销毁，此时没有可持久化的状态
+  // 镜像窗口不订阅写入：不建这个 watch，就不会有定时器、不会有回写。
+  if (!readOnlyMirror) {
+    persistScope.run(() => {
+      watch(
+        () => {
+          // Pinia 销毁会清空 pinia.state，此时 store.$state 为 undefined；
+          // 常驻 watch 仍可能在销毁后被触发（HMR、测试清理），需要防御性读取。
           const state = store.$state as Record<string, unknown> | undefined;
-          if (!state) return;
-          const payload = buildPersistedState(state, persist);
-          writes = writes
-            .then(async () => {
-              if (lastPersistedState && isSamePersistedValue(payload, lastPersistedState)) return;
-              await window.electron?.storage?.setKv(storageKey, payload);
-              lastPersistedState = payload;
-            })
-            .catch((error) => {
-              logger.warn('SqlitePersist', `Save store ${store.$id} failed`, error);
-            });
-        }, 120);
-      },
-      { deep: true },
-    );
-  });
+          return state ? watchedKeys.map((key) => state[key]) : [];
+        },
+        () => {
+          if (!hydrated || !window.electron?.storage) return;
+          if (pendingSave) return;
+          pendingSave = window.setTimeout(() => {
+            pendingSave = 0;
+            // 定时器触发时 store 可能已被销毁，此时没有可持久化的状态
+            const state = store.$state as Record<string, unknown> | undefined;
+            if (!state) return;
+            const payload = buildPersistedState(state, persist);
+            writes = writes
+              .then(async () => {
+                if (lastPersistedState && isSamePersistedValue(payload, lastPersistedState)) return;
+                await window.electron?.storage?.setKv(storageKey, payload);
+                lastPersistedState = payload;
+              })
+              .catch((error) => {
+                logger.warn('SqlitePersist', `Save store ${store.$id} failed`, error);
+              });
+          }, 120);
+        },
+        { deep: true },
+      );
+    });
+  }
 
   return {
     $clearPersistedState: clearPersistedState,
