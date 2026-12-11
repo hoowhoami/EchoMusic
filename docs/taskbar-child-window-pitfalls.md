@@ -91,3 +91,38 @@ instead position from native code, rejecting moves in `WM_WINDOWPOSCHANGING`
 that the application did not initiate. That means taking ownership of
 positioning away from `BrowserWindow.setBounds`, which is a larger change than
 the two fixes above and was deferred.
+
+## 4. Wallpaper surface: same family, different budget
+
+The wallpaper window is mounted the same way — `SetParent` onto the `WorkerW`
+that sits behind `SHELLDLL_DefView`, parent first and extended styles second,
+detach by hiding and then `SetParent(NULL)` (`native/echo-platform-adaptor/src/windows/wallpaper.rs`).
+Three differences are worth writing down, because all three were learned the
+hard way.
+
+- **`setFrameRate` does nothing here.** It only applies to offscreen rendering;
+  a window parented under the desktop layer ignores it entirely. Frame pacing is
+  done in the renderer (`src/renderer/utils/frameBudget.ts`), and the only
+  reliable way to stop frames is `hide()` — Chromium then marks the page hidden
+  and stops both compositing and `requestAnimationFrame`. Throttling the window
+  while it stays visible does not stop the compositor.
+- **Showing again needs a re-placement.** After `showInactive()`, Chromium
+  restores the bounds it remembers in screen coordinates, so a child window ends
+  up offset by the host's origin; the placement call has to run again
+  (`src/main/wallpaper/index.ts`, the `effective.visible` branch).
+- **Never call the placement routine while hidden.** It carries
+  `SWP_SHOWWINDOW`, so it shows the window again at the Win32 level while
+  Chromium still believes the page is hidden — the desktop keeps an empty shell
+  that paints nothing.
+
+Occlusion is not inferred in the renderer: a background thread in the adaptor
+samples the desktop (top-level windows plus the lyric rectangle the page
+reports) on a fixed interval and calls back only when the result changes. The
+renderer just follows the `reason` / `frameRate` it is handed.
+
+One more consequence of "hide is the only stop": when playback is paused the
+window is still visible, the frame budget drops to zero, and the plugin's own
+loop freezes on its current frame. A plugin that never rendered a frame before
+freezing leaves an empty canvas, which is why the host now sends a few short
+`frozen: false` pulses (about 11 s in total, backing off) before it settles into
+`frozen: true` — see `wallpaper-frame-contract.md`.
