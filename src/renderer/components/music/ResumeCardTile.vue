@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import { vTooltip } from '@/components/ui/tooltip';
 
 /**
- * 续播卡本体：搜索页右上角那摞牌堆和播放时贴出来的提示卡用的是同一个组件。
+ * 续播卡本体：搜索页右上角那摞卡叠和播放时贴出来的提示卡用的是同一个组件。
  * 外面那圈半透明毛玻璃、封面、书名、「类别 · 章节 · 时间」两行都在这里定，
  * 位置、层叠角度、飞行/粉碎动画由使用方（SearchHeader）自己管。
  */
@@ -14,13 +14,13 @@ const props = withDefaults(
     kindLabel: string;
     /** 第二行「类别」后面的部分：搜索页传「章节 · 07:12」，提示卡传同一套文案 */
     hint: string;
-    /** 牌堆里最上面那张：内容淡入 */
+    /** 卡叠里最上面那张：内容淡入 */
     open?: boolean;
     /** 唤出右侧删除区 */
     revealed?: boolean;
     /** 展开成竖列表：这时不按「只留封面」处理 */
     listMode?: boolean;
-    /** 悬停显示被截断的文字（牌堆里有，浮动提示卡不需要） */
+    /** 悬停显示被截断的文字（卡叠里有，浮动提示卡不需要） */
     tooltip?: boolean;
   }>(),
   { cover: '', open: false, revealed: false, listMode: false, tooltip: false },
@@ -153,7 +153,7 @@ const tip = (content: string) => ({
   background-image: none;
 }
 
-/* 牌堆里后面的卡片只渲染封面：露出来的那一小条就是它的封面图，文字不露 */
+/* 卡叠里后面的卡片只渲染封面：露出来的那一小条就是它的封面图，文字不露 */
 .resume-card:not(.is-open):not(.is-list) .resume-card-body {
   opacity: 0;
 }

@@ -23,6 +23,8 @@ import type {
 import { isNowPlayingCommand } from '../../shared/nowPlaying';
 import { getLyricLinesIdentity, normalizeLyricLinePayload } from '../../shared/lyrics';
 import type { ShortcutCommand } from '../../shared/shortcuts';
+import { portraitLyricCollapsed } from '@/views/lyric/portraitCollapseState';
+import { normalizeGlobalLyricOffsetMs } from '../../shared/lyricOffset';
 
 const NOW_PLAYING_PROGRESS_SYNC_INTERVAL_MS = 120;
 const LYRIC_OFFSET_STEP_MS = 500;
@@ -206,6 +208,9 @@ export const initNowPlayingSync = async () => {
       ...(includeLines ? { lines: activeLines } : {}),
       currentIndex: currentIndex.value,
       timeOffset: currentTimeOffset.value,
+      // 偏移的两份来源各送各的：镜像窗口只需要事实，不需要替主窗口做减法。
+      trackTimeOffset: lyricStore.currentTrackTimeOffset,
+      globalTimeOffset: normalizeGlobalLyricOffsetMs(lyricStore.globalTimeOffsetMs),
       wantTranslation: wantTranslation.value,
       wantRomanization: wantRomanization.value,
       textConversionMode: textConversionMode.value,
@@ -268,6 +273,9 @@ export const initNowPlayingSync = async () => {
       floatingSurfaceFrosted: themeStore.floatingSurfaceFrosted,
       accentColor: themeStore.accentColor,
       fontFamily: settingStore.buildGlobalFontFamily(),
+      lyricsPageProvider: settingStore.lyricsPageProvider,
+      lyricViewMode: settingStore.lyricViewMode,
+      portraitLyricCollapsed: portraitLyricCollapsed.value,
     };
     const nextKey = JSON.stringify(appearance);
     if (nextKey === lastSyncedAppearanceKey) return;
@@ -383,6 +391,9 @@ export const initNowPlayingSync = async () => {
         themeStore.cssTokens,
         themeStore.floatingSurfaceFrosted,
         settingStore.globalFont,
+        settingStore.lyricsPageProvider,
+        settingStore.lyricViewMode,
+        portraitLyricCollapsed.value,
       ],
       syncAppearanceSnapshot,
       { immediate: true },

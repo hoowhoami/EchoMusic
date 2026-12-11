@@ -53,7 +53,7 @@ const HINT_ROUTE_NAMES = new Set([
 ]);
 const toastStore = useToastStore();
 
-/** 卡宽：与搜索页牌堆同一尺寸 */
+/** 卡宽：与搜索页卡叠同一尺寸 */
 const CARD_WIDTH = 300;
 const CARD_HEIGHT = 52;
 /** 整摞占位高度：卡片 52 + 上下各 7 的留白（与 ResumeDeck 的 DECK_HEIGHT 一致） */
@@ -61,7 +61,7 @@ const DECK_HEIGHT = CARD_HEIGHT + 14;
 /** 每多一张往左错开的量（与 ResumeDeck 的 MAX_FAN_STEP 一致） */
 const FAN_STEP = 46;
 const MARGIN = 8;
-/** 基准点 = 搜索框右下角 + (50, 12)，这个点就是最上面那张卡的左上角（纵向与搜索页牌堆齐平） */
+/** 基准点 = 搜索框右下角 + (50, 12)，这个点就是最上面那张卡的左上角（纵向与搜索页卡叠齐平） */
 const CARD_OFFSET_X = 50;
 const CARD_OFFSET_Y = 12;
 /** 往右躲文字时最多挤到「卡片右沿距窗口右边栏 100px」，再往右不行 */
@@ -395,7 +395,7 @@ watch(
   },
 );
 
-// 卡片站定之后才播牌堆那套逐张招手的入场动画（牌堆挂载时还是隐藏的，动画看不见）
+// 卡片站定之后才播卡叠那套逐张招手的入场动画（卡叠挂载时还是隐藏的，动画看不见）
 watch(ready, (value) => {
   if (!value) return;
   // 第一次上屏就把落点定死，后面无论怎么折腾都不再换位置
@@ -409,7 +409,7 @@ onBeforeUnmount(() => {
   if (enterTimer) window.clearTimeout(enterTimer);
 });
 
-/** 牌堆要的数据形状；第二行文案与搜索页那张卡同一套 */
+/** 卡叠要的数据形状；第二行文案与搜索页那张卡同一套 */
 const deckEntries = computed<ResumeEntryCard[]>(() =>
   resumeHintState.cards.map((card) => {
     const where = formatDuration(card.recordPosition);
@@ -481,7 +481,7 @@ const openCard = async (entry: ResumeEntryCard) => {
   if (!reached) toastStore.warning(RESUME_LOCATE_FAILED_TEXT);
 };
 
-/** 右键删一张：记录从续播桶里摘掉，牌堆里剩下的继续摆着 */
+/** 右键删一张：记录从续播桶里摘掉，卡叠里剩下的继续摆着 */
 const removeCard = (entry: ResumeEntryCard) => {
   playerStore.forgetResumeScope(entry.kind, entry.id);
   dropResumeHintCard(entry.key);
@@ -495,7 +495,7 @@ const onListChange = (open: boolean) => {
 };
 
 /*
- * 卡片是「token 一变就整块重建」的：牌堆重挂之后自带的列表是收起的，
+ * 卡片是「token 一变就整块重建」的：卡叠重挂之后自带的列表是收起的，
  * 但 listExpanded 是这个组件上的 ref，不会跟着重挂复位。
  * 一旦留在 true，壳就永远带着 is-list（pointer-events: none）——卡片看着在，
  * 单击、双击、右键全落到下面的页面上，等于点不动。
@@ -571,7 +571,7 @@ watch(
   opacity: 0;
 }
 
-/* 牌堆那一套是给搜索页的横排位置写的，浮层里不需要撑满、也不需要右边距 */
+/* 卡叠那一套是给搜索页的横排位置写的，浮层里不需要撑满、也不需要右边距 */
 .resume-hint :deep(.resume-deck-wrap) {
   display: block;
   flex: none;
@@ -595,7 +595,7 @@ watch(
 
 /*
  * 高亮：盖在最上面那张卡上的白色薄光 + 边缘更亮。
- * 等牌堆逐张招完（560ms）才亮，约 0.8 秒淡回；用 forwards 而不是 both，
+ * 等卡叠逐张招完（560ms）才亮，约 0.8 秒淡回；用 forwards 而不是 both，
  * 延迟那段时间不能提前套用 0% 关键帧。
  */
 .resume-hint::after {

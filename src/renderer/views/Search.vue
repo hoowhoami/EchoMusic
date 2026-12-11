@@ -598,7 +598,7 @@ const resumeTexts = (scope: ResumeScopeItem): string[] => {
 };
 
 const resumeEntries = computed<ResumeEntryCard[]>(() => {
-  // 设置里关掉了续播卡或搜索页续播牌堆，就一张都不摆
+  // 设置里关掉了续播卡或搜索页续播卡叠，就一张都不摆
   if (!settingStore.resumeHintEnabled || !settingStore.resumeHintDeckEnabled) return [];
   const keyword = normalizeName(currentSearchKeyword.value.trim());
   if (!hasSearched.value || !keyword) return [];

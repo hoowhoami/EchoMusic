@@ -3,6 +3,7 @@ import {
   BARRAGE_MAX_LENGTH,
   COMMENT_MAX_LENGTH,
   countCommentCharacters,
+  isBarrageComment,
 } from '@/utils/commentLimits';
 import { handleComposerKeydown } from '@/utils/composerKeyboard';
 import { computed } from 'vue';
@@ -22,12 +23,12 @@ const user = useUserStore();
 const content = defineModel<string>('content', { default: '' });
 const sending = defineModel<boolean>('sending', { default: false });
 const limit = computed(() =>
-  props.resource.type.endsWith('-barrage') ? BARRAGE_MAX_LENGTH : COMMENT_MAX_LENGTH,
+  isBarrageComment(props.resource.type) ? BARRAGE_MAX_LENGTH : COMMENT_MAX_LENGTH,
 );
 const count = computed(() => countCommentCharacters(content.value));
 const overLimit = computed(() => count.value > limit.value);
 const available = computed(() =>
-  Boolean(props.resource.type.endsWith('-barrage') ? props.resource.hash : props.resource.id),
+  Boolean(isBarrageComment(props.resource.type) ? props.resource.hash : props.resource.id),
 );
 const { submit: submitDefault } = useCommentSubmission({
   resource: () => props.resource,

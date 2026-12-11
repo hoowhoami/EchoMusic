@@ -474,6 +474,8 @@ test('normal SQLite persistence restores the current account and saved credentia
     {
       '../../shared/storePersistence': compile('../src/shared/storePersistence.ts'),
       '@/utils/logger': logger,
+      // 持久化插件会问「当前窗口是不是壁纸只读镜像」，普通窗口一律 false。
+      '@/utils/windowSurface': { isWallpaperSurface: () => false },
       vue,
     },
     window,

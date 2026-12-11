@@ -4,6 +4,7 @@ import {
   BARRAGE_MAX_LENGTH,
   COMMENT_MAX_LENGTH,
   countCommentCharacters,
+  isBarrageComment,
 } from '@/utils/commentLimits';
 import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { useUserStore } from '@/stores/user';
@@ -28,15 +29,13 @@ export function useCommentSubmission(options: {
   );
   const available = computed(() =>
     Boolean(
-      options.resource().type.endsWith('-barrage')
-        ? options.resource().hash
-        : options.resource().id,
+      isBarrageComment(options.resource().type) ? options.resource().hash : options.resource().id,
     ),
   );
   const overLimit = computed(
     () =>
       countCommentCharacters(content.value) >
-      (options.resource().type.endsWith('-barrage') ? BARRAGE_MAX_LENGTH : COMMENT_MAX_LENGTH),
+      (isBarrageComment(options.resource().type) ? BARRAGE_MAX_LENGTH : COMMENT_MAX_LENGTH),
   );
   let generation = 0;
   let disposed = false;

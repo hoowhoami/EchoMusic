@@ -13,6 +13,7 @@ import {
   normalizeLyricTextConversionMode,
   type LyricTextConversionMode,
 } from '../../shared/opencc';
+import type { LyricLinePayload } from '../../shared/lyrics';
 
 export interface LyricCharacter {
   text: string;
@@ -56,6 +57,37 @@ export interface LyricLine {
   // 注音配对：音译标注在主歌词每个字上方时使用
   rubyUnits?: LyricRubyUnit[];
 }
+
+const toLyricCharacter = (char: LyricLinePayload['characters'][number]): LyricCharacter => ({
+  text: char.text,
+  startTime: char.startTime,
+  endTime: char.endTime,
+  highlighted: false,
+});
+
+/**
+ * 快照里传的是 shared 类型的歌词（只有时间与文本），逐字高亮是渲染进程自己的运行态。
+ * 只读镜像窗口收到快照后按这张表还原成本地 LyricLine，初始都没有高亮。
+ */
+export const lyricLinesFromPayload = (lines: readonly LyricLinePayload[]): LyricLine[] =>
+  lines.map((line) => ({
+    time: line.time,
+    text: line.text,
+    translated: line.translated,
+    romanized: line.romanized,
+    characters: line.characters.map(toLyricCharacter),
+    charactersEstimated: line.charactersEstimated,
+    translatedCharacters: line.translatedCharacters?.map(toLyricCharacter),
+    romanizedCharacters: line.romanizedCharacters?.map(toLyricCharacter),
+    rubyUnits: line.rubyUnits?.map((unit) => ({
+      text: unit.text,
+      ruby: unit.ruby,
+      startTime: unit.startTime,
+      endTime: unit.endTime,
+      charStart: unit.charStart,
+      chars: unit.chars.map(toLyricCharacter),
+    })),
+  }));
 
 export type LyricsMode = 'none' | 'translation' | 'romanization' | 'both';
 

@@ -47,6 +47,7 @@ new Function('require', 'module', 'exports', playbackCode)(
     if (id === '@/stores/playlist') return { MANUAL_PLAYBACK_QUEUE_ID: 'queue:manual' };
     if (id === '@/stores/playlist/helpers') return helpers;
     if (id === '@/utils/song') return songUtils;
+    if (id === '@/utils/resumeHint') return { maybeShowResumeHint: () => {} };
     throw new Error(`Unexpected dependency: ${id}`);
   },
   playbackModule,

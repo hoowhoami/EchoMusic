@@ -230,7 +230,13 @@ function lifecycle(t, { enabled = true, supported = true } = {}) {
             onActivated: (fn) => hooks.activated.push(fn),
             onDeactivated: (fn) => hooks.deactivated.push(fn),
           }
-        : { FluidBackgroundRenderer: Renderer },
+        : name === '@/utils/pageFreeze'
+          ? {
+              // 冻结开关与本用例无关：不冻结，订阅立即退订。
+              isPageFrozen: () => false,
+              onPageFreezeChange: () => () => {},
+            }
+          : { FluidBackgroundRenderer: Renderer },
     module,
     module.exports,
     window,

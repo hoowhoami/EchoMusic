@@ -11,7 +11,7 @@ export const RESUME_HINT_MAX_SECS = 60;
 
 /** 三个开关 + 停留时长：由设置页统一灌进来，util 不直接依赖 store。 */
 export interface ResumeHintConfig {
-  /** 续播卡总开关：关掉后提示卡、详情页卡、搜索页牌堆都不再出现 */
+  /** 续播卡总开关：关掉后提示卡、详情页卡、搜索页卡叠都不再出现 */
   enabled: boolean;
   /** 播放时弹提示卡 */
   popup: boolean;
@@ -49,7 +49,7 @@ export const setResumeHintConfig = (patch: Partial<ResumeHintConfig>): void => {
 
 export const getResumeHintConfig = (): Readonly<ResumeHintConfig> => hintConfig;
 
-/** 最多同时贴几张：跟搜索页牌堆同一个上限（一串歌手的歌能同时命中好几个桶）。 */
+/** 最多同时贴几张：跟搜索页卡叠同一个上限（一串歌手的歌能同时命中好几个桶）。 */
 export const RESUME_HINT_MAX_CARDS = 7;
 
 export interface ResumeScopeLike {
@@ -170,7 +170,7 @@ export const setResumeHintHeld = (next: boolean): void => {
   hideTimer = setTimeout(dismissResumeHint, hintConfig.visibleMs);
 };
 
-/** 删掉一张卡（牌堆里右键删的）：剩下几张继续摆着，删空了就收起来。 */
+/** 删掉一张卡（卡叠里右键删的）：剩下几张继续摆着，删空了就收起来。 */
 export const dropResumeHintCard = (key: string): void => {
   const rest = resumeHintState.cards.filter((card) => card.key !== key);
   if (rest.length === resumeHintState.cards.length) return;

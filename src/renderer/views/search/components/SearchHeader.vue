@@ -41,7 +41,7 @@ const emit = defineEmits<{
       >
         {{ hasSearched && keyword ? `搜索「${keyword}」` : '搜索' }}
       </h1>
-      <!-- 牌堆本身（叠放、滚轮换序、双击展开、右键删除）都在 ResumeDeck 里，和提示卡同一套 -->
+      <!-- 卡叠本身（叠放、滚轮换序、双击展开、右键删除）都在 ResumeDeck 里，和提示卡同一套 -->
       <ResumeDeck
         v-if="hasSearched && resumeEntries && resumeEntries.length"
         :entries="resumeEntries"

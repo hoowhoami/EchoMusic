@@ -4,7 +4,7 @@ import ResumeCardTile from '@/components/music/ResumeCardTile.vue';
 import type { ResumeEntryCard } from '@/views/search/resumeCard';
 
 /**
- * 续播卡牌堆：搜索页标题旁边那一摞，和播放时浮出来的提示卡共用这一个组件，
+ * 续播卡卡叠：搜索页标题旁边那一摞，和播放时浮出来的提示卡共用这一个组件，
  * 所以「叠放 / 滚轮换序 / 单击打开 / 双击展开 / 右键删除」只有一套实现。
  */
 const props = defineProps<{
@@ -362,7 +362,7 @@ const panelFormed = ref(false);
 const openOrigin = ref({ top: 0, left: 0 });
 
 /*
- * 牌堆出现的动画：卡片有增、有删、有换序时，逐张「招一下」再定住 ——
+ * 卡叠出现的动画：卡片有增、有删、有换序时，逐张「招一下」再定住 ——
  * 和滑滚轮那一下是同一组关键帧（fanSwing），所以看起来是同一个动作被点了一下。
  * 用 WAAPI 而不是 CSS 关键帧：每张卡自己的 angle 写在 transform 里，
  * 静态关键帧会把那个夹角抹掉。
@@ -1140,7 +1140,7 @@ defineExpose({
   --resume-reveal-width: 64px;
   --resume-reveal-duration: 340ms;
   --resume-reveal-ease: cubic-bezier(0.2, 1.16, 0.3, 1);
-  /* 外观（毛玻璃、圆角、52px 高）都在 ResumeCardTile 里，这里只负责牌堆里的定位与位移过渡 */
+  /* 外观（毛玻璃、圆角、52px 高）都在 ResumeCardTile 里，这里只负责卡叠里的定位与位移过渡 */
   position: absolute;
   top: 7px;
   will-change: left;
