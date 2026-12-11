@@ -302,9 +302,22 @@ test('DoH settings switch Chromium to secure DNS and clear resolver caches', asy
   await s.policy.updateNetworkPolicy({ ...s.settings, dohProvider: 'cloudflare' });
 
   assert.deepEqual(s.app.hostResolverCalls.at(-1), [
-    { secureDnsMode: 'secure', secureDnsServers: ['https://cloudflare-dns.com/dns-query'] },
+    {
+      secureDnsMode: 'secure',
+      secureDnsServers: [
+        'https://cloudflare-dns.com/dns-query',
+        'https://1.1.1.1/dns-query',
+        'https://1.0.0.1/dns-query',
+      ],
+    },
   ]);
-  assert.deepEqual(s.dohResolverCalls, ['https://cloudflare-dns.com/dns-query']);
+  assert.deepEqual(s.dohResolverCalls, [
+    [
+      'https://cloudflare-dns.com/dns-query',
+      'https://1.1.1.1/dns-query',
+      'https://1.0.0.1/dns-query',
+    ],
+  ]);
   for (const session of s.sessions.values()) {
     assert.ok(
       session.calls.some(([name]) => name === 'dns'),
@@ -316,7 +329,14 @@ test('DoH settings switch Chromium to secure DNS and clear resolver caches', asy
   assert.deepEqual(s.app.hostResolverCalls.at(-1), [
     { secureDnsMode: 'off', secureDnsServers: [] },
   ]);
-  assert.deepEqual(s.dohResolverCalls, ['https://cloudflare-dns.com/dns-query', null]);
+  assert.deepEqual(s.dohResolverCalls, [
+    [
+      'https://cloudflare-dns.com/dns-query',
+      'https://1.1.1.1/dns-query',
+      'https://1.0.0.1/dns-query',
+    ],
+    [],
+  ]);
 });
 
 test('DoH 日志只记录脱敏后的 origin + pathname', async () => {
@@ -330,7 +350,7 @@ test('DoH 日志只记录脱敏后的 origin + pathname', async () => {
     dohCustomUrl: 'https://dns.example/dns-query?token=super-secret',
   });
 
-  assert.deepEqual(s.dohResolverCalls, ['https://dns.example/dns-query?token=super-secret']);
+  assert.deepEqual(s.dohResolverCalls, [['https://dns.example/dns-query?token=super-secret']]);
   const entry = s.logs.find(
     ([level, message]) => level === 'info' && message === '[Network] Safe DNS policy applied',
   );

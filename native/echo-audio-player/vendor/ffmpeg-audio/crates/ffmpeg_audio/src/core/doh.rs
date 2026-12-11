@@ -34,14 +34,10 @@ struct CacheEntry {
     negative: bool,
 }
 
-struct DohEndpoint {
-    url: reqwest::Url,
-}
-
 #[derive(Clone)]
 pub(crate) struct DohResolver {
     client: reqwest::Client,
-    endpoint: Arc<DohEndpoint>,
+    endpoints: Arc<Vec<reqwest::Url>>,
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
 }
 
@@ -351,8 +347,17 @@ fn write_cache(cache: &Mutex<HashMap<String, CacheEntry>>, name: String, entry: 
 }
 
 impl DohResolver {
-    pub(crate) fn new(url: &str, proxy_url: Option<&str>) -> Result<Self, String> {
-        let endpoint_url = validate_doh_url(url)?;
+    pub(crate) fn new(urls: &[String], proxy_url: Option<&str>) -> Result<Self, String> {
+        if urls.is_empty() {
+            return Err("DoH 地址不能为空".to_string());
+        }
+        let mut endpoints = Vec::with_capacity(urls.len());
+        for url in urls {
+            let parsed = validate_doh_url(url)?;
+            if !endpoints.contains(&parsed) {
+                endpoints.push(parsed);
+            }
+        }
         let mut builder = reqwest::Client::builder().timeout(DOH_TIMEOUT);
         if let Some(proxy_url) = proxy_url {
             builder = builder.proxy(
@@ -367,20 +372,25 @@ impl DohResolver {
             .map_err(|error| format!("DoH 客户端创建失败：{error}"))?;
         Ok(Self {
             client,
-            endpoint: Arc::new(DohEndpoint { url: endpoint_url }),
+            endpoints: Arc::new(endpoints),
             cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    async fn query(&self, name: &str, query_type: u16) -> Result<DohAnswer, String> {
-        let body = encode_query(name, query_type)?;
-        let expected_id = read_u16(&body, 0)?;
+    async fn query_endpoint(
+        &self,
+        endpoint: &reqwest::Url,
+        name: &str,
+        query_type: u16,
+        body: &[u8],
+        expected_id: u16,
+    ) -> Result<DohAnswer, String> {
         let response = self
             .client
-            .post(self.endpoint.url.clone())
+            .post(endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/dns-message")
             .header(reqwest::header::ACCEPT, "application/dns-message")
-            .body(body)
+            .body(body.to_vec())
             .send()
             .await
             .map_err(|error| format!("DoH 请求失败：{error}"))?;
@@ -398,6 +408,26 @@ impl DohResolver {
             return Err("DoH 响应过大".to_string());
         }
         parse_response(&bytes, expected_id, name, query_type)
+    }
+
+    async fn query(&self, name: &str, query_type: u16) -> Result<DohAnswer, String> {
+        let body = encode_query(name, query_type)?;
+        let expected_id = read_u16(&body, 0)?;
+        let mut first_error = None;
+        for endpoint in self.endpoints.iter() {
+            match self
+                .query_endpoint(endpoint, name, query_type, &body, expected_id)
+                .await
+            {
+                Ok(answer) => return Ok(answer),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| "DoH 未配置".to_string()))
     }
 
     async fn lookup(&self, hostname: &str) -> Result<Vec<SocketAddr>, String> {
@@ -679,7 +709,17 @@ mod tests {
     #[test]
     fn accepts_valid_https_doh_url() {
         assert!(validate_doh_url("https://dns.example/dns-query").is_ok());
-        assert!(DohResolver::new("https://dns.example/dns-query", None).is_ok());
+        assert!(DohResolver::new(&["https://dns.example/dns-query".to_string()], None).is_ok());
+    }
+
+    #[test]
+    fn accepts_multiple_doh_urls_for_fallback() {
+        let urls = vec![
+            "https://dns.example/dns-query".to_string(),
+            "https://223.5.5.5/dns-query".to_string(),
+        ];
+        assert!(DohResolver::new(&urls, None).is_ok());
+        assert!(DohResolver::new(&[], None).is_err());
     }
 
     #[test]
@@ -695,7 +735,7 @@ mod tests {
         for url in invalid {
             assert!(validate_doh_url(url).is_err(), "URL 应被拒绝：{url:?}");
             assert!(
-                DohResolver::new(url, None).is_err(),
+                DohResolver::new(&[url.to_string()], None).is_err(),
                 "DohResolver 应拒绝 URL：{url:?}"
             );
         }

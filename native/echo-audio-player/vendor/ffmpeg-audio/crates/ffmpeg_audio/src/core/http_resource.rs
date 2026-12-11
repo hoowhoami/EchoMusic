@@ -39,9 +39,10 @@ impl HttpResourceSession {
         } else {
             client = client.no_proxy();
         }
-        if let Some(doh_url) = options.doh_url.as_deref() {
-            let resolver = crate::core::doh::DohResolver::new(doh_url, options.proxy_url.as_deref())
-                .map_err(HttpError::Transport)?;
+        if !options.doh_urls.is_empty() {
+            let resolver =
+                crate::core::doh::DohResolver::new(&options.doh_urls, options.proxy_url.as_deref())
+                    .map_err(HttpError::Transport)?;
             client = client.dns_resolver(resolver);
         }
         if let Some(agent) = options.user_agent.filter(|agent| !agent.is_empty()) {

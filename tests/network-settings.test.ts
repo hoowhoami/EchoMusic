@@ -13,6 +13,7 @@ import {
   normalizeUserAgent,
   parseElectronResolvedProxy,
   resolveNetworkDohUrl,
+  resolveNetworkDohUrls,
   writeUserAgentHeader,
 } from '../src/shared/network.ts';
 
@@ -27,6 +28,11 @@ test('defaults to direct connection and keeps timeouts independent', () => {
 test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
   assert.equal(DEFAULT_NETWORK_SETTINGS.dohProvider, 'alidns');
   assert.equal(DEFAULT_NETWORK_SETTINGS.dohCustomUrl, '');
+  assert.deepEqual(resolveNetworkDohUrls(DEFAULT_NETWORK_SETTINGS), [
+    'https://dns.alidns.com/dns-query',
+    'https://223.5.5.5/dns-query',
+    'https://223.6.6.6/dns-query',
+  ]);
   assert.equal(resolveNetworkDohUrl(DEFAULT_NETWORK_SETTINGS), 'https://dns.alidns.com/dns-query');
   assert.equal(
     normalizeDohUrl('https://dns.example.com/dns-query'),
@@ -40,18 +46,22 @@ test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
 
   const cloudflare = normalizeNetworkSettings({ dohProvider: 'cloudflare' });
   assert.equal(cloudflare.dohProvider, 'cloudflare');
-  assert.equal(resolveNetworkDohUrl(cloudflare), 'https://cloudflare-dns.com/dns-query');
-  assert.equal(resolveNetworkDohUrl(normalizeNetworkSettings({ dohProvider: 'system' })), null);
+  assert.deepEqual(resolveNetworkDohUrls(cloudflare), [
+    'https://cloudflare-dns.com/dns-query',
+    'https://1.1.1.1/dns-query',
+    'https://1.0.0.1/dns-query',
+  ]);
+  assert.deepEqual(resolveNetworkDohUrls(normalizeNetworkSettings({ dohProvider: 'system' })), []);
   const disabled = normalizeNetworkSettings({ dohProvider: 'off' });
   assert.equal(disabled.dohProvider, 'off');
-  assert.equal(resolveNetworkDohUrl(disabled), null);
+  assert.deepEqual(resolveNetworkDohUrls(disabled), []);
 
   const custom = normalizeNetworkSettings({
     dohProvider: 'custom',
     dohCustomUrl: ' https://dns.example.com/dns-query ',
   });
   assert.equal(custom.dohCustomUrl, 'https://dns.example.com/dns-query');
-  assert.equal(resolveNetworkDohUrl(custom), 'https://dns.example.com/dns-query');
+  assert.deepEqual(resolveNetworkDohUrls(custom), ['https://dns.example.com/dns-query']);
   assert.equal(getNetworkSettingsValidationError(custom), null);
 
   const invalidCustom = normalizeNetworkSettings({

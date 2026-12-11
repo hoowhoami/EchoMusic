@@ -38,8 +38,8 @@ export type DohHttpTransport = (
   signal: AbortSignal,
 ) => Promise<{ status: number; body: Buffer }>;
 
-let endpoint: DohEndpoint | null = null;
-let endpointKey = '';
+let endpoints: DohEndpoint[] = [];
+let endpointsKey = '';
 /** 每次配置/缓存失效递增，用于丢弃切换前仍在途的查询结果。 */
 let configGeneration = 0;
 let httpTransport: DohHttpTransport | null = null;
@@ -106,37 +106,51 @@ const writeCacheEntry = (name: string, entry: CacheEntry): void => {
   }
 };
 
-/** 设置当前 DoH 地址；null 表示关闭自定义 DoH（跟随系统）。切换时清空解析缓存。 */
-export const setDohResolverConfig = (url: string | null): void => {
+/**
+ * 设置当前 DoH 地址列表；空数组表示关闭自定义 DoH（跟随系统）。
+ * 列表按顺序作为回退链，单个地址非法时跳过；切换时清空解析缓存。
+ */
+export const setDohResolverConfig = (urls: string | string[] | null): void => {
   configGeneration += 1;
   inflight.clear();
-  if (!url) {
-    endpoint = null;
-    endpointKey = '';
+  const candidates = urls == null ? [] : Array.isArray(urls) ? urls : [urls];
+  const nextEndpoints: DohEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      log.warn('[DoH] Ignoring invalid resolver URL', { host: redactDohUrlForLog(raw) });
+      continue;
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      log.warn('[DoH] Ignoring non-HTTPS resolver URL', { host: redactDohUrlForLog(raw) });
+      continue;
+    }
+    const key = parsed.toString();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    nextEndpoints.push({ url: parsed });
+  }
+  const nextKey = nextEndpoints.map((item) => item.url.toString()).join('\0');
+  if (nextKey !== endpointsKey) {
+    endpoints = nextEndpoints;
+    endpointsKey = nextKey;
     cache.clear();
-    return;
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    log.warn('[DoH] Ignoring invalid resolver URL', { host: redactDohUrlForLog(url) });
-    return;
-  }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-    log.warn('[DoH] Ignoring non-HTTPS resolver URL', { host: redactDohUrlForLog(url) });
-    return;
-  }
-  const nextKey = parsed.toString();
-  if (nextKey !== endpointKey) {
-    endpoint = { url: parsed };
-    endpointKey = nextKey;
-    cache.clear();
-    log.info('[DoH] Resolver configured', { host: redactDohUrlForLog(nextKey) });
+    if (nextEndpoints.length > 0) {
+      log.info('[DoH] Resolver configured', {
+        hosts: nextEndpoints.map((item) => redactDohUrlForLog(item.url.toString())),
+      });
+    }
   }
 };
 
-export const getDohResolverUrl = (): string | null => endpoint?.url.toString() ?? null;
+export const getDohResolverUrls = (): string[] =>
+  endpoints.map((endpoint) => endpoint.url.toString());
+
+/** 兼容旧调用：返回首个 DoH 地址；完整回退列表请使用 getDohResolverUrls。 */
+export const getDohResolverUrl = (): string | null => getDohResolverUrls()[0] ?? null;
 
 /** 清空 Node 侧 DoH 地址缓存（系统唤醒或网络切换后调用）。 */
 export const clearDohResolverCache = (): void => {
@@ -197,7 +211,7 @@ const queryDohOverHttps = (
     request.end(body);
   });
 
-const queryDoh = async (
+const queryDohOnce = async (
   endpointUrl: URL,
   name: string,
   type: number,
@@ -237,6 +251,22 @@ const queryDoh = async (
   }
 };
 
+/** 按配置顺序尝试所有 DoH 地址；任一成功即返回，全部失败时抛出首个错误。 */
+const queryDoh = async (
+  name: string,
+  type: number,
+): Promise<ReturnType<typeof parseDohResponse>> => {
+  let firstError: unknown = null;
+  for (const endpoint of endpoints) {
+    try {
+      return await queryDohOnce(endpoint.url, name, type);
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  throw firstError ?? new Error('DoH 未配置');
+};
+
 const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
   const normalized = normalizeDohHost(hostname);
   if (!normalized.name) throw createLookupError('EINVAL', hostname, 'DNS 域名为空');
@@ -250,7 +280,7 @@ const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
       { address: '::1', family: 6 },
     ];
   }
-  if (!endpoint) throw createLookupError('ENOTFOUND', hostname, 'DoH 未启用');
+  if (endpoints.length === 0) throw createLookupError('ENOTFOUND', hostname, 'DoH 未启用');
   const cached = readCacheEntry(name);
   if (cached) {
     if (cached.negative) throw createLookupError('ENOTFOUND', hostname);
@@ -261,11 +291,10 @@ const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
   const pending = inflight.get(inflightKey);
   if (pending) return pending;
 
-  const endpointUrl = endpoint.url;
   const task = (async () => {
     const results = await Promise.allSettled([
-      queryDoh(endpointUrl, name, DNS_TYPE_A),
-      queryDoh(endpointUrl, name, DNS_TYPE_AAAA),
+      queryDoh(name, DNS_TYPE_A),
+      queryDoh(name, DNS_TYPE_AAAA),
     ]);
     // 配置在查询期间变化时，旧 provider 的结果（包括负缓存）都不得生效。
     if (generation !== configGeneration) {
@@ -311,10 +340,9 @@ const resolveHostWithDoh = async (hostname: string): Promise<DohAddress[]> => {
 
 /** 启动时探测当前 DoH 配置是否可用；不修改配置、不降级。 */
 export const checkDohConnectivity = async (): Promise<{ ok: boolean; error?: string }> => {
-  const current = endpoint;
-  if (!current) return { ok: true };
+  if (endpoints.length === 0) return { ok: true };
   try {
-    const answer = await queryDoh(current.url, 'www.kugou.com', DNS_TYPE_A);
+    const answer = await queryDoh('www.kugou.com', DNS_TYPE_A);
     if (answer.addresses.length === 0) throw new Error('DoH 未返回可用地址');
     return { ok: true };
   } catch (error) {
@@ -363,4 +391,4 @@ const dohLookupImpl = (
 
 /** 供 http/https Agent 使用的 lookup 函数；未启用 DoH 时返回 undefined。 */
 export const getDohLookup = (): typeof dns.lookup | undefined =>
-  endpoint ? (dohLookupImpl as unknown as typeof dns.lookup) : undefined;
+  endpoints.length > 0 ? (dohLookupImpl as unknown as typeof dns.lookup) : undefined;

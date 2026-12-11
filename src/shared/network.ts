@@ -4,13 +4,48 @@ export type NetworkProxyMode = 'system' | 'direct' | 'auto_detect' | 'pac_script
 export type NetworkDohProvider =
   'off' | 'system' | 'cloudflare' | 'google' | 'quad9' | 'alidns' | 'dnspod' | 'custom';
 
-/** 内置 DoH 服务商列表（仅加密 DNS，不支持明文配置） */
+/** 内置 DoH 服务商列表（仅加密 DNS，不支持明文配置）；按顺序尝试多个地址回退 */
 export const NETWORK_DOH_PROVIDERS = {
-  cloudflare: { label: 'Cloudflare', url: 'https://cloudflare-dns.com/dns-query' },
-  google: { label: 'Google', url: 'https://dns.google/dns-query' },
-  quad9: { label: 'Quad9', url: 'https://dns.quad9.net/dns-query' },
-  alidns: { label: '阿里云 DNS', url: 'https://dns.alidns.com/dns-query' },
-  dnspod: { label: 'DNSPod', url: 'https://doh.pub/dns-query' },
+  alidns: {
+    label: '阿里云 DNS',
+    urls: [
+      'https://223.5.5.5/dns-query',
+      'https://dns.alidns.com/dns-query',
+      'https://223.6.6.6/dns-query',
+    ],
+  }, 
+  dnspod: {
+    label: '腾讯云 DNSPod',
+    urls: [
+      'https://1.12.12.12/dns-query',
+      'https://doh.pub/dns-query',
+      'https://120.53.53.53/dns-query',
+    ],
+  },
+  cloudflare: {
+    label: 'Cloudflare',
+    urls: [
+      'https://1.1.1.1/dns-query',
+      'https://cloudflare-dns.com/dns-query',
+      'https://1.0.0.1/dns-query',
+    ],
+  },
+  google: {
+    label: 'Google',
+    urls: [
+      'https://8.8.8.8/dns-query',
+      'https://dns.google/dns-query',
+      'https://8.8.4.4/dns-query',
+    ],
+  },
+  quad9: {
+    label: 'Quad9',
+    urls: [
+      'https://9.9.9.9/dns-query',
+      'https://dns.quad9.net/dns-query',
+      'https://149.112.112.112/dns-query',
+    ],
+  },
 } as const;
 
 export type NetworkBuiltinDohProvider = keyof typeof NETWORK_DOH_PROVIDERS;
@@ -194,14 +229,22 @@ export const normalizeDohUrl = (value: unknown): string => {
   }
 };
 
-/** 解析当前设置对应的 DoH 地址；null 表示不使用自定义 DoH（关闭或跟随系统） */
+/** 解析当前设置对应的 DoH 地址列表；空数组表示不使用自定义 DoH（关闭或跟随系统） */
+export const resolveNetworkDohUrls = (
+  settings: Pick<NetworkSettings, 'dohProvider' | 'dohCustomUrl'>,
+): string[] => {
+  if (settings.dohProvider === 'off' || settings.dohProvider === 'system') return [];
+  if (settings.dohProvider === 'custom') {
+    const url = normalizeDohUrl(settings.dohCustomUrl);
+    return url ? [url] : [];
+  }
+  return [...(NETWORK_DOH_PROVIDERS[settings.dohProvider]?.urls ?? [])];
+};
+
+/** 兼容旧调用：返回首个 DoH 地址；完整回退列表请使用 resolveNetworkDohUrls。 */
 export const resolveNetworkDohUrl = (
   settings: Pick<NetworkSettings, 'dohProvider' | 'dohCustomUrl'>,
-): string | null => {
-  if (settings.dohProvider === 'off' || settings.dohProvider === 'system') return null;
-  if (settings.dohProvider === 'custom') return normalizeDohUrl(settings.dohCustomUrl) || null;
-  return NETWORK_DOH_PROVIDERS[settings.dohProvider]?.url ?? null;
-};
+): string | null => resolveNetworkDohUrls(settings)[0] ?? null;
 
 /** 将自定义 UA 写入请求头对象，兼容 AxiosHeaders.set 与普通对象 */
 export const writeUserAgentHeader = (headers: unknown, userAgent: string): void => {

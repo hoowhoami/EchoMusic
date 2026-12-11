@@ -178,7 +178,7 @@ test('audio player registers the bridge before initialization, including after r
     '../networkSettings': { refreshNetworkSettingsFromStorage: () => ({}) },
     '../storage/persistedStores': { getPersistedRendererSettings: () => ({}) },
     '../networkPolicy': {},
-    '../dohResolver': { getDohResolverUrl: () => null },
+    '../dohResolver': { getDohResolverUrls: () => [] },
     '../../shared/audioEffectSupport': {},
   });
   const controller = new PlayerController();

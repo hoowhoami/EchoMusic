@@ -151,6 +151,46 @@ test('启动检测在 DoH 失败时返回错误且不修改配置', async () => 
   assert.equal(resolver.getDohResolverUrl(), urlBefore);
 });
 
+test('首个 DoH 地址失败时按顺序回退到后续地址', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig([
+    'https://dns.alidns.com/dns-query',
+    'https://223.5.5.5/dns-query',
+  ]);
+  assert.deepEqual(resolver.getDohResolverUrls(), [
+    'https://dns.alidns.com/dns-query',
+    'https://223.5.5.5/dns-query',
+  ]);
+  const { transport, calls } = createTransport(async (endpoint, body) => {
+    if (endpoint.hostname === 'dns.alidns.com') throw new Error('blocked');
+    const { name, type } = readQuestion(body);
+    return {
+      status: 200,
+      body: buildResponse(body.readUInt16BE(0), name, type, type === 1 ? [[93, 184, 216, 34]] : []),
+    };
+  });
+  resolver.setDohHttpTransport(transport);
+  assert.deepEqual(await resolver.checkDohConnectivity(), { ok: true });
+  assert.deepEqual(
+    calls.map(({ endpoint }) => endpoint),
+    ['https://dns.alidns.com/dns-query', 'https://223.5.5.5/dns-query'],
+  );
+});
+
+test('多 DoH 地址全部失败时返回首个错误', async () => {
+  const resolver = loadResolver();
+  resolver.setDohResolverConfig([
+    'https://first.example/dns-query',
+    'https://second.example/dns-query',
+  ]);
+  resolver.setDohHttpTransport(async (endpoint) => {
+    throw new Error(`blocked ${endpoint.hostname}`);
+  });
+  const result = await resolver.checkDohConnectivity();
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /blocked first\.example/);
+});
+
 test('IPv6 字面量不经过 DoH 查询', async () => {
   const resolver = loadResolver();
   resolver.setDohResolverConfig('https://dns.example/dns-query');

@@ -4,7 +4,7 @@ import {
   addProxyCredentialsToUrl,
   DEFAULT_NETWORK_SETTINGS,
   parseElectronResolvedProxy,
-  resolveNetworkDohUrl,
+  resolveNetworkDohUrls,
   type NetworkSettings,
 } from '../shared/network';
 import {
@@ -104,18 +104,18 @@ const ensureDohHttpTransport = () => {
 
 /** 应用安全 DNS：Chromium 全网络栈强制 DoH，并同步 Node 直连出口的解析器配置。 */
 const applyDohPolicy = async (settings: NetworkSettings) => {
-  const dohUrl = resolveNetworkDohUrl(settings);
+  const dohUrls = resolveNetworkDohUrls(settings);
   const secureDnsMode: 'off' | 'automatic' | 'secure' =
-    settings.dohProvider === 'off' ? 'off' : dohUrl ? 'secure' : 'automatic';
-  const policyKey = `${secureDnsMode}\0${dohUrl ?? ''}`;
+    settings.dohProvider === 'off' ? 'off' : dohUrls.length ? 'secure' : 'automatic';
+  const policyKey = [secureDnsMode, ...dohUrls].join('\0');
   if (policyKey === appliedDohPolicyKey) return;
   ensureDohHttpTransport();
   app.configureHostResolver({
     secureDnsMode,
-    secureDnsServers: dohUrl ? [dohUrl] : [],
+    secureDnsServers: dohUrls,
   });
   appliedDohPolicyKey = policyKey;
-  setDohResolverConfig(dohUrl);
+  setDohResolverConfig(dohUrls);
   // 切换 DNS 出口后清空各 session 的解析缓存，避免旧结果继续生效
   await Promise.allSettled(
     [...registeredSessions].map((networkSession) => networkSession.clearHostResolverCache()),
@@ -123,7 +123,11 @@ const applyDohPolicy = async (settings: NetworkSettings) => {
   log.info('[Network] Safe DNS policy applied', {
     mode: secureDnsMode,
     // 只记录脱敏后的 origin + pathname，避免自定义 DoH URL 的 query token 进入日志。
-    doh: redactDohUrlForLog(dohUrl),
+    doh:
+      dohUrls
+        .map((url) => redactDohUrlForLog(url))
+        .filter(Boolean)
+        .join(' -> ') || null,
   });
 };
 

@@ -73,8 +73,8 @@ pub struct HttpAudioSourceOptions {
     /// Header shared by probe, range requests and reconnects. Some("") omits it;
     /// None retains this library's default for callers without an explicit policy.
     pub user_agent: Option<String>,
-    /// DoH 模板；None 表示使用系统 DNS。
-    pub doh_url: Option<String>,
+    /// DoH 地址列表，按顺序回退；空列表表示使用系统 DNS。
+    pub doh_urls: Vec<String>,
 }
 
 impl Default for HttpAudioSourceOptions {
@@ -84,7 +84,7 @@ impl Default for HttpAudioSourceOptions {
             recv_timeout: RECV_TIMEOUT,
             proxy_url: None,
             user_agent: None,
-            doh_url: None,
+            doh_urls: Vec::new(),
         }
     }
 }
@@ -305,9 +305,10 @@ impl HttpAudioSource {
             // process-level HTTP_PROXY/HTTPS_PROXY environment variables override that choice.
             client_builder = client_builder.no_proxy();
         }
-        if let Some(doh_url) = options.doh_url.as_deref() {
-            let resolver = crate::core::doh::DohResolver::new(doh_url, options.proxy_url.as_deref())
-                .map_err(HttpError::Transport)?;
+        if !options.doh_urls.is_empty() {
+            let resolver =
+                crate::core::doh::DohResolver::new(&options.doh_urls, options.proxy_url.as_deref())
+                    .map_err(HttpError::Transport)?;
             client_builder = client_builder.dns_resolver(resolver);
         }
         let client = client_builder
@@ -1079,7 +1080,7 @@ mod tests {
             recv_timeout,
             proxy_url: None,
             user_agent: None,
-            doh_url: None,
+            doh_urls: Vec::new(),
         }
     }
 

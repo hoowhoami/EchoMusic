@@ -217,14 +217,33 @@ fn normalize_doh_url(value: &str) -> Result<Option<String>, String> {
     Ok(Some(raw.to_string()))
 }
 
+/// 按顺序归一化多个 DoH 地址并去重；空列表表示跟随系统 DNS。
+fn normalize_doh_urls(values: Vec<String>) -> Result<Vec<String>, String> {
+    let mut urls = Vec::with_capacity(values.len());
+    for value in values {
+        if let Some(url) = normalize_doh_url(&value)? {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    Ok(urls)
+}
+
 #[napi]
-pub fn set_doh_url(url: String) -> napi::Result<()> {
-    // 空值表示跟随系统 DNS；非空时播放器的所有 HTTP/HTTPS 域名解析只走该 DoH
-    let url = normalize_doh_url(&url).map_err(napi::Error::from_reason)?;
-    call_core_command("set-doh-url", move |runtime| {
-        runtime.config.doh_url = url;
+pub fn set_doh_urls(urls: Vec<String>) -> napi::Result<()> {
+    // 空列表表示跟随系统 DNS；非空时所有 HTTP/HTTPS 域名解析按顺序尝试这些 DoH 地址
+    let urls = normalize_doh_urls(urls).map_err(napi::Error::from_reason)?;
+    call_core_command("set-doh-urls", move |runtime| {
+        runtime.config.doh_urls = urls;
         Ok(())
     })
+}
+
+#[napi]
+pub fn set_doh_url(url: String) -> napi::Result<()> {
+    // 兼容旧接口：单地址等价于只包含一个地址的列表
+    set_doh_urls(vec![url])
 }
 
 #[napi]
@@ -239,7 +258,7 @@ pub fn set_user_agent(user_agent: String) -> napi::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_doh_url;
+    use super::{normalize_doh_url, normalize_doh_urls};
 
     #[test]
     fn accepts_valid_https_doh_urls() {
@@ -253,6 +272,23 @@ mod tests {
         );
         assert_eq!(normalize_doh_url("").expect("empty"), None);
         assert_eq!(normalize_doh_url("   ").expect("blank"), None);
+    }
+
+    #[test]
+    fn normalizes_multiple_doh_urls_and_deduplicates() {
+        assert_eq!(
+            normalize_doh_urls(vec![
+                "https://dns.example/dns-query".to_string(),
+                "https://223.5.5.5/dns-query".to_string(),
+                "https://dns.example/dns-query".to_string(),
+            ])
+            .expect("valid"),
+            vec![
+                "https://dns.example/dns-query".to_string(),
+                "https://223.5.5.5/dns-query".to_string(),
+            ]
+        );
+        assert!(normalize_doh_urls(Vec::new()).expect("empty").is_empty());
     }
 
     #[test]
