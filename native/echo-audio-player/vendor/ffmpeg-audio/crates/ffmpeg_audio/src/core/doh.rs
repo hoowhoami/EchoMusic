@@ -616,7 +616,8 @@ impl DohResolver {
         if let Ok(ip) = name.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, 0)]);
         }
-        if name == "localhost" {
+        // `.localhost` 及其子域按 RFC 6761 固定指向本机回环，与 Node 侧 dohResolver 的处理一致
+        if name == "localhost" || name.ends_with(".localhost") {
             return Ok(vec![
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
@@ -1071,6 +1072,20 @@ mod tests {
         }
         for name in ["example.com", "www.kugou.com", "localhost.localdomain.example.com"] {
             assert!(!is_private_hostname(name), "{name} 应继续只走 DoH");
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_and_its_subdomains_resolve_to_loopback_without_doh() {
+        let resolver = DohResolver::new(&["https://dns.example/dns-query".to_string()], None)
+            .expect("resolver");
+        for name in ["localhost", "audio.localhost", "Player.LOCALHOST."] {
+            let addresses = resolver.lookup(name).await.expect(name);
+            assert_eq!(addresses.len(), 2, "{name} 应解析为 IPv4 与 IPv6 回环地址");
+            assert!(
+                addresses.iter().all(|address| address.ip().is_loopback()),
+                "{name} 应解析为回环地址，实际 {addresses:?}"
+            );
         }
     }
 

@@ -26,8 +26,9 @@ const DNS_TYPE_AAAA = 28;
 /**
  * 私有/局域网域名后缀；必须与原生 doh.rs 的 PRIVATE_HOSTNAME_SUFFIXES 保持一致。
  * 这类名称公共 DoH 无法解析，交给系统解析（hosts、mDNS、路由器域名、内网搜索域）。
+ * 导出仅供两端一致性测试比对，业务代码请通过解析器使用。
  */
-const PRIVATE_HOSTNAME_SUFFIXES = [
+export const PRIVATE_HOSTNAME_SUFFIXES = [
   '.local',
   '.localdomain',
   '.lan',

@@ -46,7 +46,8 @@ This directory vendors `ffmpeg-audio` as ordinary source files, not as a Git sub
   previous one fails or after a short delay without a result, and the first success
   wins, so the total wait never exceeds a single timeout. Public
   names resolve only through DoH and never fall back to plaintext DNS, while
-  single-label names and private suffixes use the system resolver. The suffix list
+  `localhost` and its subdomains resolve to loopback and single-label names and
+  private suffixes use the system resolver. The suffix list
   must stay identical to `PRIVATE_HOSTNAME_SUFFIXES` in `src/main/dohResolver.ts`.
 - Keep the process-wide DoH cache shared by all sources and the
   `ffmpeg_audio::core::clear_doh_cache()` hook. Each source still builds its own DoH

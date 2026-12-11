@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -536,4 +537,24 @@ test('系统解析私有名称失败时返回原始错误码且不做负缓存',
   }
   assert.equal(attempts, 2, '系统解析失败不做负缓存，每次都重新交给系统');
   assert.equal(calls.length, 0, '私有名称不得发往公共 DoH');
+});
+
+test('私有域名后缀清单与原生 doh.rs 保持一致', () => {
+  const resolver = loadResolver();
+  const rust = readFileSync(
+    new URL(
+      '../native/echo-audio-player/vendor/ffmpeg-audio/crates/ffmpeg_audio/src/core/doh.rs',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const block = /const PRIVATE_HOSTNAME_SUFFIXES:\s*\[&str; \d+\] = \[([\s\S]*?)\];/.exec(rust);
+  assert.ok(block, '应能在 doh.rs 中找到私有域名后缀清单');
+  const rustSuffixes = [...block[1].matchAll(/"(\.[a-z.]+)"/g)].map(([, suffix]) => suffix);
+  assert.ok(rustSuffixes.length > 0, '应能从 doh.rs 中提取到私有域名后缀');
+  assert.deepEqual(
+    [...resolver.PRIVATE_HOSTNAME_SUFFIXES],
+    rustSuffixes,
+    'Node 与原生解析器的私有域名后缀清单必须一致',
+  );
 });
