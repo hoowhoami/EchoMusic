@@ -1522,6 +1522,7 @@ test('manual embedded selection survives persisted restart without changing anot
       vue: vueForPersist,
       '../../shared/storePersistence': persistence,
       '@/utils/logger': { warn() {} },
+      '@/utils/windowSurface': { isWallpaperSurface: () => false },
     },
     runtimeWindow,
   );
