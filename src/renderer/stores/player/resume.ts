@@ -654,9 +654,13 @@ export const dedupeAlbumAudiobookScopes = (state: ResumeState): void => {
   }
   upgradeLegacyPositions(state);
   // 旧版本遗留的同 id 双桶不一定按时间排好序：[0] 只是插入顺序的第一条，
-  // 按 updatedAt 取最大才是「较新」的那条记录线。
+  // 按 updatedAt 取最大才是「较新」的那条记录线。缺失按 0 算（缺失不再恒输给有值）、
+  // 严格大于（相等保住靠前的——resumeScopes 是 unshift 插入、最新在前），
+  // 与 newestLineOf 的防御式口径一致。
   const newest = (list: PlayerState['resumeScopes']): PlayerState['resumeScopes'][number] =>
-    list.reduce((keep, scope) => (scope.updatedAt >= keep.updatedAt ? scope : keep));
+    list.reduce((keep, scope) =>
+      Number(scope.updatedAt ?? 0) > Number(keep.updatedAt ?? 0) ? scope : keep,
+    );
   for (const [id, scopes] of byId) {
     if (scopes.length < 2) continue;
     const alive = scopes.filter((scope) => {

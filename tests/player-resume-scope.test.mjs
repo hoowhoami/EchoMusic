@@ -256,6 +256,34 @@ test('双桶都找不到记录线时，回退到按 updatedAt 留新的', () => 
   );
 });
 
+test('双桶一边缺 updatedAt：缺失按 0 算，留有较新时间的那条', () => {
+  const state = fresh();
+  state.resumeScopes.push(
+    { ...scope('album', '100', '5'), updatedAt: undefined },
+    { ...scope('audiobook', '100', '6'), updatedAt: 200 },
+  );
+  resume.dedupeAlbumAudiobookScopes(state);
+  assert.deepEqual(
+    state.resumeScopes.map((item) => item.kind + ':' + item.id),
+    ['audiobook:100'],
+    '缺失的 updatedAt 不能靠 >= 恒 false 赢过有值的',
+  );
+});
+
+test('双桶 updatedAt 相等：留数组靠前那条（unshift 插入、最新在前）', () => {
+  const state = fresh();
+  state.resumeScopes.push(
+    { ...scope('album', '100', '5'), updatedAt: 100 },
+    { ...scope('audiobook', '100', '6'), updatedAt: 100 },
+  );
+  resume.dedupeAlbumAudiobookScopes(state);
+  assert.deepEqual(
+    state.resumeScopes.map((item) => item.kind + ':' + item.id),
+    ['album:100'],
+    '相等时严格大于不成立，保住靠前的',
+  );
+});
+
 test('换账号时续播桶整体换装，旧账号数据进 vault', () => {
   const state = fresh();
   state.resumeVault = {};
