@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
 
-// 绘制帧率是连续值（滑杆 30–240 逐帧），省电档按 20% 自动算。
+// 绘制帧率是连续值（滑杆 30–240 逐帧），每块屏可各配一档。
 function load(file) {
   const module = { exports: {} };
   const source = transformSync(readFileSync(new URL(file, import.meta.url), 'utf8'), {
@@ -16,7 +16,7 @@ function load(file) {
   return module.exports;
 }
 
-const { frameRateOf, normalizeWallpaperSettings, occludedFpsOf, reconcileFrameRates } = load(
+const { frameRateOf, normalizeWallpaperSettings, reconcileFrameRates } = load(
   '../src/shared/wallpaper.ts',
 );
 
@@ -48,13 +48,6 @@ test('什么档位都没存的老配置落成默认 60 帧', () => {
   const settings = normalizeWallpaperSettings({});
   assert.equal(settings.frameRate, 60);
   assert.deepEqual(settings.frameRates, {});
-});
-
-test('省电档按当前帧率的 20% 四舍五入', () => {
-  assert.equal(occludedFpsOf(144), 29);
-  assert.equal(occludedFpsOf(240), 48);
-  assert.equal(occludedFpsOf(30), 6);
-  assert.equal(occludedFpsOf(1), 1);
 });
 
 test('刷新率是瞬时读数，不拿来改写用户设的帧率', () => {

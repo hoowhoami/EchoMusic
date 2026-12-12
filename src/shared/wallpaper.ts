@@ -76,21 +76,14 @@ export const getWallpaperPalette = (key: WallpaperPaletteKey | undefined): Wallp
 export const WALLPAPER_MIN_FPS = 30;
 export const WALLPAPER_MAX_FPS = 240;
 
-/** 桌面被挡住时的省电档 = 当前帧率的 20%，跟着设置走，不再单独配一档。 */
-export const WALLPAPER_OCCLUDED_RATIO = 0.2;
-
-/** 省电档帧率：四舍五入到整数，最低 1 帧（0 会被当成暂停）。 */
-export const occludedFpsOf = (fps: number): number =>
-  Math.max(1, Math.round(fps * WALLPAPER_OCCLUDED_RATIO));
-
 /** 把任意来源的帧率夹进量程；非数字按默认档处理前的兜底由调用方决定。 */
 export const clampFrameRate = (fps: number): number =>
   Math.min(WALLPAPER_MAX_FPS, Math.max(WALLPAPER_MIN_FPS, Math.round(fps)));
 
 /**
  * 下发给插件的节奏帧率：0 表示不限（主窗口，或壁纸没开帧率预算）。
- * 与 clampFrameRate 的区别是不能把 0 抬成 30 —— 省电档本身可能只有几帧，
- * 而「不限」必须能和「很低的帧率」区分开。
+ * 与 clampFrameRate 的区别是不能把 0 抬成 30 —— 「不限」必须能和「停画（frozen）」
+ * 区分开，暂停时 fps 仍带原设定值，由 frozen 表示停。
  */
 export const paceFpsOf = (fps: number): number =>
   Number.isFinite(fps) && fps > 0 ? Math.min(WALLPAPER_MAX_FPS, Math.round(fps)) : 0;
@@ -123,7 +116,7 @@ export interface WallpaperSettings {
   pauseBehavior: WallpaperPauseBehavior;
   /**
    * 全局默认绘制帧率（帧/秒）。档位不再是固定几档，滑杆连续取值；
-   * 桌面被挡住时的省电档按这个数的 20% 自动算。
+   * 前台窗口最大化时停画，其余时间按这个帧率跑。
    */
   frameRate: number;
   /**
@@ -160,28 +153,17 @@ export interface WallpaperDisplay {
   primary: boolean;
 }
 
-/** 歌词区域在壁纸窗口里的位置（CSS 像素，相对窗口左上角）。 */
-export interface WallpaperLyricRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  /** 窗口的 devicePixelRatio，主进程换算屏幕物理像素时用。 */
-  dpr: number;
-}
-
 /** 主进程回给渲染层的壁纸运行状态。 */
 export interface WallpaperState {
   enabled: boolean;
   supported: boolean;
   attached: boolean;
   activeDisplayIds: string[];
-  coverage: number;
   /** 当前生效的帧率；0 表示暂停绘制。 */
   frameRate: number;
   /** 每块屏当前生效的帧率（显示器 id → 帧/秒），0 表示这块屏暂停绘制。 */
   activeFrameRates: Record<string, number>;
-  /** 每块屏当前为 0 帧的原因（covered/occluded/paused/fullscreen），供设置页说清楚为什么停了。 */
+  /** 每块屏当前为 0 帧的原因（maximized/paused/fullscreen），供设置页说清楚为什么停了。 */
   activeReasons: Record<string, string>;
   /** 当前策略原因，便于渲染层决定是否冻结动画。 */
   reason: string;

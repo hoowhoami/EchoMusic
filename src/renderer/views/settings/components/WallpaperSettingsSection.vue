@@ -12,7 +12,6 @@ import {
   WALLPAPER_MIN_FPS,
   WALLPAPER_PALETTES,
   frameRateOf,
-  occludedFpsOf,
   type WallpaperPaletteKey,
   type WallpaperSettings,
   type WallpaperState,
@@ -59,26 +58,24 @@ const setDisplayRate = (display: WallpaperState['displays'][number], value: numb
   void setSettings({ frameRates: { [display.id]: next } });
 };
 const formatFrameRate = (value: number) => `${value} 帧`;
-// 一行三个数按「设定 → 节能 → 当前」排：先看你能调的，再看自动降的，最后看实际跑的。
+// 一行两个数按「设定 → 当前」排：设定是你调的，当前是实际在跑的。
 const frameHint = (display: WallpaperState['displays'][number]) => {
   const rate = rateOf(display);
   // 没勾选这块屏时壁纸根本不在上面画，报「暂停」会让人以为是自己按了暂停。
   if (!displayIds.value.includes(display.id)) return `设定 ${rate} 帧 · 未在这块屏显示`;
   const live = activeRates.value[display.id] ?? 0;
-  // 0 帧要分开说：被窗口挡住还是暂停播放，用户要做的事完全不一样。
+  // 0 帧要分开说：前台最大化、全屏还是暂停播放，用户要做的事完全不一样。
   const still = () => {
     switch (activeReasons.value[display.id]) {
-      case 'covered':
-        return '被窗口挡住';
-      case 'occluded':
-        return '被遮挡';
+      case 'maximized':
+        return '前台窗口最大化';
       case 'fullscreen':
         return '全屏中';
       default:
         return '暂停';
     }
   };
-  return `设定 ${rate} 帧 · 节能 ${occludedFpsOf(rate)} 帧 · 当前 ${live > 0 ? `${live} 帧` : still()}`;
+  return `设定 ${rate} 帧 · 当前 ${live > 0 ? `${live} 帧` : still()}`;
 };
 // 「仅歌词」画面质感的可调参数：中心压暗、边缘压暗、压暗曲线与粒子数量/大小
 type TextureNumericKey =

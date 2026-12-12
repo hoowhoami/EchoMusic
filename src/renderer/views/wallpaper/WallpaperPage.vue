@@ -8,7 +8,6 @@ import { setRenderFrameRate } from '@/utils/frameBudget';
 import { setWallpaperFrameMode } from '@/wallpaper/frameContract';
 import { resolvePaintFrame, type WallpaperPaintInput } from '@/wallpaper/paintMode';
 import { startPluginFrameGate } from '@/wallpaper/pluginFrameGate';
-import { lyricRegionKey, shouldReportLyricRegion } from '@/wallpaper/lyricRegion';
 import { pluginRuntimeState } from '@/plugins/runtime';
 import WallpaperDim from './WallpaperDim.vue';
 import { hexColor, mixRgbColor, parseHexColor } from '@/utils/color';
@@ -49,14 +48,13 @@ const lyricColor = computed(() =>
   settings.value.contentMode === 'lyric' ? palette.value.lyric : undefined,
 );
 // 壁纸看不见的时候整页冻结：停掉浮尘的绘制循环、歌词的逐帧刷新和全部 CSS 动画，
-// 合成器没有新帧可画。三种情况 —— 桌面被整块盖住（全屏 / 最大化应用，窗口已被
-// 隐藏）、暂停且不显示壁纸（画面停在最后一句）、暂停且关闭壁纸。
-// 降帧只减少提交次数，绘制与动画本身还在，所以看不见时直接冻住更省。
+// 合成器没有新帧可画。三种情况 —— 前台窗口最大化（整块屏被盖住）、暂停且不显示
+// 壁纸（画面停在最后一句）、暂停且关闭壁纸。只是有窗口遮挡不冻结。
 const frozen = computed(() => {
   const reason = state.value?.reason;
   if (!reason || reason === 'disabled' || reason === 'detached') return true;
-  // 歌词区域被窗口盖住大半：画面冻在原地，等窗口挪开再续上。
-  if (reason === 'covered') return true;
+  // 前台窗口最大化：整块屏被盖住，冻在最后一帧。
+  if (reason === 'maximized') return true;
   // 暂停：两种情况都要冻住 —— 'freeze' 是要把画面停在最后一句，'hide' 是窗口本就隐藏。
   if (reason === 'paused') return true;
   return false;
@@ -210,48 +208,8 @@ onUnmounted(() => {
   stopPluginFrameGate = null;
 });
 
-// 歌词区域上报：省电判定看的是「歌词那块地方有没有被窗口盖住」，所以要告诉主进程
-// 它现在在屏幕上的哪儿。每秒读一次布局，位置/尺寸变了才发，避免无意义的 IPC。
-const LYRIC_REGION_SELECTORS = [
-  // 真正装歌词的那一列；没有它时再退回各皮肤的外层容器。
-  '.lyric-scroller',
-  '.amll-player-area',
-  '.lyric-side',
-  '.portrait-lyric-area',
-  '.lyric-mode',
-  '.lyric-page',
-];
-const measureLyricRegion = () => {
-  const dpr = window.devicePixelRatio || 1;
-  for (const selector of LYRIC_REGION_SELECTORS) {
-    const rect = document.querySelector(selector)?.getBoundingClientRect();
-    if (rect && rect.width > 0 && rect.height > 0) {
-      return { left: rect.left, top: rect.top, width: rect.width, height: rect.height, dpr };
-    }
-  }
-  // 还没渲染出歌词：报空区域，原生侧按「没被挡住」处理。
-  return { left: 0, top: 0, width: 0, height: 0, dpr };
-};
-let lyricRegionTimer: ReturnType<typeof setInterval> | null = null;
-let lastLyricRegion = '';
-const reportLyricRegion = (force = false) => {
-  const region = measureLyricRegion();
-  const key = lyricRegionKey(region);
-  if (!shouldReportLyricRegion(lastLyricRegion, key, force)) return;
-  lastLyricRegion = key;
-  void window.electron.wallpaper.setLyricRect(region).catch(() => undefined);
-};
-
-// 冻结启停同时是「布局可能已经变了但不再测量」的时刻：强制重报一次，
-// 主进程手里的歌词矩形不会停在冻结前的旧坐标上。
-watch(frozen, () => reportLyricRegion(true));
-
 let disposeState: (() => void) | null = null;
 let disposeSync: (() => void) | null = null;
-
-// 主进程改过窗口尺寸（换分辨率、换屏、缩放变化）后，之前上报的屏幕坐标全部失效，
-// 而布局本身可能没变、去重键照样命中，所以强制重报一次。
-const handleWindowResize = () => reportLyricRegion(true);
 
 // 壁纸窗口是桌面层上的一层画面：html/body/#app 必须透明，
 // 否则「仅歌词」的样式再透也透不出桌面。与桌面歌词、Mini 播放器同一套做法。
@@ -374,13 +332,6 @@ onMounted(async () => {
   window.addEventListener(PLUGIN_LYRICS_EVENT, handlePluginLyrics);
   requestPluginLyrics();
   disposeSync = connectWallpaperSync();
-  reportLyricRegion();
-  // 冻结时画面和布局都不动，周期测量只会白白唤起一次布局；冻结的启停本身
-  // 由下面那条 watch 强制重报，主进程手里始终是当前矩形。
-  lyricRegionTimer = setInterval(() => {
-    if (!frozen.value) reportLyricRegion();
-  }, 1000);
-  window.addEventListener('resize', handleWindowResize);
   // 先订阅再取基线：反过来的话，两者之间发生的那一次状态变化会永久丢掉，
   // 这块屏就一直停在初始帧率/初始冻结态，直到下一次策略变化才恢复。
   let receivedLiveState = false;
@@ -397,15 +348,12 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
-  window.removeEventListener('resize', handleWindowResize);
   window.removeEventListener(PLUGIN_LYRICS_EVENT, handlePluginLyrics);
   clearPluginLyricsTimer();
   clearPluginLyricsRetry();
   pendingPluginLyrics = false;
   document.body.classList.remove('wallpaper-plugin-lyrics');
   document.body.classList.remove('wallpaper-warming');
-  if (lyricRegionTimer) clearInterval(lyricRegionTimer);
-  lyricRegionTimer = null;
   clearWarmUpTimers();
   setPageFrozen(false);
   setWindowClass(false);

@@ -47,7 +47,7 @@ ctx.events.on('favoritechange', (snapshot) => {
 
 ## 壁纸帧率契约
 
-壁纸窗口的每屏帧率、省电档与被遮挡时的冻结由宿主决定。插件自绘的画面不会自动受这些限制，宿主把设定公开成契约（`page.state.view.frame` 与 `echomusic:wallpaper-frame` 事件）由插件遵守；用 `ctx.graphics` 托管动画循环的插件已自动生效。字段与接入方式见 [壁纸帧率契约](wallpaper-frame-contract.md)。
+壁纸窗口的每屏帧率、前台最大化时的冻结由宿主决定。插件自绘的画面不会自动受这些限制，宿主把设定公开成契约（`page.state.view.frame` 与 `echomusic:wallpaper-frame` 事件）由插件遵守；用 `ctx.graphics` 托管动画循环的插件已自动生效。字段与接入方式见 [壁纸帧率契约](wallpaper-frame-contract.md)。
 
 壁纸里的歌词归属同样由契约决定：宿主派发 `echomusic:wallpaper-mode` 询问当前内容模式，插件用 `echomusic:wallpaper-lyrics` 回 `{ available: true }` 才算接管；不回话、回 `false` 或 3 秒内没回应，宿主都保留自己的歌词页。契约细节见 [歌词接管契约](wallpaper-frame-contract.md#歌词接管契约)。
 

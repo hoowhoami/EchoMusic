@@ -14,11 +14,8 @@ export interface WallpaperSurface {
   displayId: string;
   win: BrowserWindow;
   monitor: NativeWallpaperMonitor | null;
-  coverage: number;
-  /** 歌词区域被窗口盖住的比例。 */
-  lyricCoverage: number;
-  /** 渲染层最近一次上报的歌词区域（屏幕物理像素）；没上报过就是 null。 */
-  lyricRect: { x: number; y: number; width: number; height: number } | null;
+  /** 这块屏的前台窗口当前是否最大化：是的话整块屏被盖住，壁纸停画。 */
+  foregroundMaximized: boolean;
   /** 壁纸里的插件自绘画面没接帧率契约：冻结时宿主只能把窗口一起收起来。 */
   pluginFrameUnsupported: boolean;
   /** 这块屏当前的省电档位；每块屏各算各的。 */
@@ -34,10 +31,9 @@ export interface WallpaperSurface {
   applied: { frameRate: number; visible: boolean; reason: WallpaperFramePolicy['reason'] } | null;
 }
 
-export interface WallpaperOcclusionEvent {
+export interface WallpaperMonitorEvent {
   displayId: string;
-  coverage: number;
-  lyricCoverage: number;
+  foregroundMaximized: boolean;
 }
 
 /** 等首帧的上限：dev 下壁纸窗口要重新加载整个前端，不能无限期等。 */
@@ -46,8 +42,8 @@ const FIRST_PAINT_TIMEOUT_MS = 1500;
 const ATTACH_SETTLE_MS = 60;
 /** 挂上之后复摆的时机（毫秒）：覆盖「挂上 → 首帧 → 缩放稳定」这段窗口期。 */
 const ATTACH_RESTACK_DELAYS_MS = [60, 400, 1200];
-/** 原生遮挡扫描的间隔，桌面被窗口挡住靠它发现。 */
-const OCCLUSION_POLL_MS = 500;
+/** 前台状态轮询间隔：前台窗口最大化后，壁纸整块被盖住靠它发现。 */
+const FOREGROUND_POLL_MS = 500;
 
 /**
  * 壁纸在该显示器上应占的矩形：左右按整屏算（工作区左右会被桌面浮窗挤掉几像素，
@@ -121,7 +117,7 @@ const waitForFirstPaint = (win: BrowserWindow): Promise<void> =>
 
 export const createWallpaperSurface = async (
   display: Display,
-  onOcclusion: (event: WallpaperOcclusionEvent) => void,
+  onMonitorState: (event: WallpaperMonitorEvent) => void,
   /** 窗口被系统销毁（桌面层重建）时回调，由主进程决定重建。 */
   onLost: () => void,
 ): Promise<WallpaperSurface | null> => {
@@ -174,9 +170,7 @@ export const createWallpaperSurface = async (
     displayId: String(display.id),
     win: candidate,
     monitor: null,
-    coverage: 0,
-    lyricCoverage: 0,
-    lyricRect: null,
+    foregroundMaximized: false,
     policy: null,
     attached: false,
     rect: bounds,
@@ -230,20 +224,17 @@ export const createWallpaperSurface = async (
       }, delay);
       surface.win.once('closed', () => clearTimeout(timer));
     }
-    surface.monitor = new native.WallpaperMonitor(handle, OCCLUSION_POLL_MS, (state) => {
+    surface.monitor = new native.WallpaperMonitor(handle, FOREGROUND_POLL_MS, (state) => {
       // 只认明确的 false：原生模块版本不一致时字段可能读成 undefined，
       // 用 !state.alive 会把它当成窗口没了，进而每 5 秒重建一次。
       if (state.alive === false) {
         onLost();
         return;
       }
-      surface.coverage = state.coverage;
-      surface.lyricCoverage = state.lyricCoverage ?? 0;
-      onOcclusion({
+      surface.foregroundMaximized = state.foregroundMaximized === true;
+      onMonitorState({
         displayId: surface.displayId,
-        coverage: state.coverage,
-        // 旧原生模块没有这个字段时按 0 处理：宁可满帧，也不要误降帧。
-        lyricCoverage: state.lyricCoverage ?? 0,
+        foregroundMaximized: surface.foregroundMaximized,
       });
     });
   } catch (error) {
@@ -284,10 +275,6 @@ export const resizeWallpaperSurface = (surface: WallpaperSurface, display: Displ
   surface.rect = bounds;
   surface.nativeRect = displayPhysicalBounds(display);
   surface.scaleFactor = scaleOf(display);
-  // 换分辨率/缩放/任务栏显隐之后，「相对窗口」的布局没有变，渲染层不会主动重报，
-  // 旧的歌词屏幕矩形就不再成立：先作废，让渲染层按新几何再报一次。
-  surface.lyricRect = null;
-  surface.monitor?.setLyricRect(0, 0, 0, 0);
   if (!surface.attached) {
     // 还没挂到桌面层时它就是普通顶层窗口，交给 Electron 摆。
     surface.win.setBounds(bounds);
@@ -332,7 +319,7 @@ export const destroyWallpaperSurface = (surface: WallpaperSurface): void => {
   try {
     surface.monitor?.stop();
   } catch (error) {
-    log.warn('[Wallpaper] 停止遮挡监控失败:', error);
+    log.warn('[Wallpaper] 停止前台状态监控失败:', error);
   }
   surface.monitor = null;
   const native = getNativeWallpaper();

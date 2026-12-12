@@ -29,7 +29,7 @@ const setReady = (value: boolean) => {
   emit('ready', value);
 };
 // 页面冻结时一帧都不画：冻结的意义就是让合成器没有新帧可提交，
-// 这里若继续 requestAnimationFrame，省电档等于没生效。
+// 这里若继续 requestAnimationFrame，冻结等于没生效。
 const canRun = () =>
   mounted && active && props.enabled && !document.hidden && !contextLost && !isPageFrozen();
 const stopFrames = () => {

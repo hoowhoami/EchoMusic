@@ -57,8 +57,6 @@ test('下发给插件的帧率保留 0 表示不限，且不超过量程', () =>
   assert.equal(shared.paceFpsOf(144), 144);
   assert.equal(shared.paceFpsOf(59.6), 60);
   assert.equal(shared.paceFpsOf(1000), shared.WALLPAPER_MAX_FPS);
-  // 省电档不能被抬到最小量程，否则「挡住的 29 帧」会变成「30 帧」
-  assert.equal(shared.paceFpsOf(shared.occludedFpsOf(144)), 29);
   assert.notEqual(shared.paceFpsOf(0), shared.clampFrameRate(0));
 });
 

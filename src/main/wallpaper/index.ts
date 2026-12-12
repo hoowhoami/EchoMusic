@@ -21,20 +21,17 @@ import {
   resolveDisplays,
   surfaceRefreshRate,
   surfaceMatchesDisplay,
-  type WallpaperOcclusionEvent,
+  type WallpaperMonitorEvent,
   type WallpaperSurface,
 } from './window';
 import { resolveWallpaperFrame, type WallpaperFramePolicy } from './policy';
-import { resolveLyricRect } from './lyricRect';
 import {
   DEFAULT_WALLPAPER_SETTINGS,
   frameRateOf,
-  occludedFpsOf,
   normalizeWallpaperSettings,
   reconcileFrameRates,
   pickDisplayIds,
   type WallpaperDisplay,
-  type WallpaperLyricRect,
   type WallpaperSettings,
   type WallpaperState,
 } from '../../shared/wallpaper';
@@ -183,7 +180,6 @@ const state = (): WallpaperState => {
     attached: surfaces.size > 0,
     activeDisplayIds: activeDisplayIds(),
     // 每块屏各算各的档位，这里报第一块屏的状态给设置页展示。
-    coverage: surface?.coverage ?? 0,
     frameRate: surface?.policy?.frameRate ?? lastPolicy?.frameRate ?? 0,
     activeFrameRates: activeFrameRates(),
     activeReasons: activeReasons(),
@@ -194,13 +190,11 @@ const state = (): WallpaperState => {
 };
 
 /**
- * 单块屏自己的状态。壁纸窗口只能按自己那块屏的档位决定冻结与降帧：
- * 之前所有窗口共用「代表屏」那份快照，多屏时副屏会照主屏的档位渲染 ——
- * 主屏被判 covered/occluded，副屏自己整块被盖住也照样全速跑。
+ * 单块屏自己的状态。每块屏只看「它自己那块屏上的前台窗口是否最大化」：
+ * 主屏前台最大化不该让副屏跟着停画。
  */
 const surfaceState = (surface: WallpaperSurface): WallpaperState => ({
   ...state(),
-  coverage: surface.coverage,
   frameRate: surface.policy?.frameRate ?? lastPolicy?.frameRate ?? 0,
   reason: surface.policy?.reason ?? lastPolicy?.reason ?? 'disabled',
 });
@@ -246,30 +240,24 @@ const applyPolicy = () => {
   for (const surface of surfaces.values()) {
     if (surface.win.isDestroyed()) continue;
     // 帧率按屏取：同一个数摆到刷新率不同的屏上，高出来的那部分就纯空烧。
-    // 省电档跟着设置值走（20%），不再单独配一档。
     const playingFps = capByRefresh(frameRateOf(settings, surface.displayId), surface);
-    // 一块屏被挡住、被全屏，不代表另一块屏也要跟着降帧：各用各的状态算。
+    // 一块屏的前台最大化、被全屏，不代表另一块屏也要跟着停画：各用各的状态算。
     const policy = resolveWallpaperFrame({
       enabled,
       attached: surface.attached,
       playing,
-      coverage: surface.coverage,
-      lyricCoverage: surface.lyricCoverage,
-      lyricRegionKnown: surface.lyricRect !== null,
+      foregroundMaximized: surface.foregroundMaximized,
       pauseBehavior: settings.pauseBehavior,
       playingFps,
-      occludedFps: capByRefresh(occludedFpsOf(playingFps), surface),
-      // 带上上一轮的档位：冻结/降帧的退出阈值比进入阈值低（滞回），
-      // 否则窗口压在阈值上动一下就会冻结→解冻→冻结地抖。
-      previousReason: surface.policy?.reason,
     });
     // 插件自绘的壁纸（3D 皮肤那类）跑自己的渲染循环，宿主冻住的只是宿主自己的画：
     // 插件照旧全速跑，实测 143 帧/秒。这种插件只能靠「窗口看不见」来止住，所以
-    // 判定为停在原地时连窗口一起收起来。接了帧率契约的插件会回 ack，不会走到这里。
-    // 暂停 + 保留画面（pauseBehavior='freeze'）刻意不收：用户要的是画面留在桌面上，
-    // 隐藏窗口会把整张壁纸一起抹掉；不受控插件在这段时间继续动画是已知取舍。
+    // 前台最大化、整块屏被盖住时连窗口一起收起来。接了帧率契约的插件会回 ack，
+    // 不会走到这里。暂停 + 保留画面（pauseBehavior='freeze'）刻意不收：用户要的是
+    // 画面留在桌面上，隐藏窗口会把整张壁纸一起抹掉；不受控插件在这段时间继续动画
+    // 是已知取舍。
     const effective =
-      surface.pluginFrameUnsupported && policy.reason === 'covered'
+      surface.pluginFrameUnsupported && policy.reason === 'maximized'
         ? { ...policy, visible: false }
         : policy;
     surface.policy = effective;
@@ -369,12 +357,11 @@ const stopFullscreenWatch = () => {
   fullscreenSuppressed = false;
 };
 
-/** 某块屏的遮挡情况变了：只更新那块屏自己的状态，再统一重算。 */
-const handleOcclusion = (event: WallpaperOcclusionEvent) => {
+/** 某块屏的前台状态变了：只更新那块屏自己的状态，再统一重算。 */
+const handleMonitorState = (event: WallpaperMonitorEvent) => {
   const surface = surfaces.get(event.displayId);
   if (!surface) return;
-  surface.coverage = event.coverage;
-  surface.lyricCoverage = event.lyricCoverage;
+  surface.foregroundMaximized = event.foregroundMaximized;
   applyPolicy();
 };
 
@@ -510,7 +497,7 @@ const createSurfacesFor = async (displays: Display[]) => {
     // 每个窗口都要单独加载一遍前端页面，串行会把启动时间乘以屏幕块数，这里并行建。
     created = await Promise.all(
       targets.map((display) =>
-        createWallpaperSurface(display, handleOcclusion, () =>
+        createWallpaperSurface(display, handleMonitorState, () =>
           handleSurfaceLost(String(display.id)),
         ),
       ),
@@ -761,25 +748,6 @@ export const registerWallpaperHandlers = (): void => {
     applyPolicy();
     return null;
   });
-  // 壁纸窗口上报「歌词区域」在屏幕上的位置：省电判定看的是这块地方有没有被盖住，
-  // 而不是整块屏。挂载完成前也会先报一次，那时还找不到窗口，忽略即可。
-  ipcRegistry.registerHandler('wallpaper:set-lyric-rect', (event, rect: WallpaperLyricRect) => {
-    const surface = Array.from(surfaces.values()).find(
-      (item) => !item.win.isDestroyed() && item.win.webContents.id === event.sender.id,
-    );
-    if (!surface) return null;
-    if (!rect || typeof rect !== 'object') throw new Error('Invalid lyric rect');
-    // 有限值校验、物理像素换算与屏幕范围收敛都在 resolveLyricRect 里：
-    // 坏值按「没有歌词区域」处理，原生侧不会拿到 NaN 或溢出 i32 的坐标。
-    surface.lyricRect = resolveLyricRect(rect, surface.nativeRect);
-    surface.monitor?.setLyricRect(
-      surface.lyricRect?.x ?? 0,
-      surface.lyricRect?.y ?? 0,
-      surface.lyricRect?.width ?? 0,
-      surface.lyricRect?.height ?? 0,
-    );
-    return null;
-  });
   // screen / powerMonitor 只能在 app ready 之后使用，注册时应用还没就绪。
   void app.whenReady().then(() => {
     // 显示器增删/缩放变化时按当前设置重挂一遍。
@@ -816,7 +784,7 @@ export const registerWallpaperHandlers = (): void => {
       destroyAll();
       broadcastState();
     });
-    // 唤醒后按当前设置整批重建，并重新判断遮挡。
+    // 唤醒后按当前设置整批重建，并重新判断前台状态。
     powerMonitor.on('resume', () => {
       suspended = false;
       lastPolicy = null;

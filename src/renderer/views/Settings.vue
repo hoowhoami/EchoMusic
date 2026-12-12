@@ -213,8 +213,8 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '壁纸歌词',
       'Wallpaper',
       '显示器',
-      '遮挡',
-      '降帧',
+      '前台最大化',
+      '节流',
     ],
   },
   {

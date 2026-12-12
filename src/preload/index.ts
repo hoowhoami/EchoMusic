@@ -13,7 +13,7 @@ import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playe
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
 import type { MediaCapabilitiesInfo } from '../shared/mediaCapabilities';
 import type { TaskbarLyricSettings, TaskbarLyricState } from '../shared/taskbar';
-import type { WallpaperLyricRect, WallpaperSettings, WallpaperState } from '../shared/wallpaper';
+import type { WallpaperSettings, WallpaperState } from '../shared/wallpaper';
 import type { BootInfo } from '../shared/system';
 import type { SleepTimerAction, SleepTimerActionResult } from '../shared/sleepTimer';
 import type {
@@ -742,8 +742,6 @@ contextBridge.exposeInMainWorld('electron', {
       invokeWithPlainPayload<WallpaperState>('wallpaper:set-enabled', enabled),
     setSettings: (settings: Partial<WallpaperSettings>) =>
       invokeWithPlainPayload<WallpaperState>('wallpaper:set-settings', settings),
-    setLyricRect: (rect: WallpaperLyricRect) =>
-      invokeWithPlainPayload<null>('wallpaper:set-lyric-rect', rect),
     reportPluginFrameSupport: (supported: boolean) =>
       invokeWithPlainPayload<null>('wallpaper:plugin-frame-support', supported),
     onStateChange: (callback: (state: WallpaperState) => void) => {

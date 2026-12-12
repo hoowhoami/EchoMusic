@@ -147,18 +147,14 @@ export function getNativeTaskbarLyric(): NativeTaskbarLyric | null {
   return taskbarLyric ?? null;
 }
 
-export interface NativeWallpaperOcclusion {
-  /** 屏幕上所有窗口（矩形并集）覆盖这块屏的比例。 */
-  coverage: number;
-  /** 同一批窗口盖住「歌词区域」的比例。 */
-  lyricCoverage: number;
+export interface NativeWallpaperMonitorState {
+  /** 前台窗口就在这块屏上、且处于最大化：整块屏被盖住，壁纸可以停画。 */
+  foregroundMaximized: boolean;
   /** 窗口句柄是否还有效；桌面层重建后子窗口会被销毁。 */
   alive: boolean;
 }
 
 export interface NativeWallpaperMonitor {
-  /** 上报歌词区域（屏幕物理像素）；宽或高传 0 表示当前没有歌词区域。 */
-  setLyricRect(x: number, y: number, width: number, height: number): void;
   setInterval(intervalMs: number): void;
   stop(): void;
 }
@@ -171,7 +167,7 @@ export interface NativeWallpaper {
   WallpaperMonitor: new (
     handle: string,
     intervalMs: number,
-    callback: (state: NativeWallpaperOcclusion) => void,
+    callback: (state: NativeWallpaperMonitorState) => void,
   ) => NativeWallpaperMonitor;
   /** 当前是否有独占全屏程序（D3D 全屏 / 演示模式）；不需要任何窗口句柄。 */
   isExclusiveFullscreen?: () => boolean;

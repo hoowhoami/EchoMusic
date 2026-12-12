@@ -70,10 +70,8 @@ const surfaceOf = (rect) => ({
     isDestroyed: () => false,
     getNativeWindowHandle: () => Buffer.from([0x2a, 0x00, 0x00, 0x00]),
   },
-  monitor: { setLyricRect() {} },
-  coverage: 0,
-  lyricCoverage: 0,
-  lyricRect: { x: 0, y: 1000, width: 1920, height: 80 },
+  monitor: {},
+  foregroundMaximized: false,
   policy: null,
   attached: true,
   rect: { ...rect },
@@ -117,7 +115,7 @@ test('屏幕被拔掉：不改矩形、不下发原生调用', () => {
   assert.equal(resized.length, 0);
 });
 
-test('几何变了要作废旧歌词矩形，让渲染层按新几何重报', () => {
+test('几何变了按新矩形复摆', () => {
   displays.length = 0;
   displays.push(
     display({
@@ -128,7 +126,6 @@ test('几何变了要作废旧歌词矩形，让渲染层按新几何重报', ()
   );
   const surface = surfaceOf({ x: 11, y: 1080, width: 1920, height: 1080 });
   resyncWallpaperSurface(surface);
-  assert.equal(surface.lyricRect, null);
   assert.equal(surface.rect.width, 1280);
 });
 

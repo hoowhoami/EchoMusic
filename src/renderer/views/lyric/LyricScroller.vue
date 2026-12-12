@@ -365,7 +365,7 @@ const refreshLyricIndexes = (options?: { resetStable?: boolean }) => {
 let rafId: FrameHandle | null = null;
 let lastRafTime = 0;
 
-// 逐字刷新交给预算调度器排帧：壁纸降帧档下出帧数真的降到目标值，
+// 逐字刷新交给预算调度器排帧：壁纸设定了更低帧率时出帧数真的降到目标值，
 // 而不是每个刷新周期都把合成器叫醒只为了跳过一次绘制。
 const rafLoop = (timestamp: number) => {
   rafId = null;

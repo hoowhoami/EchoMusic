@@ -438,13 +438,6 @@ export interface IElectronAPI {
     getState: () => Promise<WallpaperState>;
     setEnabled: (enabled: boolean) => Promise<WallpaperState>;
     setSettings: (settings: Partial<WallpaperSettings>) => Promise<WallpaperState>;
-    setLyricRect: (rect: {
-      left: number;
-      top: number;
-      width: number;
-      height: number;
-      dpr: number;
-    }) => Promise<null>;
     reportPluginFrameSupport: (supported: boolean) => Promise<null>;
     onStateChange: (callback: (state: WallpaperState) => void) => () => void;
   };
