@@ -277,6 +277,9 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
       if (!['opaque', 'premultiplied'].includes(alphaMode)) throw new TypeError('无效的 alphaMode');
       watchEnvironment();
       let canvas = document.createElement('canvas');
+      // 打插件画布标记：暂停预热按它把宿主文档里的插件画布一并藏起来，诊断也按标记找画布。
+      // 测试替身造的裸 canvas 没有 dataset，缺了就跳过，别让标记打断建画布。
+      if (canvas.dataset) canvas.dataset.echoPluginGraphics = 'true';
       let device: GPUDevice | null = null;
       let context: GPUCanvasContext | null = null;
       let context2d: CanvasRenderingContext2D | null = null;
@@ -331,6 +334,8 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
       if (!device) {
         // A canvas cannot switch from a GPU context to a 2D context.
         canvas = document.createElement('canvas');
+        // 2D 回退画布同样是插件画布，补同一枚标记（用途见上面 WebGPU 画布处）。
+        if (canvas.dataset) canvas.dataset.echoPluginGraphics = 'true';
         context2d = canvas.getContext('2d', { alpha: alphaMode !== 'opaque', colorSpace: 'srgb' });
         if (!context2d) throw new Error('无法创建 SDR 画布');
       }

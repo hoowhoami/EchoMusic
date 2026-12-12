@@ -466,4 +466,11 @@ html.wallpaper-frozen *::after {
 body.wallpaper-warming iframe {
   opacity: 0;
 }
+
+/* 同文档插件画布：插件经 ctx.graphics 在宿主文档里创建的 canvas（WebGPU/2D）带
+   data-echo-plugin-graphics 标记，预热时与 iframe 一并藏起来 —— 不然 iframe 藏住了，
+   画布还在可见地闪动。 */
+body.wallpaper-warming [data-echo-plugin-graphics] {
+  opacity: 0;
+}
 </style>
