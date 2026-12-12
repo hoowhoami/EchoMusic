@@ -39,6 +39,7 @@ import {
   rememberResumePosition,
   resolveResumeEntry,
   resumeClaimFromQueues,
+  swapResumeVaultOwner,
   resumeOwnership,
   resumeRecordForScope,
   resolveResumePosition,
@@ -294,6 +295,8 @@ export const usePlayerStore = defineStore(
         // 本地历史按账号隔离：先把切换前已累计的时长结算给旧账号，
         // 之后的时长继续按新账号累计，避免跨账号串号。
         localListenHistory.flush();
+        // 续播桶同样按账号隔离：当前这份归档给旧账号，换上新账号的（或空桶起步）。
+        swapResumeVaultForAccount(resolveAccountId(userStore));
         resetPluginFavoriteExtensions();
       },
     );
@@ -933,6 +936,22 @@ export const usePlayerStore = defineStore(
           ),
         ),
       });
+    // 续播桶按账号换装：归档前把播放中的进度结算一笔进旧账号的桶，
+    // 对齐 localListenHistory.flush 的时序，别把最后一段丢给下一个账号。
+    const swapResumeVaultForAccount = (account: string) => {
+      swapResumeVaultOwner(state, account, () => {
+        const trackId = String(state.currentTrackId ?? '');
+        if (!trackId || !(state.duration > 0)) return;
+        rememberResumePosition(
+          state,
+          trackId,
+          state.currentTime,
+          state.duration,
+          currentResumeEntry(),
+          { title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name },
+        );
+      });
+    };
     const handlePlaybackEnded = async () => {
       if (handlingPlaybackEnd) return;
       handlingPlaybackEnd = true;
@@ -1300,6 +1319,9 @@ export const usePlayerStore = defineStore(
     };
 
     const init = async () => {
+      // 启动对齐续播桶归属：持久化里 live 字段属于上次关闭时的账号，
+      // 与本次登录账号不同就换装（调用点已保证 sqlitePersist 水合完成）。
+      swapResumeVaultForAccount(resolveAccountId(userStore));
       const initialRequestSeq = state.playbackRequestSeq;
       // 长内容续播：播放中每秒记录一次进度，暂停时补记一次。
       // 这里只负责创建；回收由 setup 阶段注册的 onScopeDispose 负责（见 resumeSaveTimer 声明处）。
@@ -1973,6 +1995,8 @@ export const usePlayerStore = defineStore(
         'playbackRate',
         'resumePositions',
         'resumeScopes',
+        'resumeVault',
+        'resumeVaultOwner',
         'audioEffect',
         'equalizerGains',
       ],

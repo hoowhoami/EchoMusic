@@ -35,7 +35,10 @@ export const RESUME_SCOPE_LABEL: Record<ResumeScopeKind, string> = {
   playlist: '歌单',
 };
 
-export type ResumeState = Pick<PlayerState, 'resumePositions' | 'resumeScopes'> & {
+export type ResumeState = Pick<
+  PlayerState,
+  'resumePositions' | 'resumeScopes' | 'resumeVault' | 'resumeVaultOwner'
+> & {
   /** 当前起播的认领来源；缺省等于没有认领（单曲线）。 */
   resumeClaim?: ResumeClaim | null;
   /** 本次播放里被用户删掉的桶（entry 串）：不再认领，免得被队列归属重建。 */
@@ -435,6 +438,60 @@ export const clearQueueResumeOwnership = <Q extends ResumeQueueOwnershipLike>(
     onCleared(queue);
   }
   return cleared;
+};
+
+/** vault 容量上限：长期多账号使用时按归档时间淘汰最旧的，防止无限膨胀。 */
+const RESUME_VAULT_MAX_ACCOUNTS = 6;
+
+/**
+ * 续播桶按账号换装：把当前 live 数据归档给 resumeVaultOwner，再换上 account 的归档
+ * （没有就空桶起步）。归档与 live 分开存，读写路径不用感知账号。
+ *
+ * - 老数据第一次遇到账号键（owner 为空且 vault 为空）就地收编，不换内容，
+ *   否则升级用户的续播卡会在升级那一刻清空。
+ * - settleProgress 在归档前调用：播放中切账号时把最后一段进度结算进旧账号的桶
+ *   （对齐 localListenHistory.flush 的时序）。
+ * - 认领属于旧账号的队列归属，换装时一并摘掉，免得新账号的第一笔进度写进旧桶。
+ */
+export const swapResumeVaultOwner = (
+  state: ResumeState,
+  account: string,
+  settleProgress?: () => void,
+): void => {
+  if (!account || account === (state.resumeVaultOwner ?? '')) return;
+  if (!state.resumeVaultOwner && Object.keys(state.resumeVault ?? {}).length === 0) {
+    state.resumeVaultOwner = account;
+    return;
+  }
+  settleProgress?.();
+  const vault = state.resumeVault ?? {};
+  vault[state.resumeVaultOwner ?? ''] = {
+    positions: JSON.parse(JSON.stringify(state.resumePositions ?? {})),
+    scopes: JSON.parse(JSON.stringify(state.resumeScopes ?? [])),
+    savedAt: Date.now(),
+  };
+  const restored = vault[account];
+  if (restored) {
+    state.resumePositions = restored.positions ?? {};
+    state.resumeScopes = restored.scopes ?? [];
+    delete vault[account];
+  } else {
+    state.resumePositions = {};
+    state.resumeScopes = [];
+  }
+  state.resumeVault = vault;
+  state.resumeVaultOwner = account;
+  state.resumeClaim = null;
+  state.resumeClaimMuted = null;
+  // 容量超限：按 savedAt 淘汰最旧的归档（live 数据不在 vault 里，不受影响）。
+  const overflow = Object.keys(vault).length - RESUME_VAULT_MAX_ACCOUNTS;
+  if (overflow > 0) {
+    const stale = Object.keys(vault)
+      .map((key) => ({ key, savedAt: vault[key]?.savedAt ?? 0 }))
+      .sort((left, right) => left.savedAt - right.savedAt)
+      .slice(0, overflow);
+    for (const item of stale) delete vault[item.key];
+  }
 };
 
 /** 起播位置：只读本条记录线，接着它上次的位置（往回倒几秒）；别的线记的进度既不用也不动。 */

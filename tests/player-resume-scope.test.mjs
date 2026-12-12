@@ -255,3 +255,53 @@ test('双桶都找不到记录线时，回退到按 updatedAt 留新的', () => 
     ['audiobook:100'],
   );
 });
+
+test('换账号时续播桶整体换装，旧账号数据进 vault', () => {
+  const state = fresh();
+  state.resumeVault = {};
+  state.resumeVaultOwner = '';
+  state.resumeScopes.push(scope('audiobook', '100', '5'));
+  resume.rememberResumePosition(state, '5', 120, 600, 'audiobook:100');
+
+  // 老数据第一次遇到账号键：就地收编，不清空（升级用户的续播卡不能在升级那一刻消失）
+  resume.swapResumeVaultOwner(state, '1001');
+  assert.equal(state.resumeVaultOwner, '1001');
+  assert.equal(state.resumeScopes.length, 1, '收编不换内容');
+
+  // 换到另一个账号：旧账号的归档进 vault，新账号空桶起步
+  resume.swapResumeVaultOwner(state, '2002');
+  assert.equal(state.resumeVaultOwner, '2002');
+  assert.deepEqual(state.resumeScopes, [], '新账号没有归档就空桶起步');
+  const archived = state.resumeVault['1001'];
+  assert.equal(archived.scopes.length, 1, '旧账号的桶归档保留');
+  assert.ok(archived.positions['5'], '旧账号的进度线归档保留');
+
+  // 换回旧账号：从 vault 恢复，认领一并摘掉
+  state.resumeClaim = { kind: 'audiobook', id: '999' };
+  resume.swapResumeVaultOwner(state, '1001');
+  assert.equal(state.resumeVaultOwner, '1001');
+  assert.equal(state.resumeScopes.length, 1);
+  assert.equal(state.resumeVault['2002'].scopes.length, 0, '空桶也归档，往返不丢形状');
+  assert.equal(state.resumeClaim, null, '换装时摘掉旧账号的认领');
+});
+
+test('换装前先回调结算，vault 容量超限按 savedAt 淘汰最旧', () => {
+  const settled = [];
+  const state = fresh();
+  state.resumeVault = {};
+  state.resumeVaultOwner = '1001';
+  resume.swapResumeVaultOwner(state, '2002', () => settled.push('settle'));
+  assert.deepEqual(settled, ['settle'], '归档前给调用方结算最后一段的机会');
+  assert.equal(state.resumeVault['1001'].savedAt > 0, true);
+
+  // 预置 6 个更早的归档 + live 归档 = 7 个，超过上限要淘汰 savedAt 最小的
+  const stale = Number(new Date('2026-01-01T00:00:00Z'));
+  for (let index = 0; index < 6; index += 1) {
+    state.resumeVault['old' + index] = { positions: {}, scopes: [], savedAt: stale + index };
+  }
+  resume.swapResumeVaultOwner(state, '3003');
+  assert.equal(Object.keys(state.resumeVault).length, 6, '超过上限要淘汰到上限以内');
+  assert.equal('old0' in state.resumeVault, false, 'savedAt 最小的先走');
+  assert.equal('old5' in state.resumeVault, true, '较新的归档保留');
+  assert.ok(state.resumeVault['2002'], '刚归档的这份不能被误淘汰');
+});

@@ -40,6 +40,17 @@ export interface ResumeScopeRef {
   routeType?: string;
 }
 
+/**
+ * 按账号归档的续播数据快照：live 的 resumePositions/resumeScopes 只属于
+ * resumeVaultOwner 一个账号，其余账号的都存在这里，切账号时整体换装。
+ */
+export interface ResumeVaultEntry {
+  positions: Record<string, ResumePosition | Record<string, ResumePosition>>;
+  scopes: ResumeScopeRef[];
+  /** 归档时间，vault 容量超限时按它淘汰最旧的账号。 */
+  savedAt: number;
+}
+
 /** 这次起播由哪个详情页认领；null 表示不是详情页点播，进度只记单曲线。 */
 export interface ResumeClaim {
   kind: ResumeScopeRef['kind'];
@@ -83,6 +94,13 @@ export const createPlayerState = () => ({
   resumePositions: {} as Record<string, ResumePosition | Record<string, ResumePosition>>,
   /** 详情页续播桶：有声 / 专辑 / 歌单 / 歌手各 20 条，顺序即 LRU。 */
   resumeScopes: [] as ResumeScopeRef[],
+  /**
+   * 续播桶按账号隔离：live 的 resumePositions/resumeScopes 只属于 resumeVaultOwner
+   * 这一个账号，切账号时整个换装（见 resume.ts 的 swapResumeVaultOwner）。
+   * 键为账号 id（匿名 "0"）；空 owner 只在老数据还没遇到账号键时出现（就地收编）。
+   */
+  resumeVault: {} as Record<string, ResumeVaultEntry>,
+  resumeVaultOwner: '' as string,
   /** 当前这次起播的认领来源；不持久化，换队列/换入口时会重设。 */
   resumeClaim: null as ResumeClaim | null,
   /** 用户刚删掉的那张续播卡（entry 串）；本次播放不再认领它，换一次起播就清空。 */

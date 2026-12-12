@@ -361,6 +361,8 @@ test('real player-store init restores the transient queue before publishing meta
       resumeRecordOfTrack: () => undefined,
       rememberResumePosition: () => {},
       forgetResumeScope: () => {},
+      clearQueueResumeOwnership: () => 0,
+      swapResumeVaultOwner: () => {},
       registerResumeScope: () => {},
       adoptTrackIntoScope: () => {},
       dedupeAlbumAudiobookScopes: () => {},
