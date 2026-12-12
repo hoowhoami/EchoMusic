@@ -1,4 +1,4 @@
-import { clipboard, screen, BrowserWindow, type NativeImage } from 'electron';
+import { clipboard, nativeImage, screen, BrowserWindow, type NativeImage } from 'electron';
 import type { ShareCaptureRect } from '../../shared/share';
 import { ipcRegistry } from './registry';
 
@@ -27,17 +27,29 @@ const normalizeCaptureRect = (rect: ShareCaptureRect | undefined) => {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
-/** 粘贴前回读校验：尺寸与像素必须和刚写入的图完全一致。 */
-const imagesMatch = (written: NativeImage, expected: NativeImage) => {
-  const writtenSize = written.getSize();
+/**
+ * 粘贴前回读校验：尺寸与压缩后的像素内容必须和刚写入的图完全一致。
+ * 比较 toPNG() 而不是 toBitmap()，避免 16MP 图片每次校验各分配约 64MB 位图；
+ * 期望图片的 PNG 只编码一次，重试与最终补读都复用同一份数据。
+ */
+const createImageMatcher = (expected: NativeImage) => {
   const expectedSize = expected.getSize();
-  if (writtenSize.width !== expectedSize.width || writtenSize.height !== expectedSize.height) {
-    return false;
-  }
-  return written.toBitmap().equals(expected.toBitmap());
+  const expectedPng = expected.toPNG();
+  return (written: NativeImage) => {
+    const writtenSize = written.getSize();
+    if (writtenSize.width !== expectedSize.width || writtenSize.height !== expectedSize.height) {
+      return false;
+    }
+    return written.toPNG().equals(expectedPng);
+  };
 };
 
 const CLIPBOARD_WRITE_ATTEMPTS = 4;
+const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
+const MAX_IMAGE_DATA_URL_LENGTH = 32 * 1024 * 1024;
+const MAX_IMAGE_SIDE = 8192;
+const MAX_IMAGE_PIXELS = 16 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 /**
  * Windows 上剪贴板被其它进程短暂占用时，clipboard.writeImage 会静默失败且不抛错。
@@ -45,10 +57,11 @@ const CLIPBOARD_WRITE_ATTEMPTS = 4;
  * 整窗截图等无关内容）。这里写入后回读校验，必要时重试；确认失败才报错。
  */
 const writeClipboardImageVerified = async (image: NativeImage) => {
+  const matches = createImageMatcher(image);
   const matchesClipboard = () => {
     try {
       const written = clipboard.readImage();
-      return !written.isEmpty() && imagesMatch(written, image);
+      return !written.isEmpty() && matches(written);
     } catch {
       // 剪贴板被占用时读取也可能抛错，按本次未确认处理
       return false;
@@ -73,12 +86,70 @@ const writeClipboardImageVerified = async (image: NativeImage) => {
   return matchesClipboard();
 };
 
-export const registerShareHandlers = () => {
+export const registerShareHandlers = (getMainWindow: () => BrowserWindow | null) => {
   ipcRegistry.registerHandler('share:copy', (_event, text: string) => {
     clipboard.writeText(String(text ?? ''));
     return true;
   });
   ipcRegistry.registerHandler('share:read-clipboard', () => clipboard.readText());
+  ipcRegistry.registerHandler(
+    'share:copy-image-to-clipboard',
+    async (event, dataUrl: unknown): Promise<boolean> => {
+      // 该通道会解码大图并写系统剪贴板，只允许主窗口调用，避免子窗口/插件滥用。
+      const mainWindow = getMainWindow();
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        return false;
+      }
+      if (
+        typeof dataUrl !== 'string' ||
+        dataUrl.length > MAX_IMAGE_DATA_URL_LENGTH ||
+        !dataUrl.startsWith(PNG_DATA_URL_PREFIX)
+      ) {
+        return false;
+      }
+
+      try {
+        const encoded = dataUrl.slice(PNG_DATA_URL_PREFIX.length);
+        const png = Buffer.from(encoded, 'base64');
+        // 回编码校验避免宽松的 base64 解码静默忽略非法字符或填充。
+        if (!encoded || png.toString('base64') !== encoded) return false;
+        if (
+          png.length < 33 ||
+          !png.subarray(0, 8).equals(PNG_SIGNATURE) ||
+          png.readUInt32BE(8) !== 13 ||
+          png.toString('utf8', 12, 16) !== 'IHDR'
+        ) {
+          return false;
+        }
+
+        // 原生解码前检查 PNG 头部尺寸，避免压缩后很小的超大图片占用过多内存。
+        const width = png.readUInt32BE(16);
+        const height = png.readUInt32BE(20);
+        if (
+          width <= 0 ||
+          height <= 0 ||
+          width > MAX_IMAGE_SIDE ||
+          height > MAX_IMAGE_SIDE ||
+          width * height > MAX_IMAGE_PIXELS
+        ) {
+          return false;
+        }
+
+        const image = nativeImage.createFromBuffer(png);
+        if (image.isEmpty()) return false;
+        const size = image.getSize();
+        if (size.width !== width || size.height !== height) return false;
+        return await writeClipboardImageVerified(image);
+      } catch {
+        // 解码或图像读取失败时不写入剪贴板，也不向调用方抛出异常。
+        return false;
+      }
+    },
+  );
   ipcRegistry.registerHandler(
     'share:capture-rect-to-clipboard',
     async (event, rect: ShareCaptureRect | undefined) => {

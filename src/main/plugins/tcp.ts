@@ -1,4 +1,4 @@
-import { Socket } from 'node:net';
+import { Socket, type LookupFunction } from 'node:net';
 import type { PluginTcpNativeConnectOptions } from '../../shared/pluginTcp';
 
 const READ_BYTES = 64 * 1024;
@@ -67,6 +67,15 @@ const validateOptions = (options: PluginTcpNativeConnectOptions) => {
     connectTimeoutMs: deadline(options.connectTimeoutMs, 5000),
     writeTimeoutMs: deadline(options.writeTimeoutMs, 10000),
   };
+};
+
+let lookupProvider: (() => LookupFunction | undefined) | null = null;
+
+/** 注入应用级 DNS 解析器，使插件 TCP 的主机名解析与应用 DoH 策略保持一致。 */
+export const setPluginTcpLookupProvider = (
+  provider: (() => LookupFunction | undefined) | null,
+): void => {
+  lookupProvider = provider;
 };
 
 /** No Electron dependency: the IPC adapter supplies ownership and lifecycle hooks. */
@@ -150,7 +159,12 @@ export const createPluginTcpManager = (createSocket: () => Socket = () => new So
           try {
             socket.setNoDelay(options.noDelay);
             socket.setKeepAlive(options.keepAlive, options.keepAliveInitialDelayMs);
-            socket.connect({ host: options.host, port: options.port });
+            const lookup = lookupProvider?.();
+            socket.connect({
+              host: options.host,
+              port: options.port,
+              ...(lookup ? { lookup } : {}),
+            });
           } catch (error) {
             onError(error instanceof Error ? error : new Error(String(error)));
           }

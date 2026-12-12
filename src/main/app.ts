@@ -45,6 +45,7 @@ import { isUpdateInstallQuitRequested } from './updateInstallQuit';
 import type { PlayerController } from './player/controller';
 import { initializeNetworkSettings } from './networkSettings';
 import { installNetworkPolicyLifecycle, recoverNetworkAfterWake } from './networkPolicy';
+import { checkStartupNetwork, trackStartupNetworkCheck } from './startupNetwork';
 
 const WM_TASKBARCREATED = 0x031a;
 const playerRef: { current: PlayerController | null } = { current: null };
@@ -153,6 +154,32 @@ if (!gotTheLock) {
       app.quit();
       return;
     }
+    // 启动网络检测与窗口创建并行执行；结果由启动页读取，失败时展示启动异常强提示。
+    const startupNetworkCheck = checkStartupNetwork();
+    trackStartupNetworkCheck(startupNetworkCheck);
+    void startupNetworkCheck.then((result) => {
+      if (result.status === 'offline') {
+        log.info('[DoH] Startup connectivity check skipped: system offline');
+        return;
+      }
+      if (result.status === 'network-unreachable') {
+        log.warn('[Network] Startup connectivity probe failed', { error: result.error });
+        return;
+      }
+      if (result.status === 'proxy-unreachable') {
+        log.warn('[Network] Startup connectivity probe failed: proxy path unavailable', {
+          detail: result.detail,
+          error: result.error,
+        });
+        return;
+      }
+      if (result.status === 'doh-unreachable') {
+        log.warn('[DoH] Startup connectivity check failed', {
+          provider: result.provider,
+          error: result.error,
+        });
+      }
+    });
     configureApplicationMenu({
       openSettings: openSettingsFromNativeShell,
       closeWindow: closeWindowFromShortcut,

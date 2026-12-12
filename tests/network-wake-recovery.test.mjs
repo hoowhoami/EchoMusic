@@ -29,6 +29,16 @@ async function fixture() {
   const sessions = new Map();
   const logs = [];
   const webContentsList = [];
+  const dohResolverCalls = [];
+  const redactDohUrlForLog = (raw) => {
+    if (!raw) return null;
+    try {
+      const url = new URL(raw);
+      return `${url.origin}${url.pathname}`;
+    } catch {
+      return '(invalid)';
+    }
+  };
   const createSession = (partition) => ({
     calls: [],
     userAgent: undefined,
@@ -63,6 +73,9 @@ async function fixture() {
   };
   const shared = load('src/shared/network.ts', {});
   const app = new EventEmitter();
+  app.configureHostResolver = (...args) => {
+    app.hostResolverCalls = [...(app.hostResolverCalls ?? []), args];
+  };
   const policy = load('src/main/networkPolicy.ts', {
     electron: {
       app,
@@ -70,6 +83,12 @@ async function fixture() {
       webContents: { getAllWebContents: () => webContentsList },
     },
     '../shared/network': shared,
+    './dohResolver': {
+      setDohResolverConfig: (url) => dohResolverCalls.push(url),
+      setDohHttpTransport: () => {},
+      clearDohResolverCache: () => {},
+      redactDohUrlForLog,
+    },
     './logger': {
       info: (...args) => logs.push(['info', ...args]),
       warn: (...args) => logs.push(['warn', ...args]),
@@ -85,6 +104,7 @@ async function fixture() {
     settings: shared.DEFAULT_NETWORK_SETTINGS,
     app,
     webContentsList,
+    dohResolverCalls,
   };
 }
 
@@ -272,4 +292,72 @@ test('failed proxy apply leaves the previous user agent untouched for rollback',
   );
   assert.equal(target.userAgent, previousUserAgent);
   assert.ok(!target.calls.some(([name]) => name === 'setUserAgent'));
+});
+
+test('DoH settings switch Chromium to secure DNS and clear resolver caches', async () => {
+  const s = await fixture();
+  for (const session of s.sessions.values()) session.calls.length = 0;
+  s.dohResolverCalls.length = 0;
+
+  await s.policy.updateNetworkPolicy({ ...s.settings, dohProvider: 'cloudflare' });
+
+  assert.deepEqual(s.app.hostResolverCalls.at(-1), [
+    {
+      secureDnsMode: 'secure',
+      secureDnsServers: [
+        'https://1.1.1.1/dns-query',
+        'https://cloudflare-dns.com/dns-query',
+        'https://1.0.0.1/dns-query',
+      ],
+    },
+  ]);
+  assert.deepEqual(s.dohResolverCalls, [
+    [
+      'https://1.1.1.1/dns-query',
+      'https://cloudflare-dns.com/dns-query',
+      'https://1.0.0.1/dns-query',
+    ],
+  ]);
+  for (const session of s.sessions.values()) {
+    assert.ok(
+      session.calls.some(([name]) => name === 'dns'),
+      '切换 DoH 后应清空 DNS 缓存',
+    );
+  }
+
+  await s.policy.updateNetworkPolicy({ ...s.settings, dohProvider: 'off' });
+  assert.deepEqual(s.app.hostResolverCalls.at(-1), [
+    { secureDnsMode: 'off', secureDnsServers: [] },
+  ]);
+  assert.deepEqual(s.dohResolverCalls, [
+    [
+      'https://1.1.1.1/dns-query',
+      'https://cloudflare-dns.com/dns-query',
+      'https://1.0.0.1/dns-query',
+    ],
+    [],
+  ]);
+});
+
+test('DoH 日志只记录脱敏后的 origin + pathname', async () => {
+  const s = await fixture();
+  s.logs.length = 0;
+  s.dohResolverCalls.length = 0;
+
+  await s.policy.updateNetworkPolicy({
+    ...s.settings,
+    dohProvider: 'custom',
+    dohCustomUrl: 'https://dns.example/dns-query?token=super-secret',
+  });
+
+  assert.deepEqual(s.dohResolverCalls, [['https://dns.example/dns-query?token=super-secret']]);
+  const entry = s.logs.find(
+    ([level, message]) => level === 'info' && message === '[Network] Safe DNS policy applied',
+  );
+  assert.ok(entry, '应输出安全 DNS 策略日志');
+  assert.equal(entry[2].doh, 'https://dns.example/dns-query');
+  assert.ok(
+    !JSON.stringify(entry).includes('super-secret'),
+    '日志中不得出现 DoH URL 的 query token',
+  );
 });

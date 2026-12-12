@@ -140,7 +140,7 @@ test('switching categories reuses loaded pages and a new keyword without tab sta
   view.stop();
 });
 
-for (const tab of ['unknown', ['special', 'mv'], null]) {
+for (const tab of ['unknown', 'lyric', ['special', 'mv'], null]) {
   test(`invalid category ${JSON.stringify(tab)} falls back to songs`, async () => {
     const s = await setup({ q: 'love', tab });
     const view = s.mount();

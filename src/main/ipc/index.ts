@@ -22,6 +22,7 @@ import { registerCloudHandlers } from './cloud';
 import { registerSettingsBackupHandlers } from './settingsBackup';
 import { registerRecognizeHandlers } from './recognize';
 import { registerOpenccHandlers } from './opencc';
+import { registerStartupNetworkHandlers } from './startupNetwork';
 import type { IpcContext } from './types';
 
 let registered = false;
@@ -44,12 +45,13 @@ export const registerIpcHandlers = (context: IpcContext) => {
   registerStorageHandlers();
   registerPluginHandlers(context);
   registerPluginWindowHandlers();
-  registerShareHandlers();
+  registerShareHandlers(context.getMainWindow);
   registerDiagnosticsHandlers();
   registerCloudHandlers();
   registerSettingsBackupHandlers();
   registerRecognizeHandlers();
   registerOpenccHandlers();
+  registerStartupNetworkHandlers();
   registerThemeAssetHandlers();
   registered = true;
 };

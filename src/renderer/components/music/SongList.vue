@@ -49,7 +49,6 @@ interface Props {
   active?: boolean;
   queueOptions?: SetPlaybackQueueOptions;
   queueFilteredInvalidCount?: number;
-  showLyricColumn?: boolean;
   /** 是否在行内展示搜索呈现（歌名括号后缀与副标题色块，仅搜索结果开启） */
   showAuxiliary?: boolean;
   stickySelector?: string;
@@ -85,7 +84,6 @@ const props = withDefaults(defineProps<Props>(), {
   itemKeyField: 'id',
   active: true,
   queueFilteredInvalidCount: 0,
-  showLyricColumn: false,
   showAuxiliary: false,
   stickySelector: '',
   contextSongs: undefined,
@@ -246,7 +244,6 @@ const rowGridTemplate = computed(() =>
     showIndex: props.showIndex,
     showAlbum: props.showAlbum,
     showDuration: props.showDuration,
-    lyricColumn: props.showLyricColumn,
   }),
 );
 
@@ -970,7 +967,7 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
             </div>
 
             <Button
-              v-if="showAlbum && !showLyricColumn"
+              v-if="showAlbum"
               variant="unstyled"
               size="none"
               type="button"
@@ -981,13 +978,6 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
             >
               <HighlightedText :text="albumMarkup(entry.data)" />
             </Button>
-
-            <div
-              v-if="showLyricColumn && showAlbum"
-              class="min-w-0 hidden md:block pr-3 text-[13px] text-left text-text-secondary truncate"
-            >
-              {{ entry.data.lyricSnippet || '' }}
-            </div>
 
             <div
               v-if="showDuration"
@@ -1007,7 +997,6 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
       :show-cover="showCover"
       :show-album="showAlbum"
       :show-duration="showDuration"
-      :lyric-column="showLyricColumn"
       :row-padding-class="props.rowPaddingClass"
     />
 

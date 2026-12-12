@@ -33,11 +33,17 @@ pub struct HttpResourceSession {
 impl HttpResourceSession {
     pub fn new(options: HttpAudioSourceOptions, interrupt: Arc<AtomicBool>) -> Result<Arc<Self>> {
         let mut client = Client::builder().connect_timeout(options.connect_timeout);
-        if let Some(proxy) = options.proxy_url {
+        if let Some(proxy) = options.proxy_url.as_deref() {
             client =
                 client.proxy(Proxy::all(proxy).map_err(|e| HttpError::Transport(e.to_string()))?);
         } else {
             client = client.no_proxy();
+        }
+        if !options.doh_urls.is_empty() {
+            let resolver =
+                crate::core::doh::DohResolver::new(&options.doh_urls, options.proxy_url.as_deref())
+                    .map_err(HttpError::Transport)?;
+            client = client.dns_resolver(resolver);
         }
         if let Some(agent) = options.user_agent.filter(|agent| !agent.is_empty()) {
             client = client.user_agent(agent);

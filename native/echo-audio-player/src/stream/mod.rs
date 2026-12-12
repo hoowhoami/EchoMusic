@@ -17,6 +17,8 @@ pub struct StreamOptions {
     pub network_timeout: Duration,
     pub http_proxies: Vec<Option<String>>,
     pub user_agent: Option<String>,
+    /// DoH 地址列表，按顺序回退；空列表表示使用系统 DNS。
+    pub doh_urls: Vec<String>,
 }
 
 impl Default for StreamOptions {
@@ -25,6 +27,7 @@ impl Default for StreamOptions {
             network_timeout: Duration::from_secs(60),
             http_proxies: vec![None],
             user_agent: None,
+            doh_urls: Vec::new(),
         }
     }
 }

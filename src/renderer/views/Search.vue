@@ -78,14 +78,12 @@ const songResults = ref<Song[]>([]);
 const playlistResults = ref<PlaylistMeta[]>([]);
 const albumResults = ref<AlbumMeta[]>([]);
 const artistResults = ref<ArtistMeta[]>([]);
-const lyricResults = ref<Song[]>([]);
 const mvResults = ref<SearchMvCardProps[]>([]);
 const resultRefs = {
   songResults,
   playlistResults,
   albumResults,
   artistResults,
-  lyricResults,
   mvResults,
 };
 
@@ -94,7 +92,6 @@ const paginationState = reactive<Record<SearchTabType, SearchPaginationState>>({
   special: createSearchPaginationState(),
   album: createSearchPaginationState(),
   author: createSearchPaginationState(),
-  lyric: createSearchPaginationState(),
   mv: createSearchPaginationState(),
 });
 
@@ -103,11 +100,6 @@ const songSearchQuery = ref('');
 const songSortField = ref<SortField | null>(null);
 const songSortOrder = ref<SortOrder>(null);
 const songResultsPanelRef = ref<{ scrollToActive?: () => void } | null>(null);
-
-const lyricSortField = ref<SortField | null>(null);
-const lyricSortOrder = ref<SortOrder>(null);
-const lyricSearchQuery = ref('');
-const lyricResultsPanelRef = ref<{ scrollToActive?: () => void } | null>(null);
 
 const pinnedTabHeight = 50;
 const songToolbarOffset = computed(() => (showPinnedTabs.value ? pinnedTabHeight : 0));
@@ -121,7 +113,7 @@ const activeSearchType = computed(() => TAB_SEARCH_TYPES[activeTabIndex.value] ?
 const currentSearchSubtitle = computed(() => currentSearchKeyword.value.trim());
 const activePagination = computed(() => paginationState[activeSearchType.value]);
 const searchSkeletonMode = computed<'song' | 'grid' | 'video'>(() => {
-  if (activeSearchType.value === 'song' || activeSearchType.value === 'lyric') return 'song';
+  if (activeSearchType.value === 'song') return 'song';
   if (activeSearchType.value === 'mv') return 'video';
   return 'grid';
 });
@@ -134,21 +126,6 @@ const sortedSongResults = computed(() => {
 const filteredSongResults = computed(() =>
   filterSongsByQuery(sortedSongResults.value, songSearchQuery.value),
 );
-
-const sortedLyricResults = computed(() => {
-  return sortSongs(lyricResults.value, lyricSortField.value, lyricSortOrder.value, {
-    indexSource: lyricResults.value,
-    albumAccessor: (song) => song.lyricSnippet ?? '',
-  });
-});
-const filteredLyricResults = computed(() =>
-  filterSongsByQuery(sortedLyricResults.value, lyricSearchQuery.value),
-);
-const lyricCountLabel = computed(() => {
-  const total = lyricResults.value.length;
-  if (!lyricSearchQuery.value.trim()) return `${total}`;
-  return `${filteredLyricResults.value.length} / ${total}`;
-});
 
 const songFilteredCount = computed(() => {
   return filteredSongResults.value.length;
@@ -262,20 +239,6 @@ const handleSongSort = (field: SortField) => {
   }
 };
 
-const handleLyricSort = (field: SortField) => {
-  if (lyricSortField.value === field) {
-    if (lyricSortOrder.value === 'asc') {
-      lyricSortOrder.value = 'desc';
-    } else if (lyricSortOrder.value === 'desc') {
-      lyricSortField.value = null;
-      lyricSortOrder.value = null;
-    }
-  } else {
-    lyricSortField.value = field;
-    lyricSortOrder.value = 'asc';
-  }
-};
-
 const playSearchSongs = async () => {
   const queueSongs = filteredSongResults.value.slice() as Song[];
   if (queueSongs.length === 0) return;
@@ -288,24 +251,11 @@ const playSearchSongs = async () => {
   });
 };
 
-const playLyricSearchSongs = async () => {
-  const queueSongs = filteredLyricResults.value.slice() as Song[];
-  if (queueSongs.length === 0) return;
-  await replaceQueueAndPlay(playlistStore, playerStore, queueSongs, 0, undefined, {
-    queueId: `queue:search-lyric:${currentSearchKeyword.value.trim() || 'default'}`,
-    title: '歌词搜索',
-    subtitle: currentSearchSubtitle.value,
-    type: 'search',
-    dynamic: false,
-  });
-};
-
 const setLoadMoreSentinelRef = (el: Element | ComponentPublicInstance | null) => {
   loadMoreSentinelRef.value = el instanceof HTMLElement ? el : null;
 };
 
 const handleSongLocate = () => songResultsPanelRef.value?.scrollToActive?.();
-const handleLyricLocate = () => lyricResultsPanelRef.value?.scrollToActive?.();
 
 const resetPaginationState = () => {
   TAB_SEARCH_TYPES.forEach((type) => {
@@ -355,7 +305,6 @@ const clearSearchResults = () => {
   playlistResults.value = [];
   albumResults.value = [];
   artistResults.value = [];
-  lyricResults.value = [];
   mvResults.value = [];
 };
 
@@ -455,10 +404,7 @@ const runSearch = async (keyword: string) => {
   hasSearched.value = true;
   songSortField.value = null;
   songSortOrder.value = null;
-  lyricSortField.value = null;
-  lyricSortOrder.value = null;
   songSearchQuery.value = '';
-  lyricSearchQuery.value = '';
   clearSearchResults();
   resetPaginationState();
   settingStore.addToSearchHistory(keywords);
@@ -560,7 +506,7 @@ onBeforeUnmount(() => {
         :has-searched="hasSearched"
         :keyword="currentSearchKeyword"
         :show-pinned-tabs="showPinnedTabs"
-        :tabs="['单曲', '歌单', '专辑', '歌手', '歌词', 'MV']"
+        :tabs="['单曲', '歌单', '专辑', '歌手', 'MV']"
         @update:active-tab-index="selectSearchTab"
       />
 
@@ -574,11 +520,7 @@ onBeforeUnmount(() => {
         @remove-history="settingStore.removeFromSearchHistory($event)"
       />
 
-      <SearchResultsSkeleton
-        v-else-if="isLoading"
-        :mode="searchSkeletonMode"
-        :lyric-column="activeSearchType === 'lyric'"
-      />
+      <SearchResultsSkeleton v-else-if="isLoading" :mode="searchSkeletonMode" />
 
       <div v-else-if="searchErrors[activeSearchType]" class="search-placeholder px-6" role="alert">
         <p>{{ searchErrors[activeSearchType] }}</p>
@@ -706,39 +648,11 @@ onBeforeUnmount(() => {
           />
         </div>
 
-        <div v-else-if="activeTabIndex === 4" class="motion-content-enter">
-          <SearchSongResultsPanel
-            ref="lyricResultsPanelRef"
-            :active-song-id="activeSongId"
-            :enable-locate="true"
-            :enable-search-query="true"
-            :queue-id-prefix="'queue:search-lyric'"
-            :search-query="lyricSearchQuery"
-            :show-lyric-column="true"
-            :songs="filteredLyricResults"
-            :sort-field="lyricSortField"
-            :sort-order="lyricSortOrder"
-            :sorted-songs="sortedLyricResults"
-            :sticky-top="songToolbarOffset"
-            :subtitle-label="lyricCountLabel"
-            @locate="handleLyricLocate"
-            @play="playLyricSearchSongs"
-            @song-search-change="lyricSearchQuery = $event"
-            @sort="handleLyricSort"
-          />
-          <SearchLoadMoreStatus
-            :active-pagination="activePagination"
-            :has-items="lyricResults.length > 0"
-            :set-sentinel-ref="setLoadMoreSentinelRef"
-            @retry="loadMoreActiveResults"
-          />
-        </div>
-
         <div v-else class="motion-content-enter">
           <SearchGridResultsPanel
             :items="mvCards"
             :loading="paginationState.mv.loading && !paginationState.mv.loaded"
-            :active="activeTabIndex === 5"
+            :active="activeTabIndex === 4"
             :item-min-width="220"
             :item-aspect-ratio="1.78"
             :item-chrome-height="66"

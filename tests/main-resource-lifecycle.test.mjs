@@ -173,6 +173,7 @@ test('application shutdown waits for output resources and plugin processes befor
       BrowserWindow: { getAllWindows: () => [] },
       dialog: {},
       globalShortcut: { unregisterAll() {} },
+      net: { isOnline: () => true },
     },
     './logger': {
       initLogger() {},
@@ -183,7 +184,13 @@ test('application shutdown waits for output resources and plugin processes befor
     },
     './eventLoopMonitor': { stopEventLoopMonitor() {} },
     './networkPolicy': { installNetworkPolicyLifecycle() {} },
-    './window': { getMainWindow: () => null },
+    './startupNetwork': {
+      checkStartupNetwork: async () => ({ status: 'ok' }),
+      trackStartupNetworkCheck() {},
+    },
+    './dohResolver': { checkDohConnectivity: async () => ({ ok: true }) },
+    './networkReachability': { probeTcpReachability: async () => true },
+    './window': { getMainWindow: () => null, waitForMainWindowReady: async () => {} },
     './share': { registerShareProtocol() {} },
     './ipc': { registerIpcHandlers() {} },
     './tray': { destroyTray() {} },

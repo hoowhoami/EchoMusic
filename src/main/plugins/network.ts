@@ -8,6 +8,7 @@ import type {
   PluginNetworkResponseType,
 } from '../../shared/plugins';
 import { resolveNativeProxyUrls } from '../networkPolicy';
+import { getDohLookup } from '../dohResolver';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -204,6 +205,7 @@ export const requestPluginNetwork = async (
     ? new HttpsAgent({
         rejectUnauthorized: options.tls.rejectUnauthorized,
         servername: options.tls.servername,
+        lookup: getDohLookup(),
       })
     : undefined;
 

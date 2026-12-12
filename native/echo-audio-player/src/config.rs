@@ -211,6 +211,7 @@ pub struct PlayerConfig {
     pub playback_stall_timeout_secs: f64,
     pub http_proxies: Vec<Option<String>>,
     pub user_agent: Option<String>,
+    pub doh_urls: Vec<String>,
     pub audio_device: String,
     pub exclusive_output: bool,
 }
@@ -234,6 +235,7 @@ impl Default for PlayerConfig {
             playback_stall_timeout_secs: DEFAULT_PLAYBACK_STALL_TIMEOUT_SECS,
             http_proxies: vec![None],
             user_agent: None,
+            doh_urls: Vec::new(),
             audio_device: "auto".to_string(),
             exclusive_output: false,
         }
@@ -409,6 +411,7 @@ impl PlayerConfig {
             )),
             http_proxies: self.http_proxies.clone(),
             user_agent: self.user_agent.clone(),
+            doh_urls: self.doh_urls.clone(),
         }
     }
 }

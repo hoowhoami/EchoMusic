@@ -8,6 +8,7 @@ import type { ApiServerStatus } from '../shared/apiServer';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
 import type {
   AppInfoResult,
+  StartupNetworkStatus,
   UpdateDownloadResult,
   UpdateInstallResult,
   UpdateState,
@@ -286,10 +287,12 @@ export interface IElectronAPI {
     getChangelog: () => Promise<string>;
     relaunch: () => Promise<boolean>;
     onOpenSettings: (func: (section?: string) => void) => () => void;
+    getStartupNetworkStatus: () => Promise<StartupNetworkStatus>;
   };
   share?: {
     copy: (text: string) => Promise<boolean>;
     readClipboard: () => Promise<string>;
+    copyImageToClipboard: (dataUrl: string) => Promise<boolean>;
     captureRectToClipboard: (rect: ShareCaptureRect) => Promise<boolean>;
     onOpen: (func: (target: ShareTarget) => void) => () => void;
   };

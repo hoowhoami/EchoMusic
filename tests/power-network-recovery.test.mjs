@@ -50,6 +50,9 @@ function fixture(
           events.push(['play']);
           this.currentState.playing = true;
         },
+        clearNativeDohCache: () => {
+          events.push(['doh-cache']);
+        },
       }
     : null;
   const dispose = mod.exports.initPowerMonitor({
@@ -85,6 +88,18 @@ test('wake completes network reset before audio and playback; duplicate wake sig
   s.power.emit('resume');
   await turn();
   assert.equal(s.events.filter(([name]) => name === 'network').length, 1);
+});
+
+test('wake clears the shared native DoH cache before network and audio recovery', async (t) => {
+  const s = fixture(t, { recoverNetwork: async () => {} });
+  s.power.emit('suspend');
+  s.power.emit('resume');
+  await turn();
+  const order = s.events.map(([name]) => name);
+  const clearAt = order.indexOf('doh-cache');
+  assert.notEqual(clearAt, -1, '唤醒后应清空原生 DoH 共享缓存');
+  assert.ok(clearAt < order.indexOf('network'), '清缓存应早于网络恢复');
+  assert.ok(clearAt < order.indexOf('output'), '清缓存应早于音频恢复');
 });
 
 test('network failure does not prevent audio recovery', async (t) => {

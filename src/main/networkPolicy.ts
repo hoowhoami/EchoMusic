@@ -4,8 +4,16 @@ import {
   addProxyCredentialsToUrl,
   DEFAULT_NETWORK_SETTINGS,
   parseElectronResolvedProxy,
+  resolveNetworkDohUrls,
   type NetworkSettings,
 } from '../shared/network';
+import {
+  clearDohResolverCache,
+  readDohBodyWithLimit,
+  redactDohUrlForLog,
+  setDohHttpTransport,
+  setDohResolverConfig,
+} from './dohResolver';
 
 export const APP_NETWORK_SESSION_PARTITION = 'echo-app-network';
 export const KUGOU_API_SESSION_PARTITION = 'echo-kugou-api';
@@ -34,6 +42,7 @@ const registeredSessions = new Set<Session>();
 const appliedKeys = new WeakMap<Session, string>();
 const appliedProxyKeys = new WeakMap<Session, string>();
 const appliedUserAgents = new WeakMap<Session, string>();
+let appliedDohPolicyKey: string | null = null;
 
 const getProxyConfig = (settings: NetworkSettings): Electron.ProxyConfig => {
   if (settings.proxyMode === 'pac_script') {
@@ -68,6 +77,60 @@ const getSessionUserAgent = (networkSession: Session): string | undefined => {
 
 const getPolicyKey = (proxyKey: string, userAgent: string | undefined) =>
   `${proxyKey}\0${userAgent ?? ''}`;
+
+let dohTransportInstalled = false;
+
+/**
+ * DoH 查询本身也走 Chromium session：这样自定义代理、PAC 与系统网络策略
+ * 对 DoH 服务器域名同样生效，而不会像裸 https.request 一样绕过用户代理。
+ */
+const ensureDohHttpTransport = () => {
+  if (dohTransportInstalled) return;
+  const appSession = session.fromPartition(APP_NETWORK_SESSION_PARTITION);
+  setDohHttpTransport(async (endpoint, body, signal) => {
+    const response = await appSession.fetch(endpoint.toString(), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/dns-message',
+        'Content-Type': 'application/dns-message',
+      },
+      body: new Uint8Array(body),
+      signal,
+    });
+    const data = await readDohBodyWithLimit(response);
+    return { status: response.status, body: data };
+  });
+  dohTransportInstalled = true;
+};
+
+/** 应用安全 DNS：Chromium 全网络栈强制 DoH，并同步 Node 直连出口的解析器配置。 */
+const applyDohPolicy = async (settings: NetworkSettings) => {
+  const dohUrls = resolveNetworkDohUrls(settings);
+  const secureDnsMode: 'off' | 'automatic' | 'secure' =
+    settings.dohProvider === 'off' ? 'off' : dohUrls.length ? 'secure' : 'automatic';
+  const policyKey = [secureDnsMode, ...dohUrls].join('\0');
+  if (policyKey === appliedDohPolicyKey) return;
+  ensureDohHttpTransport();
+  app.configureHostResolver({
+    secureDnsMode,
+    secureDnsServers: dohUrls,
+  });
+  appliedDohPolicyKey = policyKey;
+  setDohResolverConfig(dohUrls);
+  // 切换 DNS 出口后清空各 session 的解析缓存，避免旧结果继续生效
+  await Promise.allSettled(
+    [...registeredSessions].map((networkSession) => networkSession.clearHostResolverCache()),
+  );
+  log.info('[Network] Safe DNS policy applied', {
+    mode: secureDnsMode,
+    // 只记录脱敏后的 origin + pathname，避免自定义 DoH URL 的 query token 进入日志。
+    doh:
+      dohUrls
+        .map((url) => redactDohUrlForLog(url))
+        .filter(Boolean)
+        .join(' -> ') || null,
+  });
+};
 
 const applyToSession = async (networkSession: Session, closeExistingConnections: boolean) => {
   const desiredProxyKey = getProxyKey(currentSettings);
@@ -145,6 +208,7 @@ export const initializeNetworkPolicy = async (settings: NetworkSettings, proxyPa
   await Promise.all(
     initialSessions.map((networkSession) => registerNetworkSession(networkSession)),
   );
+  await applyDohPolicy(settings);
 };
 
 export const updateNetworkPolicy = async (
@@ -160,9 +224,11 @@ export const updateNetworkPolicy = async (
   currentSettings = settings;
   currentProxyPassword = proxyPassword;
   const task = applyQueue.then(async () => {
+    // 先应用代理再切换 DoH：DoH 查询由 Chromium session 发出，需要读到新的代理配置。
     await Promise.all(
       [...registeredSessions].map((networkSession) => applyToSession(networkSession, true)),
     );
+    await applyDohPolicy(settings);
   });
   applyQueue = task.catch(() => undefined);
   await task;
@@ -199,6 +265,7 @@ export const recoverNetworkAfterWake = (): Promise<void> => {
       }),
     );
     const failedSessions = results.filter((result) => result.status === 'rejected').length;
+    clearDohResolverCache();
     log.info('[Network] Wake recovery finished', {
       sessionCount: sessions.length,
       failedSessions,

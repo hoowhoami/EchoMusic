@@ -404,6 +404,26 @@ test('profile refresh updates playback permissions without opening the popup', a
   assert.deepEqual(f.calls, { songs: 3, vip: 3 });
 });
 
+test('profile refresh during playback resolution does not abort source resolution', async (t) => {
+  const pending = deferred();
+  const started = deferred();
+  const f = setupPlayback(t, {
+    song: () => {
+      started.resolve();
+      return pending.promise;
+    },
+  });
+  const resolving = f.resolver.resolveAudioUrl(f.track);
+  await started.promise;
+  // 启动阶段 fetchUserInfoOnce 会在音源解析过程中递增资料刷新版本号。
+  f.user.userInfoRevision++;
+  pending.resolve(playbackPayload());
+  const result = await resolving;
+  assert.equal(result.url, 'audio');
+  assert.equal(result.failureReason, undefined);
+  assert.ok(f.urlCalls.length > 0);
+});
+
 test(
   'old account privilege completion cannot issue URLs using the next account',
   { timeout: 2000 },

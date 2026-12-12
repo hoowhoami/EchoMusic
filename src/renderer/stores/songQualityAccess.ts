@@ -51,11 +51,14 @@ export const useSongQualityAccessStore = defineStore('songQualityAccess', () => 
     },
     { flush: 'sync' },
   );
-  const captureAccessRequest = () => {
+  // 缓存写入需要同时校验账号会话与资料刷新版本：资料刷新后，旧请求的权益结果不应落盘。
+  const captureStoreRequest = () => {
     const revision = user.userInfoRevision;
     const isSameSession = captureUserSession(user);
     return () => revision === user.userInfoRevision && isSameSession();
   };
+  // 播放链路只关心账号会话本身：个人信息刷新不应中断进行中的音源解析。
+  const captureAccessRequest = () => captureUserSession(user);
   const put = (key: string, entry: Entry) => {
     const next = new Map(entries.value);
     next.delete(key);
@@ -72,7 +75,7 @@ export const useSongQualityAccessStore = defineStore('songQualityAccess', () => 
     if (membershipRequest) return membershipRequest;
     if (membershipStatus.value === 'ready' && Date.now() - membershipUpdatedAt < CACHE_TTL)
       return Promise.resolve();
-    const isCurrent = captureAccessRequest();
+    const isCurrent = captureStoreRequest();
     membershipStatus.value = 'loading';
     const task = (async () => {
       try {
@@ -109,18 +112,21 @@ export const useSongQualityAccessStore = defineStore('songQualityAccess', () => 
       await membershipTask;
       return current.payload;
     }
-    const isCurrent = captureAccessRequest();
+    const isCurrent = captureStoreRequest();
     // 同一歌曲重查时保留展示内容；交互仍由 loading 状态锁定。
     put(key, { status: 'loading', qualities: current?.qualities ?? [], updatedAt: 0 });
     const task = (async () => {
       try {
         const payload = await getSongPrivilegeLite(hash, albumId);
         const result = parseSongQualityAccess(payload, hash);
-        if (!isCurrent()) return;
-        if (result?.length) {
-          put(key, { status: 'ready', qualities: result, updatedAt: Date.now(), payload });
-        } else {
-          put(key, { status: 'error', qualities: [], updatedAt: 0 });
+        // 资料刷新后只拒绝写缓存，已取得的权益结果仍交给播放链路使用；
+        // 真正切号时调用方仍会基于会话校验丢弃该结果。
+        if (isCurrent()) {
+          if (result?.length) {
+            put(key, { status: 'ready', qualities: result, updatedAt: Date.now(), payload });
+          } else {
+            put(key, { status: 'error', qualities: [], updatedAt: 0 });
+          }
         }
         return payload;
       } catch {

@@ -56,7 +56,15 @@ export interface MediaServerOptions {
   addressProvider?: () => string[];
   /** 上游 401/403/410：音源可能已过期，宿主提示按既有流程重取，不在这里改写媒体。 */
   onUpstreamStatus?: (status: number, url: string) => void;
+  /** 上游域名解析器工厂；生产环境每次请求读取应用级 DoH lookup，测试默认使用系统解析 */
+  lookupProvider?: () => MediaServerLookup | undefined;
 }
+
+export type MediaServerLookup = (
+  hostname: string,
+  options: Record<string, unknown>,
+  callback: (error: NodeJS.ErrnoException | null, address: string, family?: number) => void,
+) => void;
 
 const MIME_BY_EXT: Record<string, string> = {
   '.mp3': 'audio/mpeg',
@@ -168,9 +176,11 @@ async function fetchUpstream(
   url: string,
   headers: Record<string, string>,
   signal: AbortSignal,
+  lookupProvider?: () => MediaServerLookup | undefined,
 ): Promise<http.IncomingMessage> {
   const lib = url.startsWith('https:') ? await import('node:https') : await import('node:http');
   const parsed = new URL(url);
+  const lookup = lookupProvider?.();
   return new Promise((resolve, reject) => {
     const req = lib.request(
       {
@@ -180,6 +190,7 @@ async function fetchUpstream(
         path: parsed.pathname + parsed.search,
         method: 'GET',
         headers,
+        ...(lookup ? { lookup: lookup as never } : {}),
         signal,
       },
       resolve,
@@ -237,6 +248,7 @@ export class MediaServer {
   private readonly highWaterMark: number;
   private readonly log: (level: 'info' | 'warn' | 'error', message: string) => void;
   private readonly onUpstreamStatus?: (status: number, url: string) => void;
+  private readonly lookupProvider?: () => MediaServerLookup | undefined;
   private readonly resources = new Map<string, MediaResource>();
   private readonly tokens = new Map<string, string>();
   private server: http.Server | null = null;
@@ -251,6 +263,7 @@ export class MediaServer {
     this.highWaterMark = options.highWaterMark ?? 64 * 1024;
     this.log = options.log ?? (() => {});
     this.onUpstreamStatus = options.onUpstreamStatus;
+    this.lookupProvider = options.lookupProvider;
     this.bindHost = options.bindHost ?? pickLanIpv4(options.addressProvider);
   }
 
@@ -536,7 +549,12 @@ export class MediaServer {
     res.once('close', cancel);
     try {
       if (res.destroyed) return;
-      const upstream = await fetchUpstream(url, upstreamHeaders, controller.signal);
+      const upstream = await fetchUpstream(
+        url,
+        upstreamHeaders,
+        controller.signal,
+        this.lookupProvider,
+      );
       const status = upstream.statusCode ?? 0;
       if (status >= 500 && status < 600) {
         res.statusCode = status;

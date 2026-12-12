@@ -6,6 +6,8 @@ import { getKvStorage } from './storage/kv';
 import { getPersistedRendererSettings } from './storage/persistedStores';
 import {
   DEFAULT_NETWORK_SETTINGS,
+  getNetworkProxyValidationError,
+  getNetworkSettingsDohError,
   getNetworkSettingsValidationError,
   isKugouRequestUrl,
   normalizeNetworkSettings,
@@ -25,6 +27,8 @@ import {
 } from './networkPolicy';
 
 let currentNetworkSettings = DEFAULT_NETWORK_SETTINGS;
+// 本次运行实际生效的网络设置；启动时 DoH 配置无效被临时回退后，它与用户保存的设置不同
+let effectiveNetworkSettings = DEFAULT_NETWORK_SETTINGS;
 let apiServerPath: string | undefined;
 let currentProxyPassword = '';
 let initialized = false;
@@ -82,6 +86,9 @@ const loadPersistedNetworkSettings = (): NetworkSettings => {
 
 export const getNetworkSettings = (): NetworkSettings => currentNetworkSettings;
 
+/** 本次运行实际生效的网络设置；启动检测的故障提示应以此为准，而不是用户保存的值。 */
+export const getEffectiveNetworkSettings = (): NetworkSettings => effectiveNetworkSettings;
+
 export const refreshNetworkSettingsFromStorage = (): NetworkSettings => {
   if (initialized) return currentNetworkSettings;
   currentNetworkSettings = loadPersistedNetworkSettings();
@@ -94,11 +101,60 @@ export const getNetworkSettingsState = (): NetworkSettingsState => ({
   hasProxyPassword: hasProxyPassword(),
 });
 
+/** 启动时用户保存的 DoH 配置无效、已临时改用默认服务商的记录；供启动页展示强提示。 */
+export interface StartupDohFallback {
+  provider: string;
+  appliedProvider: string;
+  error?: string;
+}
+
+let startupDohFallback: StartupDohFallback | null = null;
+
+export const getStartupDohFallback = (): StartupDohFallback | null => startupDohFallback;
+
+/** 保留代理等其余设置，仅把 DoH 换成默认服务商；不写回持久化存储。 */
+const withDefaultDohProvider = (settings: NetworkSettings): NetworkSettings => ({
+  ...settings,
+  dohProvider: DEFAULT_NETWORK_SETTINGS.dohProvider,
+  dohCustomUrl: '',
+});
+
 export const initializeNetworkSettings = async () => {
   currentNetworkSettings = loadPersistedNetworkSettings();
-  const validationError = getNetworkSettingsValidationError(currentNetworkSettings);
-  if (validationError) throw new Error(validationError);
-  await initializeNetworkPolicy(currentNetworkSettings, currentProxyPassword);
+  const proxyError = getNetworkProxyValidationError(currentNetworkSettings);
+  if (proxyError) throw new Error(proxyError);
+  // DoH 配置无效不应阻止启动：本次运行临时改用默认服务商，由启动页提示用户修正。
+  const dohError = getNetworkSettingsDohError(currentNetworkSettings);
+  let effectiveSettings = currentNetworkSettings;
+  if (dohError) {
+    log.warn('[Network] Invalid DoH settings at startup, using the default provider:', dohError);
+    startupDohFallback = {
+      provider: currentNetworkSettings.dohProvider,
+      appliedProvider: DEFAULT_NETWORK_SETTINGS.dohProvider,
+      error: dohError,
+    };
+    effectiveSettings = withDefaultDohProvider(currentNetworkSettings);
+  }
+  try {
+    await initializeNetworkPolicy(effectiveSettings, currentProxyPassword);
+  } catch (error) {
+    // Chromium 拒绝当前 DoH 配置时同样回退到默认服务商；已是默认服务商或代理等其他问题则原样抛出。
+    if (effectiveSettings.dohProvider === DEFAULT_NETWORK_SETTINGS.dohProvider) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    log.warn(
+      '[Network] DoH configuration rejected at startup, using the default provider:',
+      reason,
+    );
+    const fallbackSettings = withDefaultDohProvider(currentNetworkSettings);
+    await initializeNetworkPolicy(fallbackSettings, currentProxyPassword);
+    effectiveSettings = fallbackSettings;
+    startupDohFallback = {
+      provider: currentNetworkSettings.dohProvider,
+      appliedProvider: fallbackSettings.dohProvider,
+      error: reason,
+    };
+  }
+  effectiveNetworkSettings = effectiveSettings;
   axios.defaults.adapter = createElectronAxiosAdapter(axios, APP_NETWORK_SESSION_PARTITION);
   initialized = true;
   applyKugouApiNetworkSettings(currentNetworkSettings);
@@ -133,7 +189,10 @@ const applyNetworkSettingsUpdate = async (
     throw error;
   }
   currentNetworkSettings = nextSettings;
+  effectiveNetworkSettings = nextSettings;
   currentProxyPassword = nextProxyPassword;
+  // 设置更新已通过校验，说明 DoH 配置已被修正，启动页不再提示临时回退。
+  startupDohFallback = null;
   applyKugouApiNetworkSettings(currentNetworkSettings);
   return getNetworkSettingsState();
 };

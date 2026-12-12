@@ -2,7 +2,12 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import { pluginResourcesNative, managePluginGrants } from './pluginResources';
 import log from 'electron-log/renderer';
 import type { ApiServerStatus } from '../shared/apiServer';
-import type { AppInfoResult, UpdateDownloadResult, UpdateState } from '../shared/app';
+import type {
+  AppInfoResult,
+  StartupNetworkStatus,
+  UpdateDownloadResult,
+  UpdateState,
+} from '../shared/app';
 import type { PlayMode } from '../shared/playback';
 import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playerSession';
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
@@ -384,10 +389,14 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('app:open-settings', listener);
       return () => ipcRenderer.removeListener('app:open-settings', listener);
     },
+    getStartupNetworkStatus: () =>
+      ipcRenderer.invoke('app:get-startup-network-status') as Promise<StartupNetworkStatus>,
   },
   share: {
     copy: (text: string) => ipcRenderer.invoke('share:copy', text) as Promise<boolean>,
     readClipboard: () => ipcRenderer.invoke('share:read-clipboard') as Promise<string>,
+    copyImageToClipboard: (dataUrl: string) =>
+      ipcRenderer.invoke('share:copy-image-to-clipboard', dataUrl) as Promise<boolean>,
     captureRectToClipboard: (rect: ShareCaptureRect) =>
       invokeWithPlainPayload<boolean>('share:capture-rect-to-clipboard', rect),
     onOpen: (func: (target: ShareTarget) => void) => {
