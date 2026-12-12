@@ -208,9 +208,22 @@ const loadPalette = (entry: ResumeEntryCard) => {
   image.src = url;
 };
 
+/** 碎片动画现场：自调度 rAF 的句柄与挂在 body 上的 canvas。同一时刻只跑一份
+ * （开新一份前先收旧的），卸载时取消循环并清掉画布——不然循环会把动画跑满
+ * SHATTER_LIFE，画布也会残留在 body 上。 */
+let shatterRaf: number | null = null;
+let shatterCanvas: HTMLCanvasElement | null = null;
+const cancelShatter = () => {
+  if (shatterRaf !== null) window.cancelAnimationFrame(shatterRaf);
+  shatterRaf = null;
+  shatterCanvas?.remove();
+  shatterCanvas = null;
+};
+
 /** 卡片碎成碎片飘走：canvas 盖在卡片原位置，粒子带重力下坠，结束后自动移除 */
 const shatterCard = (card: HTMLElement, entry: ResumeEntryCard) => {
   if (reduceMotion) return;
+  cancelShatter();
   const rect = card.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -222,6 +235,7 @@ const shatterCard = (card: HTMLElement, entry: ResumeEntryCard) => {
     `position:fixed;left:${rect.left}px;top:${rect.top}px;` +
     `width:${rect.width}px;height:${rect.height}px;pointer-events:none;z-index:500;`;
   document.body.appendChild(canvas);
+  shatterCanvas = canvas;
   const context = canvas.getContext('2d');
   if (!context) {
     canvas.remove();
@@ -266,10 +280,16 @@ const shatterCard = (card: HTMLElement, entry: ResumeEntryCard) => {
       context.fillRect(-shard.size / 2, -shard.size / 2, shard.size, shard.size * 0.78);
       context.restore();
     }
-    if (elapsed < SHATTER_LIFE) window.requestAnimationFrame(tick);
-    else canvas.remove();
+    if (elapsed < SHATTER_LIFE) {
+      // 句柄每轮都换：cancel 只对最近一次排入的帧有效
+      shatterRaf = window.requestAnimationFrame(tick);
+    } else {
+      shatterRaf = null;
+      shatterCanvas = null;
+      canvas.remove();
+    }
   };
-  window.requestAnimationFrame(tick);
+  shatterRaf = window.requestAnimationFrame(tick);
 };
 
 /** 卡叠态只有最上面那张能唤出；竖排里每一行都能唤出 */
@@ -296,6 +316,14 @@ watch(revealedKey, (key) => {
   if (key !== null) document.addEventListener('pointerdown', onRevealOutside, true);
 });
 
+// 碎片先散一会儿再写回数据的那个延迟：存句柄以便卸载时清掉，
+// 不然组件没了 promise 也会照常唤醒，继续跑 emit 与补位动画。
+let shatterCommitTimer: number | null = null;
+const clearShatterCommitTimer = () => {
+  if (shatterCommitTimer !== null) window.clearTimeout(shatterCommitTimer);
+  shatterCommitTimer = null;
+};
+
 /** 删一条续播记录：本体碎掉 → 写回数据 → 其余卡片补位、末位补新卡 */
 const removeCard = async (index: number, entry: ResumeEntryCard) => {
   if (deletingKey.value) return;
@@ -307,9 +335,12 @@ const removeCard = async (index: number, entry: ResumeEntryCard) => {
   const card = deckCards()[index];
   deletingKey.value = entry.key;
   if (card) shatterCard(card, entry);
-  await new Promise<void>((resolve) =>
-    window.setTimeout(resolve, reduceMotion ? 0 : SHATTER_COMMIT_DELAY),
-  );
+  await new Promise<void>((resolve) => {
+    shatterCommitTimer = window.setTimeout(() => {
+      shatterCommitTimer = null;
+      resolve();
+    }, reduceMotion ? 0 : SHATTER_COMMIT_DELAY);
+  });
   emit('remove', entry);
   await nextTick();
   fillAfterDelete(index, listMode, overflow);
@@ -980,6 +1011,9 @@ watch(listOpen, async (open) => {
 
   // 先让列表按最终位置排好，再把每张卡从它刚才在卡叠里的位置飞回格子（FLIP）
   await nextTick();
+  // 快速开→关：收起分支已经跑过（取消了飞行、退了监听、置回 panelFormed），
+  // 这里醒来若已不处于展开态就直接返回，别再把这组展开过场播出来。
+  if (!listOpen.value) return;
 
   if (reduceMotion) {
     panelFormed.value = true;
@@ -1021,6 +1055,11 @@ watch(listOpen, async (open) => {
 
 onBeforeUnmount(() => {
   cancelFlies();
+  // 滚轮过场还挂在卡片上时卸载：一并取消，别让 WAAPI 动画在已移除的节点上跑完
+  while (fanAnims.length) fanAnims.pop()?.cancel();
+  while (bounceAnims.length) bounceAnims.pop()?.cancel();
+  cancelShatter();
+  clearShatterCommitTimer();
   clearPendingClick();
   clearWheel();
   document.removeEventListener('pointerdown', onRevealOutside, true);
