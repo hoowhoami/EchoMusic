@@ -159,6 +159,8 @@ export interface WallpaperState {
   supported: boolean;
   attached: boolean;
   activeDisplayIds: string[];
+  /** 壁纸窗口按屏上报自己的显示器 id；主窗口/设置页的全局面貌没有这个字段。 */
+  displayId?: string;
   /** 当前生效的帧率；0 表示暂停绘制。 */
   frameRate: number;
   /** 每块屏当前生效的帧率（显示器 id → 帧/秒），0 表示这块屏暂停绘制。 */

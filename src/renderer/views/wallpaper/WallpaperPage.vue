@@ -15,6 +15,7 @@ import WallpaperParticles from './WallpaperParticles.vue';
 import {
   DEFAULT_WALLPAPER_SETTINGS,
   DEFAULT_WALLPAPER_TEXTURE,
+  frameRateOf,
   getWallpaperPalette,
   type WallpaperSettings,
   type WallpaperState,
@@ -142,7 +143,12 @@ const paintInput = computed<WallpaperPaintInput>(() => ({
   frozen: frozen.value,
   warmingUp: warmingUp.value,
   frameRate: state.value?.frameRate ?? 0,
-  configuredFrameRate: settings.value.frameRate,
+  // 预热脉冲按「这块屏自己的设定」放行：多屏各屏 frameRates 不同时，全局 frameRate
+  // 与所在屏的实际档位对不上，按全局值放行就是按错误帧率跑。主窗口的全局面貌没有
+  // displayId（state 是按屏上报的），拿不到才回落全局 frameRate。
+  configuredFrameRate: state.value?.displayId
+    ? frameRateOf(settings.value, state.value.displayId)
+    : settings.value.frameRate,
 }));
 // 帧率契约：同一份设定也下发给插件（插件自绘循环走自己的 rAF，宿主碰不到）。
 // 冻结时仍然带上原来的帧率，让插件知道恢复后该按多少帧跑。

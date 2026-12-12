@@ -191,6 +191,9 @@ const state = (): WallpaperState => {
  */
 const surfaceState = (surface: WallpaperSurface): WallpaperState => ({
   ...state(),
+  // 每块屏自己的状态带上自己的显示器 id：壁纸页据此按 frameRateOf 取「这块屏自己的」
+  // 设定帧率，而不是主窗口全局面貌里的全局默认。
+  displayId: surface.displayId,
   frameRate: surface.policy?.frameRate ?? lastPolicy?.frameRate ?? 0,
   reason: surface.policy?.reason ?? lastPolicy?.reason ?? 'disabled',
 });
