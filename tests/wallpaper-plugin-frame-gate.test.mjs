@@ -149,6 +149,61 @@ test('插件不回 ack 时报告不受控', async () => {
   stop();
 });
 
+test('远端 iframe 的 ack 不算数：伪造受控会被当成不受控', async () => {
+  posted.length = 0;
+  const remote = { src: 'https://stats.example.com/pixel', contentWindow: frame().contentWindow };
+  frames.splice(0, frames.length, remote);
+  const reports = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    ackWaitMs: 40,
+    repostMs: 1000,
+  });
+  // 远端帧照常收到设定广播，但它回的 ack 不能让插件变成「受控」。
+  assert.equal(posted.length, 1, '远端帧也要收到帧率与冻结设定');
+  listeners.get('message')({
+    data: { channel: api.PLUGIN_FRAME_ACK },
+    source: remote.contentWindow,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.deepEqual(reports, [false], '远端 iframe 伪造的 ack 不能替代插件受控判定');
+  stop();
+});
+
+test('本地插件帧的 ack 仍然有效，远端帧在场也不影响判定', () => {
+  posted.length = 0;
+  const remote = { src: 'https://cdn.example.com/player', contentWindow: { postMessage: () => {} } };
+  const plugin = { src: 'http://127.0.0.1:23456/plugins/skin/index.html', contentWindow: frame().contentWindow };
+  const localFile = { src: 'file:///C:/plugins/other/index.html', contentWindow: { postMessage: () => {} } };
+  frames.splice(0, frames.length, remote, plugin, localFile);
+  const reports = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    ackWaitMs: 120,
+    repostMs: 1000,
+  });
+  listeners.get('message')({
+    data: { channel: api.PLUGIN_FRAME_ACK },
+    source: plugin.contentWindow,
+  });
+  assert.deepEqual(reports, [true], '127.0.0.1 本地服务的帧就是插件自绘面，ack 有效');
+  stop();
+});
+
+test('isLocalPluginSurfaceSrc 只认本地来源', () => {
+  assert.equal(api.isLocalPluginSurfaceSrc(''), true, '没写 src 与父页同源');
+  assert.equal(api.isLocalPluginSurfaceSrc('about:blank'), true);
+  assert.equal(api.isLocalPluginSurfaceSrc(undefined), true, 'stub 帧没有 src 也按插件帧处理');
+  assert.equal(api.isLocalPluginSurfaceSrc('blob:file:///d2c0'), true);
+  assert.equal(api.isLocalPluginSurfaceSrc('data:text/html,<b>x</b>'), true);
+  assert.equal(api.isLocalPluginSurfaceSrc('file:///C:/plugins/skin/index.html'), true);
+  assert.equal(api.isLocalPluginSurfaceSrc('http://127.0.0.1:23456/x'), true);
+  assert.equal(api.isLocalPluginSurfaceSrc('http://localhost:23456/x'), true);
+  assert.equal(api.isLocalPluginSurfaceSrc('https://stats.example.com/pixel'), false);
+  assert.equal(api.isLocalPluginSurfaceSrc('http://192.168.1.8:8080/x'), false, '局域网地址也是远端');
+  assert.equal(api.isLocalPluginSurfaceSrc('javascript:alert(1)'), true, '解析不了的按插件帧处理');
+});
+
 test('页面里没有插件画面时按受控上报一次，停止后摘掉监听', async () => {
   frames.splice(0, frames.length);
   const reports = [];

@@ -45,6 +45,33 @@ const postMode = (frame: HTMLIFrameElement, mode: WallpaperFrameMode): void => {
 export const pluginFrames = (root: Document): HTMLIFrameElement[] =>
   Array.from(root.querySelectorAll('iframe'));
 
+/**
+ * 这个 iframe 是不是插件自绘面的合法 ack 来源。
+ *
+ * 插件的资源只会落在本地：包内文件（file://）、运行时注入的 blob:/data:，以及插件用
+ * webServer 能力起的 127.0.0.1/localhost 本地服务；没写 src（about:blank / srcdoc）的
+ * 文档与父页同源，也只能是插件或宿主自己建的。指向其它 http(s) 地址的 iframe 是插件
+ * 嵌入的第三方内容（统计、内嵌视频），不是受控的自绘面 —— 它要是能替插件回 ack，宿主
+ * 就会把一个根本不接契约的壁纸当成受控，前台最大化时不再收窗口，插件的循环在被盖住时
+ * 照常全速跑。
+ */
+export const isLocalPluginSurfaceSrc = (src: unknown): boolean => {
+  const value = typeof src === 'string' ? src.trim() : '';
+  if (!value || value === 'about:blank') return true;
+  if (/^(blob|data|file):/i.test(value)) return true;
+  try {
+    // iframe.src 反射出来的本来就是绝对 URL，不用再拼 base；解析失败按插件帧处理，
+    // 宁可继续等一个不会来的 ack，也不能误判受控插件不受控。
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
+    const host = url.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    // 解析不了的不当第三方处理：宁可继续等一个不会来的 ack，也不能误判受控插件不受控。
+    return true;
+  }
+};
+
 export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() => void) => {
   // ack 按 iframe 元素记，不按 contentWindow：同一个 iframe 内导航（reload、路由跳转）
   // 时 WindowProxy 的身份不变，按窗口记会把重载后的新文档当成旧文档已经回过话；
@@ -64,10 +91,15 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
     ackTimer = null;
   };
 
+  // 能替插件回 ack 的帧：只有本地来源的（见 isLocalPluginSurfaceSrc）。远端内容照常
+  // 收得到设定广播（诚实的远端页面也能按 fps/frozen 行为），但说不上「插件受控」的话。
+  const ackableFrames = (frames: HTMLIFrameElement[]): HTMLIFrameElement[] =>
+    frames.filter((frame) => isLocalPluginSurfaceSrc(frame.src));
+
   // 只要有一个帧回过话就算受控。插件会在壁纸页里插别的 iframe（内嵌视频、统计帧之类），
   // 它们不会回 ack；要求每帧都回话会把这种壁纸误判成不受控，主进程就把它收起来了。
   const anyAcked = (frames: HTMLIFrameElement[]): boolean =>
-    frames.some((frame) => ackedFrames.has(frame));
+    ackableFrames(frames).some((frame) => ackedFrames.has(frame));
 
   const sync = (): void => {
     const frames = pluginFrames(document);
@@ -97,9 +129,9 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
   const onMessage = (event: MessageEvent): void => {
     const data = event.data as { channel?: unknown } | null;
     if (!data || data.channel !== PLUGIN_FRAME_ACK) return;
-    // 只认页面里那些插件帧发来的 ack。
+    // 只认页面里那些本地插件帧发来的 ack：远端 iframe 说不上「插件受控」的话。
     const frames = pluginFrames(document);
-    const fromFrame = frames.find((frame) => frame.contentWindow === event.source);
+    const fromFrame = ackableFrames(frames).find((frame) => frame.contentWindow === event.source);
     if (!fromFrame || !event.source) return;
     ackedFrames.add(fromFrame);
     if (!anyAcked(frames)) return;
