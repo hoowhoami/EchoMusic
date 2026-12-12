@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 
-// 播放条 / 歌词页那个桌面层按钮：点开是两项菜单（桌面歌词 / 动态歌词壁纸），
-// 亮着的那项用颜色标出；点已开的那项就是关掉，点另一项就切过去。
+// 播放条 / 歌词页的桌面层现在是两个独立按钮：桌面歌词与动态歌词壁纸各自一按即开关。
+// 两者互斥由主进程保证，渲染层只负责同步按钮状态与「打开一个先关另一个」。
 async function load() {
   const module = { exports: {} };
   const source = transformSync(
@@ -28,8 +28,6 @@ async function load() {
   };
   const state = { taskbar: false, wallpaper: false };
   globalThis.window = {
-    innerWidth: 1600,
-    innerHeight: 900,
     electron: {
       platform: 'win32',
       taskbarLyric: {
@@ -44,6 +42,7 @@ async function load() {
         getState: async () => ({ enabled: state.wallpaper }),
         setEnabled: async (v) => {
           state.wallpaper = Boolean(v);
+          // 主进程互斥：打开壁纸会关掉桌面歌词。
           if (state.wallpaper) lyric.enabled = false;
           return { enabled: state.wallpaper };
         },
@@ -51,12 +50,9 @@ async function load() {
       },
     },
   };
-  // 菜单锚点取当前获得焦点的按钮，这里给个空 document 兜住右下角回退分支。
-  globalThis.document = { activeElement: null };
   const mocks = {
     vue: {
       ref: (value) => ({ value }),
-      reactive: (value) => value,
       readonly: (value) => value,
       computed: (fn) => ({
         get value() {
@@ -73,125 +69,93 @@ async function load() {
   const toggles = module.exports.useOverlayToggles();
   // 初始化会异步拉一次主进程状态，先让它落定，否则会和用例里的操作抢着写同一份标志。
   await new Promise((resolve) => setImmediate(resolve));
-  return { toggles, state, lyric, store };
+  return { toggles, state, lyric };
 }
 
-const itemOf = (toggles, key) => toggles.desktopSurfaceItems.value.find((item) => item.key === key);
-
-test('点按钮只弹菜单，不直接开关', async () => {
-  const { toggles, lyric, state } = await load();
-  toggles.openDesktopSurfaceMenu();
-  assert.equal(toggles.desktopSurfaceMenu.open, true);
-  assert.equal(lyric.enabled, false, '光点按钮不该把桌面歌词打开');
-  assert.equal(state.wallpaper, false, '光点按钮也不该开壁纸');
-  assert.deepEqual(
-    toggles.desktopSurfaceItems.value.map((item) => item.label),
-    ['桌面歌词', '动态歌词壁纸'],
-    '菜单里只有这两项',
-  );
-  assert.equal(itemOf(toggles, 'lyric').enabled, false);
-  assert.equal(itemOf(toggles, 'wallpaper').enabled, false);
-});
-
-test('菜单开着时再点一次按钮就收起', async () => {
+test('桌面歌词与壁纸是两个独立开关：初始都关，提示各自说「开启」', async () => {
   const { toggles } = await load();
-  toggles.openDesktopSurfaceMenu();
-  assert.equal(toggles.desktopSurfaceMenu.open, true, '第一下弹出');
-  toggles.openDesktopSurfaceMenu();
-  assert.equal(toggles.desktopSurfaceMenu.open, false, '第二下收回');
+  assert.equal(toggles.desktopLyricEnabled.value, false);
+  assert.equal(toggles.wallpaperEnabled.value, false);
+  assert.equal(toggles.desktopLyricHint.value, '开启桌面歌词');
+  assert.equal(toggles.wallpaperHint.value, '开启动态歌词壁纸');
 });
 
-test('菜单里点桌面歌词：打开它并把菜单收起，颜色标出这一项', async () => {
+test('桌面歌词按钮：按一下开、再按一下关，提示跟着状态走', async () => {
   const { toggles, lyric } = await load();
-  toggles.openDesktopSurfaceMenu();
-  await toggles.setDesktopSurface('lyric');
+  await toggles.toggleDesktopLyric();
   assert.equal(lyric.enabled, true);
-  assert.equal(toggles.desktopSurfaceMenu.open, false, '选完就收起');
-  assert.equal(itemOf(toggles, 'lyric').enabled, true, '开着的这项要标出来');
-  assert.equal(itemOf(toggles, 'wallpaper').enabled, false);
+  assert.equal(toggles.desktopLyricEnabled.value, true);
+  assert.equal(toggles.desktopLyricHint.value, '关闭桌面歌词');
+  await toggles.toggleDesktopLyric();
+  assert.equal(lyric.enabled, false);
+  assert.equal(toggles.desktopLyricHint.value, '开启桌面歌词');
 });
 
-test('点已开着的那项就是关掉', async () => {
-  const { toggles, lyric } = await load();
-  await toggles.setDesktopSurface('lyric');
-  assert.equal(lyric.enabled, true);
-  await toggles.setDesktopSurface('lyric');
-  assert.equal(lyric.enabled, false, '再点一次同一项就关掉');
-});
-
-test('从桌面歌词切到壁纸：壁纸开、桌面歌词关，两项不会同时亮', async () => {
-  const { toggles, lyric, state } = await load();
-  await toggles.setDesktopSurface('lyric');
-  await toggles.setDesktopSurface('wallpaper');
+test('壁纸按钮：按一下开、再按一下关，和其它按钮互不影响', async () => {
+  const { toggles, state } = await load();
+  await toggles.toggleWallpaper();
   assert.equal(state.wallpaper, true);
-  assert.equal(lyric.enabled, false, '互斥：壁纸占住桌面层时桌面歌词关掉');
-  assert.equal(itemOf(toggles, 'wallpaper').enabled, true);
-  assert.equal(itemOf(toggles, 'lyric').enabled, false);
-});
-
-test('从壁纸切回桌面歌词：先把壁纸关掉', async () => {
-  const { toggles, lyric, state } = await load();
-  await toggles.setDesktopSurface('wallpaper');
-  await toggles.setDesktopSurface('lyric');
+  assert.equal(toggles.wallpaperEnabled.value, true);
+  assert.equal(toggles.wallpaperHint.value, '关闭动态歌词壁纸');
+  assert.equal(toggles.desktopLyricEnabled.value, false, '开壁纸不该碰桌面歌词开关本身');
+  await toggles.toggleWallpaper();
   assert.equal(state.wallpaper, false);
+  assert.equal(toggles.wallpaperHint.value, '开启动态歌词壁纸');
+});
+
+test('打开壁纸会关掉桌面歌词：按钮状态立即同步，不等广播', async () => {
+  const { toggles, lyric, state } = await load();
+  await toggles.toggleDesktopLyric();
   assert.equal(lyric.enabled, true);
+  await toggles.toggleWallpaper();
+  assert.equal(state.wallpaper, true);
+  assert.equal(lyric.enabled, false, '主进程互斥关掉了桌面歌词');
+  assert.equal(toggles.desktopLyricEnabled.value, false);
 });
 
-test('都关着时按钮图案沿用上次开过的形态', async () => {
-  const { toggles } = await load();
-  assert.equal(toggles.desktopSurfaceIconKind.value, 'lyric', '默认图案是桌面歌词');
-  await toggles.setDesktopSurface('wallpaper');
-  assert.equal(toggles.desktopSurfaceIconKind.value, 'wallpaper');
-  await toggles.setDesktopSurface('wallpaper');
-  assert.equal(toggles.desktopSurfaceIconKind.value, 'wallpaper', '关掉后图案留在壁纸');
-  await toggles.setDesktopSurface('lyric');
-  await toggles.setDesktopSurface('lyric');
-  assert.equal(toggles.desktopSurfaceIconKind.value, 'lyric', '换回桌面歌词后图案也跟回来');
+test('从壁纸切回桌面歌词：先关壁纸再开歌词，两个状态不会同时亮', async () => {
+  const { toggles, lyric, state } = await load();
+  await toggles.toggleWallpaper();
+  assert.equal(state.wallpaper, true);
+  await toggles.toggleDesktopLyric();
+  assert.equal(state.wallpaper, false, '打开桌面歌词前壁纸先让位');
+  assert.equal(lyric.enabled, true);
+  assert.equal(toggles.wallpaperEnabled.value, false);
 });
 
-test('提示文案按动作说：关着说开启，开着说关闭', async () => {
-  const { toggles } = await load();
-  assert.equal(toggles.desktopSurfaceHint.value, '开启桌面歌词', '都关着时提示去开');
-  await toggles.setDesktopSurface('lyric');
-  assert.equal(toggles.desktopSurfaceHint.value, '关闭桌面歌词', '开着时说关闭');
-  await toggles.setDesktopSurface('wallpaper');
-  assert.equal(toggles.desktopSurfaceHint.value, '关闭动态歌词壁纸');
-  await toggles.setDesktopSurface('wallpaper');
-  assert.equal(toggles.desktopSurfaceHint.value, '开启动态歌词壁纸', '关掉后提示再开回来');
-  assert.ok(!toggles.desktopSurfaceHint.value.includes('桌面层'), '不带前缀');
+test('任务栏歌词按钮保持原有的一按开关', async () => {
+  const { toggles, state } = await load();
+  await toggles.toggleTaskbar();
+  assert.equal(state.taskbar, true);
+  assert.equal(toggles.taskbarEnabled.value, true);
+  await toggles.toggleTaskbar();
+  assert.equal(state.taskbar, false);
 });
 
-test('菜单开着时按钮不弹悬浮提示', () => {
-  const files = [
+test('播放条与歌词页都挂的是两个独立按钮，不再共用桌面层菜单', () => {
+  for (const file of [
     new URL('../src/renderer/layouts/PlayerBar.vue', import.meta.url),
     new URL('../src/renderer/views/lyric/LyricPlayerControls.vue', import.meta.url),
-  ];
-  for (const file of files) {
+  ]) {
     const source = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
+    assert.ok(source.includes("id: 'desktop-lyric'"), '缺少桌面歌词按钮：' + file.pathname);
+    assert.ok(source.includes("id: 'desktop-wallpaper'"), '缺少壁纸按钮：' + file.pathname);
+    assert.ok(!source.includes('desktopSurfaceMenu'), '不该再引用桌面层菜单：' + file.pathname);
     assert.ok(
-      source.includes("overlayToggles.desktopSurfaceMenu.open ? ''"),
-      '菜单开着时不显示 tooltip：' + file.pathname,
+      source.includes('toggleDesktopLyric') && source.includes('toggleWallpaper'),
+      '两个按钮各走各的开关：' + file.pathname,
     );
   }
 });
 
-test('按钮不再一按即关，也不再有三态循环或切换锁', () => {
-  const source = readFileSync(
-    new URL('../src/renderer/composables/useOverlayToggles.ts', import.meta.url),
-    'utf8',
+test('桌面层菜单组件与挂载已移除', () => {
+  const app = readFileSync(new URL('../src/renderer/App.vue', import.meta.url), 'utf8');
+  assert.ok(!app.includes('DesktopSurfaceMenu'), 'App 不再挂桌面层菜单');
+  assert.throws(
+    () =>
+      readFileSync(
+        new URL('../src/renderer/components/music/DesktopSurfaceMenu.vue', import.meta.url),
+      ),
+    '菜单组件应已删除',
   );
-  assert.ok(!source.includes('cycleDesktopSurface'), '三态循环已移除');
-  assert.ok(!source.includes('toggleDesktopSurface'), '一按即关已移除');
-  assert.ok(!source.includes('desktopSurfaceLocked'), '桌面层不再有切换锁');
-  assert.ok(source.includes('openDesktopSurfaceMenu'));
-});
-
-test('当前开着的那项只靠绿点标出，不再写「已开」', () => {
-  const source = readFileSync(
-    new URL('../src/renderer/components/music/DesktopSurfaceMenu.vue', import.meta.url),
-    'utf8',
-  );
-  assert.ok(!source.includes('desktop-surface-on'), '不再有「已开」那截文字标签');
-  assert.ok(!source.includes('>已开<'), '菜单里不再有「已开」两个字');
-  assert.ok(source.includes('desktop-surface-dot'), '只留圆点');
 });

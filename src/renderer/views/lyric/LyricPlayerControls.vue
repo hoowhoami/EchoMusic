@@ -18,7 +18,6 @@ import { useProgressPreview } from '@/composables/useProgressPreview';
 import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import { useSettingStore } from '@/stores/setting';
-import { useDesktopLyricStore } from '@/desktopLyric/store';
 import { useOverlayToggles } from '@/composables/useOverlayToggles';
 import { useToastStore } from '@/stores/toast';
 import Button from '@/components/ui/Button.vue';
@@ -78,14 +77,7 @@ const emit = defineEmits<{
 }>();
 
 const settingStore = useSettingStore();
-const desktopLyricStore = useDesktopLyricStore();
 const overlayToggles = useOverlayToggles();
-/** 桌面层歌词的当前形态：桌面歌词或动态壁纸，两者互斥。 */
-const desktopSurfaceActive = computed(
-  () => overlayToggles.wallpaperEnabled.value || desktopLyricStore.settings.enabled,
-);
-// 桌面层按钮不再一按即关：点开就是一个两项菜单，当前开着的那项由菜单里的颜色标出。
-const desktopSurfaceHint = computed(() => overlayToggles.desktopSurfaceHint.value);
 const toastStore = useToastStore();
 const outputStore = useOutputStore();
 const slots = useSlots();
@@ -402,23 +394,32 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
   },
   {
     id: 'desktop-lyric',
-    // 桌面歌词与动态壁纸合成一个按钮：图标和提示跟着当前形态走。
-    title:
-      overlayToggles.desktopSurfaceIconKind.value === 'wallpaper' ? '动态歌词壁纸' : '桌面歌词',
-    icon: (overlayToggles.desktopSurfaceIconKind.value === 'wallpaper'
-      ? iconImage
-      : iconTypography) as IconifyIcon,
-    // 菜单开着时传空串：Button 把空串当作「这次不弹提示」，传 undefined 会回落标题又冒出来。
-    tooltip: overlayToggles.desktopSurfaceMenu.open ? '' : desktopSurfaceHint.value,
+    title: '桌面歌词',
+    icon: iconTypography as IconifyIcon,
+    tooltip: overlayToggles.desktopLyricHint.value,
     defaultPlacement: 'right',
     order: 50,
     visible: true,
-    active: desktopSurfaceActive.value,
-    badge: desktopSurfaceActive.value ? 'ON' : 'OFF',
-    badgeTitle:
-      overlayToggles.desktopSurfaceIconKind.value === 'wallpaper' ? '动态歌词壁纸' : '桌面歌词',
+    active: overlayToggles.desktopLyricEnabled.value,
+    badge: overlayToggles.desktopLyricEnabled.value ? 'ON' : 'OFF',
+    badgeTitle: '桌面歌词',
     badgeDefaultVisible: settingStore.showDesktopLyricStatus,
-    onClick: () => overlayToggles.openDesktopSurfaceMenu(),
+    onClick: () => void overlayToggles.toggleDesktopLyric(),
+  },
+  {
+    id: 'desktop-wallpaper',
+    title: '动态歌词壁纸',
+    icon: iconImage as IconifyIcon,
+    tooltip: overlayToggles.wallpaperHint.value,
+    defaultPlacement: 'right',
+    order: 51,
+    // 桌面壁纸只有 Windows 原生模块支持；其它平台不显示这个按钮。
+    visible: overlayToggles.supported,
+    active: overlayToggles.wallpaperEnabled.value,
+    badge: overlayToggles.wallpaperEnabled.value ? 'ON' : 'OFF',
+    badgeTitle: '动态歌词壁纸',
+    badgeDefaultVisible: true,
+    onClick: () => void overlayToggles.toggleWallpaper(),
   },
   {
     id: 'taskbar-lyric',
@@ -426,7 +427,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     icon: iconLayoutBottombar as IconifyIcon,
     tooltip: overlayToggles.taskbarEnabled.value ? '关闭任务栏歌词' : '开启任务栏歌词',
     defaultPlacement: 'right',
-    order: 51,
+    order: 52,
     visible: overlayToggles.supported,
     active: overlayToggles.taskbarEnabled.value,
     badge: overlayToggles.taskbarEnabled.value ? 'ON' : 'OFF',

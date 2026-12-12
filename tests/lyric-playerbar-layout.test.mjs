@@ -101,19 +101,18 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
     },
     '@/composables/usePlaybackProgressStatus': { usePlaybackProgressStatus: () => ({}) },
     '@/utils/kugouVerification': { kugouVerificationState: verification },
-    // 桌面层按钮改成单键开关后要读这些状态。
+    // 桌面层是两个独立按钮：桌面歌词与动态歌词壁纸各读各的状态。
     '@/composables/useOverlayToggles': {
       useOverlayToggles: () => ({
         wallpaperEnabled: vue.ref(false),
         taskbarEnabled: vue.ref(false),
-        taskbarLocked: vue.ref(false),
-        desktopSurfaceLocked: vue.ref(false),
-        desktopSurfaceHint: vue.ref('打开桌面歌词'),
-        desktopSurfaceIconKind: vue.ref('lyric'),
-        desktopSurfaceMenu: vue.reactive({ open: false }),
+        desktopLyricEnabled: vue.ref(false),
+        desktopLyricHint: vue.ref('开启桌面歌词'),
+        wallpaperHint: vue.ref('开启动态歌词壁纸'),
         supported: true,
-        toggleDesktopSurface: () => {},
-        openDesktopSurfaceMenu: () => {},
+        toggleTaskbar: () => {},
+        toggleWallpaper: () => {},
+        toggleDesktopLyric: () => {},
       }),
     },
   }).default;
