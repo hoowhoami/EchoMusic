@@ -194,6 +194,10 @@ const handlePageFreezeChange = (frozen: boolean) => {
 // 容器被 max-width 限制时宿主尺寸可能不变，仍需跟随窗口推帧刷新布局。
 const handleWindowResize = () => requestFrame();
 
+// 引擎把滚轮 / 触摸滚动的偏移只写进弹簧目标，DOM 位移要等 update() 逐帧提交；
+// 暂停态没有常驻 rAF，交互时必须唤醒推帧循环，否则滚动完全不生效。
+const handleHostScrollIntent = () => requestFrame();
+
 const handleLineClick = (event: Event) => {
   const lineEvent = event as LyricLineMouseEvent;
   // Core forwards native click detail, so the second click identifies a double-click
@@ -259,6 +263,11 @@ const initializePlayer = () => {
   hostResizeObserver = new ResizeObserver(() => requestFrame());
   hostResizeObserver.observe(host);
   window.addEventListener('resize', handleWindowResize);
+  // core 会在引擎元素上自行处理滚轮 / 触摸滚动，但只更新弹簧目标；
+  // 暂停态循环自停后靠这些事件在宿主上重新排帧，把偏移提交到 DOM。
+  host.addEventListener('wheel', handleHostScrollIntent, { passive: true });
+  host.addEventListener('touchmove', handleHostScrollIntent, { passive: true });
+  host.addEventListener('touchend', handleHostScrollIntent, { passive: true });
   requestFrame();
 };
 
@@ -291,7 +300,12 @@ onUnmounted(() => {
   playerRef.value = null;
   openingOverlay = null;
   const host = playerAreaRef.value;
-  if (host) host.replaceChildren();
+  if (host) {
+    host.removeEventListener('wheel', handleHostScrollIntent);
+    host.removeEventListener('touchmove', handleHostScrollIntent);
+    host.removeEventListener('touchend', handleHostScrollIntent);
+    host.replaceChildren();
+  }
 });
 
 // 歌词行变化时重建（引用不同才会触发）

@@ -27,8 +27,15 @@ function harness() {
   const host = {
     isConnected: true,
     appendedChildren: [],
+    listeners: {},
     appendChild(el) {
       this.appendedChildren.push(el);
+    },
+    addEventListener(type, callback) {
+      (this.listeners[type] ??= []).push(callback);
+    },
+    removeEventListener(type, callback) {
+      this.listeners[type] = (this.listeners[type] ?? []).filter((item) => item !== callback);
     },
   };
   const observers = [];
@@ -161,6 +168,9 @@ function harness() {
     triggerHostResize() {
       observers.at(-1)?.trigger();
     },
+    triggerHostEvent(type) {
+      for (const callback of host.listeners[type] ?? []) callback({ type });
+    },
   };
 }
 
@@ -198,4 +208,15 @@ test('暂停态宿主尺寸变化（ResizeObserver 路径）同样重新推帧',
   assert.ok(h.hasPending(), '宿主尺寸变化后应重新排帧');
   assert.equal(h.runUntilIdle(), true, '暂停态循环应在收敛窗口后自停');
   assert.ok(h.player.updateDts.length > updatesBefore, '宿主尺寸变化后应调用 update 应用新布局');
+});
+
+test('暂停态滚轮滚动唤醒推帧应用弹簧偏移并在收敛后自停', () => {
+  const h = harness();
+  h.runUntilIdle();
+  assert.equal(h.hasPending(), false, '前置条件：暂停态循环应已自停');
+  const updatesBefore = h.player.updateDts.length;
+  h.triggerHostEvent('wheel');
+  assert.ok(h.hasPending(), '滚轮后应重新排帧，否则引擎的滚动偏移无法提交到 DOM');
+  assert.equal(h.runUntilIdle(), true, '滚轮后推帧应在收敛窗口后自停');
+  assert.ok(h.player.updateDts.length > updatesBefore, '滚轮后应调用 update 提交滚动偏移');
 });
