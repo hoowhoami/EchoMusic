@@ -181,18 +181,28 @@ export const createWallpaperSurface = async (
   };
   // 监听要在 loadURL 之前挂上：ready-to-show 可能就在加载过程中触发，晚了就漏掉。
   const painted = waitForFirstPaint(candidate);
-  const dev = process.env.VITE_DEV_SERVER_URL;
-  if (dev) {
-    const url = new URL('index.html', dev);
-    url.hash = '/wallpaper';
-    await candidate.loadURL(url.toString());
-  } else {
-    await candidate.loadFile(join(__dirname, '../../dist/index.html'), { hash: '/wallpaper' });
+  try {
+    const dev = process.env.VITE_DEV_SERVER_URL;
+    if (dev) {
+      const url = new URL('index.html', dev);
+      url.hash = '/wallpaper';
+      await candidate.loadURL(url.toString());
+    } else {
+      await candidate.loadFile(join(__dirname, '../../dist/index.html'), { hash: '/wallpaper' });
+    }
+    await painted;
+    if (candidate.isDestroyed()) return null;
+    // 首帧已经有了，再让窗口显示一小会儿，避免刚挂上去时桌面上出现一块空白。
+    candidate.showInactive();
+    await new Promise((resolve) => setTimeout(resolve, ATTACH_SETTLE_MS));
+    if (candidate.isDestroyed()) return null;
+  } catch (error) {
+    // 加载失败（dev server 拒连、dist 缺失）必须销毁窗口再走重试：show:false 的窗口
+    // 没人管也没人销毁，重试还会再建一个，孤儿窗口连同渲染进程就这样越攒越多。
+    if (!candidate.isDestroyed()) candidate.destroy();
+    log.warn('[Wallpaper] 壁纸页面加载失败，稍后重试挂载:', error);
+    return null;
   }
-  await painted;
-  // 首帧已经有了，再让窗口显示一小会儿，避免刚挂上去时桌面上出现一块空白。
-  candidate.showInactive();
-  await new Promise((resolve) => setTimeout(resolve, ATTACH_SETTLE_MS));
   try {
     const handle = nativeWindowHandle(candidate);
     native.wallpaperAttach(handle);
