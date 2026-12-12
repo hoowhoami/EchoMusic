@@ -336,10 +336,13 @@ const removeCard = async (index: number, entry: ResumeEntryCard) => {
   deletingKey.value = entry.key;
   if (card) shatterCard(card, entry);
   await new Promise<void>((resolve) => {
-    shatterCommitTimer = window.setTimeout(() => {
-      shatterCommitTimer = null;
-      resolve();
-    }, reduceMotion ? 0 : SHATTER_COMMIT_DELAY);
+    shatterCommitTimer = window.setTimeout(
+      () => {
+        shatterCommitTimer = null;
+        resolve();
+      },
+      reduceMotion ? 0 : SHATTER_COMMIT_DELAY,
+    );
   });
   emit('remove', entry);
   await nextTick();

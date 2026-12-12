@@ -172,9 +172,18 @@ test('远端 iframe 的 ack 不算数：伪造受控会被当成不受控', asyn
 
 test('本地插件帧的 ack 仍然有效，远端帧在场也不影响判定', () => {
   posted.length = 0;
-  const remote = { src: 'https://cdn.example.com/player', contentWindow: { postMessage: () => {} } };
-  const plugin = { src: 'http://127.0.0.1:23456/plugins/skin/index.html', contentWindow: frame().contentWindow };
-  const localFile = { src: 'file:///C:/plugins/other/index.html', contentWindow: { postMessage: () => {} } };
+  const remote = {
+    src: 'https://cdn.example.com/player',
+    contentWindow: { postMessage: () => {} },
+  };
+  const plugin = {
+    src: 'http://127.0.0.1:23456/plugins/skin/index.html',
+    contentWindow: frame().contentWindow,
+  };
+  const localFile = {
+    src: 'file:///C:/plugins/other/index.html',
+    contentWindow: { postMessage: () => {} },
+  };
   frames.splice(0, frames.length, remote, plugin, localFile);
   const reports = [];
   const stop = api.startPluginFrameGate({
@@ -200,7 +209,11 @@ test('isLocalPluginSurfaceSrc 只认本地来源', () => {
   assert.equal(api.isLocalPluginSurfaceSrc('http://127.0.0.1:23456/x'), true);
   assert.equal(api.isLocalPluginSurfaceSrc('http://localhost:23456/x'), true);
   assert.equal(api.isLocalPluginSurfaceSrc('https://stats.example.com/pixel'), false);
-  assert.equal(api.isLocalPluginSurfaceSrc('http://192.168.1.8:8080/x'), false, '局域网地址也是远端');
+  assert.equal(
+    api.isLocalPluginSurfaceSrc('http://192.168.1.8:8080/x'),
+    false,
+    '局域网地址也是远端',
+  );
   assert.equal(api.isLocalPluginSurfaceSrc('javascript:alert(1)'), true, '解析不了的按插件帧处理');
 });
 

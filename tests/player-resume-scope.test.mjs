@@ -197,11 +197,8 @@ test('删卡要连队列归属一起摘掉，下一首不会再被 queueResumeCl
     { id: 'queue:plain', resumeScope: null },
   ];
   const persisted = [];
-  const cleared = resume.clearQueueResumeOwnership(
-    queues,
-    'audiobook',
-    ' 100 ',
-    (queue) => persisted.push(queue.id),
+  const cleared = resume.clearQueueResumeOwnership(queues, 'audiobook', ' 100 ', (queue) =>
+    persisted.push(queue.id),
   );
   assert.equal(cleared, 1, '只摘 kind 与 id 都对上的队列');
   assert.equal(queues[0].resumeScope, null, '命中的队列归属要清成 null');
