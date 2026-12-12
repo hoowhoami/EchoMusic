@@ -1504,11 +1504,6 @@ export const createPlaybackManager = (
     },
   ) => {
     const requestSeq = ++state.playbackRequestSeq;
-    // 认领只在这次起播有效：详情页点播会带；队列上记着归属的（详情页起播那次写下的），
-    // 在同一队列里点别的歌、上一首下一首也接着认，否则整张连播会掉回单曲线。
-    state.resumeClaim = options?.resumeClaim ?? queueResumeClaim(options?.sourceQueueId ?? null);
-    // 新的起播就是新的一次播放：上次删卡留下的静音不再适用。
-    state.resumeClaimMuted = null;
     state.mvAudioFallbackFailureReason = '';
     deferredPreResolvedFallback = null;
     fmAdvanceId++;
@@ -1540,6 +1535,12 @@ export const createPlaybackManager = (
       playlistStore.favorites.find((s) => String(s.id) === resolvedId);
 
     if (!track) return;
+    // 认领只属于真正起播的这次：找不到曲目就不动认领与静音，旧曲目的写入继续走它原来的线。
+    // 认领只在这次起播有效：详情页点播会带；队列上记着归属的（详情页起播那次写下的），
+    // 在同一队列里点别的歌、上一首下一首也接着认，否则整张连播会掉回单曲线。
+    state.resumeClaim = options?.resumeClaim ?? queueResumeClaim(options?.sourceQueueId ?? null);
+    // 新的起播就是新的一次播放：上次删卡留下的静音不再适用。
+    state.resumeClaimMuted = null;
     const sourceQueueId =
       options?.sourceQueueId ??
       playlistStore.activeQueue?.id ??
