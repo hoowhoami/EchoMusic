@@ -639,17 +639,6 @@ export const destroyDesktopLyricWindow = () => {
   win.destroy();
 };
 
-/**
- * 动态壁纸与桌面歌词互斥：桌面歌词要打开之前，先让壁纸让位。
- * 用注入而不是直接 import，避免 desktopLyric 与 wallpaper 互相依赖。
- */
-type DesktopLyricExclusionHook = () => Promise<void>;
-let desktopLyricExclusionHook: DesktopLyricExclusionHook | null = null;
-
-export const setDesktopLyricExclusionHook = (hook: DesktopLyricExclusionHook | null) => {
-  desktopLyricExclusionHook = hook;
-};
-
 export const updateDesktopLyricSettings = async (partial: Partial<DesktopLyricSettings>) => {
   const current = snapshot.settings;
   const nextSettings = sanitizeDesktopLyricSettings(partial, current);
@@ -672,15 +661,6 @@ export const updateDesktopLyricSettings = async (partial: Partial<DesktopLyricSe
   }
 
   persistDesktopLyricSettings(nextSettings);
-
-  // 与动态壁纸互斥：先把壁纸关掉，再继续建桌面歌词窗口。
-  if (nextSettings.enabled && !current.enabled) {
-    try {
-      await desktopLyricExclusionHook?.();
-    } catch (error) {
-      log.warn('[DesktopLyric] 关闭动态壁纸失败:', error);
-    }
-  }
 
   const win = getDesktopLyricWindow();
   let nextWindowState = getDesktopLyricWindowState();

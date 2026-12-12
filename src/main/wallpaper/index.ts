@@ -1,14 +1,10 @@
 /**
  * 桌面壁纸：开关注册、显示器编排、省电策略与 IPC。
- *
- * 与桌面歌词互斥：打开壁纸会关掉桌面歌词，避免两套歌词同时抢桌面。
  */
 import { app, powerMonitor, screen, type Display, type IpcMainInvokeEvent } from 'electron';
 import { ipcRegistry } from '../ipc/registry';
 import { getMainWindow } from '../window';
 import { getMainAppSettings, setMainAppSetting } from '../storage/settings';
-import { setDesktopLyricExclusionHook, updateDesktopLyricSettings } from '../desktopLyric';
-import { getDesktopLyricSettings } from '../desktopLyric/store';
 import { setWindowThrottlingOverride } from '../windowBackgroundThrottling';
 import { getNowPlayingSnapshot, onNowPlayingChange } from '../nowPlaying';
 import { getNativeWallpaper, isExclusiveFullscreenActive } from '../native/platform';
@@ -596,20 +592,6 @@ const scheduleResync = () => {
   }
 };
 
-// 与桌面歌词互斥：两套歌词同时占桌面没有意义，也会多一份渲染。
-// 互斥只朝一个方向走——后开的那套让前面那套：打开壁纸就关掉桌面歌词，
-// 关掉壁纸不再替用户打开它。那项开关是用户自己的选择（可能他刚手动关掉），
-// 程序替他打开等于悄悄改了他的设置；要再开，他去设置里点。反方向同理，
-// 打开桌面歌词会让壁纸让位（见 desktopLyric 的 exclusion hook）。
-const releaseDesktopLyric = async () => {
-  if (getDesktopLyricSettings().enabled === false) return;
-  try {
-    await updateDesktopLyricSettings({ enabled: false });
-  } catch (error) {
-    log.warn('[Wallpaper] 关闭桌面歌词失败:', error);
-  }
-};
-
 export const setWallpaperEnabled = (value: boolean): Promise<void> => {
   loadSettings();
   // 非 Windows（或原生模块没编译出来）永远建不出窗口：直接拒绝启用，
@@ -622,7 +604,6 @@ export const setWallpaperEnabled = (value: boolean): Promise<void> => {
     if (!value) return Promise.resolve();
     startFullscreenWatch();
     return runExclusive(async () => {
-      await releaseDesktopLyric();
       // 启动时开关已经是开的：这时还没有任何窗口，必须真的建一次。
       if (surfaces.size === 0) await rebuild();
     });
@@ -635,7 +616,6 @@ export const setWallpaperEnabled = (value: boolean): Promise<void> => {
   if (value) startFullscreenWatch();
   else stopFullscreenWatch();
   return runExclusive(async () => {
-    if (value) await releaseDesktopLyric();
     await rebuild();
   });
 };
@@ -683,7 +663,6 @@ export const cleanupWallpaper = (): void => {
   quitting = true;
   clearMountRetries();
   stopFullscreenWatch();
-  setDesktopLyricExclusionHook(null);
   disposeNowPlaying?.();
   disposeNowPlaying = null;
   destroyAll();
@@ -703,11 +682,6 @@ export const registerWallpaperHandlers = (): void => {
   disposeNowPlaying?.();
   disposeNowPlaying = onNowPlayingChange(() => {
     if (enabled && surfaces.size) applyPolicy();
-  });
-  // 反向互斥：用户打开桌面歌词时，动态壁纸让位（壁纸占着桌面时两套歌词没有意义）。
-  setDesktopLyricExclusionHook(async () => {
-    if (!getMainAppSettings().wallpaperEnabled) return;
-    await setWallpaperEnabled(false);
   });
   ipcRegistry.registerHandler('wallpaper:get-state', (event) => {
     if (!isTrustedSender(event)) throw new Error('Invalid wallpaper sender');

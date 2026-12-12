@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 
-// 播放条 / 歌词页的桌面层现在是两个独立按钮：桌面歌词与动态歌词壁纸各自一按即开关。
-// 两者互斥由主进程保证，渲染层只负责同步按钮状态与「打开一个先关另一个」。
+// 播放条 / 歌词页的桌面层现在是两个独立按钮：桌面歌词与动态歌词壁纸各自一按即开关，
+// 互不影响（两个都开时桌面歌词浮动在壁纸之上）。
 async function load() {
   const module = { exports: {} };
   const source = transformSync(
@@ -42,8 +42,6 @@ async function load() {
         getState: async () => ({ enabled: state.wallpaper }),
         setEnabled: async (v) => {
           state.wallpaper = Boolean(v);
-          // 主进程互斥：打开壁纸会关掉桌面歌词。
-          if (state.wallpaper) lyric.enabled = false;
           return { enabled: state.wallpaper };
         },
         onStateChange() {},
@@ -103,24 +101,28 @@ test('壁纸按钮：按一下开、再按一下关，和其它按钮互不影�
   assert.equal(toggles.wallpaperHint.value, '开启动态歌词壁纸');
 });
 
-test('打开壁纸会关掉桌面歌词：按钮状态立即同步，不等广播', async () => {
+test('桌面歌词与壁纸可以同时开着，互不关闭', async () => {
   const { toggles, lyric, state } = await load();
   await toggles.toggleDesktopLyric();
   assert.equal(lyric.enabled, true);
   await toggles.toggleWallpaper();
   assert.equal(state.wallpaper, true);
-  assert.equal(lyric.enabled, false, '主进程互斥关掉了桌面歌词');
-  assert.equal(toggles.desktopLyricEnabled.value, false);
+  assert.equal(lyric.enabled, true, '开壁纸不再关掉桌面歌词');
+  assert.equal(toggles.desktopLyricEnabled.value, true);
+  assert.equal(toggles.wallpaperEnabled.value, true);
 });
 
-test('从壁纸切回桌面歌词：先关壁纸再开歌词，两个状态不会同时亮', async () => {
+test('关掉其中一个不影响另一个', async () => {
   const { toggles, lyric, state } = await load();
-  await toggles.toggleWallpaper();
-  assert.equal(state.wallpaper, true);
   await toggles.toggleDesktopLyric();
-  assert.equal(state.wallpaper, false, '打开桌面歌词前壁纸先让位');
-  assert.equal(lyric.enabled, true);
-  assert.equal(toggles.wallpaperEnabled.value, false);
+  await toggles.toggleWallpaper();
+  await toggles.toggleDesktopLyric();
+  assert.equal(lyric.enabled, false);
+  assert.equal(state.wallpaper, true, '关桌面歌词不该动壁纸');
+  await toggles.toggleDesktopLyric();
+  await toggles.toggleWallpaper();
+  assert.equal(state.wallpaper, false);
+  assert.equal(lyric.enabled, true, '关壁纸不该动桌面歌词');
 });
 
 test('任务栏歌词按钮保持原有的一按开关', async () => {
