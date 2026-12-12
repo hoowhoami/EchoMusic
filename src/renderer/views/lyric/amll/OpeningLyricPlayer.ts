@@ -93,6 +93,30 @@ export class OpeningLyricPlayer extends LyricPlayer {
     );
   }
 
+  override setCurrentTime(timeMs: number, isSeek = false): void {
+    // The snapshot is mutated in place, so copy the values we compare against.
+    const previous = this.timelineController.getSnapshot();
+    const wasFocusOnInterlude = previous.isFocusOnInterlude;
+    const scrollToBefore = previous.scrollToIndex;
+    super.setCurrentTime(timeMs, isSeek);
+    // Core 恢复自动对齐时要求新激活行仍在渲染范围内；当句被用户滚出视野后，
+    // 自然推进到下一句不会再把视图带回播放位置。这里放宽该范围要求：
+    // 用户停止滚动超过恢复延迟后，换行即恢复自动对齐（与激活行可见时一致）。
+    // 鼠标滚轮与触摸共用同一滚动状态；跳转（isSeek）仍由 core 自行处理。
+    const snapshot = this.timelineController.getSnapshot();
+    if (
+      !isSeek &&
+      (snapshot.scrollToIndex !== scrollToBefore || wasFocusOnInterlude) &&
+      !snapshot.isFocusOnInterlude &&
+      snapshot.playingGroups.has(snapshot.scrollToIndex) &&
+      this.scrollState.isAutoAlignSuspended &&
+      this.scrollEngine.canResumeAutoAlign
+    ) {
+      this.resetScroll();
+      this.calcLayout('playback-tick');
+    }
+  }
+
   override setLyricLines(...args: Parameters<LyricPlayer['setLyricLines']>): void {
     // Interlude dots survive a lyric replacement; only discard old lyric words.
     for (const group of this.currentLyricGroups) releaseAnimations(group.element);
