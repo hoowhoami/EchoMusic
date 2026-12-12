@@ -32,6 +32,7 @@ import { setupThumbarButtons } from './thumbar';
 import { setupTaskbarThumbnail, destroyTaskbarThumbnail } from './taskbarThumbnail';
 import { refreshTaskbarProgress } from './taskbarProgress';
 import { restoreTaskbarPlayer, cleanupTaskbarPlayer } from './taskbarMediaBar';
+import { restoreWallpaper, cleanupWallpaper } from './wallpaper';
 import { configureApplicationMenu, configureWebContentsShortcuts } from './applicationMenu';
 import { configureEditContextMenu } from './editContextMenu';
 import { logMainMemory } from './diagnostics/memory';
@@ -220,6 +221,7 @@ if (!gotTheLock) {
     await logMainMemory('after app icons');
     await createWindow();
     restoreTaskbarPlayer();
+    restoreWallpaper();
     await logMainMemory('after main window');
     openShareUrlFromArgv(process.argv);
     flushPendingShareTargets();
@@ -295,6 +297,7 @@ if (!gotTheLock) {
     // 先在主窗口 HWND 仍有效时关闭 DWM iconic 缩略图，避免任务栏保留等待位图的缓存状态。
     destroyTaskbarThumbnail();
     cleanupTaskbarPlayer();
+    cleanupWallpaper();
 
     // 第一步：立即隐藏所有窗口 + 销毁托盘，用户视觉上已退出
     destroyTray();

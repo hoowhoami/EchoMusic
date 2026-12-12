@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Tag from '@/components/ui/Tag.vue';
 import { useRouteTabs } from '@/composables/useRouteTabs';
+import { useTabDoubleClickTop, type PageScrollHandle } from '@/composables/useTabDoubleClickTop';
 import PageStickyHeader from '@/components/ui/PageStickyHeader.vue';
 defineOptions({ name: 'song-detail-page' });
 import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue';
@@ -657,6 +658,9 @@ const scrollChipRowToActive = (container: HTMLElement | null) => {
 import { useScrollContainer } from '@/composables/usePageScroll';
 
 const scrollContainerRef = useScrollContainer();
+
+const pageScrollRef = ref<PageScrollHandle | null>(null);
+const { onTabPointerDown, onTabDoubleClick } = useTabDoubleClickTop(() => pageScrollRef.value);
 const commentSentinelRef = ref<HTMLElement | null>(null);
 let commentLoadMoreObserver: IntersectionObserver | null = null;
 
@@ -1335,7 +1339,11 @@ watch(total, (value) => {
 </script>
 
 <template>
-  <PageScrollContainer class="comment-page-container" :back-to-top-threshold="360">
+  <PageScrollContainer
+    ref="pageScrollRef"
+    class="comment-page-container"
+    :back-to-top-threshold="360"
+  >
     <div class="comment-page bg-bg-main min-h-full">
       <DetailPageSkeleton
         v-if="isMusicType && detailLoading && !hasSongContent"
@@ -1454,7 +1462,11 @@ watch(total, (value) => {
               class="comment-main-tabs sticky z-120 bg-bg-main"
               :style="{ top: `${tabsTop}px` }"
             >
-              <TabsList class="comment-main-tab-list">
+              <TabsList
+                class="comment-main-tab-list"
+                @pointerdown="onTabPointerDown"
+                @dblclick="onTabDoubleClick"
+              >
                 <TabsTrigger value="detail" class="comment-main-tab-trigger">详情</TabsTrigger>
                 <TabsTrigger value="comment" class="comment-main-tab-trigger">评论</TabsTrigger>
               </TabsList>
@@ -1752,7 +1764,7 @@ watch(total, (value) => {
           </div>
           <CommentComposer
             class="comment-composer-bottom"
-            :resource="{ type, id: String(id), name: resourceTitle }"
+            :resource="{ type: type ?? 'music', id: String(id), name: resourceTitle }"
             @sent="fetchComments(true)"
           />
         </template>

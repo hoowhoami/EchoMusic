@@ -8,7 +8,9 @@ import { DEFAULT_PLAYBACK_QUEUE_ID, PERSONAL_FM_MODE } from './constants';
 import type {
   PersonalFmMode,
   PersonalFmSongPoolId,
+  PlaybackQueueMetaValueMap,
   PlaybackQueueState,
+  PlaybackResumeScope,
   SetPlaybackQueueOptions,
 } from './types';
 
@@ -113,6 +115,23 @@ export const findLikedPlaylist = (playlists: PlaylistMeta[]): PlaylistMeta | und
   return index === -1 ? undefined : playlists[index];
 };
 
+/**
+ * 这个歌单里的歌能不能删。
+ *
+ * 与「能不能改歌单信息/封面」不是同一件事：默认收藏（isDefault）是账号自带、不允许改名换封面，
+ * 但它终归是自己的歌单，被误收藏的歌必须能从这里移除，否则收藏兜底落进来之后用户自己都清不掉。
+ * 收藏夹（source === 2）是别人的歌单，一律不许动。
+ */
+export const canRemoveSongsFromPlaylist = (
+  playlist: PlaylistMeta | undefined,
+  currentUserId?: number,
+): boolean => {
+  if (!playlist || !currentUserId) return false;
+  if (playlist.source === 2) return false;
+  if (playlist.isDefault === true) return true;
+  return playlist.listCreateUserid === currentUserId;
+};
+
 export const resolveSongQueueKey = (song: Song): string => {
   const base =
     String(song.mixSongId ?? '0') !== '0'
@@ -151,12 +170,60 @@ export const toRawSongList = (songs: Song[] = []): Song[] => {
   );
 };
 
+const RESUME_SCOPE_META_KIND = 'resumeScopeKind';
+const RESUME_SCOPE_META_ID = 'resumeScopeId';
+
+const RESUME_SCOPE_KINDS: readonly PlaybackResumeScope['kind'][] = [
+  'audiobook',
+  'album',
+  'artist',
+  'playlist',
+];
+
+const isResumeScopeKind = (value: unknown): value is PlaybackResumeScope['kind'] =>
+  typeof value === 'string' && (RESUME_SCOPE_KINDS as readonly string[]).includes(value);
+
+/**
+ * 队列归属在内存里，落库时被镜像进 meta（见 store.ts 的 withResumeScopeMeta）。
+ * 水合恢复的队列没有 resumeScope 字段，这里从 meta 还原，重启后仍能认领详情页的桶；
+ * 没有归属的队列（搜索、收藏等入口起播）保持 null。
+ */
+const restoreResumeScope = (queue: PlaybackQueueState): void => {
+  if (queue.resumeScope) return;
+  const meta = queue.meta ?? {};
+  const kind = meta.resumeScopeKind;
+  const id = meta.resumeScopeId;
+  if (isResumeScopeKind(kind) && id !== null && id !== undefined && String(id) !== '') {
+    queue.resumeScope = { kind, id: String(id) };
+  }
+};
+
+/**
+ * 队列归属（从详情页起播时认领的那个桶）只存在内存里，重启恢复的队列就丢了归属，
+ * 之后在同一队列里听什么都不再写回详情页的桶。落库前把它镜像进 meta（meta 存
+ * meta_json），水合时再由 restoreResumeScope 还原。
+ */
+export const withResumeScopeMeta = (
+  queue: Pick<PlaybackQueueState, 'meta' | 'resumeScope'>,
+): PlaybackQueueMetaValueMap => {
+  const meta: PlaybackQueueMetaValueMap = { ...queue.meta };
+  delete meta[RESUME_SCOPE_META_KIND];
+  delete meta[RESUME_SCOPE_META_ID];
+  const scope = queue.resumeScope;
+  if (scope) {
+    meta[RESUME_SCOPE_META_KIND] = scope.kind;
+    meta[RESUME_SCOPE_META_ID] = scope.id;
+  }
+  return meta;
+};
+
 export const normalizePlaybackQueueRuntime = (queue: PlaybackQueueState): PlaybackQueueState => {
   queue.songs = toRawSongList(queue.songs ?? []);
   const playbackRevision = Number(queue.playbackRevision);
   queue.playbackRevision = Number.isSafeInteger(playbackRevision)
     ? Math.max(0, playbackRevision)
     : 0;
+  restoreResumeScope(queue);
   return queue;
 };
 
@@ -195,6 +262,7 @@ export const buildPlaybackQueueState = (
     updatedAt: now,
     dynamic: options.dynamic ?? false,
     meta: { ...(options.meta ?? {}) },
+    resumeScope: options.resumeScope ?? null,
   };
 };
 

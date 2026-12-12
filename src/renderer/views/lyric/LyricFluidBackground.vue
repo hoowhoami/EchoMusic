@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { FluidBackgroundRenderer } from './fluidBackgroundRenderer';
+import { isPageFrozen, onPageFreezeChange } from '@/utils/pageFreeze';
 
 const props = defineProps<{ coverUrl: string; enabled: boolean }>();
 const emit = defineEmits<{ ready: [value: boolean] }>();
@@ -20,13 +21,17 @@ let loadedUrl = '';
 let elapsedSeconds = 0;
 let lastDraw: number | null = null;
 let layoutDirty = false;
+let disposeFreezeListener: (() => void) | null = null;
 
 const setReady = (value: boolean) => {
   if (ready.value === value) return;
   ready.value = value;
   emit('ready', value);
 };
-const canRun = () => mounted && active && props.enabled && !document.hidden && !contextLost;
+// 页面冻结时一帧都不画：冻结的意义就是让合成器没有新帧可提交，
+// 这里若继续 requestAnimationFrame，省电档等于没生效。
+const canRun = () =>
+  mounted && active && props.enabled && !document.hidden && !contextLost && !isPageFrozen();
 const stopFrames = () => {
   if (frame) cancelAnimationFrame(frame);
   frame = 0;
@@ -178,6 +183,15 @@ onMounted(() => {
   reconcile();
   document.addEventListener('visibilitychange', reconcile);
   window.addEventListener('resize', scheduleResize);
+  // 冻结时停表、解冻后自己接回来（reconcile 会重建上下文并重新起帧）。
+  disposeFreezeListener = onPageFreezeChange((frozen) => {
+    if (frozen) {
+      cancelLoad();
+      stopFrames();
+      return;
+    }
+    reconcile();
+  });
 });
 onActivated(() => {
   active = true;
@@ -194,6 +208,8 @@ onUnmounted(() => {
   releaseRenderer();
   document.removeEventListener('visibilitychange', reconcile);
   window.removeEventListener('resize', scheduleResize);
+  disposeFreezeListener?.();
+  disposeFreezeListener = null;
 });
 </script>
 

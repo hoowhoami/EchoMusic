@@ -241,6 +241,20 @@ function playbackFixture({ live }) {
   };
   const mocks = {
     '@/utils/logger': logger,
+    // 续播/提示链路由历史分支引入，直播语义测试不关心它们，给最小空壳。
+    './resume': {
+      activeResumeClaim: () => null,
+      resolveResumeEntry: () => null,
+      resolveResumePosition: () => 0,
+      resumeClaimFromQueues: () => null,
+      resumeOwnership: () => ({}),
+      resumeRecordForScope: () => undefined,
+    },
+    '@/utils/resumeHint': { maybeShowResumeHint: () => {}, resumeHintState: { persistent: false } },
+    '@/router': {
+      __esModule: true,
+      default: { currentRoute: { value: { name: '', params: {} } }, push: () => {} },
+    },
     './embeddedMetadata': {
       createEmbeddedMetadataCompleter: () => ({ complete: async () => {} }),
     },

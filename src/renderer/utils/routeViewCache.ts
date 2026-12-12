@@ -4,6 +4,8 @@ declare module 'vue-router' {
   interface RouteMeta {
     /** 只改变页面内部状态、不改变页面实例身份的查询参数。 */
     tabQueryKeys?: readonly string[];
+    /** 详情页自带常驻续播卡：全局浮动续播卡在这些路由不弹，免得两层卡叠一起。 */
+    resumeHintCardHost?: boolean;
   }
 }
 

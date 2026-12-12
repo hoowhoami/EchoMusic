@@ -24,6 +24,7 @@ const resolveAccountId = (user) => String(user.info?.userid ?? user.info?.userId
 const historyStats = compile('../src/shared/historyStats.ts');
 const embeddedMetadata = compile('../src/shared/embeddedMetadata.ts');
 const searchHighlight = compile('../src/shared/searchHighlight.ts');
+const historyLimits = compile('../src/renderer/utils/historyLimits.ts');
 
 const loadHistoryStore = (user) =>
   compile('../src/renderer/stores/historyStore.ts', {
@@ -34,6 +35,7 @@ const loadHistoryStore = (user) =>
     '@/utils/logger': logger,
     '@/services/songMetadata': { completeSongMetadata: async (songs) => songs },
     '@/utils/mappers/songMetadata': { needsSongMetadata: () => false },
+    '@/utils/historyLimits': historyLimits,
     '../../shared/historyStats': historyStats,
     '../../shared/embeddedMetadata': embeddedMetadata,
     '../../shared/searchHighlight': searchHighlight,

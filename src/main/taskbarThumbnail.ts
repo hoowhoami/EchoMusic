@@ -1,6 +1,7 @@
 import { app, nativeImage, type BrowserWindow, type NativeImage } from 'electron';
 import { join } from 'node:path';
 import { getNativePlatform, type NativePlatform } from './native/platform';
+import { nativeWindowHandle } from './native/handle';
 import { getMainAppSettings } from './storage/settings';
 import log from './logger';
 
@@ -44,9 +45,7 @@ function apply(): void {
     const { width, height } = image.getSize();
     const pixels = image.toBitmap();
     if (!attached) {
-      const handle = target.getNativeWindowHandle();
-      const hwnd =
-        handle.length >= 8 ? handle.readBigUInt64LE().toString() : String(handle.readUInt32LE());
+      const hwnd = nativeWindowHandle(target);
       native.taskbarThumbnailEnable(hwnd, pixels, width, height);
       attached = true;
     } else native.taskbarThumbnailSetCover(pixels, width, height);

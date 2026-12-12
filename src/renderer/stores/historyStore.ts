@@ -10,6 +10,7 @@ import { withoutSearchHighlights } from '../../shared/searchHighlight';
 import logger from '@/utils/logger';
 import { completeSongMetadata } from '@/services/songMetadata';
 import { needsSongMetadata } from '@/utils/mappers/songMetadata';
+import { HISTORY_MAX_ENTRIES } from '@/utils/historyLimits';
 
 export interface LocalHistoryEntry {
   /** 歌曲完整信息（可独立渲染，不依赖远端 API） */
@@ -26,8 +27,6 @@ export interface LocalHistoryEntry {
   historyKey: string;
 }
 
-// 与 EchoMusicNext 对齐：历史读取/保留上限 1000 条（原生存储层 clamp 上限 5000）
-const DEFAULT_MAX_ENTRIES = 1000;
 /** 退场动画时长（ms），需与 CSS animation-duration 一致 */
 const EXIT_ANIM_MS = 250;
 
@@ -45,8 +44,6 @@ const toLocalEntry = (entry: StorageHistoryEntry): LocalHistoryEntry => ({
   source: Number(entry.source) || 0,
   historyKey: entry.historyKey,
 });
-
-// 歌曲唯一 ID 的解析统一走 shared/historyStats 的 resolveSongId（与统计口径一致）
 
 /**
  * 递归解除响应式包装。snapshot 的嵌套字段（artists/singers/relateGoods 等）会被
@@ -78,8 +75,13 @@ const upsertEntryAtTop = (
 
 export const useHistoryStore = defineStore('history', () => {
   const entries = ref<LocalHistoryEntry[]>([]);
-  const maxEntries = ref(DEFAULT_MAX_ENTRIES);
+  const maxEntries = ref(HISTORY_MAX_ENTRIES);
   const hydrated = ref(false);
+  /**
+   * 历史加载状态。hydrated 只回答「读到一份可信数据了吗」，不能拿来当 UI 的加载判据：
+   * 没有 storage / 读失败时它永远是 false，界面据此渲染就会永久停在骨架屏。
+   */
+  const loadState = ref<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   /** 终身累计实听毫秒（独立聚合，不受历史裁剪/删除/清空影响）；null 表示尚未取到 */
   const listenedTotalMs = ref<number | null>(null);
 
@@ -87,6 +89,14 @@ export const useHistoryStore = defineStore('history', () => {
    * 播放记录版本号。每次 recordPlay 递增，供 History.vue 监听以触发滚动动画。
    */
   const playRecordVersion = ref(0);
+
+  /**
+   * 用户主动清空历史的次数。
+   *
+   * 清空之后 entries 是空数组，而「读失败」「还没读完」也是空数组；想按历史裁剪
+   * 续播记录的一方必须能分辨这两种空，否则要么把数据全删，要么什么都不删。
+   */
+  const clearVersion = ref(0);
 
   /** 退场动画进行中时，标记对应歌曲的 historyKey。SongList 据此渲染 is-leaving class */
   const promotedKey = ref<string | null>(null);
@@ -155,6 +165,7 @@ export const useHistoryStore = defineStore('history', () => {
     }
     hydrated.value = false;
     hydratedAccount = null;
+    loadState.value = 'idle';
   };
 
   const hydrate = async () => {
@@ -172,8 +183,9 @@ export const useHistoryStore = defineStore('history', () => {
     }
     const storage = window.electron?.storage;
     if (!storage) {
-      hydrated.value = true;
-      hydratedAccount = accountId;
+      // 不能把「读不到历史」当成「历史是空的」：上层续播裁剪会据此把进度与续播桶全删。
+      loadState.value = 'unavailable';
+      logger.warn('HistoryStore', 'Storage unavailable, history stays unloaded');
       return;
     }
     const requestGeneration = generation;
@@ -186,6 +198,7 @@ export const useHistoryStore = defineStore('history', () => {
         return null;
       }
     };
+    loadState.value = 'loading';
     hydratePromise = (async () => {
       // 升级迁移：旧版未归属（空账号）的历史与累计由首次访问的账号接住。
       // 幂等且失败不阻塞读取；渲染层与存储层都按账号过滤，不会串号。
@@ -209,8 +222,10 @@ export const useHistoryStore = defineStore('history', () => {
       }
       hydrated.value = true;
       hydratedAccount = accountId;
+      loadState.value = 'ready';
     })()
       .catch((error) => {
+        loadState.value = 'unavailable';
         logger.warn('HistoryStore', 'Load history failed', error);
       })
       .finally(() => {
@@ -326,6 +341,8 @@ export const useHistoryStore = defineStore('history', () => {
   const clear = () => {
     generation += 1;
     hydrated.value = true;
+    loadState.value = 'ready';
+    clearVersion.value += 1;
     hydratedAccount = currentAccountId();
     entries.value = [];
     removingKeys.value = new Set();
@@ -383,6 +400,8 @@ export const useHistoryStore = defineStore('history', () => {
     entries,
     maxEntries,
     hydrated,
+    loadState,
+    clearVersion,
     listenedTotalMs,
     playRecordVersion,
     promotedKey,

@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
 import { join } from 'node:path';
+import { nativeWindowHandle } from '../src/main/native/handle.ts';
 
 function setup({ enabled = true, platform = 'win32', available = true, fail = false } = {}) {
   const calls = [],
@@ -46,6 +47,7 @@ function setup({ enabled = true, platform = 'win32', available = true, fail = fa
     },
     'node:path': { join },
     './native/platform': { getNativePlatform: () => (available ? native : null) },
+    './native/handle': { nativeWindowHandle },
     './logger': { default: { warn() {} }, __esModule: true },
     './storage/settings': { getMainAppSettings: () => ({ taskbarCoverPreview: enabled }) },
   };

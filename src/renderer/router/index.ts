@@ -26,6 +26,12 @@ const routes: RouteRecordRaw[] = [
     meta: { skipHistory: true },
   },
   {
+    path: '/wallpaper',
+    name: 'wallpaper',
+    component: () => import('@/views/wallpaper/WallpaperPage.vue'),
+    meta: { skipHistory: true },
+  },
+  {
     path: '/main',
     component: () => import('@/layouts/MainLayout.vue'),
     children: [
@@ -149,24 +155,25 @@ const routes: RouteRecordRaw[] = [
         path: 'playlist/:id',
         name: 'playlist-detail',
         component: () => import('@/views/details/PlaylistDetail.vue'),
-        meta: { tabQueryKeys: ['tab'], title: '歌单详情' },
+        meta: { tabQueryKeys: ['tab'], title: '歌单详情', resumeHintCardHost: true },
       },
       {
         path: 'artist/:id',
         name: 'artist-detail',
         component: () => import('@/views/details/ArtistDetail.vue'),
-        meta: { tabQueryKeys: ['tab'], title: '歌手详情' },
+        meta: { tabQueryKeys: ['tab'], title: '歌手详情', resumeHintCardHost: true },
       },
       {
         path: 'album/:id',
         name: 'album-detail',
         component: () => import('@/views/details/AlbumDetail.vue'),
-        meta: { tabQueryKeys: ['tab'], title: '专辑详情' },
+        meta: { tabQueryKeys: ['tab'], title: '专辑详情', resumeHintCardHost: true },
       },
       {
         path: 'detail/:id',
         name: 'song-detail',
         component: () => import('@/views/details/SongDetail.vue'),
+        // 单曲页没有桶可挂常驻卡：标成卡宿主会让浮层卡也跳过它，整页没有任何续播提示。
         meta: { tabQueryKeys: ['tab', 'mainTab', 'commentTab'], title: '歌曲详情' },
       },
       {

@@ -1,5 +1,5 @@
 import request from '@/utils/request';
-import { assertCommentLength } from '@/utils/commentLimits';
+import { assertCommentLength, isBarrageComment } from '@/utils/commentLimits';
 import type { Comment } from '@/models/comment';
 
 export type CommentSendType = 'music' | 'album' | 'playlist' | 'song-barrage' | 'video-barrage';
@@ -19,7 +19,7 @@ export function assertCommentSuccess(response: any) {
 }
 
 export async function sendComment(resource: CommentSendResource, content: string) {
-  const barrage = resource.type.endsWith('-barrage');
+  const barrage = isBarrageComment(resource.type);
   assertCommentLength(content, barrage);
   const path = barrage ? resource.type.replace('-', '/') : `comment/${resource.type}`;
   let response;

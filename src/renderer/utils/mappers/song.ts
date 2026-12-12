@@ -873,13 +873,19 @@ export const mapCloudSong = (json: unknown): Song => {
   const ext = readString(pickValue(record.ext, record.extendname, audioInfo.ext, ''), '');
 
   return {
+    // 云盘歌曲的 id 必须和其余 mapper、resolveSongId 同口径（mixSongId 优先，hash 只兜底）。
+    // 续播进度、历史裁剪、收藏这些「按歌认人」的地方都只认这个 id：一处用 hash、一处用
+    // mixSongId，同一朵云上的同一首歌在两份数据里就是两个 id——历史里查不到它的续播，
+    // 一进历史就被当垃圾清掉。hash 仍然完整保留在 hash / cloudAudioSource 上，播放解析
+    // 与云盘文件操作走的是那两个字段，不依赖 id。
     id: readString(
       pickValue(
+        record.mixsongid,
+        record.album_audio_id,
+        record.audio_id,
+        audioInfo.audio_id,
         record.hash,
         audioInfo.hash,
-        record.audio_id,
-        record.mixsongid,
-        audioInfo.audio_id,
         '',
       ),
     ),

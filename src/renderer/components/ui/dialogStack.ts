@@ -41,6 +41,12 @@ export const createDialogStack = () => {
 const globalDialogStack = createDialogStack();
 
 /**
+ * 屏幕上有没有模态浮层。浮层栈是全局唯一真相：提示卡那类「页面家具」挂在比对话框
+ * 更高的层级上，有对话框开着的时候必须让位，否则会画在对话框上面。
+ */
+export const dialogStackOpen = computed(() => globalDialogStack.entries.value.length > 0);
+
+/**
  * Keeps the app-level visual dialog stack aligned with Reka's FocusScope and
  * DismissableLayer stacks. A closing dialog remains registered until Reka's
  * Presence emits `after-leave`, then the previous dialog becomes interactive.

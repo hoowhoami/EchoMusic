@@ -12,7 +12,7 @@ import {
 } from '../../shared/windowBackgroundStrategy';
 import { BrowserWindow, shell, app, nativeTheme, powerSaveBlocker, screen } from 'electron';
 import { join } from 'path';
-import { normalizeClosePreferences, type ThemeMode } from '../../shared/app';
+import { normalizeClosePreferences, normalizeThemeMode, type ThemeMode } from '../../shared/app';
 import { normalizeDevToolsDebugPort } from '../../shared/devTools';
 import {
   getMainAppSettings,
@@ -57,7 +57,7 @@ import {
 
 const initialSettings = getMainAppSettings();
 let closePreferences = normalizeClosePreferences(initialSettings);
-let currentTheme: ThemeMode = initialSettings.theme;
+let currentTheme: ThemeMode = normalizeThemeMode(initialSettings.theme);
 let windowBackground = normalizeWindowBackground(initialSettings.windowBackground);
 let windowBackgroundActiveEnabled = windowBackground.enabled;
 const osBuild = Number(release().split('.')[2]);
@@ -393,7 +393,7 @@ export const registerMainWindowPreferenceHandlers = () => {
   );
 
   ipcRegistry.registerListener('update-theme', (_event, theme: ThemeMode) => {
-    currentTheme = theme;
+    currentTheme = normalizeThemeMode(theme);
     setMainAppSetting('theme', theme);
     syncMainWindowBackground();
   });

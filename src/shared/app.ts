@@ -1,5 +1,10 @@
 export type ThemeMode = 'light' | 'dark' | 'system';
 
+// 持久化设置可能被写坏（例如把设置键名当成值存进来），这里统一兜回 'system'，
+// 否则 nativeTheme.themeSource 赋值会抛错并让主窗口永远停在未加载状态。
+export const normalizeThemeMode = (value: unknown): ThemeMode =>
+  value === 'light' || value === 'dark' ? value : 'system';
+
 export type CloseBehavior = 'tray' | 'exit';
 
 export type ClosePreferences = {
