@@ -27,6 +27,8 @@ import {
 } from './networkPolicy';
 
 let currentNetworkSettings = DEFAULT_NETWORK_SETTINGS;
+// 本次运行实际生效的网络设置；启动时 DoH 配置无效被临时回退后，它与用户保存的设置不同
+let effectiveNetworkSettings = DEFAULT_NETWORK_SETTINGS;
 let apiServerPath: string | undefined;
 let currentProxyPassword = '';
 let initialized = false;
@@ -83,6 +85,9 @@ const loadPersistedNetworkSettings = (): NetworkSettings => {
 };
 
 export const getNetworkSettings = (): NetworkSettings => currentNetworkSettings;
+
+/** 本次运行实际生效的网络设置；启动检测的故障提示应以此为准，而不是用户保存的值。 */
+export const getEffectiveNetworkSettings = (): NetworkSettings => effectiveNetworkSettings;
 
 export const refreshNetworkSettingsFromStorage = (): NetworkSettings => {
   if (initialized) return currentNetworkSettings;
@@ -142,12 +147,14 @@ export const initializeNetworkSettings = async () => {
     );
     const fallbackSettings = withDefaultDohProvider(currentNetworkSettings);
     await initializeNetworkPolicy(fallbackSettings, currentProxyPassword);
+    effectiveSettings = fallbackSettings;
     startupDohFallback = {
       provider: currentNetworkSettings.dohProvider,
       appliedProvider: fallbackSettings.dohProvider,
       error: reason,
     };
   }
+  effectiveNetworkSettings = effectiveSettings;
   axios.defaults.adapter = createElectronAxiosAdapter(axios, APP_NETWORK_SESSION_PARTITION);
   initialized = true;
   applyKugouApiNetworkSettings(currentNetworkSettings);
@@ -182,6 +189,7 @@ const applyNetworkSettingsUpdate = async (
     throw error;
   }
   currentNetworkSettings = nextSettings;
+  effectiveNetworkSettings = nextSettings;
   currentProxyPassword = nextProxyPassword;
   // 设置更新已通过校验，说明 DoH 配置已被修正，启动页不再提示临时回退。
   startupDohFallback = null;

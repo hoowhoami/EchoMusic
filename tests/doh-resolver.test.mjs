@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -190,6 +191,97 @@ test('多 DoH 地址全部失败时返回首个错误', async () => {
   const result = await resolver.checkDohConnectivity();
   assert.equal(result.ok, false);
   assert.match(result.error ?? '', /blocked first\.example/);
+});
+
+// 模拟无响应的 DoH 地址：一直挂起，直到查询被取消
+const hangUntilAborted = async (signal) =>
+  new Promise((_resolve, reject) => {
+    const cancel = () => reject(new Error('cancelled'));
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  });
+
+const singleAddressHandler = async (_endpoint, body) => {
+  const { name, type } = readQuestion(body);
+  return {
+    status: 200,
+    body: buildResponse(body.readUInt16BE(0), name, type, type === 1 ? [[93, 184, 216, 34]] : []),
+  };
+};
+
+test('首地址无响应时后续地址提前加入竞争，并取消仍在途的首地址查询', async () => {
+  const resolver = loadResolver();
+  resolver.setDohTimeoutForTesting(600);
+  resolver.setDohEndpointStaggerForTesting(50);
+  resolver.setDohResolverConfig([
+    'https://first.example/dns-query',
+    'https://second.example/dns-query',
+    'https://third.example/dns-query',
+  ]);
+  let firstSignal = null;
+  const { transport, calls } = createTransport(async (endpoint, body, signal) => {
+    if (endpoint.hostname === 'first.example') {
+      firstSignal = signal;
+      return hangUntilAborted(signal);
+    }
+    return singleAddressHandler(endpoint, body);
+  });
+  resolver.setDohHttpTransport(transport);
+
+  assert.deepEqual(await resolver.checkDohConnectivity(), { ok: true });
+  assert.deepEqual(
+    calls.map(({ endpoint }) => new URL(endpoint).hostname),
+    ['first.example', 'second.example'],
+    '第二个地址得出结论后不应再查询第三个地址',
+  );
+  assert.equal(firstSignal?.aborted, true, '已有结论后应取消仍在途的首地址查询');
+});
+
+test('全部地址无响应时总耗时不超过单次超时', async () => {
+  const resolver = loadResolver();
+  resolver.setDohTimeoutForTesting(300);
+  resolver.setDohEndpointStaggerForTesting(50);
+  resolver.setDohResolverConfig([
+    'https://first.example/dns-query',
+    'https://second.example/dns-query',
+    'https://third.example/dns-query',
+  ]);
+  const { transport, calls } = createTransport((_endpoint, _body, signal) =>
+    hangUntilAborted(signal),
+  );
+  resolver.setDohHttpTransport(transport);
+
+  const started = Date.now();
+  const result = await resolver.checkDohConnectivity();
+  const elapsed = Date.now() - started;
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /DoH 查询超时/);
+  assert.equal(calls.length, 3, '三个地址都应被尝试');
+  assert.ok(elapsed >= 280, `应等待到共享截止时间，实际 ${elapsed}ms`);
+  assert.ok(
+    elapsed < 800,
+    `总耗时应接近单次超时 300ms，而不是逐个地址累加到 900ms，实际 ${elapsed}ms`,
+  );
+});
+
+test('后续地址先失败时，全部失败后仍返回地址顺序最靠前的错误', async () => {
+  const resolver = loadResolver();
+  resolver.setDohTimeoutForTesting(200);
+  resolver.setDohEndpointStaggerForTesting(20);
+  resolver.setDohResolverConfig([
+    'https://first.example/dns-query',
+    'https://second.example/dns-query',
+  ]);
+  const { transport } = createTransport(async (endpoint, _body, signal) => {
+    if (endpoint.hostname === 'first.example') return hangUntilAborted(signal);
+    throw new Error('blocked second.example');
+  });
+  resolver.setDohHttpTransport(transport);
+
+  const result = await resolver.checkDohConnectivity();
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /DoH 查询超时/);
+  assert.doesNotMatch(result.error ?? '', /blocked second\.example/);
 });
 
 test('IPv6 字面量不经过 DoH 查询', async () => {
@@ -445,4 +537,56 @@ test('系统解析私有名称失败时返回原始错误码且不做负缓存',
   }
   assert.equal(attempts, 2, '系统解析失败不做负缓存，每次都重新交给系统');
   assert.equal(calls.length, 0, '私有名称不得发往公共 DoH');
+});
+
+test('私有域名后缀清单与原生 doh.rs 保持一致', () => {
+  const resolver = loadResolver();
+  const rust = readFileSync(
+    new URL(
+      '../native/echo-audio-player/vendor/ffmpeg-audio/crates/ffmpeg_audio/src/core/doh.rs',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const block = /const PRIVATE_HOSTNAME_SUFFIXES:\s*\[&str; \d+\] = \[([\s\S]*?)\];/.exec(rust);
+  assert.ok(block, '应能在 doh.rs 中找到私有域名后缀清单');
+  const rustSuffixes = [...block[1].matchAll(/"(\.[a-z.]+)"/g)].map(([, suffix]) => suffix);
+  assert.ok(rustSuffixes.length > 0, '应能从 doh.rs 中提取到私有域名后缀');
+  assert.deepEqual(
+    [...resolver.PRIVATE_HOSTNAME_SUFFIXES],
+    rustSuffixes,
+    'Node 与原生解析器的私有域名后缀清单必须一致',
+  );
+});
+
+test('DoH 响应体超过上限时流式读取会提前中止', async () => {
+  const resolver = loadResolver();
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      // 恰好等于上限的内容允许通过，这里多出一个字节以触发截断
+      controller.enqueue(new Uint8Array(64 * 1024 + 1));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(resolver.readDohBodyWithLimit(new Response(stream)), /DoH 响应过大/);
+  assert.equal(cancelled, true, '超过上限后应中止读取，不继续接收数据');
+});
+
+test('未超过上限的 DoH 响应体按顺序拼接，空响应体返回空内容', async () => {
+  const resolver = loadResolver();
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2]));
+      controller.enqueue(new Uint8Array([3]));
+      controller.close();
+    },
+  });
+  assert.deepEqual(
+    await resolver.readDohBodyWithLimit(new Response(stream)),
+    Buffer.from([1, 2, 3]),
+  );
+  assert.deepEqual(await resolver.readDohBodyWithLimit(new Response(null)), Buffer.alloc(0));
 });

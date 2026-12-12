@@ -76,6 +76,14 @@ export const toProxyProbeTarget = (proxyUrl: string): TcpProbeTarget | null => {
   }
 };
 
+/** 代理候选的主机是否全部为 IP 字面量；只有这种候选的端点探测不依赖域名解析。 */
+export const areProxyEndpointsIpLiteral = (proxies: string[]): boolean =>
+  proxies.length > 0 &&
+  proxies.every((proxy) => {
+    const target = toProxyProbeTarget(proxy);
+    return target !== null && net.isIP(target.host) !== 0;
+  });
+
 /**
  * 探测代理服务器是否接受 TCP 连接；任一候选可连接即视为可达。
  * 代理主机是域名时通过 `lookup` 解析，与应用的 DoH 策略保持一致。

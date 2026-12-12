@@ -82,6 +82,11 @@ test('自定义 DoH 地址无效时不阻止启动：临时改用默认服务商
   // 已保存的设置不被改写
   assert.equal(s.persistedWrites.length, 0);
   assert.equal(s.api.getNetworkSettings().dohProvider, 'custom');
+  assert.equal(
+    s.api.getEffectiveNetworkSettings().dohProvider,
+    'alidns',
+    '实际生效的设置应记录为默认服务商，供启动检测的提示使用',
+  );
 });
 
 test('代理配置无效时仍然抛出，不做任何回退', async () => {

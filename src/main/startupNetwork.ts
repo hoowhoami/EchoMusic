@@ -1,11 +1,16 @@
 import { net as electronNet } from 'electron';
 import type { StartupNetworkStatus } from '../shared/app';
-import { checkDohConnectivity, getDohLookup } from './dohResolver';
-import { getNetworkSettings, getStartupDohFallback } from './networkSettings';
-import { probeProxyEndpointReachability, probeTcpReachability } from './networkReachability';
+import { checkDohConnectivity, isDohEnabled } from './dohResolver';
+import { getEffectiveNetworkSettings, getStartupDohFallback } from './networkSettings';
+import {
+  areProxyEndpointsIpLiteral,
+  probeProxyEndpointReachability,
+  probeTcpReachability,
+} from './networkReachability';
 import {
   probeKugouServiceReachability,
   resolveKugouServiceProxyRoute,
+  type KugouServiceProbeResult,
 } from './serviceReachability';
 
 // 启动瞬间常伴随网卡切换（Wi-Fi 关联、VPN 拨号）；网络变化类瞬时错误等待后重测一次再下结论。
@@ -23,27 +28,38 @@ const isNetworkChangedError = (error?: string): boolean => /ERR_NETWORK_CHANGED/
 
 /** 真实业务链路探测与 DoH 检测并行：代理会代理解析域名，DoH 被屏蔽不代表酷狗服务不可达。 */
 const runProbes = async () => {
-  const serviceReachable = probeKugouServiceReachability();
-  const result = await checkDohConnectivity();
-  return { result, serviceReachable };
+  const service = probeKugouServiceReachability();
+  // 未启用 DoH 时没有可检测的对象，网络是否可用完全由业务链路决定
+  const result = isDohEnabled() ? await checkDohConnectivity() : { ok: false };
+  return { result, service };
 };
 
-const classifyFailure = async (error: string | undefined): Promise<StartupNetworkStatus> => {
+/**
+ * 探测均已失败后的故障归类。`error` 取最终判定所依据的底层错误：
+ * 启用 DoH 时是 DoH 探测的错误，未启用时是业务链路的错误。
+ */
+const classifyFailure = async (
+  error: string | undefined,
+  dohEnabled: boolean,
+): Promise<StartupNetworkStatus> => {
   if (/ERR_INTERNET_DISCONNECTED/i.test(error ?? '') || isNetworkChangedError(error)) {
     return { status: 'network-unreachable', error };
   }
-  const settings = getNetworkSettings();
+  // 启动时 DoH 配置可能被临时回退到默认服务商，提示必须描述本次运行实际生效的设置
+  const settings = getEffectiveNetworkSettings();
   // 代理模式下两路探测都失败时，问题在代理链路而不是 DoH；
   // 网关地址被规则绕行（实际为直连）时仍按直连判断。
   if (settings.proxyMode !== 'direct') {
     const route = await resolveKugouServiceProxyRoute().catch(() => null);
     if (route === null) return { status: 'proxy-unreachable', detail: 'config', error };
     const proxies = route.filter(Boolean);
-    if (proxies.length > 0) {
+    // 代理地址为域名时，应用对它的解析同样依赖 DoH。走到这里说明 DoH 已不可用，应用连不上
+    // 该代理的根因是域名解析而不是代理服务器；此时端点探测同样解析不了，会把安全 DNS
+    // 故障误报成代理未启动，因此只在代理地址全部为 IP 时探测端点。
+    if (proxies.length > 0 && (!dohEnabled || areProxyEndpointsIpLiteral(proxies))) {
       const endpointReachable = await probeProxyEndpointReachability(
         proxies,
         PROXY_ENDPOINT_PROBE_TIMEOUT_MS,
-        getDohLookup(),
       );
       return {
         status: 'proxy-unreachable',
@@ -54,9 +70,11 @@ const classifyFailure = async (error: string | undefined): Promise<StartupNetwor
   }
   // 直连模式下再做一次不依赖 DNS/DoH 的公网 TCP 探测；全失败更可能是整机/上游网络问题。
   const reachable = await probeTcpReachability();
-  return reachable
-    ? { status: 'doh-unreachable', provider: settings.dohProvider, error }
-    : { status: 'network-unreachable', error };
+  // 未启用 DoH 时业务不可达但公网可达，同样按网络异常提示，避免引导用户调整未启用的安全 DNS。
+  if (dohEnabled && reachable) {
+    return { status: 'doh-unreachable', provider: settings.dohProvider, error };
+  }
+  return { status: 'network-unreachable', error };
 };
 
 /** 执行一次启动阶段网络联通检测；启动流程与「重试启动」共用同一套判定。 */
@@ -65,14 +83,23 @@ export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
     if (!electronNet.isOnline()) {
       return { status: 'offline' };
     }
-    let { result, serviceReachable } = await runProbes();
-    if (!result.ok && isNetworkChangedError(result.error) && !(await serviceReachable)) {
-      await new Promise((resolve) => setTimeout(resolve, networkChangedRetryDelayMs));
-      ({ result, serviceReachable } = await runProbes());
+    const dohEnabled = isDohEnabled();
+    let probes = await runProbes();
+    let retried = false;
+    for (;;) {
+      if (dohEnabled && probes.result.ok) return { status: 'ok' };
+      const serviceResult: KugouServiceProbeResult = await probes.service;
+      const error = dohEnabled ? probes.result.error : serviceResult.error;
+      // 网络变化类瞬时错误等待后重测一次再下结论。
+      if (!retried && !serviceResult.reachable && isNetworkChangedError(error)) {
+        retried = true;
+        await new Promise((resolve) => setTimeout(resolve, networkChangedRetryDelayMs));
+        probes = await runProbes();
+        continue;
+      }
+      if (serviceResult.reachable) return { status: 'ok' };
+      return await classifyFailure(error, dohEnabled);
     }
-    if (result.ok) return { status: 'ok' };
-    if (await serviceReachable) return { status: 'ok' };
-    return await classifyFailure(result.error);
   } catch (error) {
     // 检测本身异常时按网络不可达处理，启动页仍能给出可操作的强提示。
     return {
@@ -93,22 +120,38 @@ const withStartupNotice = (result: StartupNetworkStatus): StartupNetworkStatus =
   return { status: 'doh-fallback', ...fallback };
 };
 
-let pendingStartupCheck: Promise<StartupNetworkStatus> | null = null;
+// 检测结果在完成后这段时间内仍可直接复用；超过后视为过时，改为重新检测
+const STARTUP_CHECK_FRESH_MS = 10_000;
+
+interface TrackedStartupCheck {
+  promise: Promise<StartupNetworkStatus>;
+  // 检测结束的时间戳；检测仍在进行中时为 null
+  completedAt: number | null;
+}
+
+let trackedStartupCheck: TrackedStartupCheck | null = null;
 
 /** 登记启动流程中并行执行的检测，供渲染层首次读取时复用，避免重复检测。 */
 export const trackStartupNetworkCheck = (check: Promise<StartupNetworkStatus>): void => {
-  pendingStartupCheck = check;
+  const tracked: TrackedStartupCheck = { promise: check, completedAt: null };
+  trackedStartupCheck = tracked;
+  const markCompleted = () => {
+    if (trackedStartupCheck === tracked) tracked.completedAt = Date.now();
+  };
+  void check.then(markCompleted, markCompleted);
 };
 
 /**
- * 获取启动网络检测结果：首次读取复用启动流程中的在途检测，
- * 之后（例如用户点击「重试启动」）重新执行一次检测。
+ * 获取启动网络检测结果：首次读取时，启动流程中的检测若仍在进行或刚结束不久，则直接复用；
+ * 否则（例如接口服务启动失败，用户很久之后才点击「重试启动」）重新检测，避免沿用过时的结论。
  */
 export const getStartupNetworkStatus = async (): Promise<StartupNetworkStatus> => {
-  const current = pendingStartupCheck;
-  if (current) {
-    pendingStartupCheck = null;
-    return current.then(withStartupNotice);
-  }
+  const tracked = trackedStartupCheck;
+  // 登记的检测只被读取一次
+  trackedStartupCheck = null;
+  const isFresh =
+    tracked !== null &&
+    (tracked.completedAt === null || Date.now() - tracked.completedAt <= STARTUP_CHECK_FRESH_MS);
+  if (isFresh) return tracked.promise.then(withStartupNotice);
   return withStartupNotice(await checkStartupNetwork());
 };

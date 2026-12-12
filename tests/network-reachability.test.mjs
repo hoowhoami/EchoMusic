@@ -3,6 +3,7 @@ import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import {
+  areProxyEndpointsIpLiteral,
   probeProxyEndpointReachability,
   probeTcpReachability,
   toProxyProbeTarget,
@@ -22,6 +23,18 @@ test('全部 TCP 目标失败时判定外部网络不可达', async () => {
   // 本机未监听的高位端口，连接应立即被拒绝。
   assert.equal(await probeTcpReachability([{ host: '127.0.0.1', port: 1 }], 500), false);
   assert.equal(await probeTcpReachability([], 500), false);
+});
+
+test('代理候选的端点探测目标全部为 IP 字面量时才不依赖域名解析', () => {
+  assert.equal(areProxyEndpointsIpLiteral(['http://127.0.0.1:7890']), true);
+  assert.equal(areProxyEndpointsIpLiteral(['http://127.0.0.1:7890', 'https://[::1]:8443']), true);
+  assert.equal(areProxyEndpointsIpLiteral(['http://proxy.example:7890']), false);
+  assert.equal(
+    areProxyEndpointsIpLiteral(['http://127.0.0.1:7890', 'http://proxy.example:7890']),
+    false,
+  );
+  assert.equal(areProxyEndpointsIpLiteral(['not a url']), false);
+  assert.equal(areProxyEndpointsIpLiteral([]), false);
 });
 
 test('代理候选地址转换为 TCP 探测目标并按协议补全默认端口', () => {
