@@ -45,7 +45,11 @@ export const scheduleDrawFrame = (key: string, draw: (now: number) => void): Fra
     handle.timer = null;
     handle.raf = requestAnimationFrame((now) => {
       handle.raf = null;
-      lastDrawAt.set(key, now);
+      // 截止时间必须用 performance.now() 记：rAF 回调参数是合成器预测的呈现时间，
+      // 在桌面层子窗口里会明显超前于 performance.now()（实测偏 ~68ms）。两者混用会把
+      // 「等一个 5ms 的预算周期」算成「等 73ms」，非 0 预算下帧率直接掉到十几帧。
+      // draw 仍收 rAF 时间戳：动画内部前后帧都用同一个时基，差值才是真实耗时。
+      lastDrawAt.set(key, performance.now());
       draw(now);
     });
   };
