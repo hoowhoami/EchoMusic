@@ -20,6 +20,7 @@ import type { PlayerState, ResumeClaim } from './state';
 import type { ResumeScopeKind } from './resume';
 import {
   activeResumeClaim,
+  registerResumeScope,
   resolveResumeEntry,
   resolveResumePosition,
   resumeClaimFromQueues,
@@ -1547,6 +1548,25 @@ export const createPlaybackManager = (
       playlistStore.activeQueueId ??
       null;
     state.currentSourceQueueId = sourceQueueId;
+    // 重启后从恢复队列起播：scopeMetaCache 是会话内存，重启即空，这条线第一次写进度时
+    // 按认领新建的桶会拿到空名字/空封面。队列自带归属且桶还没有名字时，用队列标题/封面
+    // 兜底登记（队列标题就是详情页建队列时写的实体名，不算更差的 meta）；桶已有名字就
+    // 不调用——registerResumeScope 的合并语义是非空即覆盖，不能拿兜底值盖掉详情页写的。
+    const ownedQueue = sourceQueueId
+      ? playlistStore.playbackQueues.find((item) => item.id === sourceQueueId)
+      : undefined;
+    const ownedScope = ownedQueue?.resumeScope ?? null;
+    if (ownedQueue && ownedScope) {
+      const bucket = state.resumeScopes.find(
+        (item) => item.kind === ownedScope.kind && item.id === ownedScope.id,
+      );
+      if (!bucket || !bucket.name) {
+        registerResumeScope(state, ownedScope.kind, ownedScope.id, {
+          name: ownedQueue.title,
+          cover: ownedQueue.coverUrl,
+        });
+      }
+    }
     // 真正起播也算一次队列使用（对齐上游 markActiveUsed）：使用记录按账号隔离，
     // 避免“最近常听”把上个账号打开的队列算到当前账号头上。起播路径不会整份持久化
     // 队列元数据，这里补一次 meta 写，把账号使用序号落库。
