@@ -30,6 +30,7 @@ import { createPlayerState } from './player/state';
 import type { ResumeScopeKind, ResumeScopeMeta } from './player/resume';
 import {
   activeResumeClaim,
+  clearQueueResumeOwnership,
   dedupeAlbumAudiobookScopes,
   forgetResumeScope,
   pruneEmptyScopes,
@@ -1937,7 +1938,14 @@ export const usePlayerStore = defineStore(
       getPlayerEventPayload,
       registerResumeScope: (kind: ResumeScopeKind, id: string, meta?: ResumeScopeMeta) =>
         registerResumeScope(state, kind, id, meta),
-      forgetResumeScope: (kind: ResumeScopeKind, id: string) => forgetResumeScope(state, kind, id),
+      forgetResumeScope: (kind: ResumeScopeKind, id: string) => {
+        forgetResumeScope(state, kind, id);
+        // 队列上记着同一桶的归属时一并摘掉并落库：否则同一队列的下一首起播会经
+        // queueResumeClaim 把刚删掉的桶原地重建，用户的删除只对当前一首生效。
+        clearQueueResumeOwnership(playlistStore.playbackQueues, kind, id, (queue) =>
+          playlistStore.persistQueueMetaToStorage(queue),
+        );
+      },
       // 传给外部（PlaybackPlayerLike）时参数放宽成可选，内部再收敛成桶键
       resumeRecordForScope: (scope: {
         kind?: string;

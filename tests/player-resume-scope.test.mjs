@@ -189,6 +189,29 @@ test('队列带出来的归属能当认领兜底（重启恢复的队列没有�
   assert.equal(resume.resumeClaimFromQueues(null, 'queue:album:100'), null);
 });
 
+test('删卡要连队列归属一起摘掉，下一首不会再被 queueResumeClaim 捞回来', () => {
+  const queues = [
+    { id: 'queue:audiobook:100', resumeScope: { kind: 'audiobook', id: '100' } },
+    { id: 'queue:album:200', resumeScope: { kind: 'album', id: '100' } },
+    { id: 'queue:audiobook:300', resumeScope: { kind: 'audiobook', id: '300' } },
+    { id: 'queue:plain', resumeScope: null },
+  ];
+  const persisted = [];
+  const cleared = resume.clearQueueResumeOwnership(
+    queues,
+    'audiobook',
+    ' 100 ',
+    (queue) => persisted.push(queue.id),
+  );
+  assert.equal(cleared, 1, '只摘 kind 与 id 都对上的队列');
+  assert.equal(queues[0].resumeScope, null, '命中的队列归属要清成 null');
+  assert.deepEqual(persisted, ['queue:audiobook:100'], '摘掉的队列要回调给调用方落库');
+  assert.deepEqual(queues[1].resumeScope, { kind: 'album', id: '100' }, '别的 kind 不动');
+  assert.deepEqual(queues[2].resumeScope, { kind: 'audiobook', id: '300' }, '别的 id 不动');
+  assert.equal(resume.clearQueueResumeOwnership(queues, 'audiobook', ''), 0, '空 id 直接不处理');
+  assert.equal(resume.clearQueueResumeOwnership([], 'audiobook', '100'), 0, '没有队列就无事发生');
+});
+
 test('删的是别的桶时不动当前认领', () => {
   const state = fresh();
   state.resumeScopes.push(scope('audiobook', '100', '5'), scope('album', '200', '6'));

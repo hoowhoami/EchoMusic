@@ -399,13 +399,42 @@ export const forgetResumeScope = (state: ResumeState, kind: ResumeScopeKind, id:
   const [removed] = state.resumeScopes.splice(index, 1);
   if (removed?.trackId) dropLine(state, removed.trackId, scopeEntry(kind, key));
   // 正好在播这本/这张时，把认领一起撤掉并记下「这次播放别再认它」：否则每秒一次的写入
-  // 会照旧认领这个桶，一秒后把它原地重建回来，用户的删除看起来等于没生效。只清认领不够，
-  // 队列上记着归属时还会被 activeResumeClaim 兜底捞回来。
+  // 会照旧认领这个桶，一秒后把它原地重建回来，用户的删除看起来等于没生效。队列上记着
+  // 的归属由 store 动作用 clearQueueResumeOwnership 一并摘掉，这里只管会话内的认领。
   if (state.resumeClaim && state.resumeClaim.kind === kind && toKey(state.resumeClaim.id) === key) {
     state.resumeClaim = null;
   }
   state.resumeClaimMuted = scopeEntry(kind, key);
   pruneUnreferenced(state);
+};
+
+/** 队列上记着的详情页归属：playlist store 的 PlaybackResumeScope 的结构子集，纯函数不引它的类型。 */
+interface ResumeQueueOwnershipLike {
+  resumeScope?: { kind: string; id: string } | null;
+}
+
+/**
+ * 删卡时把队列上记着的同一桶归属一并摘掉：队列归属是「这个队列属于哪一页」的持久记录，
+ * 留着的话同一队列的下一首起播会经 queueResumeClaim 把刚删掉的桶原地重建，删除看起来
+ * 只对当前一首生效。命中几个队列摘几个；onCleared 由调用方负责落库。返回摘掉的队列数。
+ */
+export const clearQueueResumeOwnership = <Q extends ResumeQueueOwnershipLike>(
+  queues: readonly Q[],
+  kind: ResumeScopeKind,
+  id: string,
+  onCleared: (queue: Q) => void,
+): number => {
+  const key = toKey(id);
+  if (!key) return 0;
+  let cleared = 0;
+  for (const queue of queues) {
+    const scope = queue.resumeScope;
+    if (!scope || scope.kind !== kind || toKey(scope.id) !== key) continue;
+    queue.resumeScope = null;
+    cleared += 1;
+    onCleared(queue);
+  }
+  return cleared;
 };
 
 /** 起播位置：只读本条记录线，接着它上次的位置（往回倒几秒）；别的线记的进度既不用也不动。 */
