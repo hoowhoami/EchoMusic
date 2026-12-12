@@ -5,7 +5,17 @@ export interface SearchOptions {
   tag?: string;
   /** 专辑类搜索的内容类别：'1' 音乐专辑（默认），'2' 有声，'0' 两者混合。 */
   category?: string;
+  /** 取消标记：abort 后 search() 立即以取消错误 reject，上层须按取消静默吞掉，不弹失败提示 */
+  signal?: AbortSignal;
 }
+
+/** 与 axios CanceledError 同形的取消错误（code=ERR_CANCELED），供调用方统一识别主动取消。 */
+const createCancelledError = () => {
+  const error = new Error('canceled') as Error & { code?: string };
+  error.name = 'CanceledError';
+  error.code = 'ERR_CANCELED';
+  return error;
+};
 
 /**
  * 搜索
@@ -20,7 +30,11 @@ export function search(
 ) {
   const resolved: SearchOptions =
     typeof options === 'string' ? { category: options } : (options ?? {});
-  return request.get('/search', {
+  // 当前请求层（request.get → IPC api:request）不支持中途取消，signal 只作渲染层取消标记：
+  // abort 后让返回的 promise 立即以取消错误 reject，迟到响应不再进入渲染层处理；
+  // 主进程里的底层请求可能仍会跑完，由调用方的 token/disposed 守卫兜底丢弃。
+  const { signal } = resolved;
+  const requestPromise = request.get('/search', {
     params: {
       keywords,
       type,
@@ -29,6 +43,26 @@ export function search(
       ...(resolved.tag ? { tag: resolved.tag } : {}),
       ...(resolved.category ? { category: resolved.category } : {}),
     },
+  });
+  if (!signal) return requestPromise;
+  return new Promise<any>((resolve, reject) => {
+    const onAbort = () => reject(createCancelledError());
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    // 无论取消与否都要挂上结果回调：避免底层 promise 独自 reject 变成未处理拒绝。
+    requestPromise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (reason: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(reason);
+      },
+    );
   });
 }
 

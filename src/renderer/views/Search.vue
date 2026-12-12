@@ -312,12 +312,24 @@ const applyPaginationState = (
     (total !== null ? page * SEARCH_PAGE_SIZE < total : listLength >= SEARCH_PAGE_SIZE);
 };
 
+// 搜索请求的单例取消器：切标签/换关键词都会发起新请求，发起前先 abort 上一条，
+// 让旧请求立即以取消错误失效，不再白跑占用带宽与上游配额（latestSearchToken 失效逻辑保留兜底）。
+let searchAbort: AbortController | null = null;
+
+// 主动取消不算搜索失败：被新请求 abort 的一方要安静退出，不弹错误提示。
+const isSearchRequestCancelled = (error: unknown) =>
+  (error as { code?: string } | null | undefined)?.code === 'ERR_CANCELED';
+
 const fetchSearchPage = async (keywords: string, type: SearchTabType, page = 1) => {
+  searchAbort?.abort();
+  const controller = new AbortController();
+  searchAbort = controller;
   const request = resolveSearchRequest(type);
   // 单曲页取服务端命中标记：仅专辑列与副标题色块高亮，标题/歌手按产品要求只显示纯文本。
   const response = await search(keywords, request.type, page, SEARCH_PAGE_SIZE, {
     ...(request.category ? { category: request.category } : {}),
     ...(request.type === 'song' ? { tag: 'em' } : {}),
+    signal: controller.signal,
   });
   const lists = extractSearchLists(response);
   const total = extractSearchTotal(response);
@@ -366,8 +378,10 @@ const loadSearchResults = async (
 
     replaceResultsByType(type, lists);
     applyPaginationState(type, 1, lists.length, total);
-  } catch {
+  } catch (error) {
     if (disposed || !isActive.value || token !== latestSearchToken) return;
+    // 切标签/换关键词主动取消在途请求属于预期行为，安静吞掉不算失败。
+    if (isSearchRequestCancelled(error)) return;
     searchErrors[type] = '搜索请求失败，请重试';
   } finally {
     if (!disposed && token === latestSearchToken) {
@@ -408,8 +422,10 @@ const loadMoreActiveResults = async () => {
 
     appendResultsByType(type, lists, resultRefs);
     applyPaginationState(type, nextPage, lists.length, total);
-  } catch {
+  } catch (error) {
     if (disposed || !isActive.value || token !== latestSearchToken) return;
+    // 被新搜索/切标签主动取消（CanceledError）不算加载失败，保留现状等待重试。
+    if (isSearchRequestCancelled(error)) return;
     state.error = '加载更多失败，请重试';
   } finally {
     if (!disposed && token === latestSearchToken) {
