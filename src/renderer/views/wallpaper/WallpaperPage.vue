@@ -178,9 +178,11 @@ watch(
   { immediate: true },
 );
 // 插件中途重载（换皮肤、重进壁纸页）：新文档要重新加载引擎，暂停状态下再补一轮唤醒。
+// 这里不重置「已画过」：active 抖动（页内 iframe 重载让 ack 短暂失效，true→false→true）
+// 不代表文档换过，重置它会让早画出内容的插件重跑整轮预热；重置挂在下面
+// startPluginFrameGate 的 onFrameReload（load 才是「文档被换掉」的信号）上。
 watch(pluginFrameActive, (active, previous) => {
   if (active === previous) return;
-  pluginPainted.value = false;
   if (!active || !frozen.value || state.value?.reason !== 'paused') return;
   clearWarmUpTimers();
   runWarmUpStep(0);
@@ -200,6 +202,11 @@ onMounted(() => {
     onSupportChange: (supported) => {
       pluginFrameActive.value = supported;
       void window.electron?.wallpaper?.reportPluginFrameSupport?.(supported);
+    },
+    // 「已画过」只随真正的文档重载重置：load 事件才是「这份文档被换掉了」的信号；
+    // onSupportChange 只是 ack 的短暂失效（抖动），文档没换，不该当重载跑整轮预热。
+    onFrameReload: () => {
+      pluginPainted.value = false;
     },
   });
 });

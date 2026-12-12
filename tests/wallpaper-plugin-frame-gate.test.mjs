@@ -266,6 +266,34 @@ test('同一个 iframe 内重载（contentWindow 身份不变）后旧 ack 作�
   stop();
 });
 
+test('插件帧 load 才通知文档重载，active 抖动不算重载', async () => {
+  posted.length = 0;
+  const plugin = frame();
+  frames.splice(0, frames.length, plugin);
+  const reports = [];
+  const reloads = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    onFrameReload: () => reloads.push(1),
+    ackWaitMs: 40,
+    repostMs: 1000,
+  });
+
+  // active 抖动：等不到 ack 先报 false，补回 ack 又报 true —— 文档没换过，不是重载。
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  listeners.get('message')({
+    data: { channel: api.PLUGIN_FRAME_ACK },
+    source: plugin.contentWindow,
+  });
+  assert.deepEqual(reports, [false, true], '抖动确实发生了');
+  assert.deepEqual(reloads, [], 'ack 失效与恢复不该被当成文档重载');
+
+  // load 事件（这份文档被换掉）才是重载信号。
+  documentListeners.get('load')({ target: plugin });
+  assert.deepEqual(reloads, [1]);
+  stop();
+});
+
 test('图片等子资源的 load 事件不影响已认到的 ack', async () => {
   const plugin = frame();
   frames.splice(0, frames.length, plugin);

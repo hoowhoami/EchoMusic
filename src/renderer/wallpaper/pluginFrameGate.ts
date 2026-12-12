@@ -20,6 +20,12 @@ const REPOST_MS = 2000;
 export interface PluginFrameGateOptions {
   /** 壁纸里的插件是否受控；变化时才回调。 */
   onSupportChange?: (supported: boolean) => void;
+  /**
+   * 插件帧里换了一份新文档（iframe 真正 reload / 换 src 完成 load）。这是
+   * 「这份文档被换掉了」的信号，与 onSupportChange 的抖动不同：后者只是 ack 短暂
+   * 失效又恢复，文档并没有换，不能据此重置「已画过」之类的按文档记忆的状态。
+   */
+  onFrameReload?: () => void;
   /** 发出设定后等多久算「这个插件不接契约」，默认 3 秒；测试里可以调小。 */
   ackWaitMs?: number;
   /** 补发设定的间隔，默认 2 秒。 */
@@ -145,7 +151,12 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
   const onLoad = (event: Event): void => {
     const frames = pluginFrames(document);
     const target = event.target as HTMLIFrameElement | null;
-    if (target && frames.includes(target)) ackedFrames.delete(target);
+    if (target && frames.includes(target)) {
+      // 先作废旧 ack 再回调：回调方（页面重置「已画过」标记）看到的必须是「这份文档
+      // 已经被换掉」之后的状态，不能还带着上一份文档的残留判定。
+      ackedFrames.delete(target);
+      options.onFrameReload?.();
+    }
     sync();
   };
 
