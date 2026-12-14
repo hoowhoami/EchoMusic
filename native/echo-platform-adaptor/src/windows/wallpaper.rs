@@ -94,20 +94,32 @@ unsafe fn find_host() -> Option<HWND> {
     let Some(progman) = progman else {
         return None;
     };
-    // 0x052C：让 Explorer 把桌面拆出一个独立的 WorkerW，两条经典参数各发一次。
-    for (wparam, lparam) in [(0usize, 0isize), (0xD, 1)] {
-        let mut result = 0usize;
-        let _ = SendMessageTimeoutW(
-            progman,
-            0x052C,
-            windows::Win32::Foundation::WPARAM(wparam),
-            LPARAM(lparam),
-            SMTO_NORMAL,
-            1000,
-            Some(&mut result as *mut usize),
-        );
-    }
+    // 0x052C + (0xD, 1)：让 Explorer 把桌面拆出一个独立的 WorkerW。
+    // 只发这一组参数（与 EchoMusicNext 一致）：另一组旧参数 (0, 0) 在桌面已被
+    // 壁纸引擎等第三方程序接管时会再次触发 Explorer 重排，可能破坏现有的桌面层结构。
+    let mut result = 0usize;
+    let _ = SendMessageTimeoutW(
+        progman,
+        0x052C,
+        windows::Win32::Foundation::WPARAM(0xD),
+        LPARAM(1),
+        SMTO_NORMAL,
+        1000,
+        Some(&mut result as *mut usize),
+    );
     thread::sleep(Duration::from_millis(80));
+    // 壁纸引擎接管桌面后常见的形态：Progman 自己同时挂着图标窗口 SHELLDLL_DefView
+    // 和一个 WorkerW 子窗口。此时直接挂到 Progman（排序时插到图标窗口下面），就位于
+    // 桌面图标之下、该 WorkerW 之上，能盖住引擎画面；挂进那个 WorkerW 只会被它压住。
+    if let Ok(view) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) {
+        if !view.0.is_null() {
+            if let Ok(worker) = FindWindowExW(Some(progman), None, w!("WorkerW"), None) {
+                if !worker.0.is_null() {
+                    return Some(progman);
+                }
+            }
+        }
+    }
     // Win10/11 通用：图标窗口 SHELLDLL_DefView 所在顶层窗口后面那个 WorkerW。
     let mut found = 0isize;
     let _ = EnumWindows(
@@ -152,9 +164,13 @@ pub fn wallpaper_attach(handle: String) -> napi::Result<()> {
             GWL_EXSTYLE,
             (ex | no_activate | tool_window) & !app_window,
         );
-        // 挂到 Progman 时插到图标窗口（SHELLDLL_DefView）下面，桌面图标仍在壁纸上层。
-        let mut insert_after = Some(HWND_BOTTOM);
+        // 挂到 Progman 时插到图标窗口（SHELLDLL_DefView）下面，桌面图标仍在壁纸上层；
+        // 挂到独立 WorkerW 时置于同宿主子窗口顶部（HWND_TOP），才能压住壁纸引擎等
+        // 第三方桌面窗口——用 HWND_BOTTOM 会被已有/后建的引擎画面盖住，永远看不见。
+        let mut insert_after = Some(HWND_TOP);
         if class_name(host) == "Progman" {
+            // 找不到图标窗口时退回原来的底部行为，避免盖住可能存在的桌面子窗口。
+            insert_after = Some(HWND_BOTTOM);
             if let Ok(view) = FindWindowExW(Some(host), None, w!("SHELLDLL_DefView"), None) {
                 if !view.0.is_null() {
                     insert_after = Some(view);
@@ -186,16 +202,19 @@ unsafe fn parent_origin(child: HWND) -> (i32, i32) {
     (origin.left, origin.top)
 }
 
+/// 摆放壁纸窗口时保持挂载阶段定下的 Z 序（SWP_NOZORDER）：不能再指定 HWND_BOTTOM，
+/// 独立 WorkerW 里同时还有壁纸引擎等第三方桌面窗口时，压到底会被直接盖住；也不能
+/// 每次置顶，挂到 Progman 时那样会盖住桌面图标。
 unsafe fn apply_rect(child: HWND, x: i32, y: i32, width: i32, height: i32) {
     let (origin_x, origin_y) = parent_origin(child);
     SetWindowPos(
         child,
-        Some(HWND_BOTTOM),
+        None,
         x - origin_x,
         y - origin_y,
         width.max(1),
         height.max(1),
-        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_SHOWWINDOW,
     )
     .ok();
 }
