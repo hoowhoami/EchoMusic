@@ -54,6 +54,15 @@ This directory vendors `ffmpeg-audio` as ordinary source files, not as a Git sub
   client because the proxy can differ per URL. The host clears the shared cache only
   when the DoH URL list actually changes and on system wake; results of queries
   started before a clear are dropped through a generation counter.
+- Keep `core/http_startup.rs` (`HttpStartupBudget` + `network_wait`) and the
+  `startup_budget` field on `HttpAudioSourceOptions`. Startup HTTP probes, response
+  headers, first-byte reads, body reads and seek-retry waits on `HttpAudioSource` and
+  `HttpResourceSession` share one budget created by the native player
+  (`network_timeout.min(8s)`); CPU and output-device work do not consume it. Once the
+  first decoded PCM appears the budget is completed and steady-state timeouts return.
+  While the budget is active, pre-PCM read failures and seek retries fail fast instead
+  of entering same-URL reconnect/retry backoff, so the player can switch to the next
+  backup source.
 
 ## Local Usage
 

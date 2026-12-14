@@ -409,6 +409,9 @@ impl PlayerConfig {
                 300.0,
                 DEFAULT_NETWORK_TIMEOUT_SECS,
             )),
+            // 启动预算由解码器打开输入时按网络输入单独创建
+            startup_budget: None,
+            trace_sequence: None,
             http_proxies: self.http_proxies.clone(),
             user_agent: self.user_agent.clone(),
             doh_urls: self.doh_urls.clone(),

@@ -9,6 +9,7 @@ mod embedded_metadata;
 mod events;
 mod exclusive;
 mod filter;
+mod input_timing;
 mod output;
 mod platform_qos;
 mod shared;
@@ -17,6 +18,8 @@ mod hls_tests;
 #[cfg(test)]
 mod source_change_tests;
 mod spectrum;
+#[cfg(test)]
+mod startup_input_tests;
 mod stream;
 mod tempo;
 mod transition;
@@ -504,6 +507,7 @@ pub(crate) fn load_file_task_for_test(url: String, seq: u64) -> LoadFileTask {
     LoadFileTask {
         url,
         seq,
+        start_position: 0.0,
         audio_stream_ordinal: None,
         open_request_seq: next_source_open_request_seq(),
         interrupt: Arc::new(AtomicBool::new(false)),
@@ -800,7 +804,7 @@ fn prepare_source_with_decoder(
             None,
             interrupt.clone(),
             config.packet_cache_options_for_url(&url),
-            &config.stream_options(),
+            &config.stream_options().for_sequence(seq),
         )?,
     };
     if interrupt.load(Ordering::Acquire) {
@@ -1210,7 +1214,7 @@ fn apply_prepared_source(runtime: &mut PlayerRuntime, prepared: PreparedSource) 
         runtime,
         vec![
             PlayerEvent::duration_change(duration),
-            PlayerEvent::file_loaded(url, seq).with_capabilities(capabilities),
+            PlayerEvent::file_loaded_at(url, seq, start_position).with_capabilities(capabilities),
             PlayerEvent::state_change(runtime.state.clone()),
         ],
     );
@@ -1609,6 +1613,8 @@ pub fn register_log_handler(
 pub struct LoadFileTask {
     url: String,
     seq: u64,
+    /// 初始恢复位置（秒）：在首段 PCM 前完成定位，使定位网络等待也受启动预算约束。
+    start_position: f64,
     audio_stream_ordinal: Option<usize>,
     open_request_seq: u64,
     interrupt: Arc<AtomicBool>,
@@ -1778,7 +1784,7 @@ impl Task for SwitchSourceTask {
                 Some(shared.mix_format.sample_rate),
                 interrupt.clone(),
                 config.packet_cache_options_for_url(&url),
-                &config.stream_options(),
+                &config.stream_options().for_sequence(seq),
             )
             .map_err(source_error)?;
             timings.open_ms = open_started.elapsed().as_millis();
@@ -1958,6 +1964,7 @@ impl Task for LoadFileTask {
         let url = self.url.clone();
         let audio_stream = self.audio_stream_ordinal;
         let seq = self.seq;
+        let start_position = self.start_position;
         let open_request_seq = self.open_request_seq;
         let interrupt = self.interrupt.clone();
         let interrupt_for_begin = interrupt.clone();
@@ -2018,7 +2025,7 @@ impl Task for LoadFileTask {
                 url,
                 audio_stream,
                 seq,
-                0.0,
+                start_position,
                 config,
                 dsp_settings,
                 spatial_file_path,
@@ -2033,8 +2040,15 @@ impl Task for LoadFileTask {
                     Some(plan.shared.mix_format.sample_rate),
                     interrupt.clone(),
                     plan.config.packet_cache_options_for_url(&url),
-                    &plan.config.stream_options(),
-                );
+                    &plan.config.stream_options().for_sequence(seq),
+                )
+                .and_then(|mut decoder| {
+                    // 恢复位置在首段 PCM 之前定位，使首次定位的网络等待同样受启动预算约束。
+                    if start_position > 0.0 {
+                        decoder.seek(start_position)?;
+                    }
+                    Ok(decoder)
+                });
                 match new_decoder {
                     Ok(decoder) => {
                         if !plan.config.can_reuse_mix_sample_rate(
@@ -2077,7 +2091,7 @@ impl Task for LoadFileTask {
                                 url,
                                 audio_stream,
                                 seq,
-                                0.0,
+                                start_position,
                                 plan.config,
                                 plan.dsp_settings,
                                 plan.spatial_file_path,
@@ -2175,7 +2189,7 @@ impl Task for LoadFileTask {
                             session.shared.request_decode_stop();
                             session.stop_decode_background("load-replace");
                             let generation =
-                                session.shared.reset_for_decode_resume(0.0, &dsp_settings);
+                                session.shared.reset_for_decode_resume(start_position, &dsp_settings);
                             session
                                 .shared
                                 .set_source_sample_format(source_sample_format);
@@ -2202,7 +2216,7 @@ impl Task for LoadFileTask {
                             runtime.current_seq = seq;
                             runtime.embedded_metadata = Some(embedded_metadata);
                             runtime.state.duration = duration;
-                            runtime.state.time_pos = 0.0;
+                            runtime.state.time_pos = start_position;
                             runtime.state.playing = false;
                             runtime.state.paused = true;
                             update_runtime_audio_graph(runtime);
@@ -2215,7 +2229,7 @@ impl Task for LoadFileTask {
                                 runtime,
                                 vec![
                                     PlayerEvent::duration_change(duration),
-                                    PlayerEvent::file_loaded(url.clone(), seq)
+                                    PlayerEvent::file_loaded_at(url.clone(), seq, start_position)
                                         .with_capabilities(source_capabilities),
                                     PlayerEvent::state_change(runtime.state.clone()),
                                 ],
@@ -2331,12 +2345,17 @@ pub fn begin_source_change() -> napi::Result<()> {
 }
 
 #[napi]
-pub fn load_file(url: String, seq: Option<f64>) -> AsyncTask<LoadFileTask> {
+pub fn load_file(
+    url: String,
+    seq: Option<f64>,
+    start_position: Option<f64>,
+) -> AsyncTask<LoadFileTask> {
     invalidate_seek_requests();
     cancel_runtime_fade();
     AsyncTask::new(LoadFileTask {
         url,
         seq: seq.unwrap_or(0.0).max(0.0) as u64,
+        start_position: normalize_load_start_position(start_position),
         audio_stream_ordinal: None,
         open_request_seq: next_source_open_request_seq(),
         interrupt: Arc::new(AtomicBool::new(false)),
@@ -2344,16 +2363,30 @@ pub fn load_file(url: String, seq: Option<f64>) -> AsyncTask<LoadFileTask> {
 }
 
 #[napi]
-pub fn load_mkv_track(url: String, track_id: i64, seq: Option<f64>) -> AsyncTask<LoadFileTask> {
+pub fn load_mkv_track(
+    url: String,
+    track_id: i64,
+    seq: Option<f64>,
+    start_position: Option<f64>,
+) -> AsyncTask<LoadFileTask> {
     invalidate_seek_requests();
     cancel_runtime_fade();
     AsyncTask::new(LoadFileTask {
         url,
         seq: seq.unwrap_or(0.0).max(0.0) as u64,
+        start_position: normalize_load_start_position(start_position),
         audio_stream_ordinal: audio_stream_ordinal_from_track_id(track_id),
         open_request_seq: next_source_open_request_seq(),
         interrupt: Arc::new(AtomicBool::new(false)),
     })
+}
+
+/// 把前端传入的初始恢复位置归一为有限且非负的秒数。
+fn normalize_load_start_position(value: Option<f64>) -> f64 {
+    value
+        .filter(|position| position.is_finite())
+        .map(|position| position.max(0.0))
+        .unwrap_or(0.0)
 }
 
 #[napi]

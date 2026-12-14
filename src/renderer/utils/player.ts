@@ -422,7 +422,10 @@ export class PlayerEngine {
     });
   }
 
-  async setSource(source: string | PlaybackSource, options?: { force?: boolean }): Promise<void> {
+  async setSource(
+    source: string | PlaybackSource,
+    options?: { force?: boolean; startPosition?: number },
+  ): Promise<void> {
     const playbackSource = normalizePlaybackSource(source);
     if (!playbackSource.url) return;
     const sourceKey = getPlaybackSourceKey(playbackSource);
@@ -433,7 +436,7 @@ export class PlayerEngine {
     this.lastTimeValue = -1;
     this.events.durationChange?.(0);
 
-    await this.loadSource(playbackSource);
+    await this.loadSource(playbackSource, options?.startPosition);
   }
 
   async getEmbeddedMetadata(
@@ -465,15 +468,24 @@ export class PlayerEngine {
     );
   }
 
-  private async loadSource(source: PlaybackSource): Promise<void> {
+  private async loadSource(source: PlaybackSource, startPosition?: number): Promise<void> {
     const revision = this.sourceRevision;
     const requestId = await this.sourceRequest;
     if (revision !== this.sourceRevision) return;
+    const normalizedStart =
+      typeof startPosition === 'number' && Number.isFinite(startPosition) && startPosition > 0
+        ? startPosition
+        : undefined;
     const loadTask = (async () => {
       const result =
         source.audioTrackId && source.audioTrackId > 0
-          ? await player?.loadMkvTrack(source.url, source.audioTrackId, requestId ?? undefined)
-          : await player?.load(source.url, requestId ?? undefined);
+          ? await player?.loadMkvTrack(
+              source.url,
+              source.audioTrackId,
+              requestId ?? undefined,
+              normalizedStart,
+            )
+          : await player?.load(source.url, requestId ?? undefined, normalizedStart);
       if (revision !== this.sourceRevision) return;
       if (!result) throw new Error('Audio source load was superseded');
       this.sourcePending = false;
@@ -515,20 +527,23 @@ export class PlayerEngine {
   }
 
   /** 加载 MKV 并选择指定音轨 */
-  setMkvSource(url: string, audioTrackId: number): Promise<void> {
-    return this.setSource({ url, audioTrackId }, { force: true });
+  setMkvSource(url: string, audioTrackId: number, startPosition?: number): Promise<void> {
+    return this.setSource({ url, audioTrackId }, { force: true, startPosition });
   }
 
   /**
    * 卡死恢复专用重载：换用新地址重新加载，但不重置 UI 的 duration/lastTime，
    * 避免进度条在 reload 期间闪回 0。归零/回跳的过滤由 store 的 stallRecovering 护栏处理。
    */
-  async reloadSource(source: string | PlaybackSource): Promise<void> {
+  async reloadSource(
+    source: string | PlaybackSource,
+    options?: { startPosition?: number },
+  ): Promise<void> {
     const playbackSource = normalizePlaybackSource(source);
     if (!playbackSource.url) return;
     this.beginSourceChange();
     this.sourceUrl = getPlaybackSourceKey(playbackSource);
-    await this.loadSource(playbackSource);
+    await this.loadSource(playbackSource, options?.startPosition);
   }
 
   async beginNextSourcePreparation(): Promise<number | null> {

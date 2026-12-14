@@ -323,7 +323,7 @@ interface PlayerAddon {
     ) => void,
   ) => void;
   registerEventHandler(callback: (err: Error | null, event: PlayerAddonEvent) => void): void;
-  loadFile(url: string, seq?: number): Promise<void>;
+  loadFile(url: string, seq?: number, startPosition?: number): Promise<void>;
   getEmbeddedMetadata(
     seq: number,
     coverCacheDir?: string,
@@ -334,7 +334,7 @@ interface PlayerAddon {
     | null
   >;
   beginSourceChange(): void;
-  loadMkvTrack(url: string, trackId: number, seq?: number): Promise<void>;
+  loadMkvTrack(url: string, trackId: number, seq?: number, startPosition?: number): Promise<void>;
   switchSource(url: string, trackId: number | null, seq?: number): Promise<[number, number]>;
   beginNextSourcePreparation(): number;
   cancelNextSourcePreparation(requestId: number): boolean;
@@ -607,7 +607,7 @@ export class PlayerController extends EventEmitter {
     return requestId;
   }
 
-  async loadFile(url: string, requestId?: number) {
+  async loadFile(url: string, requestId?: number, startPosition?: number) {
     requestId ??= this.beginSourceChange();
     if (requestId !== this.sourceRequestSeq) return null;
     const seq = ++this.loadSeq;
@@ -616,7 +616,7 @@ export class PlayerController extends EventEmitter {
     this.pendingLoadSeq = seq;
     try {
       // Native load cancellation must see the new request while an old open is running.
-      await this.loadFileWithResolvedProxy(url, seq);
+      await this.loadFileWithResolvedProxy(url, seq, startPosition);
       if (requestId !== this.sourceRequestSeq || seq !== this.activeTrackSeq) return null;
       return { seq, duration: this.getState().duration };
     } catch (err) {
@@ -625,7 +625,7 @@ export class PlayerController extends EventEmitter {
     }
   }
 
-  async loadMkvTrack(url: string, trackId: number, requestId?: number) {
+  async loadMkvTrack(url: string, trackId: number, requestId?: number, startPosition?: number) {
     requestId ??= this.beginSourceChange();
     if (requestId !== this.sourceRequestSeq) return null;
     const seq = ++this.loadSeq;
@@ -634,7 +634,7 @@ export class PlayerController extends EventEmitter {
     this.state.idle = false;
     this.pendingLoadSeq = seq;
     try {
-      await this.loadMkvTrackWithResolvedProxy(url, trackId, seq);
+      await this.loadMkvTrackWithResolvedProxy(url, trackId, seq, startPosition);
       if (requestId !== this.sourceRequestSeq || seq !== this.activeTrackSeq) return null;
       return { seq, duration: this.getState().duration };
     } catch (err) {
@@ -935,23 +935,28 @@ export class PlayerController extends EventEmitter {
     this.getAddonOrThrow().setHttpProxies(await resolveNativeProxyUrls(url));
   }
 
-  private async loadFileWithResolvedProxy(url: string, seq: number) {
+  private async loadFileWithResolvedProxy(url: string, seq: number, startPosition?: number) {
     const proxies = await resolveNativeProxyUrls(url);
     if (this.pendingLoadSeq !== seq) return;
     const addon = this.getAddonOrThrow();
     this.syncNativeDohUrls(addon);
     addon.setHttpProxies(proxies);
-    await addon.loadFile(url, seq);
+    await addon.loadFile(url, seq, startPosition);
     this.acceptCompletedLoad(seq);
   }
 
-  private async loadMkvTrackWithResolvedProxy(url: string, trackId: number, seq: number) {
+  private async loadMkvTrackWithResolvedProxy(
+    url: string,
+    trackId: number,
+    seq: number,
+    startPosition?: number,
+  ) {
     const proxies = await resolveNativeProxyUrls(url);
     if (this.pendingLoadSeq !== seq) return;
     const addon = this.getAddonOrThrow();
     this.syncNativeDohUrls(addon);
     addon.setHttpProxies(proxies);
-    await addon.loadMkvTrack(url, trackId, seq);
+    await addon.loadMkvTrack(url, trackId, seq, startPosition);
     this.acceptCompletedLoad(seq);
   }
 

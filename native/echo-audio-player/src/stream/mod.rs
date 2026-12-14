@@ -15,6 +15,10 @@ impl<T> ReadSeek for T where T: Read + Seek + Send {}
 #[derive(Clone, Debug)]
 pub struct StreamOptions {
     pub network_timeout: Duration,
+    /// 首段 PCM 前的网络等待预算；首段 PCM 出现后停用，恢复稳态超时。
+    pub startup_budget: Option<Arc<ffmpeg_audio::core::http_startup::HttpStartupBudget>>,
+    /// 输入所属的曲目序号，仅用于启动耗时日志关联。
+    pub trace_sequence: Option<u64>,
     pub http_proxies: Vec<Option<String>>,
     pub user_agent: Option<String>,
     /// DoH 地址列表，按顺序回退；空列表表示使用系统 DNS。
@@ -25,10 +29,20 @@ impl Default for StreamOptions {
     fn default() -> Self {
         Self {
             network_timeout: Duration::from_secs(60),
+            startup_budget: None,
+            trace_sequence: None,
             http_proxies: vec![None],
             user_agent: None,
             doh_urls: Vec::new(),
         }
+    }
+}
+
+impl StreamOptions {
+    /// 记录曲目序号以便把启动耗时日志关联到同一次加载。
+    pub fn for_sequence(mut self, sequence: u64) -> Self {
+        self.trace_sequence = Some(sequence);
+        self
     }
 }
 

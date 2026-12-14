@@ -430,7 +430,9 @@ export const createPlaybackManager = (
       });
 
       try {
-        await engine.reloadSource(nextSource);
+        await engine.reloadSource(nextSource, {
+          startPosition: targetPosition > 0 ? targetPosition : undefined,
+        });
         if (!isCurrentRequest()) return false;
         engine.applyTrackLoudness(state.currentResolvedAudioLoudness);
         if (state.playbackIntent.shouldPlay) {
@@ -439,7 +441,6 @@ export const createPlaybackManager = (
         }
         // commit 失败已经 skip + 切下一首 FM，对调用方视为已处理，避免再走失败态/自动下一首。
         if (!(await recoverFailedFmCommit(requestSeq))) return true;
-        if (targetPosition > 0) engine.seek(targetPosition);
         completePlaybackIntent(state, requestSeq, { isPlaying: state.playbackIntent.shouldPlay });
         setEnginePlaybackStatus(
           state,
@@ -527,7 +528,9 @@ export const createPlaybackManager = (
         reason,
         sourceKind: normalizedFallback.sourceKind ?? 'catalog',
       });
-      await engine.reloadSource(primary);
+      await engine.reloadSource(primary, {
+        startPosition: targetPosition > 0 ? targetPosition : undefined,
+      });
       if (!isCurrentRequest()) return false;
       engine.applyTrackLoudness(normalizedFallback.loudness);
       if (state.playbackIntent.shouldPlay) {
@@ -535,7 +538,6 @@ export const createPlaybackManager = (
         if (!isCurrentRequest()) return false;
       }
       if (!(await recoverFailedFmCommit(requestSeq))) return true;
-      if (targetPosition > 0) engine.seek(targetPosition);
       completePlaybackIntent(state, requestSeq, { isPlaying: state.playbackIntent.shouldPlay });
       setEnginePlaybackStatus(
         state,
@@ -1775,17 +1777,16 @@ export const createPlaybackManager = (
     }
 
     try {
-      await engine.setSource(state.currentPlaybackSource ?? resolved.url, { force: true });
-      if (requestSeq !== state.playbackRequestSeq) return;
-      // 0.5 秒只是「没必要为这点偏差再 seek 一次」的门槛；回倒的 3 秒是
+      // 恢复位置随加载一起下发原生：定位发生在首段 PCM 之前，使首次定位的网络等待
+      // 同样受启动预算约束，避免先解码 0 秒首帧后再发起独立 seek 等满 seek 超时。
+      // 0.5 秒只是「没必要为这点偏差再定位」的门槛；回倒的 3 秒是
       // RESUME_REWIND_SEC 在 resolveResumePosition 里已经算完的结果，这里不再减。
-      if (state.currentTime > 0.5) {
-        try {
-          await engine.seek(state.currentTime);
-        } catch (error) {
-          logger.warn('PlayerPlayback', 'Resume position seek failed', error);
-        }
-      }
+      const resumeStartPosition = state.currentTime > 0.5 ? state.currentTime : undefined;
+      await engine.setSource(state.currentPlaybackSource ?? resolved.url, {
+        force: true,
+        startPosition: resumeStartPosition,
+      });
+      if (requestSeq !== state.playbackRequestSeq) return;
       if (
         options?.fmCandidate &&
         options.fmCandidate.sessionEpoch !== playlistStore.personalFmSessionEpoch

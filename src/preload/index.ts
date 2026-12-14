@@ -854,9 +854,10 @@ contextBridge.exposeInMainWorld('electron', {
     getEmbeddedMetadata: (request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest) =>
       invokeWithPlainPayload('player:get-embedded-metadata', request),
     beginSourceChange: () => ipcRenderer.invoke('player:begin-source-change'),
-    load: (url: string, requestId?: number) => ipcRenderer.invoke('player:load', url, requestId),
-    loadMkvTrack: (url: string, trackId: number, requestId?: number) =>
-      ipcRenderer.invoke('player:load-mkv-track', url, trackId, requestId),
+    load: (url: string, requestId?: number, startPosition?: number) =>
+      ipcRenderer.invoke('player:load', url, requestId, startPosition),
+    loadMkvTrack: (url: string, trackId: number, requestId?: number, startPosition?: number) =>
+      ipcRenderer.invoke('player:load-mkv-track', url, trackId, requestId, startPosition),
     switchSource: (url: string, trackId?: number | null) =>
       ipcRenderer.invoke('player:switch-source', url, trackId),
     beginNextSourcePreparation: () => ipcRenderer.invoke('player:begin-next-source-preparation'),

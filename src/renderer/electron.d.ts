@@ -971,11 +971,16 @@ export interface IElectronAPI {
       request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest,
     ) => Promise<import('../shared/embeddedMetadata').EmbeddedTrackMetadata | null>;
     beginSourceChange: () => Promise<number>;
-    load: (url: string, requestId?: number) => Promise<{ seq: number; duration: number } | null>;
+    load: (
+      url: string,
+      requestId?: number,
+      startPosition?: number,
+    ) => Promise<{ seq: number; duration: number } | null>;
     loadMkvTrack: (
       url: string,
       trackId: number,
       requestId?: number,
+      startPosition?: number,
     ) => Promise<{ seq: number; duration: number } | null>;
     switchSource: (
       url: string,
