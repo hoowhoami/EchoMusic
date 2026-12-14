@@ -50,6 +50,7 @@ function harness() {
       if (name === './useTaskbarSeek')
         return {
           useTaskbarSeek: () => ({
+            pendingSeekTime: vue.ref(null),
             progressValue: vue.ref(0),
             duration: vue.ref(0),
             isDragging: vue.ref(false),
@@ -59,6 +60,16 @@ function harness() {
             handleValueUpdate() {},
             handleCommit() {},
             handleCancel() {},
+          }),
+        };
+      if (name === '@/utils/lyricFilter') return { isLyricLineFiltered: () => false };
+      if (name === '@/utils/lyricSnap') return { resolveLyricSnapTargetMs: () => null };
+      if (name === '@/composables/useSnappedSeek')
+        return {
+          useSnappedSeek: ({ progressValue }) => ({
+            sliderValue: progressValue,
+            commit() {},
+            pointerUp() {},
           }),
         };
       if (name === '../../shared/taskbar')

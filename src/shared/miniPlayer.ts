@@ -169,6 +169,11 @@ export interface MiniPlayerLyricPayload {
   hasTranslation: boolean;
   hasRomanization: boolean;
   desktopLyricEnabled: boolean;
+  /** 进度条歌词吸附总开关，与主窗口「歌词吸附」设置同步 */
+  snapToLyric?: boolean;
+  /** 歌词过滤配置：吸附时跳过被隐藏的行，与主窗口规则一致 */
+  filterEnabled?: boolean;
+  filterPattern?: string;
   isLoading?: boolean;
   tips?: string;
 }

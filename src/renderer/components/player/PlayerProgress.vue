@@ -12,9 +12,12 @@ import { usePlayerStore } from '@/stores/player';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
 import { useProgressPreview } from '@/composables/useProgressPreview';
+import { useLyricSeekSnap } from '@/composables/useLyricSeekSnap';
+import { useSnappedSeek } from '@/composables/useSnappedSeek';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 
 const player = usePlayerStore();
+const dragSeekSnap = useLyricSeekSnap(() => player.duration);
 
 const formatTime = (seconds: number) => {
   if (!seconds || Number.isNaN(seconds)) return '00:00';
@@ -41,22 +44,15 @@ const { isBusy: isProgressBusy, ariaLabel: progressAriaLabel } = usePlaybackProg
   () => player.playbackProgressBusyReason,
 );
 
-const displayTime = computed(() =>
-  formatTime(
-    isDraggingSeek.value && pendingSeekTime.value !== null
-      ? pendingSeekTime.value
-      : player.currentTime,
-  ),
-);
-
 // hover 预览：指针位置实时换算时间与歌词
 const progressSliderRef = ref<InstanceType<typeof SliderRoot> | null>(null);
 const {
   anchorEl: progressPreviewAnchor,
-  hoverClientX: progressPreviewPointerX,
+  previewAnchorX: progressPreviewAnchorX,
   visible: isProgressPreviewVisible,
   previewTime: progressPreviewTime,
   previewPercent: progressPreviewPercent,
+  previewRow: progressPreviewRow,
   handlePointerEnter: handleProgressPointerEnter,
   handlePointerMove: handleProgressPointerMove,
   handlePointerLeave: handleProgressPointerLeave,
@@ -65,6 +61,31 @@ const {
   getDuration: () => player.duration,
   pendingSeekTime,
   isDragging: isDraggingSeek,
+  resolveSnap: dragSeekSnap.resolveSnap,
+});
+
+// 拖动中显示吸附后的预览时间；未拖动时保持真实播放进度。
+const displayTime = computed(() =>
+  formatTime(
+    isDraggingSeek.value && pendingSeekTime.value !== null
+      ? progressPreviewTime.value
+      : player.currentTime,
+  ),
+);
+
+// 拖动且命中歌词句首时，滑块的已播填充与拇指一起吸附到目标句首（与 Next 的 horizontalPosition 一致）。
+const {
+  sliderValue: progressSliderValue,
+  commit: handleSeekCommitWithSnap,
+  pointerUp: handleSeekPointerUp,
+} = useSnappedSeek({
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
+  progressValue,
+  resolveSnap: dragSeekSnap.resolveSnap,
+  snapEnabled: dragSeekSnap.enabled,
+  handleCommit: handleSeekCommit,
+  handleEnd: handleSeekEnd,
 });
 </script>
 
@@ -85,7 +106,7 @@ const {
       >
       <SliderRoot
         ref="progressSliderRef"
-        :model-value="progressValue"
+        :model-value="progressSliderValue"
         :max="player.duration || 100"
         :step="0.1"
         :aria-busy="isProgressBusy"
@@ -94,8 +115,8 @@ const {
         :data-dragging="isDraggingSeek"
         @update:model-value="handleSeek"
         @pointerdown.capture="handleSeekStart"
-        @value-commit="handleSeekCommit"
-        @pointerup="handleSeekEnd"
+        @value-commit="handleSeekCommitWithSnap"
+        @pointerup="handleSeekPointerUp"
         @pointercancel="handleSeekCancel"
         @pointerenter="handleProgressPointerEnter"
         @pointermove="handleProgressPointerMove"
@@ -137,9 +158,10 @@ const {
       :visible="isProgressPreviewVisible && !player.isLiveStream"
       :anchor="progressPreviewAnchor"
       :percent="progressPreviewPercent"
-      :pointer-x="progressPreviewPointerX"
+      :pointer-x="progressPreviewAnchorX"
       :time="progressPreviewTime"
       :duration="player.duration"
+      :snapped-row="progressPreviewRow"
     />
   </div>
 </template>

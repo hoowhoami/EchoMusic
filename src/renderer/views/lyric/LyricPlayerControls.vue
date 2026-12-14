@@ -15,6 +15,8 @@ import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
 import { useProgressPreview } from '@/composables/useProgressPreview';
+import { useLyricSeekSnap } from '@/composables/useLyricSeekSnap';
+import { useSnappedSeek } from '@/composables/useSnappedSeek';
 import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import { useSettingStore } from '@/stores/setting';
@@ -100,6 +102,7 @@ const {
   canShareCurrentTrack,
   handleShareCurrentTrack,
 } = usePlayerControls();
+const dragSeekSnap = useLyricSeekSnap(() => playerStore.duration);
 
 const lyricBarRef = ref<HTMLElement | null>(null);
 const leftActionsRef = ref<HTMLElement | null>(null);
@@ -132,10 +135,11 @@ const {
 const progressSliderRef = ref<InstanceType<typeof SliderRoot> | null>(null);
 const {
   anchorEl: progressPreviewAnchor,
-  hoverClientX: progressPreviewPointerX,
+  previewAnchorX: progressPreviewAnchorX,
   visible: isProgressPreviewVisible,
   previewTime: progressPreviewTime,
   previewPercent: progressPreviewPercent,
+  previewRow: progressPreviewRow,
   handlePointerEnter: handleProgressPointerEnter,
   handlePointerMove: handleProgressPointerMove,
   handlePointerLeave: handleProgressPointerLeave,
@@ -144,6 +148,22 @@ const {
   getDuration: () => playerStore.duration,
   pendingSeekTime,
   isDragging: isDraggingSeek,
+  resolveSnap: dragSeekSnap.resolveSnap,
+});
+
+// 拖动且命中歌词句首时，滑块的已播填充与拇指一起吸附到目标句首（与 Next 的 horizontalPosition 一致）。
+const {
+  sliderValue: progressSliderValue,
+  commit: handleSeekCommitWithSnap,
+  pointerUp: handleSeekPointerUp,
+} = useSnappedSeek({
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
+  progressValue,
+  resolveSnap: dragSeekSnap.resolveSnap,
+  snapEnabled: dragSeekSnap.enabled,
+  handleCommit: handleSeekCommit,
+  handleEnd: handleSeekEnd,
 });
 
 const handleCopySongInfo = async () => {
@@ -524,7 +544,7 @@ useResizeObserver(
       <SliderRoot
         v-else
         ref="progressSliderRef"
-        :model-value="progressValue"
+        :model-value="progressSliderValue"
         :max="playerStore.duration || 100"
         :step="0.1"
         :aria-busy="isProgressBusy"
@@ -533,8 +553,8 @@ useResizeObserver(
         :data-dragging="isDraggingSeek"
         @update:model-value="handleSeek"
         @pointerdown.capture="handleSeekStart"
-        @value-commit="handleSeekCommit"
-        @pointerup="handleSeekEnd"
+        @value-commit="handleSeekCommitWithSnap"
+        @pointerup="handleSeekPointerUp"
         @pointercancel="handleSeekCancel"
         @pointerenter="handleProgressPointerEnter"
         @pointermove="handleProgressPointerMove"
@@ -570,9 +590,10 @@ useResizeObserver(
         :visible="isProgressPreviewVisible && !playerStore.isLiveStream"
         :anchor="progressPreviewAnchor"
         :percent="progressPreviewPercent"
-        :pointer-x="progressPreviewPointerX"
+        :pointer-x="progressPreviewAnchorX"
         :time="progressPreviewTime"
         :duration="playerStore.duration"
+        :snapped-row="progressPreviewRow"
       />
     </div>
     <!-- 主控制区域 -->

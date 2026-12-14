@@ -210,6 +210,8 @@ export const useSettingStore = defineStore('setting', {
     lyricPageAppearanceMode: 'dark' as LyricPageAppearanceMode,
     lyricFilterEnabled: false,
     lyricFilterPattern: '',
+    // 进度条点击/拖动时吸附歌词句首（与 EchoMusicNext 的 lyrics/snapToLyric 对应），默认开启
+    lyricSnapToLyric: true,
     autoNext: false,
     mvAudioFallbackEnabled: false,
     autoNextDelaySeconds: 3,

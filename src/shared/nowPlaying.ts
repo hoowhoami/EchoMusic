@@ -113,6 +113,11 @@ export interface NowPlayingLyricPayload {
   hasTranslation: boolean;
   hasRomanization: boolean;
   mode: NowPlayingLyricsMode;
+  /** 进度条歌词吸附开关，与主窗口「歌词吸附」设置同步 */
+  snapToLyric?: boolean;
+  /** 歌词过滤配置：吸附时跳过被隐藏的行，与主窗口规则一致 */
+  filterEnabled?: boolean;
+  filterPattern?: string;
   isLoading?: boolean;
   tips?: string;
   syncWarning?: boolean;
@@ -183,6 +188,9 @@ export const DEFAULT_NOW_PLAYING_LYRIC: NowPlayingLyricPayload = {
   hasTranslation: false,
   hasRomanization: false,
   mode: 'none',
+  snapToLyric: true,
+  filterEnabled: false,
+  filterPattern: '',
   tips: '暂无歌词',
 };
 

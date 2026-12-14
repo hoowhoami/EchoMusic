@@ -4,6 +4,13 @@ import { computed, ref, toValue, type MaybeRefOrGetter, type Ref } from 'vue';
 // 这里按「DOM 元素或带 $el 的组件实例」做宽松接收，运行时再取 $el。
 type ProgressPreviewAnchorSource = MaybeRefOrGetter<HTMLElement | object | null | undefined>;
 
+export interface ProgressPreviewSnapTarget {
+  /** 吸附后的预览时间（秒） */
+  time: number;
+  /** 命中的歌词行索引 */
+  row: number;
+}
+
 interface ProgressPreviewOptions {
   /** 进度条根元素（或其组件实例），用于把指针横坐标换算成进度比例。 */
   anchorSource: ProgressPreviewAnchorSource;
@@ -12,6 +19,8 @@ interface ProgressPreviewOptions {
   /** 拖动中的预览时间（useDeferredSeek 提供）。 */
   pendingSeekTime: Ref<number | null>;
   isDragging: Ref<boolean>;
+  /** 可选：把原始预览时间吸附到歌词句首；返回 null 表示不吸附。 */
+  resolveSnap?: (timeSeconds: number) => ProgressPreviewSnapTarget | null;
 }
 
 /**
@@ -57,6 +66,10 @@ export function useProgressPreview(options: ProgressPreviewOptions) {
     return size;
   };
 
+  // 最近一次指针换算得到的滑轨几何，供拖动吸附时把秒数换回吸附后的拇指中心位置。
+  // 只在指针事件里写入，不参与响应式依赖；吸附位置随预览时间变化实时重算。
+  const geometry = { left: 0, width: 0, thumb: 0 };
+
   const syncFromPointer = (event: PointerEvent) => {
     const el = anchorEl.value;
     if (!el) return;
@@ -67,6 +80,9 @@ export function useProgressPreview(options: ProgressPreviewOptions) {
     // 指针可能移出滑轨（拖动中），位置与比例都收拢到拇指可到达的范围
     const start = rect.left + thumb / 2;
     const offset = Math.min(usableWidth, Math.max(0, event.clientX - start));
+    geometry.left = rect.left;
+    geometry.width = rect.width;
+    geometry.thumb = thumb;
     isPointerInside.value = true;
     hoverClientX.value = start + offset;
     hoverRatio.value = usableWidth > 0 ? offset / usableWidth : 0;
@@ -83,7 +99,8 @@ export function useProgressPreview(options: ProgressPreviewOptions) {
     () => options.getDuration() > 0 && (isPointerInside.value || options.isDragging.value),
   );
 
-  const previewTime = computed(() => {
+  // 吸附前的原始预览时间：拖动取待提交值，悬停取指针比例换算值。
+  const rawPreviewTime = computed(() => {
     if (options.isDragging.value && options.pendingSeekTime.value !== null) {
       return options.pendingSeekTime.value;
     }
@@ -92,10 +109,27 @@ export function useProgressPreview(options: ProgressPreviewOptions) {
     return hoverRatio.value * duration;
   });
 
+  // 与 Next 一致：悬停与拖动都按原始时间判断吸附，命中后显示吸附目标的句首时间。
+  const snapTarget = computed(() => options.resolveSnap?.(rawPreviewTime.value) ?? null);
+
+  const previewTime = computed(() => snapTarget.value?.time ?? rawPreviewTime.value);
+
+  const previewRow = computed(() => snapTarget.value?.row ?? -1);
+
   const previewPercent = computed(() => {
     const duration = options.getDuration();
     if (duration <= 0) return 0;
     return Math.min(1, Math.max(0, previewTime.value / duration));
+  });
+
+  // 拖动吸附时提示卡跟随吸附后的拇指位置；悬停与未吸附拖动保持跟随指针。
+  const previewAnchorX = computed<number | null>(() => {
+    if (!options.isDragging.value || !snapTarget.value) return hoverClientX.value;
+    if (geometry.width <= 0) return null;
+    const duration = options.getDuration();
+    const ratio = duration > 0 ? Math.min(1, Math.max(0, previewTime.value / duration)) : 0;
+    const travel = Math.max(0, geometry.width - geometry.thumb);
+    return geometry.left + geometry.thumb / 2 + ratio * travel;
   });
 
   return {
@@ -104,6 +138,8 @@ export function useProgressPreview(options: ProgressPreviewOptions) {
     visible,
     previewTime,
     previewPercent,
+    previewRow,
+    previewAnchorX,
     handlePointerEnter,
     handlePointerMove,
     handlePointerLeave,

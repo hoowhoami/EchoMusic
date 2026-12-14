@@ -3,7 +3,9 @@
 // 通过 Teleport 渲染到 body 并使用 fixed 定位，避免被播放栏面板的 overflow 裁剪。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useLyricStore } from '@/stores/lyric';
+import { useSettingStore } from '@/stores/setting';
 import { findLyricIndexAtTimeMs } from '@/composables/useLyricTimeline';
+import { resolveVisibleLyricIndex } from '@/utils/lyricFilter';
 import { formatDuration } from '@/utils/format';
 
 const props = defineProps<{
@@ -18,9 +20,12 @@ const props = defineProps<{
   time: number;
   /** 总时长（秒） */
   duration: number;
+  /** 歌词吸附命中的行索引；>= 0 时直接展示该行，不再按时间反查 */
+  snappedRow?: number;
 }>();
 
 const lyricStore = useLyricStore();
+const settingStore = useSettingStore();
 
 const cardRef = ref<HTMLElement | null>(null);
 const cardWidth = ref(0);
@@ -33,9 +38,17 @@ const isVisible = computed(() => props.visible && Boolean(props.anchor));
 const previewLine = computed(() => {
   const lines = lyricStore.displayLines;
   if (!lines.length) return null;
-  // 与歌词页高亮同一套时间轴：播放时间 + 全局/单曲歌词偏移
+  const snappedRow = props.snappedRow ?? -1;
+  // 吸附命中时预览时间与行都由吸附结果给出，不受歌词偏移影响。
+  if (snappedRow >= 0) return lines[snappedRow] ?? null;
+  // 与歌词页高亮同一套时间轴：播放时间 + 全局/单曲歌词偏移。
+  // 被过滤的行按歌词页规则回退到上一条可见行，避免提示卡显示已隐藏的制作信息。
   const timelineMs = Math.round(props.time * 1000) + lyricStore.currentTimeOffset;
-  const index = findLyricIndexAtTimeMs(lines, timelineMs);
+  const filter = {
+    enabled: Boolean(settingStore.lyricFilterEnabled),
+    pattern: String(settingStore.lyricFilterPattern ?? ''),
+  };
+  const index = resolveVisibleLyricIndex(lines, findLyricIndexAtTimeMs(lines, timelineMs), filter);
   return index >= 0 ? (lines[index] ?? null) : null;
 });
 

@@ -233,6 +233,18 @@ const sanitizeLyric = (
         ? snapshot.lyric.hasRomanization
         : Boolean(payload.hasRomanization),
     mode,
+    snapToLyric:
+      payload.snapToLyric === undefined
+        ? Boolean(snapshot.lyric.snapToLyric)
+        : Boolean(payload.snapToLyric),
+    filterEnabled:
+      payload.filterEnabled === undefined
+        ? Boolean(snapshot.lyric.filterEnabled)
+        : Boolean(payload.filterEnabled),
+    filterPattern:
+      payload.filterPattern === undefined
+        ? String(snapshot.lyric.filterPattern ?? '')
+        : String(payload.filterPattern ?? ''),
     isLoading:
       payload.isLoading === undefined ? snapshot.lyric.isLoading : Boolean(payload.isLoading),
     tips: payload.tips === undefined ? snapshot.lyric.tips : String(payload.tips || ''),
