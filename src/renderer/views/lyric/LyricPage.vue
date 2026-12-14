@@ -235,10 +235,14 @@ const fullCoverConditionsMet = computed(
     (lyricStore.lines.length > 0 || lyricStore.isLoading === true),
 );
 // 整页封面大图：用大尺寸封面撑满左 60% 区域（next 解码上限 1600，这里取 1200 足够清晰）。
+// 酷狗等图片 CDN 的尺寸写在路径段里（如 .../stdmusic/400/20200525/...），
+// 与模糊兜底图一样把该路径段替换为 1200，否则拿到的仍是 400 原图放大。
 const fullCoverBackdropUrl = computed(() => {
   void coverFallbackRevision.value;
   if (!coverUrl.value) return '';
-  return resolveCoverDisplayUrl(coverUrl.value, 1200, { scope: 'lyric-background' });
+  return resolveCoverDisplayUrl(coverUrl.value, 1200, { scope: 'lyric-background' })
+    .replace(/\{size\}/g, '1200')
+    .replace(/\/\d+(?=\/\d{8}\/)/, '/1200');
 });
 const fullCoverImgLoaded = ref(false);
 const fullCoverImgFailed = ref(false);

@@ -29,7 +29,8 @@ const stubs = {
   '@/stores/theme': 'export const useThemeStore = () => fixture.theme;',
   '@/composables/usePlayerControls': 'export const usePlayerControls = () => fixture.controls;',
   '@/plugins/coverFallback': 'export const coverFallbackRevision = { value: 0 };',
-  '@/utils/cover': 'export const resolveCoverDisplayUrl = () => "";',
+  '@/utils/cover':
+    'export const resolveCoverDisplayUrl = (url, size = 400) => String(url ?? "").replace("{size}", String(size));',
 };
 const realComponents = new Set(['LyricPage.vue', 'LyricPageTitlebar.vue', 'OverlayHeader.vue']);
 const bundle = await build({
@@ -568,12 +569,17 @@ test('full cover layout stays stable while a switched track is loading lyrics', 
     name: 'Song B',
     hash: 'hash-b',
     mixSongId: '200',
-    coverUrl: 'https://example.com/cover-b.jpg',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
   };
   fixture.lyric.lines = [{}];
   fixture.lyric.displayLines = [{}];
   const tree = mountPage();
   await flush();
+  assert.equal(
+    find(tree, 'img').props.src,
+    'https://imge.kugou.com/stdmusic/1200/20200525/20200525180206299226.jpg',
+    '全屏封面大图应把 CDN 路径里的尺寸段替换为 1200',
+  );
   const props = () => {
     const node = find(tree, 'FullCoverMode.vue');
     return node.props['full-cover'] ?? node.props.fullCover;
