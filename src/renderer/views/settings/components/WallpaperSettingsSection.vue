@@ -43,10 +43,13 @@ const pauseOptions = [
   { label: '关闭壁纸', value: 'hide' },
 ];
 // 绘制帧率按屏各配一份：滑杆就摆在这一屏的开关左边，改的是哪块屏一目了然。
-// 轨道固定铺满 30–240，但真正能拖到多少卡在这块屏的刷新率上（拖不上去）。
+// 轨道上限按这块屏的实际刷新率收窄（最高 240 帧）：超出刷新率的部分本来就拖不上去，
+// 留在轨道右侧只会变成一段拖不动的空白。
 const maxRateOf = (display: WallpaperState['displays'][number]) => {
   const refresh = Number(display.refreshRate) || 0;
-  return refresh > 0 ? Math.min(refresh, WALLPAPER_MAX_FPS) : WALLPAPER_MAX_FPS;
+  return refresh > 0
+    ? Math.max(WALLPAPER_MIN_FPS, Math.min(refresh, WALLPAPER_MAX_FPS))
+    : WALLPAPER_MAX_FPS;
 };
 const rateOf = (display: WallpaperState['displays'][number]) =>
   Math.min(frameRateOf(settings.value, display.id), maxRateOf(display));
@@ -391,7 +394,7 @@ const displayLabel = (display: WallpaperState['displays'][number]) =>
           :aria-label="`${display.label} 绘制帧率`"
           :model-value="rateOf(display)"
           :min="WALLPAPER_MIN_FPS"
-          :max="WALLPAPER_MAX_FPS"
+          :max="maxRateOf(display)"
           :step="1"
           :format-value="formatFrameRate"
           :bubble="true"
