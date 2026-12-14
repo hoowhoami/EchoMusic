@@ -7,7 +7,7 @@ import { getMainWindow } from '../window';
 import { getMainAppSettings, setMainAppSetting } from '../storage/settings';
 import { setWindowThrottlingOverride } from '../windowBackgroundThrottling';
 import { getNowPlayingSnapshot, onNowPlayingChange } from '../nowPlaying';
-import { getNativeWallpaper, isExclusiveFullscreenActive } from '../native/platform';
+import { isExclusiveFullscreenActive } from '../native/platform';
 import {
   createWallpaperSurface,
   destroyWallpaperSurface,
@@ -21,6 +21,7 @@ import {
   type WallpaperSurface,
 } from './window';
 import { resolveWallpaperFrame, type WallpaperFramePolicy } from './policy';
+import { getWallpaperSupport } from './support';
 import {
   DEFAULT_WALLPAPER_SETTINGS,
   frameRateOf,
@@ -52,7 +53,9 @@ const loadSettings = () => {
   if (settingsLoaded) return;
   settingsLoaded = true;
   const saved = getMainAppSettings();
-  enabled = saved.wallpaperEnabled === true;
+  // 不支持的平台/会话里保留用户的启动选择，但不把它当成「已开启」：
+  // 界面上的开关是关的，换回支持的环境（如 X11 会话）启动后会照旧恢复。
+  enabled = saved.wallpaperEnabled === true && getWallpaperSupport().supported;
   settings = normalizeWallpaperSettings(saved.wallpaper);
   // Windows 上的 Display.id 会随缩放、重挂、驱动更新、重启换号。名字里留着的旧号一旦全部失效，
   // 设置页会把每块屏都判成「关」，而壁纸其实回落到主屏还在画 —— 先收敛到现存的屏幕上。
@@ -170,9 +173,11 @@ const activeReasons = (): Record<string, string> => {
 
 const state = (): WallpaperState => {
   const surface = representative();
+  const support = getWallpaperSupport();
   return {
     enabled,
-    supported: getNativeWallpaper() !== null,
+    supported: support.supported,
+    supportHint: support.hint,
     attached: surfaces.size > 0,
     activeDisplayIds: activeDisplayIds(),
     // 每块屏各算各的档位，这里报第一块屏的状态给设置页展示。
@@ -330,6 +335,8 @@ let fullscreenTimer: ReturnType<typeof setInterval> | null = null;
 const FULLSCREEN_POLL_MS = 2000;
 
 const syncFullscreenSuppression = () => {
+  // 独占全屏是 Windows 的 DWM/Shell 状态；其它平台的桌面层不会因此在窗口树上失效。
+  if (process.platform !== 'win32') return;
   if (!enabled || quitting) return;
   const active = isExclusiveFullscreenActive();
   if (active === fullscreenSuppressed) return;
@@ -345,6 +352,8 @@ const syncFullscreenSuppression = () => {
 };
 
 const startFullscreenWatch = () => {
+  // 前台最大化监控与独占全屏轮询都是 Windows 原生能力；其它平台不需要这个定时器。
+  if (process.platform !== 'win32') return;
   if (fullscreenTimer !== null) return;
   syncFullscreenSuppression();
   fullscreenTimer = setInterval(syncFullscreenSuppression, FULLSCREEN_POLL_MS);
@@ -597,10 +606,11 @@ const scheduleResync = () => {
 
 export const setWallpaperEnabled = (value: boolean): Promise<void> => {
   loadSettings();
-  // 非 Windows（或原生模块没编译出来）永远建不出窗口：直接拒绝启用，
+  // 不支持的平台或会话（Wayland、原生模块缺失）永远建不出窗口：直接拒绝启用，
   // 否则会把 enabled=true 写进设置，下次启动再失败一次，界面还显示「已开启」。
-  if (value && getNativeWallpaper() === null) {
-    log.warn('[Wallpaper] 当前平台不支持桌面壁纸，忽略启用请求');
+  const support = getWallpaperSupport();
+  if (value && !support.supported) {
+    log.warn('[Wallpaper] 当前平台或桌面环境不支持桌面壁纸，忽略启用请求:', support.hint);
     return Promise.resolve();
   }
   if (enabled === value) {

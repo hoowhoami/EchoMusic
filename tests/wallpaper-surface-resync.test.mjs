@@ -35,6 +35,7 @@ function load(file) {
   const require = (id) => {
     if (id === 'electron') return electronStub;
     if (id === '../native/platform') return { getNativeWallpaper: () => nativeStub };
+    if (id === './support') return { getWallpaperSupport: () => ({ supported: true, hint: '' }) };
     if (id === '../native/handle') return { nativeWindowHandle };
     if (id === '../windowBackgroundThrottling') return { installWindowBackgroundThrottling() {} };
     if (id === '../logger') return { default: { info() {}, warn() {}, error() {} } };

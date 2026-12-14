@@ -1,8 +1,9 @@
 /**
  * 桌面壁纸显示设置。
  *
- * 壁纸窗口挂在 Explorer 的桌面层（WorkerW）上，内容是主界面歌词页的只读副本，
- * 这里只描述「用哪些屏、显示什么、怎么省电」。
+ * 壁纸窗口显示在桌面背景层：Windows 挂进 Explorer 的 WorkerW，macOS 与 Linux X11
+ * 用 Electron 的 desktop 窗口类型；内容仍是主界面歌词页的只读副本，这里只描述
+ * 「用哪些屏、显示什么、怎么省电」。
  */
 
 /** 暂停时的行为：保持最后一句歌词静止，或收起壁纸露出系统壁纸。 */
@@ -153,10 +154,56 @@ export interface WallpaperDisplay {
   primary: boolean;
 }
 
+/** 壁纸层的平台可用性：能不能画、不能画时给用户看的原因。 */
+export interface WallpaperSupport {
+  supported: boolean;
+  /** 不可用原因（Wayland 会话、原生模块缺失等）；可用时为空串。 */
+  hint: string;
+}
+
+export interface WallpaperSupportContext {
+  /** Linux 是否运行在原生 Wayland 会话。 */
+  wayland: boolean;
+  /** Windows 上原生模块是否加载成功。 */
+  nativeAvailable: boolean;
+}
+
+/**
+ * 各平台的桌面层能力不同：
+ * - Windows：窗口必须挂进 Explorer 的 WorkerW，依赖原生模块；
+ * - macOS：Electron 的 desktop 窗口类型直接放到桌面图标层之下；
+ * - Linux：只有 X11 能设置桌面窗口类型；Wayland 需要 Layer Shell，Electron 窗口用不了。
+ */
+export const resolveWallpaperSupport = (
+  platform: string,
+  context: WallpaperSupportContext,
+): WallpaperSupport => {
+  if (platform === 'win32') {
+    return context.nativeAvailable
+      ? { supported: true, hint: '' }
+      : {
+          supported: false,
+          hint: '原生壁纸模块未能加载，请重新安装或构建 echo-platform-adaptor 后再试。',
+        };
+  }
+  if (platform === 'darwin') return { supported: true, hint: '' };
+  if (platform === 'linux') {
+    return context.wayland
+      ? {
+          supported: false,
+          hint: 'Wayland 原生会话不支持桌面壁纸层；可用 X11 会话或以 --ozone-platform=x11 启动后再试。',
+        }
+      : { supported: true, hint: '' };
+  }
+  return { supported: false, hint: '当前平台不支持桌面壁纸。' };
+};
+
 /** 主进程回给渲染层的壁纸运行状态。 */
 export interface WallpaperState {
   enabled: boolean;
   supported: boolean;
+  /** 不可用时的原因；可用时为空串。 */
+  supportHint: string;
   attached: boolean;
   activeDisplayIds: string[];
   /** 壁纸窗口按屏上报自己的显示器 id；主窗口/设置页的全局面貌没有这个字段。 */

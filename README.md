@@ -258,7 +258,7 @@ EchoMusic 支持在线插件源和本地插件，可以扩展页面、音源、�
 
 ### 桌面集成
 
-任务栏歌词与动态歌词壁纸都要把窗口挂进 Explorer 自己的窗口树，因此踩到的是同一类坑：
+任务栏歌词与 Windows 下的动态歌词壁纸都要把窗口挂进 Explorer 自己的窗口树，因此踩到的是同一类坑：
 
 - [任务栏子窗口踩坑记录](docs/taskbar-child-window-pitfalls.md)
 - [壁纸帧率与歌词接管契约](docs/wallpaper-frame-contract.md)

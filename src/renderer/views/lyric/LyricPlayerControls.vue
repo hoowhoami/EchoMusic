@@ -413,8 +413,8 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     tooltip: overlayToggles.wallpaperHint.value,
     defaultPlacement: 'right',
     order: 51,
-    // 桌面壁纸只有 Windows 原生模块支持；其它平台不显示这个按钮。
-    visible: overlayToggles.supported,
+    // 桌面壁纸在 Windows / macOS / Linux X11 可用；主进程状态会校正平台能力。
+    visible: overlayToggles.wallpaperSupported.value,
     active: overlayToggles.wallpaperEnabled.value,
     badge: overlayToggles.wallpaperEnabled.value ? 'ON' : 'OFF',
     badgeTitle: '动态歌词壁纸',
@@ -428,7 +428,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     tooltip: overlayToggles.taskbarEnabled.value ? '关闭任务栏歌词' : '开启任务栏歌词',
     defaultPlacement: 'right',
     order: 52,
-    visible: overlayToggles.supported,
+    visible: overlayToggles.taskbarSupported,
     active: overlayToggles.taskbarEnabled.value,
     badge: overlayToggles.taskbarEnabled.value ? 'ON' : 'OFF',
     badgeTitle: '任务栏歌词',

@@ -94,9 +94,12 @@ the two fixes above and was deferred.
 
 ## 4. Wallpaper surface: same family, different budget
 
-The wallpaper window is mounted the same way — `SetParent` onto the `WorkerW`
+On Windows the wallpaper window is mounted the same way — `SetParent` onto the `WorkerW`
 that sits behind `SHELLDLL_DefView`, parent first and extended styles second,
 detach by hiding and then `SetParent(NULL)` (`native/echo-platform-adaptor/src/windows/wallpaper.rs`).
+On macOS and Linux X11 it is created with Electron's `type: 'desktop'` instead
+(desktop background level / `_NET_WM_WINDOW_TYPE_DESKTOP`), so the notes below
+apply to the Windows child window.
 Three differences are worth writing down, because all three were learned the
 hard way.
 
