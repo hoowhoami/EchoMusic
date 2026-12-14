@@ -31,6 +31,8 @@ const stubs = {
   '@/plugins/coverFallback': 'export const coverFallbackRevision = { value: 0 };',
   '@/utils/cover':
     'export const resolveCoverDisplayUrl = (url, size = 400) => String(url ?? "").replace("{size}", String(size));',
+  '@/utils/coverTrim':
+    'export const resolveTrimmedCoverUrl = async (url) => ({ url, objectUrl: false });',
 };
 const realComponents = new Set(['LyricPage.vue', 'LyricPageTitlebar.vue', 'OverlayHeader.vue']);
 const bundle = await build({

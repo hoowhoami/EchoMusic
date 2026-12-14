@@ -29,6 +29,7 @@ import { useLyricBackground } from './composables/useLyricBackground';
 import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { coverFallbackRevision } from '@/plugins/coverFallback';
 import { resolveCoverDisplayUrl } from '@/utils/cover';
+import { resolveTrimmedCoverUrl } from '@/utils/coverTrim';
 import LyricPageTitlebar from './LyricPageTitlebar.vue';
 import PluginLyricsPageView from '@/plugins/PluginLyricsPageView';
 import {
@@ -244,16 +245,50 @@ const fullCoverBackdropUrl = computed(() => {
     .replace(/\{size\}/g, '1200')
     .replace(/\/\d+(?=\/\d{8}\/)/, '/1200');
 });
+// 裁掉上下留白边后的展示地址（未裁切或裁切失败时回退原图地址）。
+const fullCoverDisplayUrl = ref('');
 const fullCoverImgLoaded = ref(false);
 const fullCoverImgFailed = ref(false);
 /** 背景大图加载失败时回落 Apple Music 版式（对齐 next 的 failed 回退）。 */
 const fullCoverLayout = computed(() => fullCoverConditionsMet.value && !fullCoverImgFailed.value);
 /** 全屏封面大图挂在页面级背景层；壁纸「仅歌词」会隐藏整块背景层。 */
 const fullCoverBackdropVisible = computed(() => fullCoverLayout.value && !isClearWallpaper.value);
-watch(fullCoverBackdropUrl, () => {
-  fullCoverImgLoaded.value = false;
-  fullCoverImgFailed.value = false;
-});
+
+// 自动裁边需要先跨域解码图片再做画布像素检测：用序号作废过期任务并回收对象 URL。
+let fullCoverTrimSeq = 0;
+let fullCoverTrimAbort: AbortController | null = null;
+let fullCoverObjectUrl: string | null = null;
+const releaseFullCoverTrim = () => {
+  fullCoverTrimAbort?.abort();
+  fullCoverTrimAbort = null;
+  if (fullCoverObjectUrl) {
+    URL.revokeObjectURL(fullCoverObjectUrl);
+    fullCoverObjectUrl = null;
+  }
+};
+watch(
+  [fullCoverBackdropUrl, fullCoverConditionsMet, isClearWallpaper],
+  ([url, conditionsMet, clearWallpaper]) => {
+    const seq = ++fullCoverTrimSeq;
+    releaseFullCoverTrim();
+    fullCoverDisplayUrl.value = '';
+    fullCoverImgLoaded.value = false;
+    fullCoverImgFailed.value = false;
+    if (!url || !conditionsMet || clearWallpaper) return;
+    const controller = new AbortController();
+    fullCoverTrimAbort = controller;
+    void resolveTrimmedCoverUrl(url, { signal: controller.signal }).then((result) => {
+      if (seq !== fullCoverTrimSeq) {
+        if (result.objectUrl) URL.revokeObjectURL(result.url);
+        return;
+      }
+      fullCoverTrimAbort = null;
+      if (result.objectUrl) fullCoverObjectUrl = result.url;
+      fullCoverDisplayUrl.value = result.url;
+    });
+  },
+  { immediate: true },
+);
 
 // 歌词页分档配色：深色档保持历史值，浅色档为封面提亮浅调风格的配套中性色
 const LYRIC_PAGE_PALETTES = {
@@ -586,6 +621,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown, true);
   window.removeEventListener('resize', handleViewportResize);
+  releaseFullCoverTrim();
   closePanels();
   if (mouseActiveTimer) window.clearTimeout(mouseActiveTimer);
   if (blurCoverSettleTimer !== null) window.clearTimeout(blurCoverSettleTimer);
@@ -643,9 +679,9 @@ onUnmounted(() => {
       <div v-if="fullCoverBackdropVisible" class="lyric-full-cover-bg">
         <div class="lyric-full-cover-art">
           <img
-            v-if="fullCoverBackdropUrl"
-            :key="fullCoverBackdropUrl"
-            :src="fullCoverBackdropUrl"
+            v-if="fullCoverDisplayUrl"
+            :key="fullCoverDisplayUrl"
+            :src="fullCoverDisplayUrl"
             class="lyric-full-cover-img"
             :class="{ 'is-loaded': fullCoverImgLoaded }"
             alt=""
