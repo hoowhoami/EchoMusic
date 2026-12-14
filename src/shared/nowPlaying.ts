@@ -128,6 +128,14 @@ export interface NowPlayingAppearancePayload {
   lyricsPageProvider?: string;
   /** 歌词页视图模式（cover/portrait/lyric/amll）。 */
   lyricViewMode?: string;
+  /** 播放页背景样式（solid/mesh/soft/flow/sand/aurora/water/galaxy/dunes）。 */
+  lyricPageBackgroundStyle?: string;
+  /** 背景帧率（0 为不限）。 */
+  lyricPageBackgroundFps?: number;
+  /** 暂停时是否冻结动态背景。 */
+  lyricPageBackgroundFreezeOnPause?: boolean;
+  /** 律动样式是否随低频脉动。 */
+  lyricPageBackgroundBassPulse?: boolean;
   /** 写真皮肤歌词是否收起；壁纸窗口据此与播放页保持一致。 */
   portraitLyricCollapsed?: boolean;
 }

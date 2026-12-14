@@ -58,7 +58,8 @@ import LyricPlayerControls from './LyricPlayerControls.vue';
 import LyricSettingsDrawer from './LyricSettingsDrawer.vue';
 import { openSettingsDialog } from '@/composables/useSettingsDialog';
 import LyricSourceDialog from './LyricSourceDialog.vue';
-import LyricFluidBackground from './LyricFluidBackground.vue';
+import LyricPageBackground from './LyricPageBackground.vue';
+import { resolveLyricPageBackground } from '../../../shared/lyricPageBackground';
 import {
   iconChevronLeft,
   iconChevronRight,
@@ -72,6 +73,9 @@ import {
 } from '@/icons';
 
 const isWallpaper = computed(() => props.presentation === 'wallpaper');
+// 壁纸的「仅歌词」要露出系统桌面壁纸，页面不能自带不透明底色；
+// 写真皮肤原本把底色写在行内样式里，会把桌面盖成纯黑。
+const isClearWallpaper = computed(() => isWallpaper.value && props.clearBackground === true);
 
 const barrageRef = ref<InstanceType<typeof BarrageLayer> | null>(null);
 
@@ -136,9 +140,36 @@ const viewMode = computed(() => {
   if (key === `${HOST_SKIN_PREFIX}amll`) return 'amll';
   return 'lyric';
 });
+
+// 背景设置：新字段未写入时按旧版「封面模糊 / 背景律动」开关推导。
+const backgroundSettings = computed(() =>
+  resolveLyricPageBackground({
+    style: settingStore.lyricPageBackgroundStyle,
+    fps: settingStore.lyricPageBackgroundFps,
+    freezeOnPause: settingStore.lyricPageBackgroundFreezeOnPause,
+    bassPulse: settingStore.lyricPageBackgroundBassPulse,
+    legacyBlur: settingStore.lyricPageBackgroundBlur,
+    legacyRhythm: settingStore.lyricPageBackgroundRhythm,
+  }),
+);
+const backgroundStyleKind = computed(() => backgroundSettings.value.style);
+/** 背景画布只接受非纯色样式（模板里由 hasCoverBackground 保证）。 */
+const backgroundEffectStyle = computed(
+  () => backgroundStyleKind.value as Exclude<typeof backgroundStyleKind.value, 'solid'>,
+);
+/** 模糊封面兜底层与动态背景都需要封面；纯色档不加载背景封面。 */
+const hasCoverBackground = computed(() => backgroundStyleKind.value !== 'solid');
+/** 毛玻璃窗口由系统背景接管，不再叠加播放页背景效果；壁纸「仅歌词」也不画背景。 */
+const backgroundEffectEnabled = computed(
+  () =>
+    !settingStore.effectiveWindowBackground.frosted &&
+    viewMode.value !== 'portrait' &&
+    !isClearWallpaper.value,
+);
+
 // 模糊背景封面 URL（用较小尺寸节省内存）
 const blurCoverUrl = computed(() => {
-  if (!settingStore.lyricPageBackgroundBlur || !displayCoverUrl.value) return '';
+  if (!hasCoverBackground.value || !displayCoverUrl.value) return '';
   const url = displayCoverUrl.value;
   // 替换尺寸参数为 400（模糊后不需要高分辨率）
   return url.replace(/\{size\}/g, '400').replace(/\/\d+(?=\/\d{8}\/)/, '/400');
@@ -168,16 +199,17 @@ watch(
   { immediate: true },
 );
 
-// 背景律动：流体背景，固定速度且不关联播放状态
-const isBlurBackgroundRhythmEnabled = computed(
-  () =>
-    !settingStore.effectiveWindowBackground.frosted &&
-    settingStore.lyricPageBackgroundBlur &&
-    settingStore.lyricPageBackgroundRhythm &&
-    Boolean(settledBlurCoverUrl.value) &&
-    viewMode.value !== 'portrait',
+// 背景律动/景观由背景画布统一渲染：就绪前由静态模糊封面兜底。
+const backgroundReady = ref(false);
+/** 画布确实在展示：此时隐藏其下的静态模糊封面，避免两套背景叠加。 */
+const isBackgroundVisible = computed(
+  () => backgroundReady.value && hasCoverBackground.value && backgroundEffectEnabled.value,
 );
-const fluidBackgroundReady = ref(false);
+
+// 切换背景样式时先收起背景层，等新画面就绪后再渐入。
+watch([backgroundStyleKind, backgroundEffectEnabled], () => {
+  backgroundReady.value = false;
+});
 
 // 歌词页分档配色：深色档保持历史值，浅色档为封面提亮浅调风格的配套中性色
 const LYRIC_PAGE_PALETTES = {
@@ -202,17 +234,30 @@ const lyricPalette = computed(() =>
   lyricIsDark.value ? LYRIC_PAGE_PALETTES.dark : LYRIC_PAGE_PALETTES.light,
 );
 
+/**
+ * 模糊/景观背景上的压暗层。
+ * 画布就绪后只加一层很轻的遮罩：mesh / soft 在渲染器里已经乘过 0.5，
+ * 再叠原来的半透明黑会双重压暗成近黑；flow 与五种景观由 shader 自行压暗。
+ * 画布未就绪（静态模糊封面兜底）时沿用原来的强遮罩保证文字可读。
+ */
+const blurOverlayStyle = computed(() => {
+  if (!hasCoverBackground.value || !isBackgroundVisible.value) return undefined;
+  return {
+    background: lyricIsDark.value ? 'rgba(0, 0, 0, 0.16)' : 'rgba(255, 255, 255, 0.42)',
+  };
+});
+
 // 背景样式
 const backgroundStyle = computed(() => {
   if (viewMode.value === 'portrait') {
-    // 写真模式：模糊背景启用时用底色承托，否则不设（让写真图片透出）
-    if (settingStore.lyricPageBackgroundBlur && settledBlurCoverUrl.value) {
+    // 写真模式：封面背景启用时用底色承托，否则不设（让写真图片透出）
+    if (hasCoverBackground.value && settledBlurCoverUrl.value) {
       return { backgroundColor: lyricPalette.value.blurBase };
     }
     return {};
   }
-  // 启用模糊背景时使用底色（图片叠加在上面）
-  if (settingStore.lyricPageBackgroundBlur && settledBlurCoverUrl.value) {
+  // 启用封面背景（模糊封面 / 动态背景）时使用底色（图片叠加在上面）
+  if (hasCoverBackground.value && settledBlurCoverUrl.value) {
     return { backgroundColor: lyricPalette.value.blurBase };
   }
   // 封面/歌词模式使用主题色
@@ -224,7 +269,6 @@ const backgroundStyle = computed(() => {
 
 // 壁纸的「仅歌词」要露出系统桌面壁纸，页面不能自带不透明底色；
 // 写真皮肤原本把底色写在行内样式里，会把桌面盖成纯黑。
-const isClearWallpaper = computed(() => isWallpaper.value && props.clearBackground === true);
 
 const pageStyle = computed(() => ({
   ...lyricPageColorVariables(
@@ -524,28 +568,29 @@ onUnmounted(() => {
       :style="backgroundStyle"
       aria-hidden="true"
     >
-      <!-- 模糊封面背景层 -->
-      <div
-        v-if="settingStore.lyricPageBackgroundBlur && settledBlurCoverUrl"
-        class="lyric-blur-bg"
-        :class="{ 'lyric-blur-bg--rhythm': isBlurBackgroundRhythmEnabled && fluidBackgroundReady }"
-      >
+      <!-- 模糊封面兜底 / 背景画布；画布就绪后隐藏静态封面，避免两套背景叠加 -->
+      <div v-if="hasCoverBackground" class="lyric-blur-bg">
         <img
-          v-if="!isBlurBackgroundRhythmEnabled || !fluidBackgroundReady"
+          v-if="settledBlurCoverUrl"
           :src="settledBlurCoverUrl"
           class="lyric-blur-bg-img"
           :class="{
-            'lyric-blur-bg-img--rhythm': isBlurBackgroundRhythmEnabled && fluidBackgroundReady,
             'is-loaded': blurImgLoaded,
+            'lyric-blur-bg-img--animated': isBackgroundVisible,
           }"
           @load="blurImgLoaded = true"
         />
-        <LyricFluidBackground
+        <LyricPageBackground
+          v-if="backgroundEffectEnabled"
+          :background-style="backgroundEffectStyle"
           :cover-url="settledBlurCoverUrl"
-          :enabled="isBlurBackgroundRhythmEnabled"
-          @ready="fluidBackgroundReady = $event"
+          :playing="playerStore.isPlaying"
+          :freeze-on-pause="backgroundSettings.freezeOnPause"
+          :fps="backgroundSettings.fps"
+          :bass-pulse="backgroundSettings.bassPulse"
+          @ready="backgroundReady = $event"
         />
-        <div class="lyric-blur-bg-overlay"></div>
+        <div class="lyric-blur-bg-overlay" :style="blurOverlayStyle"></div>
       </div>
     </div>
 
@@ -1018,14 +1063,14 @@ onUnmounted(() => {
     transform 0.8s ease;
 }
 
-/* 解码完成后渐入；律动模式由流体背景接管视觉，图片保持隐藏 */
-.lyric-blur-bg-img.is-loaded:not(.lyric-blur-bg-img--rhythm) {
+/* 解码完成后渐入 */
+.lyric-blur-bg-img.is-loaded {
   opacity: 1;
 }
 
-.lyric-blur-bg-img--rhythm {
+/* 动态背景接管后隐藏静态模糊封面（保留元素以维持加载状态） */
+.lyric-blur-bg-img--animated {
   opacity: 0;
-  transform: scale(1.45);
 }
 
 .lyric-blur-bg-overlay {

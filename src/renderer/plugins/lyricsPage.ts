@@ -87,7 +87,11 @@ export function resolveLyricsPage(key: string): LyricSkin | undefined {
 
 /** 兼容旧数据：插件 key 原样返回；'host' 按 lyricViewMode 解析到内置皮肤。 */
 export function resolveLyricSkinKey(provider: string, viewMode: string | HostSkinId): string {
-  if (provider?.startsWith(HOST_SKIN_PREFIX)) return provider;
+  if (provider?.startsWith(HOST_SKIN_PREFIX)) {
+    // 已下线的全屏封面皮肤回退到封面，旧设置不必等到用户重新选皮肤才生效。
+    if (provider === `${HOST_SKIN_PREFIX}fullCover`) return `${HOST_SKIN_PREFIX}cover`;
+    return provider;
+  }
   if (provider === 'host') {
     const mode =
       viewMode === 'portrait' || viewMode === 'lyric' || viewMode === 'amll' ? viewMode : 'cover';

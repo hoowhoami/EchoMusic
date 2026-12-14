@@ -275,6 +275,10 @@ export const initNowPlayingSync = async () => {
       fontFamily: settingStore.buildGlobalFontFamily(),
       lyricsPageProvider: settingStore.lyricsPageProvider,
       lyricViewMode: settingStore.lyricViewMode,
+      lyricPageBackgroundStyle: settingStore.lyricPageBackgroundStyle,
+      lyricPageBackgroundFps: settingStore.lyricPageBackgroundFps,
+      lyricPageBackgroundFreezeOnPause: settingStore.lyricPageBackgroundFreezeOnPause,
+      lyricPageBackgroundBassPulse: settingStore.lyricPageBackgroundBassPulse,
       portraitLyricCollapsed: portraitLyricCollapsed.value,
     };
     const nextKey = JSON.stringify(appearance);
@@ -393,6 +397,10 @@ export const initNowPlayingSync = async () => {
         settingStore.globalFont,
         settingStore.lyricsPageProvider,
         settingStore.lyricViewMode,
+        settingStore.lyricPageBackgroundStyle,
+        settingStore.lyricPageBackgroundFps,
+        settingStore.lyricPageBackgroundFreezeOnPause,
+        settingStore.lyricPageBackgroundBassPulse,
         portraitLyricCollapsed.value,
       ],
       syncAppearanceSnapshot,

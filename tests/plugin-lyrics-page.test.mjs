@@ -75,8 +75,11 @@ const bundle = await build({
           loader: 'js',
         }));
         builder.onLoad({ filter: /.*/, namespace: 'component' }, (args) => ({
-          contents: `import { h } from 'vue'; export default { name: ${JSON.stringify(basename(args.path))},
+          // 用 CommonJS 导出：esbuild 把动态 import 的模块包成 { default: exports }，
+          // Vue 的异步组件才能正确解包到组件本身。
+          contents: `const { h } = require('vue'); module.exports = { name: ${JSON.stringify(basename(args.path))},
           inheritAttrs: false, setup(_, { attrs, slots }) { return () => h(${JSON.stringify(basename(args.path))}, attrs, slots.default?.()); } };`,
+          loader: 'js',
         }));
         builder.onLoad({ filter: /.*/, namespace: 'sfc' }, (args) => {
           const { descriptor } = parse(readFileSync(args.path, 'utf8'), { filename: args.path });
@@ -540,4 +543,17 @@ test('page controls share reactive playback and validate seek, volume, queues, a
   assert.deepEqual(calls.at(-1), ['favorite']);
   scope.stop();
   assert.throws(() => page.panels.open('queue'), /关闭/);
+});
+
+test('retired full cover skin falls back to the cover skin', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  const tree = mountPage();
+  await flush();
+  assert.ok(find(tree, 'CoverMode.vue'));
+  assert.equal(api.resolveLyricsPage('host:fullCover'), undefined);
+  assert.equal(api.resolveLyricSkinKey('host:fullCover', 'fullCover'), 'host:cover');
+  assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:cover');
+  assert.equal(api.resolveLyricSkinKey('host', 'portrait'), 'host:portrait');
 });

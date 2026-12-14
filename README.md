@@ -330,7 +330,7 @@ xattr -cr /Applications/EchoMusic.app && codesign --force --deep --sign - /Appli
 本项目的设计与交互受到以下开源项目的启发：
 
 - [SPlayer](https://github.com/imsyy/SPlayer) - 一个简约的音乐播放器
-- [SPlayer-Next](https://github.com/SPlayer-Dev/SPlayer-Next) - 一个简约的音乐播放器
+- [SPlayer-Next](https://github.com/SPlayer-Dev/SPlayer-Next) - 一个简约的音乐播放器；播放页动态背景的设置方式参考了该项目
 - [MoeKoeMusic](https://github.com/MoeKoeMusic/MoeKoeMusic) - 一款开源简洁高颜值的酷狗第三方客户端
 
 ## 📄 免责声明

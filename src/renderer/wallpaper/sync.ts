@@ -4,6 +4,10 @@ import { useSettingStore } from '@/stores/setting';
 import type { NowPlayingAppearancePayload, NowPlayingSnapshot } from '../../shared/nowPlaying';
 import { portraitLyricCollapsed } from '@/views/lyric/portraitCollapseState';
 import { mirrorOffsetPair } from '../../shared/lyricOffset';
+import {
+  normalizeLyricPageBackgroundFps,
+  normalizeLyricPageBackgroundStyle,
+} from '../../shared/lyricPageBackground';
 
 /**
  * 壁纸窗口没有自己的播放引擎，画面所需的播放进度与歌词全部来自主窗口广播的快照。
@@ -27,6 +31,17 @@ export function connectWallpaperSync(): () => void {
       settingStore.lyricsPageProvider = appearance.lyricsPageProvider;
     if (appearance.lyricViewMode)
       settingStore.lyricViewMode = appearance.lyricViewMode as typeof settingStore.lyricViewMode;
+    // 播放页背景（样式与动态背景参数）同样跟随主窗口：壁纸窗口是只读镜像。
+    const backgroundStyle = normalizeLyricPageBackgroundStyle(appearance.lyricPageBackgroundStyle);
+    if (backgroundStyle) settingStore.lyricPageBackgroundStyle = backgroundStyle;
+    if (typeof appearance.lyricPageBackgroundFps === 'number')
+      settingStore.lyricPageBackgroundFps = normalizeLyricPageBackgroundFps(
+        appearance.lyricPageBackgroundFps,
+      );
+    if (typeof appearance.lyricPageBackgroundFreezeOnPause === 'boolean')
+      settingStore.lyricPageBackgroundFreezeOnPause = appearance.lyricPageBackgroundFreezeOnPause;
+    if (typeof appearance.lyricPageBackgroundBassPulse === 'boolean')
+      settingStore.lyricPageBackgroundBassPulse = appearance.lyricPageBackgroundBassPulse;
     portraitLyricCollapsed.value = appearance.portraitLyricCollapsed === true;
   };
 

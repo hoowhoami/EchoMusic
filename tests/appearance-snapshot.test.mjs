@@ -22,6 +22,7 @@ const api = load('../src/main/nowPlaying.ts', {
   '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
   '../shared/playback': load('../src/shared/playback.ts', {}),
   '../shared/opencc': load('../src/shared/opencc.ts', {}),
+  '../shared/lyricPageBackground': load('../src/shared/lyricPageBackground.ts', {}),
   './taskbarThumbnail': { isCoverPreviewEnabled: () => false, setTaskbarCardPlayback() {} },
   './taskbarProgress': {},
   './thumbar': { updateThumbarPlayback() {} },
@@ -64,4 +65,35 @@ test('appearance color snapshot accepts semantic hex tokens only', () => {
   });
   assert.deepEqual(snapshot.appearance.colors, { '--surface-main-base': '#ffffff' });
   assert.equal(snapshot.appearance.floatingSurfaceFrosted, false);
+});
+
+test('playback background appearance passes whitelist sanitization for wallpaper mirroring', () => {
+  const snapshot = api.syncNowPlayingSnapshot({
+    appearance: {
+      isDark: true,
+      accentColor: '#8d9deb',
+      lyricPageBackgroundStyle: 'dunes',
+      lyricPageBackgroundFps: 30,
+      lyricPageBackgroundFreezeOnPause: true,
+      lyricPageBackgroundBassPulse: true,
+    },
+  });
+  assert.equal(snapshot.appearance.lyricPageBackgroundStyle, 'dunes');
+  assert.equal(snapshot.appearance.lyricPageBackgroundFps, 30);
+  assert.equal(snapshot.appearance.lyricPageBackgroundFreezeOnPause, true);
+  assert.equal(snapshot.appearance.lyricPageBackgroundBassPulse, true);
+
+  const sanitized = api.syncNowPlayingSnapshot({
+    appearance: {
+      isDark: true,
+      accentColor: '#8d9deb',
+      lyricPageBackgroundStyle: 'url(javascript:alert(1))',
+      lyricPageBackgroundFps: 'fast',
+    },
+  });
+  assert.equal(sanitized.appearance.lyricPageBackgroundStyle, undefined);
+  assert.equal(sanitized.appearance.lyricPageBackgroundFps, undefined);
+  // 未传冻结/脉动开关时不要伪造 false 字段
+  assert.equal('lyricPageBackgroundFreezeOnPause' in sanitized.appearance, false);
+  assert.equal('lyricPageBackgroundBassPulse' in sanitized.appearance, false);
 });

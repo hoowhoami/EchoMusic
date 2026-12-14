@@ -19,6 +19,7 @@ import {
   resolveLyricSkinColor,
 } from './skins/config';
 import { resolvePlayedColor, resolveUnplayedColor } from './skins/colorOverride';
+import { resolveLyricPageBackground } from '../../../shared/lyricPageBackground';
 
 const { currentTrack } = usePlayerControls();
 const settingStore = useSettingStore();
@@ -48,9 +49,18 @@ const displayCoverUrl = computed(() => {
   return resolveCoverDisplayUrl(coverUrl.value, 400, { scope: 'lyric-background' });
 });
 
-// 模糊封面背景（无写真时的备选背景）
+// 模糊封面背景（无写真时的备选背景）：与播放页背景设置保持同一口径
+// （除纯色档外的样式都需要封面兜底）。
+const hasCoverBackground = computed(
+  () =>
+    resolveLyricPageBackground({
+      style: settingStore.lyricPageBackgroundStyle,
+      legacyBlur: settingStore.lyricPageBackgroundBlur,
+      legacyRhythm: settingStore.lyricPageBackgroundRhythm,
+    }).style !== 'solid',
+);
 const blurCoverUrl = computed(() => {
-  if (!settingStore.lyricPageBackgroundBlur || !displayCoverUrl.value) return '';
+  if (!hasCoverBackground.value || !displayCoverUrl.value) return '';
   const url = displayCoverUrl.value;
   return url.replace(/\{size\}/g, '400').replace(/\/\d+(?=\/\d{8}\/)/, '/400');
 });

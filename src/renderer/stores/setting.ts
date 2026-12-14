@@ -48,6 +48,7 @@ import {
   parseDspPreset,
   type DspPresetBank,
 } from '../../shared/dspProviderSettings';
+import type { LyricPageBackgroundStyle } from '../../shared/lyricPageBackground';
 
 /** 本地快捷键中不随平台变化的部分 */
 const COMMON_DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
@@ -196,6 +197,15 @@ export const useSettingStore = defineStore('setting', {
     lyricCollapseHideControls: false,
     lyricPageBackgroundBlur: false,
     lyricPageBackgroundRhythm: false,
+    /**
+     * 播放页背景样式：'' 表示尚未由新设置面板写入，按上面的旧开关推导
+     * （见 shared/lyricPageBackground 的 resolveLyricPageBackground）。
+     */
+    lyricPageBackgroundStyle: '' as '' | LyricPageBackgroundStyle,
+    lyricPageBackgroundFps: 60,
+    lyricPageBackgroundFreezeOnPause: false,
+    /** 律动样式是否随音乐低频脉动。 */
+    lyricPageBackgroundBassPulse: false,
     /** 歌词页外观模式：深色 / 浅色 / 跟随主程序。默认深色保持历史沉浸体验。 */
     lyricPageAppearanceMode: 'dark' as LyricPageAppearanceMode,
     lyricFilterEnabled: false,

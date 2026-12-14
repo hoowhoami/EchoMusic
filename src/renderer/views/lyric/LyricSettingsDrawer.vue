@@ -11,6 +11,7 @@ import DrawerHeader from '@/components/ui/DrawerHeader.vue';
 import Button from '@/components/ui/Button.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import SelectionBadge from '@/components/ui/SelectionBadge.vue';
+import Select from '@/components/ui/Select.vue';
 import LyricSkinSettingsPanel from './LyricSkinSettingsPanel.vue';
 import {
   HOST_SKIN_PREFIX,
@@ -21,6 +22,11 @@ import {
 } from '@/plugins/lyricsPage';
 import type { LyricSkin } from '@/plugins/lyricsPage';
 import { iconChevronLeft, iconMusic, iconSettings } from '@/icons';
+import {
+  LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS,
+  resolveLyricPageBackground,
+  type LyricPageBackgroundStyle,
+} from '../../../shared/lyricPageBackground';
 
 type LyricViewMode = 'cover' | 'portrait' | 'lyric' | 'amll';
 
@@ -69,6 +75,27 @@ const activeSkinKey = computed(() =>
 );
 
 const activeSkin = computed(() => allSkins.value.find((skin) => skin.key === activeSkinKey.value));
+
+/** 与 next 一致：换肤面板只给内置且非写真皮肤提供背景样式入口。 */
+const showBackgroundStyleRow = computed(() => {
+  const skin = activeSkin.value;
+  return (
+    !!skin && skin.key.startsWith(HOST_SKIN_PREFIX) && skin.key !== `${HOST_SKIN_PREFIX}portrait`
+  );
+});
+
+const resolvedBackgroundStyle = computed(
+  () =>
+    resolveLyricPageBackground({
+      style: settingStore.lyricPageBackgroundStyle,
+      legacyBlur: settingStore.lyricPageBackgroundBlur,
+      legacyRhythm: settingStore.lyricPageBackgroundRhythm,
+    }).style,
+);
+
+const updateBackgroundStyle = (value: string | number | (string | number)[]) => {
+  settingStore.lyricPageBackgroundStyle = value as LyricPageBackgroundStyle;
+};
 
 const applySkin = (key: string) => {
   if (key.startsWith(HOST_SKIN_PREFIX)) {
@@ -160,6 +187,16 @@ const cardStyle = (skin: LyricSkin, index: number) => {
         <div class="settings-body">
           <!-- 换肤：皮肤列表 -->
           <template v-if="view === 'skins'">
+            <div v-if="showBackgroundStyleRow" class="background-style-row">
+              <span class="background-style-label">背景样式</span>
+              <Select
+                :model-value="resolvedBackgroundStyle"
+                :options="LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS"
+                aria-label="背景样式"
+                class="background-style-select"
+                @update:model-value="updateBackgroundStyle($event)"
+              />
+            </div>
             <div class="skin-groups">
               <div v-for="group in skinGroups" :key="group.key" class="skin-group">
                 <div class="skin-group-label">{{ group.label }}</div>
@@ -332,6 +369,26 @@ const cardStyle = (skin: LyricSkin, index: number) => {
 }
 
 /* 换肤面板 */
+.background-style-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 2px 12px;
+}
+
+.background-style-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-text-secondary);
+}
+
+/* Select 的触发器位于子组件内部，scoped 样式需要 :deep 才能命中 */
+.background-style-row :deep(.background-style-select) {
+  width: 160px;
+  flex-shrink: 0;
+}
+
 .skin-groups {
   display: flex;
   flex-direction: column;
