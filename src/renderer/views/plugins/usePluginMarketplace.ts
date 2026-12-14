@@ -15,6 +15,7 @@ import { useSettingStore } from '@/stores/setting';
 import { useToastStore } from '@/stores/toast';
 import { copyShareTarget, createPluginShareTarget, isPluginIdShareable } from '@/utils/share';
 import type { PluginMarketplacePlugin, PluginMarketplaceSource } from '../../../shared/plugins';
+import { resolveMarketplacePluginForSource } from '../../../shared/pluginSource';
 import { getPluginInstallErrorMessage } from './pluginInstallErrors';
 
 type PluginManagementView = 'installed' | 'marketplace';
@@ -78,26 +79,29 @@ export const usePluginMarketplace = ({
   );
   const filteredMarketplacePlugins = computed(() => {
     const keyword = marketplaceSearch.value.trim().toLowerCase();
-    return marketplacePlugins.value.filter((plugin) => {
-      if (
-        marketplaceSourceFilter.value !== 'all' &&
-        plugin.sourceId !== marketplaceSourceFilter.value
-      ) {
-        return false;
-      }
-      if (!keyword) return true;
-      return [
-        plugin.name,
-        plugin.id,
-        plugin.description,
-        plugin.author,
-        plugin.sourceName,
-        plugin.tags.join(' '),
-      ]
-        .join(' ')
-        .toLowerCase()
-        .includes(keyword);
-    });
+    const sourceFilter =
+      marketplaceSourceFilter.value === 'all' ? '' : marketplaceSourceFilter.value;
+    return (
+      marketplacePlugins.value
+        // 按源筛选时展示该源的发布条目；其它源发布的同名插件仍按 catalogSourceIds 包含判定保留
+        .map((plugin) => resolveMarketplacePluginForSource(plugin, sourceFilter))
+        .filter((plugin): plugin is PluginMarketplacePlugin => Boolean(plugin))
+        .filter((plugin) => {
+          if (!keyword) return true;
+          return [
+            plugin.name,
+            plugin.id,
+            plugin.description,
+            plugin.author,
+            plugin.sourceName,
+            ...(plugin.catalogSourceNames ?? []),
+            plugin.tags.join(' '),
+          ]
+            .join(' ')
+            .toLowerCase()
+            .includes(keyword);
+        })
+    );
   });
   const marketplaceCountLabel = computed(
     () => `${filteredMarketplacePlugins.value.length} 个可浏览`,
@@ -147,22 +151,25 @@ export const usePluginMarketplace = ({
 
   const normalizeUrlText = (value: string) => value.trim().replace(/\/+$/, '').toLowerCase();
 
-  const findMarketplacePluginForHighlight = (target: MarketplaceHighlightTarget) =>
-    marketplacePlugins.value.find((plugin) => {
-      if (plugin.id !== target.pluginId) return false;
-      if (target.sourceId && plugin.sourceId === target.sourceId) return true;
-      if (
-        target.sourceUrl &&
-        normalizeUrlText(plugin.sourceUrl) === normalizeUrlText(target.sourceUrl)
-      ) {
-        return true;
-      }
-      return !target.sourceId && !target.sourceUrl;
-    }) ??
-    (!target.sourceId && !target.sourceUrl
-      ? marketplacePlugins.value.find((plugin) => plugin.id === target.pluginId)
-      : null) ??
-    null;
+  const findMarketplacePluginForHighlight = (target: MarketplaceHighlightTarget) => {
+    const plugin = marketplacePlugins.value.find((item) => item.id === target.pluginId);
+    if (!plugin) return null;
+    if (
+      target.sourceId &&
+      (plugin.sourceId === target.sourceId || plugin.catalogSourceIds?.includes(target.sourceId))
+    ) {
+      return resolveMarketplacePluginForSource(plugin, target.sourceId);
+    }
+    if (target.sourceUrl) {
+      const sourceUrl = normalizeUrlText(target.sourceUrl);
+      if (normalizeUrlText(plugin.sourceUrl) === sourceUrl) return plugin;
+      const offer = plugin.catalogOffers?.find(
+        (item) => normalizeUrlText(item.sourceUrl) === sourceUrl,
+      );
+      if (offer) return resolveMarketplacePluginForSource(plugin, offer.sourceId);
+    }
+    return !target.sourceId && !target.sourceUrl ? plugin : null;
+  };
 
   const highlightMarketplacePlugin = async (plugin: PluginMarketplacePlugin) => {
     const key = getMarketplacePluginKey(plugin);
@@ -338,7 +345,7 @@ export const usePluginMarketplace = ({
   const getMarketplaceInstallLabel = (plugin: PluginMarketplacePlugin) => {
     if (!plugin.compatibility.compatible) return '不兼容';
     if (plugin.updateAvailable) return '更新';
-    if (plugin.installed) return '已安装';
+    if (plugin.installed) return plugin.replacementAvailable ? '覆盖安装' : '已安装';
     return '安装';
   };
 
@@ -362,12 +369,16 @@ export const usePluginMarketplace = ({
   const getMarketplaceInstallTitle = (plugin: PluginMarketplacePlugin) => {
     const compatibilityMessage = getMarketplaceCompatibilityMessage(plugin);
     if (compatibilityMessage) return compatibilityMessage;
-    if (plugin.installed && !plugin.updateAvailable) return '当前版本已安装';
+    if (plugin.installed && !plugin.updateAvailable)
+      return plugin.replacementAvailable
+        ? '已安装来源与当前发布不同，覆盖安装将切换来源'
+        : '当前版本已安装';
     return getMarketplaceInstallLabel(plugin);
   };
 
   const canInstallMarketplacePlugin = (plugin: PluginMarketplacePlugin) =>
-    plugin.compatibility.compatible && (!plugin.installed || plugin.updateAvailable);
+    plugin.compatibility.compatible &&
+    (!plugin.installed || plugin.updateAvailable || Boolean(plugin.replacementAvailable));
 
   const openExternalUrl = (url: string) => {
     if (!url) return;

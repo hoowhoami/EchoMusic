@@ -1043,9 +1043,21 @@ export interface PluginMarketplacePlugin {
   installed: boolean;
   installedVersion: string;
   updateAvailable: boolean;
+  /** 已安装但当前发布仓库不同于已安装来源，可手动覆盖安装切换来源 */
+  replacementAvailable?: boolean;
   compatibility: EchoPluginCompatibility;
   stats: PluginMarketplaceStats;
   manifest: EchoPluginManifest;
+  /** 提供该插件的全部启用源发布条目（按源优先级排序），仅多源合并结果填充 */
+  catalogOffers?: PluginMarketplacePlugin[];
+  /** 提供该插件的源 ID 列表（按源优先级去重），仅多源合并结果填充 */
+  catalogSourceIds?: string[];
+  /** 与 catalogSourceIds 对应的源名称列表，仅多源合并结果填充 */
+  catalogSourceNames?: string[];
+  /** 多个源发布了不同发布仓库，或已安装来源不在当前仓库集合中 */
+  sourceConflict?: boolean;
+  /** 来源冲突提示文案，无冲突时为空 */
+  sourceConflictMessage?: string;
 }
 
 export type PluginMarketplaceListResult =

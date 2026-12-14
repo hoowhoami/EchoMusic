@@ -2,7 +2,15 @@
 import Tooltip from '@/components/ui/Tooltip.vue';
 import PluginSourceInfo from './PluginSourceInfo.vue';
 
-defineProps<{ id: string; sourceName: string }>();
+withDefaults(
+  defineProps<{
+    id: string;
+    sourceName: string;
+    sourceConflict?: boolean;
+    sourceDescription?: string;
+  }>(),
+  { sourceConflict: false, sourceDescription: '' },
+);
 </script>
 
 <template>
@@ -10,7 +18,11 @@ defineProps<{ id: string; sourceName: string }>();
     <Tooltip :content="`ID: ${id}`"
       ><div class="plugin-card-id">ID: {{ id }}</div></Tooltip
     >
-    <PluginSourceInfo :name="sourceName" />
+    <PluginSourceInfo
+      :name="sourceName"
+      :label="sourceConflict ? '来源冲突: ' : '来源: '"
+      :description="sourceDescription"
+    />
   </div>
 </template>
 
