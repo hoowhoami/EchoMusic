@@ -286,7 +286,7 @@ test('registrations are namespaced, validated, and old disposers cannot remove r
     assert.throws(() => one.register(input));
   assert.throws(() => one.usePage(), /setup/);
   api.removeLyricsPagesByPlugin('test');
-  assert.equal(api.lyricsPages.value.length, 5); // 4 built-in skins + 1 plugin page
+  assert.equal(api.lyricsPages.value.length, 6); // 5 built-in skins + 1 plugin page
 });
 
 test('host and none modes replace native content, keep shared panels, and revoke stale actions', async (t) => {
@@ -545,15 +545,15 @@ test('page controls share reactive playback and validate seek, volume, queues, a
   assert.throws(() => page.panels.open('queue'), /关闭/);
 });
 
-test('retired full cover skin falls back to the cover skin', async (t) => {
+test('full cover skin is built in and resolves from provider or view mode', async (t) => {
   setupFixture(t);
   fixture.settings.lyricsPageProvider = 'host:fullCover';
   fixture.settings.lyricViewMode = 'fullCover';
   const tree = mountPage();
   await flush();
-  assert.ok(find(tree, 'CoverMode.vue'));
-  assert.equal(api.resolveLyricsPage('host:fullCover'), undefined);
-  assert.equal(api.resolveLyricSkinKey('host:fullCover', 'fullCover'), 'host:cover');
-  assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:cover');
+  assert.ok(find(tree, 'FullCoverMode.vue'));
+  assert.equal(api.resolveLyricsPage('host:fullCover').title, '全屏封面');
+  assert.equal(api.resolveLyricSkinKey('host:fullCover', 'fullCover'), 'host:fullCover');
+  assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:fullCover');
   assert.equal(api.resolveLyricSkinKey('host', 'portrait'), 'host:portrait');
 });

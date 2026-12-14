@@ -28,7 +28,7 @@ import {
   type LyricPageBackgroundStyle,
 } from '../../../shared/lyricPageBackground';
 
-type LyricViewMode = 'cover' | 'portrait' | 'lyric' | 'amll';
+type LyricViewMode = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover';
 
 interface SkinGroup {
   label: string;
@@ -243,6 +243,13 @@ const cardStyle = (skin: LyricSkin, index: number) => {
                           <div class="thumb-amll-lines">
                             <span></span>
                             <span class="is-current"></span>
+                            <span></span>
+                          </div>
+                        </template>
+                        <template v-else-if="skin.id === 'fullCover'">
+                          <div class="thumb-full-cover-lines">
+                            <span></span>
+                            <span></span>
                             <span></span>
                           </div>
                         </template>
@@ -633,6 +640,36 @@ const cardStyle = (skin: LyricSkin, index: number) => {
   box-shadow: 0 0 14px rgba(255, 255, 255, 0.7);
 }
 .thumb-amll-lines span:nth-child(3) {
+  width: 65%;
+}
+
+/* 全屏封面：左封面暖色渐变 + 右侧歌词行（对齐 next 的 fullCover 皮肤卡片） */
+.skin-thumb--fullCover {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 12px;
+  background: linear-gradient(90deg, #bf5838 0%, #101216 100%);
+}
+.thumb-full-cover-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 48%;
+}
+.thumb-full-cover-lines span {
+  height: 4px;
+  border-radius: var(--radius-micro);
+  background: rgba(255, 255, 255, 0.22);
+}
+.thumb-full-cover-lines span:nth-child(1) {
+  width: 80%;
+}
+.thumb-full-cover-lines span:nth-child(2) {
+  width: 55%;
+  background: rgba(255, 255, 255, 0.4);
+}
+.thumb-full-cover-lines span:nth-child(3) {
   width: 65%;
 }
 

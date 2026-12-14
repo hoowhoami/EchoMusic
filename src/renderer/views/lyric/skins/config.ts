@@ -8,6 +8,7 @@ export const HOST_SKIN_KEYS = {
   portrait: 'host:portrait',
   lyric: 'host:lyric',
   amll: 'host:amll',
+  fullCover: 'host:fullCover',
 } as const;
 
 /**
@@ -63,8 +64,8 @@ export const LYRIC_SKIN_PORTRAIT_DEFAULTS: LyricSkinConfigPortrait = {
   collapseHideControls: false,
 };
 
-/** 内嵌 Apple Music 风格歌词（AMLL）的皮肤配置。 */
-export interface LyricSkinConfigAmll extends Record<string, unknown> {
+/** 内嵌 Apple Music 风格歌词（AMLL）的公用参数，Apple Music 与全屏封面皮肤各持独立一份。 */
+export interface LyricSkinConfigAmllBase extends Record<string, unknown> {
   /** 活跃歌词行在组件高度上的居停位置，0.0～1.0，默认 0.5（垂直居中）。 */
   alignPosition: number;
   /** 是否使用物理弹簧算法驱动歌词位移动画。 */
@@ -81,11 +82,15 @@ export interface LyricSkinConfigAmll extends Record<string, unknown> {
   wordFadeWidth: number;
   /** 歌词文字颜色；空值回退主题默认白，`__cover__` 取封面主题色。 */
   textColor: string;
+}
+
+/** 内嵌 Apple Music 风格歌词（AMLL）的皮肤配置。 */
+export interface LyricSkinConfigAmll extends LyricSkinConfigAmllBase {
   /** 是否启用动态专辑封面（封面随播放律动呼吸）。 */
   dynamicAlbumCover: boolean;
 }
 
-export const LYRIC_SKIN_AMLL_DEFAULTS: LyricSkinConfigAmll = {
+const LYRIC_SKIN_AMLL_BASE_DEFAULTS: LyricSkinConfigAmllBase = {
   alignPosition: 0.5,
   enableSpring: true,
   highRefreshRate: false,
@@ -94,7 +99,21 @@ export const LYRIC_SKIN_AMLL_DEFAULTS: LyricSkinConfigAmll = {
   hidePassedLines: false,
   wordFadeWidth: 0.5,
   textColor: '',
+};
+
+export const LYRIC_SKIN_AMLL_DEFAULTS: LyricSkinConfigAmll = {
+  ...LYRIC_SKIN_AMLL_BASE_DEFAULTS,
   dynamicAlbumCover: false,
+};
+
+/**
+ * 全屏封面皮肤配置：基于 Apple Music 样式独立成皮肤（左侧封面由背景层绘制），
+ * 沿用同一套 AMLL 歌词参数，但不含左侧封面卡片的「动态专辑封面」开关。
+ */
+export type LyricSkinConfigFullCover = LyricSkinConfigAmllBase;
+
+export const LYRIC_SKIN_FULL_COVER_DEFAULTS: LyricSkinConfigFullCover = {
+  ...LYRIC_SKIN_AMLL_BASE_DEFAULTS,
 };
 
 export const AMLL_TEXT_COLOR_FALLBACK = '#ffffff';

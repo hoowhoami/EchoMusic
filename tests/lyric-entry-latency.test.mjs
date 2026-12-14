@@ -7,7 +7,7 @@ function loaders() {
   const calls = [],
     failures = new Set();
   const source = readFileSync('src/renderer/views/lyric/loaders.ts', 'utf8').replace(
-    /import\('\.\/(LyricPage|AmllMode)\.vue'\)/g,
+    /import\('\.\/(LyricPage|AmllMode|FullCoverMode)\.vue'\)/g,
     "loadModule('$1')",
   );
   const code = transformSync(source, { loader: 'ts', format: 'cjs' }).code;
@@ -44,6 +44,30 @@ test('AMLL only preloads for the selected skin, including the legacy host settin
   const api = loaders();
   await api.preloadLyricPage('host', 'amll');
   assert.deepEqual(api.calls, ['LyricPage', 'AmllMode']);
+});
+
+test('full cover only preloads its own async skin, including the legacy host setting', async () => {
+  for (const [provider, mode] of [
+    ['host:cover', 'fullCover'],
+    ['plugin:custom', 'fullCover'],
+  ]) {
+    const api = loaders();
+    await api.preloadLyricPage(provider, mode);
+    assert.deepEqual(api.calls, ['LyricPage']);
+  }
+  // 已显式选择的 AMLL 皮肤只预加载 Apple Music 自己的组件。
+  const amll = loaders();
+  await amll.preloadLyricPage('host:amll', 'fullCover');
+  assert.deepEqual(amll.calls, ['LyricPage', 'AmllMode']);
+  for (const [provider, mode] of [
+    ['host', 'fullCover'],
+    ['host:fullCover', 'fullCover'],
+    ['host:fullCover', 'amll'],
+  ]) {
+    const api = loaders();
+    await api.preloadLyricPage(provider, mode);
+    assert.deepEqual(api.calls, ['LyricPage', 'FullCoverMode']);
+  }
 });
 
 test('failed speculative imports can retry without refetching the successful module', async () => {

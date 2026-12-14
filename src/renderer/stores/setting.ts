@@ -181,7 +181,7 @@ export const useSettingStore = defineStore('setting', {
     fadeCrossSecs: DEFAULT_FADE_CROSS_SECS,
     /** 节奏融合时是否把出曲变速对齐下一首 BPM。默认关，避免尾声听起来被催着走。 */
     automixMatchTempo: DEFAULT_AUTOMIX_MATCH_TEMPO,
-    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll',
+    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover',
     lyricsPageProvider: 'host:cover',
     /** 皮肤名 → 皮肤配置。由各皮肤的 defaults/validate 解释，宿主只负责隔离与持久化。 */
     lyricsPageSkinConfigs: {} as Record<string, Record<string, unknown>>,
