@@ -42,11 +42,15 @@ function load(file) {
     if (id === 'node:path') return { join: (...parts) => parts.join('/') };
     throw new Error('Unexpected dependency: ' + id);
   };
-  new Function('module', 'exports', 'require', '__dirname', source)(
+  // 平台在这里是行为分支而不是环境噪声：win32 挂载后走原生摆放，非 win32 才交给
+  // Electron 的 setBounds。CI 的 runner 是 Linux，不钉住就会走到 setBounds 分支，
+  // 桩窗口没那个方法就报 not a function，测的也不是上面这四条规则了。
+  new Function('module', 'exports', 'require', '__dirname', 'process', source)(
     module,
     module.exports,
     require,
     '/tmp/app',
+    { platform: 'win32', env: {} },
   );
   return module.exports;
 }
