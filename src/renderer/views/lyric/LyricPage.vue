@@ -230,7 +230,9 @@ const fullCoverConditionsMet = computed(
     viewportWidth.value > FULL_COVER_MIN_WIDTH &&
     !settingStore.effectiveWindowBackground.frosted &&
     Boolean(coverUrl.value) &&
-    lyricStore.lines.length > 0,
+    // 切歌时旧歌词会被清空并进入加载状态：加载中也保持全屏封面版式，
+    // 否则会先闪一下 Apple Music 的封面卡片版式，等歌词回来再切回全屏封面。
+    (lyricStore.lines.length > 0 || lyricStore.isLoading === true),
 );
 // 整页封面大图：用大尺寸封面撑满左 60% 区域（next 解码上限 1600，这里取 1200 足够清晰）。
 const fullCoverBackdropUrl = computed(() => {

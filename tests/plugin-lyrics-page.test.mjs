@@ -557,3 +557,43 @@ test('full cover skin is built in and resolves from provider or view mode', asyn
   assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:fullCover');
   assert.equal(api.resolveLyricSkinKey('host', 'portrait'), 'host:portrait');
 });
+
+test('full cover layout stays stable while a switched track is loading lyrics', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://example.com/cover-b.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const tree = mountPage();
+  await flush();
+  const props = () => {
+    const node = find(tree, 'FullCoverMode.vue');
+    return node.props['full-cover'] ?? node.props.fullCover;
+  };
+  assert.equal(props(), true);
+  // 切歌瞬间旧歌词被清空、新歌词还在加载：应保持全屏封面版式，不能先闪出 Apple Music 封面卡片
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  fixture.lyric.isLoading = true;
+  await flush();
+  assert.equal(props(), true);
+  // 歌词加载完成
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.lyric.isLoading = false;
+  await flush();
+  assert.equal(props(), true);
+  // 确认整首歌没有歌词时才回落 Apple Music 版式（与 next 判定一致）
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  await flush();
+  assert.equal(props(), false);
+});
