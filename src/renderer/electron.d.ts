@@ -90,7 +90,14 @@ import type {
 } from '../shared/recognize';
 import type { ShareCaptureRect, ShareTarget } from '../shared/share';
 import type { DiagnosticsMemorySnapshot } from '../shared/diagnostics';
-import type { CloudPickMode, CloudReadUploadFileDataResult } from '../shared/cloud';
+import type {
+  CloudPickFilesResult,
+  CloudPickMode,
+  CloudUploadCheckFileResult,
+  CloudUploadFileSnapshot,
+  CloudUploadReadPartResult,
+  CloudUploadScanResult,
+} from '../shared/cloud';
 import type { OpenccProfile } from '../shared/opencc';
 import type {
   PluginAssetSourceResult,
@@ -338,33 +345,29 @@ export interface IElectronAPI {
       params?: Record<string, any>;
       data?: any;
       headers?: Record<string, string>;
+      /** 可选：传入后可通过 api.cancel(requestId) 中止本次在途请求 */
+      requestId?: string;
     }) => Promise<{
       status: number;
       body: any;
       cookie?: string[];
       headers?: Record<string, string>;
     }>;
+    cancel: (requestId: string) => Promise<{ ok: boolean }>;
   };
   cloud: {
-    pickUploadFiles: (
-      mode: CloudPickMode,
-      multi?: boolean,
-    ) => Promise<{
-      canceled: boolean;
-      files: {
-        name: string;
-        path: string;
-        size: number;
-        extension: string;
-        modifiedAt: number;
-        title?: string;
-        artist?: string;
-        duration?: number;
-      }[];
-      errors?: string[];
-    }>;
-    readUploadFileData: (filePath: string) => Promise<CloudReadUploadFileDataResult>;
-    clearUploadFiles: () => Promise<{ ok: true }>;
+    pickUploadFiles: (mode: CloudPickMode, multi?: boolean) => Promise<CloudPickFilesResult>;
+    scanUploadFiles: (
+      paths: string[],
+      folder: boolean,
+      manual: boolean,
+      jobId: string,
+    ) => Promise<CloudUploadScanResult>;
+    cancelUploadScan: (jobId: string) => Promise<{ ok: boolean }>;
+    readUploadPart: (
+      request: CloudUploadFileSnapshot & { part: number },
+    ) => Promise<CloudUploadReadPartResult>;
+    checkUploadFile: (request: CloudUploadFileSnapshot) => Promise<CloudUploadCheckFileResult>;
   };
   tray: {
     syncPlayback: (payload: {

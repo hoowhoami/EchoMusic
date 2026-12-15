@@ -99,7 +99,10 @@ import type {
 import type {
   CloudPickFilesResult,
   CloudPickMode,
-  CloudReadUploadFileDataResult,
+  CloudUploadCheckFileResult,
+  CloudUploadFileSnapshot,
+  CloudUploadReadPartResult,
+  CloudUploadScanResult,
 } from '../shared/cloud';
 import type {
   PluginAssetSourceResult,
@@ -480,6 +483,8 @@ contextBridge.exposeInMainWorld('electron', {
       params?: Record<string, any>;
       data?: any;
       headers?: Record<string, string>;
+      /** 可选：传入后可通过 api.cancel(requestId) 中止本次在途请求 */
+      requestId?: string;
     }) => {
       const data = config?.data;
       // 二进制 body（如听歌识曲 PCM）经 JSON 序列化会被破坏，需保留原始引用。
@@ -498,6 +503,8 @@ contextBridge.exposeInMainWorld('electron', {
       }
       return invokeWithPlainPayload('api:request', config);
     },
+    cancel: (requestId: string) =>
+      ipcRenderer.invoke('api:cancel', requestId) as Promise<{ ok: boolean }>,
   },
   cloud: {
     pickUploadFiles: (mode: CloudPickMode, multi?: boolean) =>
@@ -506,12 +513,20 @@ contextBridge.exposeInMainWorld('electron', {
         mode,
         multi ?? true,
       ) as Promise<CloudPickFilesResult>,
-    readUploadFileData: (filePath: string) =>
+    scanUploadFiles: (paths: string[], folder: boolean, manual: boolean, jobId: string) =>
       ipcRenderer.invoke(
-        'cloud:read-upload-file-data',
-        filePath,
-      ) as Promise<CloudReadUploadFileDataResult>,
-    clearUploadFiles: () => ipcRenderer.invoke('cloud:clear-upload-files') as Promise<{ ok: true }>,
+        'cloud:scan-upload-files',
+        paths,
+        folder,
+        manual,
+        jobId,
+      ) as Promise<CloudUploadScanResult>,
+    cancelUploadScan: (jobId: string) =>
+      ipcRenderer.invoke('cloud:cancel-upload-scan', jobId) as Promise<{ ok: boolean }>,
+    readUploadPart: (request: CloudUploadFileSnapshot & { part: number }) =>
+      ipcRenderer.invoke('cloud:read-upload-part', request) as Promise<CloudUploadReadPartResult>,
+    checkUploadFile: (request: CloudUploadFileSnapshot) =>
+      ipcRenderer.invoke('cloud:check-upload-file', request) as Promise<CloudUploadCheckFileResult>,
   },
   tray: {
     syncPlayback: (payload: {

@@ -14,7 +14,7 @@ import { prepareAvatarUploadQuery } from './avatarUpload';
 interface ModuleDefinition {
   identifier: string;
   route: string;
-  module: (params: any, useAxios: any) => Promise<any>;
+  module: (params: any, useAxios: any, context?: { signal?: AbortSignal }) => Promise<any>;
 }
 
 export interface ApiRequest {
@@ -23,6 +23,8 @@ export interface ApiRequest {
   params?: Record<string, any>;
   data?: any;
   headers?: Record<string, string>;
+  /** 供 api:cancel 取消本次在途请求的调用方请求 ID */
+  requestId?: string;
 }
 
 export interface ApiResponse {
@@ -64,11 +66,20 @@ const resolveServerPath = (): string => {
 };
 
 /**
- * 扫描 server module 路径映射（不立即加载）
- * 复现 server/server.js 中 getModulesDefinitions 的逻辑，但延迟实际 require
+ * 下游覆盖模块目录：与上游 server 目录同级（开发态为仓库根目录，打包后为 resources 根目录）。
+ * 上游 server 子模块保持原样，云盘上传等改造以同名模块文件放在这里，由加载器覆盖上游同名模块。
  */
-const scanModules = (serverPath: string): Map<string, string> => {
-  const modulesPath = path.join(serverPath, 'module');
+const resolveUpstreamModulesPath = (): string => {
+  const root = isDev ? process.cwd() : process.resourcesPath;
+  return path.join(root, 'server-upstream-modules');
+};
+
+/**
+ * 扫描目录下的 module 文件，生成 route → modulePath 映射（不立即加载）
+ * 复现 server/server.js 中 getModulesDefinitions 的逻辑，但延迟实际 require。
+ * 以下划线开头的文件是内部辅助模块（如 _cloudUploadProtocol.js），不注册路由。
+ */
+const scanModuleDirectory = (modulesPath: string): Map<string, string> => {
   const files = fs.readdirSync(modulesPath);
   const routeMap = new Map<string, string>();
 
@@ -128,6 +139,8 @@ export async function initApiServer(): Promise<void> {
   if (serverReady) return;
 
   const serverPath = resolveServerPath();
+  // 覆盖模块经该环境变量解析上游 server 依赖（见 server-upstream-modules/_cloudUploadProtocol.js）
+  process.env.ECHO_KUGOU_API_DIR = serverPath;
   const networkSettings = refreshNetworkSettingsFromStorage();
   applyKugouApiNetworkSettings(networkSettings, serverPath);
 
@@ -195,7 +208,19 @@ export async function initApiServer(): Promise<void> {
   createRequestFn = createRequest;
 
   // 扫描所有 module 路径（不立即加载）
-  moduleMap = scanModules(serverPath);
+  moduleMap = scanModuleDirectory(path.join(serverPath, 'module'));
+
+  // 注入下游覆盖模块：同名路由覆盖上游实现，新文件补充路由（上游 server 目录保持原样）
+  const overridePath = resolveUpstreamModulesPath();
+  if (fs.existsSync(overridePath)) {
+    for (const [route, modulePath] of scanModuleDirectory(overridePath)) {
+      if (moduleMap.has(route)) {
+        log.info(`[IPC-Server] Overriding upstream module: ${route}`);
+      }
+      moduleMap.set(route, modulePath);
+    }
+  }
+
   log.info(`[IPC-Server] Initialized, ${moduleMap.size} modules registered (lazy-load)`);
 
   serverReady = true;
@@ -309,7 +334,10 @@ const serializeModuleErrorBody = (body: any): any => {
  * 处理 API 请求（核心路由分发逻辑）
  * 复现 server/server.js 中 Express 路由处理器的逻辑
  */
-export const handleApiRequest = async (request: ApiRequest): Promise<ApiResponse> => {
+export const handleApiRequest = async (
+  request: ApiRequest,
+  options?: { signal?: AbortSignal },
+): Promise<ApiResponse> => {
   if (!serverReady || !createRequestFn) {
     return { status: 503, body: { code: 503, msg: 'Service not ready' } };
   }
@@ -389,11 +417,15 @@ export const handleApiRequest = async (request: ApiRequest): Promise<ApiResponse
   }
 
   try {
-    const moduleResponse = await mod.module(query, (config: any) => {
-      // IPC 模式下没有真实 IP，传空即可
-      config.ip = '';
-      return createRequestFn!(config);
-    });
+    const moduleResponse = await mod.module(
+      query,
+      (config: any) => {
+        // IPC 模式下没有真实 IP，传空即可
+        config.ip = '';
+        return createRequestFn!(config);
+      },
+      { signal: options?.signal },
+    );
 
     const response: ApiResponse = {
       status: moduleResponse.status || 200,

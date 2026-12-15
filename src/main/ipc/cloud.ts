@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import type { OpenDialogOptions, WebContents } from 'electron';
@@ -6,319 +7,447 @@ import { showOpenDialogSafely } from './dialogHost';
 import log from '../logger';
 import type {
   CloudPickFilesResult,
-  CloudReadUploadFileDataResult,
-  CloudUploadFile,
+  CloudUploadCheckFileResult,
+  CloudUploadFileSnapshot,
+  CloudUploadReadPartResult,
+  CloudUploadScanFile,
+  CloudUploadScanResult,
 } from '../../shared/cloud';
-import { CLOUD_UPLOAD_EXTENSIONS, CLOUD_UPLOAD_MAX_SIZE } from '../../shared/cloud';
-import type { LocalAudioMetadata } from '../../shared/localMusic';
-import { readAudioMetadata, resolveAudioTitleAndArtist } from '../media/audioMetadata';
 import {
-  normalizeFileExtension,
-  scanLocalFiles,
-  type ScannedLocalFile,
-} from '../media/fileScanner';
+  CLOUD_UPLOAD_EXTENSIONS,
+  CLOUD_UPLOAD_MAX_PARTS,
+  CLOUD_UPLOAD_MAX_SIZE,
+  CLOUD_UPLOAD_PART_SIZE,
+} from '../../shared/cloud';
+import { readAudioMetadata } from '../media/audioMetadata';
 
-const UPLOAD_EXTENSION_SET = new Set(CLOUD_UPLOAD_EXTENSIONS.map(normalizeFileExtension));
-type UploadSelection = { files: Set<string>; generation: number };
-const uploadSelections = new WeakMap<WebContents, UploadSelection>();
-const UPLOAD_METADATA_CONCURRENCY = 4;
-const UPLOAD_READ_CHUNK_SIZE = 512 * 1024;
+const UPLOAD_EXTENSION_SET = new Set(CLOUD_UPLOAD_EXTENSIONS.map((ext) => ext.toLowerCase()));
+const SCAN_FILE_LIMIT = 10000;
+const HASH_CHUNK_SIZE = 512 * 1024;
 
-const clearAllowedUploadFilePaths = (webContents: WebContents) => {
-  const selection = uploadSelections.get(webContents);
-  if (!selection) return;
-  selection.generation++;
-  selection.files.clear();
+/** 当前进行中的扫描任务：取消标志供 cloud:cancel-upload-scan 置位 */
+interface ScanState {
+  jobId: string;
+  canceled: boolean;
+}
+const scanStates = new WeakMap<WebContents, ScanState>();
+
+const isSenderAlive = (sender: WebContents | undefined): sender is WebContents =>
+  Boolean(sender) && typeof sender!.isDestroyed === 'function' && !sender!.isDestroyed();
+
+const isSupportedExtension = (filePath: string): boolean => {
+  const ext = path.extname(filePath).slice(1).toLowerCase();
+  return UPLOAD_EXTENSION_SET.has(ext);
 };
-
-const getUploadSelection = (webContents: WebContents) => {
-  if (webContents.isDestroyed()) return null;
-  let selection = uploadSelections.get(webContents);
-  if (!selection) {
-    selection = { files: new Set<string>(), generation: 0 };
-    uploadSelections.set(webContents, selection);
-    webContents.once('destroyed', () => {
-      clearAllowedUploadFilePaths(webContents);
-      uploadSelections.delete(webContents);
-    });
-  }
-  return selection;
-};
-
-const captureUploadSelection = (webContents: WebContents, selection: UploadSelection) => {
-  const generation = selection.generation;
-  return () =>
-    !webContents.isDestroyed() &&
-    uploadSelections.get(webContents) === selection &&
-    generation === selection.generation;
-};
-
-const isUploadAudioExtension = (extension: string): boolean =>
-  UPLOAD_EXTENSION_SET.has(normalizeFileExtension(extension));
-
-const formatUploadMaxSize = () => `${Math.floor(CLOUD_UPLOAD_MAX_SIZE / 1024 / 1024)}MB`;
-
-const getUploadSizeLimitError = () => `文件为空或超过 ${formatUploadMaxSize()} 限制`;
 
 const showPickDialog = (
   mode: 'file' | 'folder',
-  multi = true,
+  multi: boolean,
 ): Promise<Electron.OpenDialogReturnValue> => {
   const options: OpenDialogOptions =
     mode === 'folder'
       ? {
-          title: '选择要上传的文件夹',
+          title: '选择上传的音乐文件夹',
           properties: ['openDirectory'],
         }
       : {
-          title: '选择要上传的音乐文件',
+          title: multi ? '选择上传的音频' : '选择匹配上传的音频',
           properties: multi ? ['openFile', 'multiSelections'] : ['openFile'],
-          filters: [
-            { name: '音频文件', extensions: [...CLOUD_UPLOAD_EXTENSIONS] },
-            { name: '所有文件', extensions: ['*'] },
-          ],
+          filters: [{ name: '音频文件', extensions: [...CLOUD_UPLOAD_EXTENSIONS] }],
         };
   return showOpenDialogSafely(options);
 };
 
-const toScannedUploadFile = async (filePath: string): Promise<ScannedLocalFile | null> => {
-  const resolvedPath = await fs.realpath(filePath);
-  const extension = path.extname(resolvedPath).toLowerCase();
-  if (!isUploadAudioExtension(extension)) return null;
-  const stat = await fs.stat(resolvedPath);
-  if (!stat.isFile()) return null;
-  return {
-    name: path.basename(resolvedPath),
-    path: resolvedPath,
-    size: stat.size,
-    modifiedAt: stat.mtimeMs,
-    extension,
-    relativePath: '',
-    kind: 'audio',
-  };
-};
+/**
+ * 收集待扫描的音频文件（对齐 Next QDirIterator 规则）：
+ * - 文件模式逐个检查规范路径、扩展名与去重
+ * - 文件夹模式递归子目录，跳过隐藏项与符号链接目录，最多收集 10000 个
+ */
+const collectScanPaths = async (
+  urls: string[],
+  folder: boolean,
+  canceled: () => boolean,
+): Promise<{ paths: string[]; truncated: boolean }> => {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  let truncated = false;
 
-const readUploadFileDescriptor = async (
-  file: ScannedLocalFile,
-): Promise<CloudUploadFile | null> => {
-  if (file.size <= 0 || file.size > CLOUD_UPLOAD_MAX_SIZE) return null;
-
-  let metadata: LocalAudioMetadata | undefined;
-  try {
-    // parseFile 流式解析标签，不做全量 Buffer；每文件 pick/read 两次 IO 是有意换取
-    // “pick 阶段不读文件内容”的内存收益。
-    metadata = await readAudioMetadata(file.path);
-  } catch (error) {
-    log.debug('[CloudUpload] 标签解析失败，降级为文件名:', { filePath: file.path, error });
-  }
-
-  const { title, artist } = resolveAudioTitleAndArtist(file.name, metadata);
-  return {
-    name: file.name,
-    path: file.path,
-    size: file.size,
-    extension: file.extension,
-    modifiedAt: file.modifiedAt,
-    title,
-    artist,
-    duration: metadata?.duration,
-  };
-};
-
-const collectUploadCandidates = async (
-  selectedPaths: string[],
-  mode: 'file' | 'folder',
-  errors: string[],
-): Promise<ScannedLocalFile[]> => {
-  if (mode === 'file') {
-    const files: ScannedLocalFile[] = [];
-    for (const filePath of selectedPaths) {
-      try {
-        const file = await toScannedUploadFile(filePath);
-        if (file) {
-          files.push(file);
-        } else {
-          errors.push(`${path.basename(filePath)}: 不是支持的音频文件`);
-        }
-      } catch (error) {
-        log.debug('[CloudUpload] 读取文件状态失败:', { filePath, error });
-        errors.push(`${path.basename(filePath)}: 文件读取失败`);
-      }
-    }
-    return files;
-  }
-
-  const files: ScannedLocalFile[] = [];
-  for (const directoryPath of selectedPaths) {
+  const collect = async (filePath: string): Promise<void> => {
+    if (!isSupportedExtension(filePath)) return;
+    let canonical = '';
     try {
-      const scan = await scanLocalFiles(directoryPath, {
-        recursive: true,
-        extensions: CLOUD_UPLOAD_EXTENSIONS,
-        // 过滤已由 extensions 完成；这里仅保持 folder 模式与 file 模式的 kind 语义一致。
-        getKind: (extension) => (isUploadAudioExtension(extension) ? 'audio' : 'other'),
-        limit: 10000,
-        onError: (message) => errors.push(message),
-      });
-      files.push(...scan.files);
-      if (scan.limitReached) {
-        errors.push(`${path.basename(scan.root)}: 文件数量超过扫描上限，已截断`);
+      canonical = await fs.realpath(filePath);
+    } catch {
+      return;
+    }
+    if (!canonical || seen.has(canonical)) return;
+    seen.add(canonical);
+    paths.push(canonical);
+  };
+
+  if (folder) {
+    const root = urls[0];
+    const stack: string[] = [root];
+    let limitHit = false;
+    while (stack.length > 0 && !canceled() && !limitHit) {
+      const directory = stack.pop()!;
+      let entries: Array<{
+        name: string;
+        isDirectory: () => boolean;
+        isFile: () => boolean;
+        isSymbolicLink: () => boolean;
+      }>;
+      try {
+        entries = await fs.readdir(directory, { withFileTypes: true });
+      } catch {
+        continue;
       }
-    } catch (error) {
-      log.debug('[CloudUpload] 扫描目录失败:', { directoryPath, error });
-      errors.push(`${path.basename(directoryPath)}: 文件夹读取失败`);
+      for (const entry of entries) {
+        if (canceled()) break;
+        // Qt QDir::Files 默认不包含隐藏项
+        if (entry.name.startsWith('.')) continue;
+        if (paths.length >= SCAN_FILE_LIMIT) {
+          limitHit = true;
+          break;
+        }
+        const fullPath = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(fullPath);
+          continue;
+        }
+        if (entry.isSymbolicLink()) {
+          // 不跟随目录符号链接；指向文件的符号链接按文件处理
+          try {
+            const stats = await fs.stat(fullPath);
+            if (!stats.isFile()) continue;
+          } catch {
+            continue;
+          }
+        } else if (!entry.isFile()) {
+          continue;
+        }
+        await collect(fullPath);
+      }
+    }
+    if (limitHit && !canceled()) truncated = true;
+  } else {
+    for (const url of urls) {
+      if (canceled()) break;
+      await collect(url);
     }
   }
-  return files;
+
+  return { paths, truncated };
 };
 
-const readAllowedUploadFileData = async (
-  webContents: WebContents,
+/** 读取并校验单个文件：失败行保留在结果里，扫描被取消时返回 null */
+const scanUploadFile = async (
   filePath: string,
-): Promise<CloudReadUploadFileDataResult> => {
-  const selection = uploadSelections.get(webContents);
-  const denied = (): CloudReadUploadFileDataResult => ({
-    ok: false,
-    error: '文件不在本次上传选择范围内',
-  });
-  if (!selection || webContents.isDestroyed()) return denied();
-  const isCurrent = captureUploadSelection(webContents, selection);
-  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
-  const closeHandle = async () => {
-    const opened = handle;
-    handle = undefined;
-    await opened?.close().catch((error) => {
-      log.debug('[CloudUpload] 关闭上传文件失败:', { filePath, error });
-    });
-  };
+  canceled: () => boolean,
+): Promise<CloudUploadScanFile | null> => {
+  const name = path.basename(filePath);
+  const ext = path.extname(name).slice(1).toLowerCase();
+  const baseName = ext ? name.slice(0, -(ext.length + 1)) : name;
+  let stats: Awaited<ReturnType<typeof fs.stat>>;
   try {
-    const resolvedPath = await fs.realpath(String(filePath || '').trim());
-    const isAllowed = () => isCurrent() && selection.files.has(resolvedPath);
-    if (!isAllowed()) return denied();
-    if (!isUploadAudioExtension(path.extname(resolvedPath))) {
-      return { ok: false, error: '不是支持的音频文件' };
-    }
-    handle = await fs.open(resolvedPath, 'r');
-    if (!isAllowed()) return denied();
-    const stat = await handle.stat();
-    if (!isAllowed()) return denied();
-    if (!stat.isFile()) return { ok: false, error: '路径不是文件' };
-    if (stat.size <= 0 || stat.size > CLOUD_UPLOAD_MAX_SIZE) {
-      return { ok: false, error: getUploadSizeLimitError() };
-    }
-    // 固定已验证的大小，分块读取；文件增长不会触发不受限的 readFile 分配。
-    const data = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < data.length) {
-      const { bytesRead } = await handle.read(
-        data,
-        offset,
-        Math.min(UPLOAD_READ_CHUNK_SIZE, data.length - offset),
-        offset,
-      );
-      if (!isAllowed()) return denied();
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    const extra = Buffer.alloc(1);
-    const { bytesRead: extraBytes } = await handle.read(extra, 0, 1, offset);
-    if (!isAllowed()) return denied();
-    if (offset !== data.length || extraBytes > 0) {
-      return { ok: false, error: '文件在读取期间发生变化，请重新选择' };
-    }
-    await closeHandle();
-    if (!isAllowed()) return denied();
+    stats = await fs.stat(filePath);
+  } catch {
     return {
-      ok: true,
-      path: resolvedPath,
-      size: data.length,
-      data: data.buffer as ArrayBuffer,
+      path: filePath,
+      name,
+      title: baseName.trim(),
+      artist: '',
+      album: '',
+      ext,
+      size: 0,
+      modified: 0,
+      duration: 0,
+      hash: '',
+      state: 'failed',
+      error: '无法读取文件',
     };
-  } catch (error) {
-    if (!isCurrent()) return denied();
-    log.debug('[CloudUpload] 读取上传文件失败:', { filePath, error });
-    return { ok: false, error: error instanceof Error ? error.message : '文件读取失败' };
+  }
+  const row: CloudUploadScanFile = {
+    path: filePath,
+    name,
+    title: baseName.trim(),
+    artist: '',
+    album: '',
+    ext,
+    size: stats.size,
+    modified: Math.trunc(stats.mtimeMs),
+    duration: 0,
+    hash: '',
+    state: 'pending',
+    error: '',
+  };
+  if (row.size <= 0 || row.size > CLOUD_UPLOAD_MAX_SIZE) {
+    row.state = 'failed';
+    row.error = '文件为空或超过 100 MB';
+    return row;
+  }
+
+  let handle: Awaited<ReturnType<typeof fs.open>>;
+  try {
+    handle = await fs.open(filePath, 'r');
+  } catch {
+    row.state = 'failed';
+    row.error = '无法读取文件';
+    return row;
+  }
+
+  let readFailed = false;
+  const digest = crypto.createHash('md5');
+  try {
+    const chunk = Buffer.alloc(HASH_CHUNK_SIZE);
+    let position = 0;
+    while (position < row.size) {
+      if (canceled()) return null;
+      const length = Math.min(HASH_CHUNK_SIZE, row.size - position);
+      let bytesRead = 0;
+      try {
+        const result = await handle.read(chunk, 0, length, position);
+        bytesRead = result.bytesRead;
+      } catch {
+        readFailed = true;
+        break;
+      }
+      if (bytesRead <= 0) break;
+      digest.update(chunk.subarray(0, bytesRead));
+      position += bytesRead;
+    }
   } finally {
-    if (handle) await closeHandle();
+    await handle.close().catch(() => {});
+  }
+  if (canceled()) return null;
+
+  // 对齐 Next 扫描线程：元数据解析后再做一次文件大小/修改时间校验
+  let metadata: Awaited<ReturnType<typeof readAudioMetadata>> | undefined;
+  try {
+    metadata = await readAudioMetadata(filePath);
+  } catch {
+    metadata = undefined;
+  }
+  if (canceled()) return null;
+
+  let after: Awaited<ReturnType<typeof fs.stat>> | null = null;
+  try {
+    after = await fs.stat(filePath);
+  } catch {
+    after = null;
+  }
+  if (
+    readFailed ||
+    !after ||
+    after.size !== row.size ||
+    Math.trunc(after.mtimeMs) !== row.modified
+  ) {
+    row.state = 'failed';
+    row.error = '文件读取失败或读取期间发生变化';
+    return row;
+  }
+
+  row.hash = digest.digest('hex');
+
+  const tagTitle = String(metadata?.title ?? '').trim();
+  const tagArtist = String(metadata?.artist ?? '').trim();
+  if (tagTitle) row.title = tagTitle;
+  row.artist = tagArtist;
+  row.album = String(metadata?.album ?? '');
+  const durationSeconds = Number(metadata?.duration ?? 0);
+  row.duration =
+    Number.isFinite(durationSeconds) && durationSeconds > 0
+      ? Math.round(durationSeconds * 1000)
+      : 0;
+  // 没有标签歌名与歌手时，才尝试从文件名按 "歌手 - 歌名" 拆分
+  if (!row.artist && !tagTitle) {
+    const split = row.title.indexOf(' - ');
+    if (split > 0 && split < row.title.length - 3) {
+      row.artist = row.title.slice(0, split).trim();
+      row.title = row.title.slice(split + 3).trim();
+    }
+  }
+  return row;
+};
+
+/** 读取同时校验文件句柄与路径均未变化（对齐 QFileInfo 双检查） */
+const isFileUnchanged = async (
+  handle: Awaited<ReturnType<typeof fs.open>>,
+  filePath: string,
+  snapshot: CloudUploadFileSnapshot,
+): Promise<boolean> => {
+  try {
+    const opened = await handle.stat();
+    const current = await fs.stat(filePath);
+    return (
+      opened.isFile() &&
+      current.isFile() &&
+      opened.size === snapshot.size &&
+      current.size === snapshot.size &&
+      Math.trunc(opened.mtimeMs) === snapshot.modified &&
+      Math.trunc(current.mtimeMs) === snapshot.modified
+    );
+  } catch {
+    return false;
+  }
+};
+
+const readUploadPart = async (
+  request: Partial<CloudUploadFileSnapshot> & { part?: number },
+): Promise<CloudUploadReadPartResult> => {
+  const filePath = String(request?.path ?? '');
+  const size = Number(request?.size);
+  const modified = Number(request?.modified);
+  const part = Number(request?.part);
+  if (
+    !Number.isInteger(part) ||
+    part < 1 ||
+    part > CLOUD_UPLOAD_MAX_PARTS ||
+    !Number.isFinite(size) ||
+    size <= 0 ||
+    size > CLOUD_UPLOAD_MAX_PARTS * CLOUD_UPLOAD_PART_SIZE
+  ) {
+    return { ok: false, error: '上传文件大小或分片无效' };
+  }
+  const snapshot: CloudUploadFileSnapshot = { path: filePath, size, modified };
+  let handle: Awaited<ReturnType<typeof fs.open>>;
+  try {
+    handle = await fs.open(filePath, 'r');
+  } catch {
+    return { ok: false, error: '无法读取上传文件' };
+  }
+  try {
+    if (!(await isFileUnchanged(handle, filePath, snapshot))) {
+      return { ok: false, error: '上传文件已变化，请重新选择' };
+    }
+    const offset = (part - 1) * CLOUD_UPLOAD_PART_SIZE;
+    if (offset >= size) return { ok: false, error: '无效的上传分片' };
+    const expected = Math.min(CLOUD_UPLOAD_PART_SIZE, size - offset);
+    const data = Buffer.alloc(expected);
+    let read = 0;
+    while (read < expected) {
+      const result = await handle.read(data, read, expected - read, offset + read);
+      if (result.bytesRead <= 0) break;
+      read += result.bytesRead;
+    }
+    if (read !== expected || !(await isFileUnchanged(handle, filePath, snapshot))) {
+      return { ok: false, error: '上传文件已变化或读取失败，请重新选择' };
+    }
+    return { ok: true, data: data.toString('base64') };
+  } catch {
+    return { ok: false, error: '无法读取上传文件' };
+  } finally {
+    await handle.close().catch(() => {});
   }
 };
 
 export const registerCloudHandlers = () => {
   ipcRegistry.registerHandler(
     'cloud:pick-upload-files',
-    async (_event, mode: 'file' | 'folder', multi = true): Promise<CloudPickFilesResult> => {
-      if (mode !== 'file' && mode !== 'folder') {
-        return { canceled: true, files: [] };
-      }
-
-      const sender = _event.sender;
-      const selection = getUploadSelection(sender);
-      const canceled = (): CloudPickFilesResult => ({ canceled: true, files: [] });
-      if (!selection) return canceled();
-      selection.generation++;
-      const isCurrent = captureUploadSelection(sender, selection);
+    async (event, mode: 'file' | 'folder', multi = true): Promise<CloudPickFilesResult> => {
+      if (mode !== 'file' && mode !== 'folder') return { canceled: true, paths: [] };
+      if (!isSenderAlive(event.sender)) return { canceled: true, paths: [] };
       let result: Electron.OpenDialogReturnValue;
       try {
-        result = await showPickDialog(mode, multi);
+        result = await showPickDialog(mode, multi !== false);
       } catch (error) {
-        if (!isCurrent()) return canceled();
+        log.debug('[CloudUpload] 打开文件对话框失败:', { error });
         throw error;
       }
-      if (!isCurrent()) return canceled();
-      if (result.canceled || result.filePaths.length === 0) {
-        return { canceled: true, files: [] };
-      }
-
-      selection.files.clear();
-      const errors: string[] = [];
-      const paths = await collectUploadCandidates(result.filePaths, mode, errors);
-      if (!isCurrent()) return canceled();
-      if (paths.length === 0) {
-        return { canceled: false, files: [], errors: ['所选位置没有可上传的音频文件'] };
-      }
-
-      const uniquePaths = [...new Map(paths.map((file) => [file.path, file])).values()];
-      const descriptors: Array<CloudUploadFile | null> = new Array(uniquePaths.length).fill(null);
-      const fileErrors: Array<string | undefined> = new Array(uniquePaths.length);
-      let next = 0;
-      const worker = async () => {
-        while (isCurrent() && next < uniquePaths.length) {
-          const index = next++;
-          const filePath = uniquePaths[index];
-          try {
-            const file = await readUploadFileDescriptor(filePath);
-            if (!isCurrent()) return;
-            if (file) descriptors[index] = file;
-            else
-              fileErrors[index] = `${path.basename(filePath.path)}: ${getUploadSizeLimitError()}`;
-          } catch (error) {
-            if (!isCurrent()) return;
-            log.debug('[CloudUpload] 读取文件信息失败:', { filePath: filePath.path, error });
-            fileErrors[index] = `${path.basename(filePath.path)}: 文件读取失败`;
-          }
-        }
-      };
-      await Promise.all(
-        Array.from({ length: Math.min(UPLOAD_METADATA_CONCURRENCY, uniquePaths.length) }, worker),
-      );
-      if (!isCurrent()) return canceled();
-      const files = descriptors.filter((file): file is CloudUploadFile => file !== null);
-      errors.push(...fileErrors.filter((error): error is string => error !== undefined));
-      selection.files = new Set(files.map((file) => file.path));
-
-      return {
-        canceled: false,
-        files,
-        errors: errors.length > 0 ? errors : undefined,
-      };
+      if (result.canceled || result.filePaths.length === 0) return { canceled: true, paths: [] };
+      return { canceled: false, paths: result.filePaths };
     },
   );
 
-  ipcRegistry.registerHandler('cloud:read-upload-file-data', (_event, filePath: string) =>
-    readAllowedUploadFileData(_event.sender, filePath),
+  ipcRegistry.registerHandler(
+    'cloud:scan-upload-files',
+    async (
+      event,
+      pathsArg: string[],
+      folderArg: boolean,
+      manualArg: boolean,
+      jobIdArg: string,
+    ): Promise<CloudUploadScanResult> => {
+      const urls = Array.isArray(pathsArg)
+        ? pathsArg.filter((value): value is string => typeof value === 'string' && value.length > 0)
+        : [];
+      const folder = folderArg === true;
+      const manual = manualArg === true;
+      const jobId = typeof jobIdArg === 'string' ? jobIdArg : '';
+      const sender = event.sender;
+      const canceledResult = (): CloudUploadScanResult => ({
+        canceled: true,
+        files: [],
+        truncated: false,
+      });
+      if (!isSenderAlive(sender) || urls.length === 0) return canceledResult();
+
+      const state: ScanState = { jobId, canceled: false };
+      scanStates.set(sender, state);
+      const canceled = () => state.canceled || !isSenderAlive(sender);
+      const cleanup = () => {
+        if (scanStates.get(sender) === state) scanStates.delete(sender);
+      };
+
+      const { paths, truncated } = await collectScanPaths(urls, folder, canceled);
+      if (canceled()) {
+        cleanup();
+        return canceledResult();
+      }
+      if (manual && paths.length > 1) paths.length = 1;
+
+      const files: CloudUploadScanFile[] = [];
+      for (const filePath of paths) {
+        if (canceled()) {
+          cleanup();
+          return canceledResult();
+        }
+        try {
+          const row = await scanUploadFile(filePath, canceled);
+          if (row) files.push(row);
+        } catch (error) {
+          log.debug('[CloudUpload] 扫描文件失败:', { filePath, error });
+        }
+      }
+      cleanup();
+      if (canceled()) return canceledResult();
+      return { canceled: false, files, truncated };
+    },
   );
 
-  ipcRegistry.registerHandler('cloud:clear-upload-files', (_event) => {
-    clearAllowedUploadFilePaths(_event.sender);
+  ipcRegistry.registerHandler('cloud:cancel-upload-scan', (event, jobIdArg: string) => {
+    const sender = event.sender;
+    if (!isSenderAlive(sender)) return { ok: false };
+    const state = scanStates.get(sender);
+    const jobId = typeof jobIdArg === 'string' ? jobIdArg : '';
+    if (!state || (jobId && state.jobId !== jobId)) return { ok: false };
+    state.canceled = true;
     return { ok: true };
   });
+
+  ipcRegistry.registerHandler(
+    'cloud:read-upload-part',
+    (_event, request: Partial<CloudUploadFileSnapshot> & { part?: number }) =>
+      readUploadPart(request ?? {}),
+  );
+
+  ipcRegistry.registerHandler(
+    'cloud:check-upload-file',
+    async (
+      _event,
+      request: Partial<CloudUploadFileSnapshot>,
+    ): Promise<CloudUploadCheckFileResult> => {
+      const filePath = String(request?.path ?? '');
+      const size = Number(request?.size);
+      const modified = Number(request?.modified);
+      try {
+        const stats = await fs.stat(filePath);
+        return {
+          ok: stats.size === size && Math.trunc(stats.mtimeMs) === modified,
+        };
+      } catch {
+        return { ok: false };
+      }
+    },
+  );
 };
