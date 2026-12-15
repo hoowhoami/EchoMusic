@@ -65,6 +65,8 @@ function setup() {
     },
     emitPlayerEvent: (event) => calls.push(event),
     handlePlaybackEnded: () => calls.push('auto-next'),
+    // 云端历史上报在同一包内方法里通过该辅助函数触发，切片测试注入空桩即可
+    notifyCloudHistoryStarted: () => {},
     // showResumeCard 是在 togglePlay 之前的闭包（依赖 resumeHintState / router /
     // maybeShowResumeHint），不在本测试切片的源码区间内，因此以空桩注入：它只负责弹续播卡，
     // 不参与睡眠定时器的暂停 / 重播决策，也不应写入 calls。

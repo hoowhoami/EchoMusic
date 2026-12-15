@@ -25,7 +25,7 @@ import { useHistoryStore } from '@/stores/historyStore';
 import { useHistoryOnlineStore } from '@/stores/historyOnlineStore';
 import { useHistoryRecentStore } from '@/stores/historyRecentStore';
 import { useUserStore } from '@/stores/user';
-import { mergeRecentHistory } from '@/utils/cloudHistory';
+import { mergeRecentHistory, resolveCloudSongId } from '@/utils/cloudHistory';
 import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { registerSongContextMenuExtension } from '@/components/music/songContextMenuExtensions';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
@@ -569,11 +569,25 @@ const openSingleRemove = (song: Song) => {
   singleRemoveSubmitted.value = false;
   showSingleRemoveDialog.value = true;
 };
-const singleRemoveDescription = computed(() =>
-  singleRemoveSubmitted.value && recentStore.errorMessage
-    ? recentStore.errorMessage
-    : '从本机及当前账号的云端历史移除这首歌曲？其他设备的云端记录也会移除，此操作无法撤销。',
+const singleRemovalSong = computed<Song | null>(() => {
+  const id = pendingRemoveId.value;
+  if (!id) return null;
+  const local = historyStore.entries.find((entry) => resolveSongId(entry.song) === id);
+  if (local) return local.song;
+  const cloud = onlineStore.cloud.records.find((record) => record.id === id);
+  return cloud?.song ?? null;
+});
+const singleRemovalSyncsCloud = computed(
+  () => onlineStore.isAuthenticated() && resolveCloudSongId(singleRemovalSong.value) > 0,
 );
+const isCloudRemovalEligible = (song: Song) =>
+  onlineStore.isAuthenticated() && resolveCloudSongId(song) > 0;
+const singleRemoveDescription = computed(() => {
+  if (singleRemoveSubmitted.value && recentStore.errorMessage) return recentStore.errorMessage;
+  return singleRemovalSyncsCloud.value
+    ? '从本机及当前账号的云端历史移除这首歌曲？其他设备的云端记录也会移除，此操作无法撤销。'
+    : '从本机播放历史移除这首歌曲？此操作无法撤销。';
+});
 const confirmSingleRemove = async () => {
   if (!pendingRemoveId.value || recentStore.deleting) return;
   const retryExisting = singleRemoveSubmitted.value && recentStore.retryAvailable;
@@ -800,6 +814,7 @@ onUnmounted(() => {
         :remove-context="isRankTab ? 'playlist' : 'history'"
         :on-batch-remove="isRankTab ? undefined : handleBatchRemove"
         :remove-dialog-description-override="isRankTab ? undefined : batchRemoveDescription"
+        :cloud-sync-eligible="isCloudRemovalEligible"
       />
 
       <Tabs

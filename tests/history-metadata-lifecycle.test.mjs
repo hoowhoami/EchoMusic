@@ -274,6 +274,23 @@ test('single removal failure shows error in dialog and retries the pending batch
   assert.deepEqual(f.recentCalls, [['removeMany', ['1']], ['retryDeletion']]);
 });
 
+test('single removal copy only mentions cloud when cloud sync will actually happen', async (t) => {
+  const f = fixture(t);
+  addHistory(f);
+  f.online.isAuthenticated = () => false;
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  assert.match(f.view.singleRemoveDescription.value, /本机/);
+  assert.doesNotMatch(f.view.singleRemoveDescription.value, /云端/);
+
+  f.online.isAuthenticated = () => true;
+  f.view.openSingleRemove({ id: 'local:track' });
+  assert.match(f.view.singleRemoveDescription.value, /本机/);
+  assert.doesNotMatch(f.view.singleRemoveDescription.value, /云端/);
+
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  assert.match(f.view.singleRemoveDescription.value, /云端/);
+});
+
 test('rank period filter updates route query and toggles week/all sources', async (t) => {
   const f = fixture(t);
   f.view.activeTab.value = 'rank';

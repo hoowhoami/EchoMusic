@@ -23,6 +23,14 @@ export const createHistoryManager = (state: PlayerState) => {
     const target = state.currentTrackSnapshot;
     if (!target || !state.currentTrackId) return;
     if (state.currentResolvedSourceKind !== 'catalog') return;
+    // 双重保险：只有引擎确实处于 playing 且不在加载途中才允许上报
+    if (
+      state.enginePlayback?.status !== 'playing' ||
+      state.playbackIntent?.phase === 'loading' ||
+      state.awaitingTrackLoad
+    ) {
+      return;
+    }
     const activeTrackId = String(state.currentTrackId);
     if (String(target.id) !== activeTrackId) return;
     if (state.historyUploadCommitted && state.historyUploadTrackId === activeTrackId) return;

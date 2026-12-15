@@ -34,6 +34,9 @@ interface RankSourceState {
 
 type RankKind = 0 | 1;
 
+/** 单次全量同步允许拉取的最大页数，防止异常游标/超大历史无限分页 */
+export const MAX_CLOUD_HISTORY_PAGES = 100;
+
 const createCloudState = (): CloudSourceState => ({
   active: false,
   loading: false,
@@ -122,12 +125,18 @@ export const useHistoryOnlineStore = defineStore('historyOnline', () => {
       if (item.operation === 0) {
         working.delete(key);
         const deletedAt = cloudDeletedAt.get(key);
-        if (deletedAt !== undefined && item.playedAt >= deletedAt) cloudDeletedAt.delete(key);
+        // 日志里出现墓碑就代表删除已处理；缺 ot 的墓碑无法比较时间，也直接解除删除水位
+        if (deletedAt !== undefined && (item.playedAt < 0 || item.playedAt >= deletedAt)) {
+          cloudDeletedAt.delete(key);
+        }
         continue;
       }
       const deletedAt = cloudDeletedAt.get(key);
       if (deletedAt !== undefined && item.playedAt <= deletedAt) continue;
       cloudDeletedAt.delete(key);
+      const existing = working.get(key);
+      // 旧记录不能覆盖已暂存的更新播放时间
+      if (existing && item.playedAt < existing.playedAt) continue;
       working.set(key, {
         id: key,
         song: item.song,
@@ -147,19 +156,30 @@ export const useHistoryOnlineStore = defineStore('historyOnline', () => {
     const working = replace ? new Map<string, CloudHistoryRecord>() : new Map(cloudPublished);
     if (replace) cloudSequence = 0;
     let cursor = replace ? '' : cloudCursor;
+    let pages = 0;
     try {
       for (;;) {
         const body = await getYouthPlayHistory(cursor || undefined);
         if (token !== cloudEpoch) return;
         const page = normalizeYouthHistoryPage(body);
+        pages += 1;
         applyCloudFacts(working, page.items);
         cloud.summary = page.summary;
         const complete = !page.hasMore;
-        if (page.hasMore && (!page.cursor || (!replace && page.cursor === cursor))) {
+        // 刷新与增量都要求游标前进：重复游标会导致无限循环
+        if (page.hasMore && (!page.cursor || page.cursor === cursor)) {
           cloudCursor = page.cursor;
           cloud.loaded = true;
           cloud.hasMore = false;
           cloud.errorMessage = '云端历史分页未前进，请刷新后重试';
+          if (replace) cloudRefreshPending = false;
+          return;
+        }
+        if (page.hasMore && pages >= MAX_CLOUD_HISTORY_PAGES) {
+          cloudCursor = page.cursor;
+          cloud.loaded = true;
+          cloud.hasMore = false;
+          cloud.errorMessage = '云端历史分页过多，请稍后重试';
           if (replace) cloudRefreshPending = false;
           return;
         }

@@ -126,6 +126,10 @@ export const createPlaybackManager = (
   onGaplessTrackEnded?: () => void,
   onPlaybackStopped?: () => void,
 ) => {
+  // 仅在确认真实起播的节点上报云端播放历史，避免切歌时快照先变更导致提前上传
+  const notifyCloudHistoryStarted = () => {
+    historyManager.observeCloudHistory?.();
+  };
   const completeEmbeddedMetadata = createEmbeddedMetadataCompleter({
     read: async (seq, includeCover) => {
       const metadata = await engine.getEmbeddedMetadata(seq, includeCover);
@@ -447,6 +451,7 @@ export const createPlaybackManager = (
           state.playbackIntent.shouldPlay ? 'playing' : 'paused',
           trackId,
         );
+        if (state.playbackIntent.shouldPlay) notifyCloudHistoryStarted();
         return true;
       } catch (error) {
         if (!isCurrentRequest()) return false;
@@ -544,6 +549,7 @@ export const createPlaybackManager = (
         state.playbackIntent.shouldPlay ? 'playing' : 'paused',
         trackId,
       );
+      if (state.playbackIntent.shouldPlay) notifyCloudHistoryStarted();
       return true;
     } catch (error) {
       if (!isCurrentRequest()) return false;
@@ -632,6 +638,7 @@ export const createPlaybackManager = (
           state.playbackIntent.shouldPlay ? 'playing' : 'paused',
           trackId,
         );
+        if (state.playbackIntent.shouldPlay) notifyCloudHistoryStarted();
         engine.updateMediaPlaybackState(buildMediaState(state));
         clearAutoNextTimer();
         state.autoNextAttempts = 0;
@@ -1159,6 +1166,7 @@ export const createPlaybackManager = (
     state.duration = prepared.resolved.url ? engine.duration || state.duration : state.duration;
     completePlaybackIntent(state, state.playbackRequestSeq, { isPlaying: true });
     setEnginePlaybackStatus(state, 'playing', prepared.targetTrackId);
+    notifyCloudHistoryStarted();
     state.awaitingTrackLoad = false;
     state.lastError = null;
     state.stallRecovering = false;
@@ -1823,6 +1831,7 @@ export const createPlaybackManager = (
       } else {
         completePlaybackIntent(state, requestSeq, { isPlaying: true });
         setEnginePlaybackStatus(state, 'playing', resolvedId);
+        notifyCloudHistoryStarted();
       }
       logger.info('PlayerPlayback', 'Track playback committed', {
         trackId: resolvedId,
@@ -1957,6 +1966,7 @@ export const createPlaybackManager = (
       await engine.play({ timeoutMs: timeoutMs > 0 ? timeoutMs : undefined });
       if (!isCurrentResume()) return;
       setEnginePlaybackStatus(state, 'playing');
+      notifyCloudHistoryStarted();
     } catch (error) {
       if (!isCurrentResume()) return;
       setPlaybackIntentPlayback(state, false);

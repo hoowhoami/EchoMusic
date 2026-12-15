@@ -194,6 +194,7 @@ function refreshHarness(
   const settings = { defaultAudioQuality: '128' };
   const dependencies = {
     state,
+    historyManager: { observeCloudHistory() {} },
     getPlaybackIsLoading: () => false,
     getPlaybackIsPlaying: () => true,
     findTrackById: (id) => ({ id }),

@@ -71,6 +71,9 @@ const makeState = (track, extra = {}) => ({
   currentTrackSnapshot: track,
   currentTrackId: track ? String(track.id) : null,
   currentResolvedSourceKind: 'catalog',
+  enginePlayback: { status: 'playing' },
+  playbackIntent: { phase: 'ready' },
+  awaitingTrackLoad: false,
   historyUploadCommitted: false,
   historyUploadTrackId: null,
   ...extra,
@@ -153,6 +156,34 @@ test('未登录、非曲库音源或快照身份不匹配时不上报也不占�
   mismatch.resetHistoryUploadState(track);
   mismatch.observeCloudHistory();
   assert.equal(mismatchState.historyUploadCommitted, false);
+
+  await flushAsync();
+  assert.equal(uploadCalls.length, 0);
+});
+
+test('引擎未确认起播或仍在加载时不上报，也不占用提交标记', async () => {
+  resetFixture();
+  const track = catalogTrack(123);
+  const pausedState = makeState(track, { enginePlayback: { status: 'paused' } });
+  const paused = historyModule.createHistoryManager(pausedState);
+  paused.resetHistoryUploadState(track);
+  paused.observeCloudHistory();
+  assert.equal(pausedState.historyUploadCommitted, false);
+
+  const loadingState = makeState(track, {
+    enginePlayback: { status: 'loading' },
+    playbackIntent: { phase: 'loading' },
+  });
+  const loading = historyModule.createHistoryManager(loadingState);
+  loading.resetHistoryUploadState(track);
+  loading.observeCloudHistory();
+  assert.equal(loadingState.historyUploadCommitted, false);
+
+  const awaitingState = makeState(track, { awaitingTrackLoad: true });
+  const awaiting = historyModule.createHistoryManager(awaitingState);
+  awaiting.resetHistoryUploadState(track);
+  awaiting.observeCloudHistory();
+  assert.equal(awaitingState.historyUploadCommitted, false);
 
   await flushAsync();
   assert.equal(uploadCalls.length, 0);

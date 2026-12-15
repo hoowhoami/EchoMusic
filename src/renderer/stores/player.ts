@@ -130,29 +130,6 @@ export const usePlayerStore = defineStore(
       useSongQualityAccessStore(),
     );
     const historyManager = createHistoryManager(state);
-    // 歌曲实际起播后才上传云端历史；同一次起播内暂停/恢复、切源不会重复上传
-    watch(
-      [
-        () => state.enginePlayback.status,
-        () => state.playbackIntent.phase,
-        () => state.currentTrackId,
-        () => state.currentTrackSnapshot,
-        () => state.currentResolvedSourceKind,
-        () => state.awaitingTrackLoad,
-      ],
-      () => {
-        if (
-          state.enginePlayback.status !== 'playing' ||
-          state.playbackIntent.phase === 'loading' ||
-          state.awaitingTrackLoad ||
-          getPlaybackHasFailed(state)
-        ) {
-          return;
-        }
-        historyManager.observeCloudHistory();
-      },
-      { flush: 'sync' },
-    );
     const listeningTimeManager = createListeningTimeManager(state);
     // 本地收听时长累计：与登录/远端上报无关，纯本地历史统计
     const localListenHistory = createListenHistory({
@@ -644,6 +621,7 @@ export const usePlayerStore = defineStore(
           completePlaybackIntent(state, requestSeq, { isPlaying: wasPlaying && resumed });
           setEnginePlaybackStatus(state, wasPlaying && resumed ? 'playing' : 'paused');
         }
+        if (wasPlaying && resumed) historyManager.observeCloudHistory();
       } finally {
         if (state.audioSourceRefreshRequestSeq === requestSeq) {
           state.audioSourceRefreshRequestSeq = null;
@@ -836,6 +814,7 @@ export const usePlayerStore = defineStore(
 
       setPlaybackIntentPlayback(state, Boolean(playerState.playing));
       setEnginePlaybackStatus(state, playerState.playing ? 'playing' : 'paused');
+      if (playerState.playing) historyManager.observeCloudHistory();
       settingStore.syncPreventSleep(Boolean(playerState.playing));
       engine.updateMediaPlaybackState(buildMediaState(state));
     };
@@ -1712,6 +1691,8 @@ export const usePlayerStore = defineStore(
           settingStore.syncPreventSleep(true);
           engine.updateMediaPlaybackState(buildMediaState(state));
           emitPlayerEvent('play');
+          // 实际起播确认后才上报云端播放历史；同一次起播内暂停/恢复由提交标记去重
+          historyManager.observeCloudHistory();
           // 本地历史记录已在 playback.ts 的 playTrack 中调用
           // 此处不再重复调用，避免同一首歌被记录两次
         },
@@ -1882,9 +1863,6 @@ export const usePlayerStore = defineStore(
         setEnginePlaybackStatus(state, 'idle', null);
         return;
       }
-      // 只读镜像窗口只转发主窗口状态，不产生播放事实：先占住本轮起播标记，禁止触发云端历史上报
-      state.historyUploadCommitted = true;
-      state.historyUploadTrackId = String(playback.trackId ?? '');
       state.currentTrackId = playback.trackId || null;
       // 镜像窗口没有音源：这里只留渲染要用的元信息，audioUrl 为空表示不可播。
       state.currentTrackSnapshot = {

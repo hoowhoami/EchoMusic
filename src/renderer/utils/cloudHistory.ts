@@ -102,6 +102,103 @@ export const extractCloudErrorMessage = (error: unknown, fallback: string): stri
   return fallback;
 };
 
+const normalizeUploadId = (value: unknown): number => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+  }
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!/^\d+$/.test(text)) return 0;
+    const parsed = Number(text);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+  }
+  const record = toRecord(value);
+  if (!record) return 0;
+  for (const key of ['mxid', 'mixid', 'mix_song_id', 'album_audio_id', 'audio_id', 'id']) {
+    const id = normalizeUploadId(record[key]);
+    if (id > 0) return id;
+  }
+  return 0;
+};
+
+const isUploadResultFailure = (record: UnknownRecord): boolean => {
+  if (record.success === false || record.ok === false || record.accepted === false) return true;
+  if (record.success === true || record.ok === true || record.accepted === true) return false;
+  const code = parseInteger(record.error_code ?? record.err_code ?? record.errcode ?? record.code);
+  if (code !== undefined && code !== 0) return true;
+  for (const key of ['result', 'status']) {
+    const value = parseInteger(record[key]);
+    if (value === undefined) continue;
+    if (value === 0 || value >= 400) return true;
+    if (value === 1 || value === 200) return false;
+  }
+  const message = record.error ?? record.errmsg ?? record.error_message ?? record.err_message;
+  if (typeof message === 'string' && message.trim() && message.trim() !== '0') return true;
+  return false;
+};
+
+/**
+ * 校验概念版听歌历史上传（新增/删除共用同一日志接口）的逐条接受结果。
+ * 上游整体成功不代表每条都生效：必须确认请求的 mxid 均出现在 uploaded_mix_ids，
+ * 或出现在 upload_result 且未被标记失败；无法确认时同样视为失败，避免误删本机记录。
+ */
+export const assertYouthHistoryUploadAccepted = (
+  response: unknown,
+  expectedIds: Array<number | string>,
+  fallback: string,
+): void => {
+  const body = toRecord(response);
+  if (!body) throw new Error(fallback);
+  const status = parseInteger(body.status);
+  const code = parseInteger(body.error_code ?? body.err_code ?? body.errcode);
+  if (
+    (status !== undefined && status !== 1 && status !== 200) ||
+    (code !== undefined && code !== 0)
+  ) {
+    throw new Error(pickMessage(body) || fallback);
+  }
+  const requested = [
+    ...new Set(
+      expectedIds
+        .map((id) => Math.trunc(Number(id)))
+        .filter((id) => Number.isSafeInteger(id) && id > 0),
+    ),
+  ];
+  if (!requested.length) return;
+  const data = toRecord(body.data) ?? body;
+  const uploaded = Array.isArray(data.uploaded_mix_ids) ? data.uploaded_mix_ids : null;
+  const results = Array.isArray(data.upload_result) ? data.upload_result : null;
+  if (!uploaded && !results) throw new Error(fallback);
+  const accepted = new Set<number>();
+  const failed = new Map<number, string>();
+  for (const raw of uploaded ?? []) {
+    const id = normalizeUploadId(raw);
+    if (id > 0) accepted.add(id);
+  }
+  for (const raw of results ?? []) {
+    const record = toRecord(raw);
+    if (!record) {
+      const id = normalizeUploadId(raw);
+      if (id > 0) accepted.add(id);
+      continue;
+    }
+    const id = normalizeUploadId(record);
+    if (isUploadResultFailure(record)) {
+      if (id > 0) {
+        failed.set(id, pickMessage(record) || fallback);
+        accepted.delete(id);
+      }
+      continue;
+    }
+    if (id > 0 && !failed.has(id)) accepted.add(id);
+  }
+  const missing = requested.filter((id) => !accepted.has(id) || failed.has(id));
+  if (missing.length) {
+    const message = missing.map((id) => failed.get(id)).find(Boolean) || fallback;
+    throw new Error(message);
+  }
+};
+
 const buildRelateGoods = (...sources: UnknownRecord[]): SongRelateGood[] => {
   const goods: SongRelateGood[] = [];
   const push = (good: SongRelateGood) => {

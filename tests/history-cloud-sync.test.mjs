@@ -132,6 +132,11 @@ const rankPage = (lists, extra = {}) => ({
   error_code: 0,
   data: { lists, ...extra },
 });
+const uploadAck = (ids) => ({
+  status: 1,
+  error_code: 0,
+  data: { bp: 'ack', uploaded_mix_ids: [...ids] },
+});
 const localEntry = (id, playedAt = 1000) => ({
   song: { id: String(id), mixSongId: Number(id), title: `本机${id}`, artist: '歌手' },
   historyKey: `${id}:${playedAt}`,
@@ -388,7 +393,7 @@ test('删除等待云端确认后才删本机，失败不乐观删除，重试�
   apiState.removeHistory = async (ids, operatedAt) => {
     removeCalls.push({ ids: [...ids], operatedAt });
     if (removeCalls.length === 1) return removeFirst.promise;
-    return { status: 1, data: { bp: 'ack' } };
+    return uploadAck(ids);
   };
   const promise = recent.removeMany(['123', '456', '789', '789', 'missing']);
   await waitFor(() => removeCalls.length === 1);
@@ -437,7 +442,7 @@ test('云端已确认但本机删除失败时，重试只补做本机删除', as
   const removeCalls = [];
   apiState.removeHistory = async (ids) => {
     removeCalls.push([...ids]);
-    return { status: 1, data: {} };
+    return uploadAck(ids);
   };
   historyState.removeStoredEntries = async () => ({ ok: false, error: 'database locked' });
   await recent.removeMany(['123']);
@@ -475,7 +480,7 @@ test('批量删除按 100 首分批，失败后保留剩余批次并显示进度
   apiState.removeHistory = async (ids, operatedAt) => {
     removeCalls.push({ ids: [...ids], operatedAt });
     if (removeCalls.length === 2) throw new Error('批次失败');
-    return { status: 1, data: {} };
+    return uploadAck(ids);
   };
   const ids = rows.map((row) => row.mxid);
   await recent.removeMany(ids);
@@ -538,4 +543,136 @@ test('删除期间切号：迟到确认被忽略且不污染新账号视图', as
   assert.equal(recent.errorMessage, '');
   assert.equal(history.entries.length, 1);
   assert.equal(online.cloud.records.length, 0);
+});
+
+test('历史上传逐条校验：未在 uploaded_mix_ids 或逐条失败时不得删除本机记录', async () => {
+  const { online, recent } = setup();
+  history.entries = [localEntry(123, 1000), localEntry(456, 2000)];
+  online.setCloudActive(false);
+  const removeCalls = [];
+  apiState.removeHistory = async (ids) => {
+    removeCalls.push([...ids]);
+    if (removeCalls.length === 1) {
+      return {
+        status: 1,
+        data: {
+          uploaded_mix_ids: [123],
+          upload_result: [{ mxid: 456, result: 0, error_message: '逐条删除被拒绝' }],
+        },
+      };
+    }
+    return uploadAck(ids);
+  };
+
+  await recent.removeMany(['123', '456']);
+  assert.equal(removeCalls.length, 1);
+  assert.equal(recent.deleting, false);
+  assert.equal(recent.errorMessage, '逐条删除被拒绝');
+  assert.equal(recent.retryAvailable, true);
+  assert.equal(recent.removedVersion, 0);
+  // 部分接受也不得删除任何本机记录，云端视图不摘除已接受项（等同整批失败处理）
+  assert.equal(history.entries.length, 2);
+  assert.equal(online.cloud.records.length, 0);
+
+  await recent.retryDeletion();
+  assert.equal(removeCalls.length, 2);
+  assert.deepEqual(removeCalls[1], [123, 456]);
+  assert.equal(recent.errorMessage, '');
+  assert.equal(recent.removedVersion, 1);
+  assert.equal(history.entries.length, 0);
+});
+
+test('历史上传响应缺少逐条结果时视为未确认，保留本机记录等待重试', async () => {
+  const { recent } = setup();
+  history.entries = [localEntry(123, 1000)];
+  apiState.removeHistory = async () => ({ status: 1, data: {} });
+  await recent.removeMany(['123']);
+  assert.equal(recent.errorMessage, '删除云端播放历史失败');
+  assert.equal(recent.retryAvailable, true);
+  assert.equal(recent.removedVersion, 0);
+  assert.equal(history.entries.length, 1);
+});
+
+test('新的删除与上次失败待重试批次合并，不静默覆盖 pending', async () => {
+  const { online, recent } = setup();
+  history.entries = [localEntry(1, 1000), localEntry(2, 2000)];
+  const removeCalls = [];
+  apiState.removeHistory = async (ids) => {
+    removeCalls.push([...ids]);
+    if (removeCalls.length === 1) throw new Error('首次失败');
+    return uploadAck(ids);
+  };
+  await recent.removeMany(['1', '2']);
+  assert.equal(recent.retryAvailable, true);
+  assert.equal(history.entries.length, 2);
+
+  history.entries.push(localEntry(3, 3000));
+  await recent.removeMany(['3']);
+  assert.equal(removeCalls.length, 2);
+  assert.deepEqual(
+    [...removeCalls[1]].sort((a, b) => a - b),
+    [1, 2, 3],
+  );
+  assert.equal(history.entries.length, 0);
+  assert.equal(recent.removedVersion, 1);
+  assert.equal(recent.errorMessage, '');
+  assert.equal(online.cloud.records.length, 0);
+});
+
+test('刷新时重复非空游标同样拦截，避免无限分页', async () => {
+  const { online } = setup();
+  let calls = 0;
+  apiState.getHistory = async (bp) => {
+    calls += 1;
+    if (!bp) return cloudPage([cloudRow(1, 1760000000000)], { bp: 'same', has_more: true });
+    return cloudPage([cloudRow(2, 1760000001000)], { bp: 'same', has_more: true });
+  };
+  online.setCloudActive(true);
+  await waitFor(() => !online.cloud.loading);
+  assert.equal(calls, 2);
+  assert.equal(online.cloud.errorMessage, '云端历史分页未前进，请刷新后重试');
+  assert.equal(online.cloud.hasMore, false);
+});
+
+test('全量分页达到页数上限后停止并报错', async () => {
+  const { online } = setup();
+  let calls = 0;
+  apiState.getHistory = async () => {
+    calls += 1;
+    return cloudPage([], { bp: `cursor-${calls}`, has_more: true });
+  };
+  online.setCloudActive(true);
+  await waitFor(() => !online.cloud.loading);
+  assert.equal(calls, onlineModule.MAX_CLOUD_HISTORY_PAGES);
+  assert.equal(online.cloud.errorMessage, '云端历史分页过多，请稍后重试');
+  assert.equal(online.cloud.hasMore, false);
+  assert.equal(online.cloud.loaded, true);
+});
+
+test('旧记录不能覆盖较新的播放时间；缺 ot 的墓碑也能解除删除水位', async () => {
+  const { online } = setup();
+  apiState.getHistory = async (bp) => {
+    if (!bp) {
+      return cloudPage([cloudRow(123, 1760000005000)], { bp: 'next', has_more: true });
+    }
+    return cloudPage([cloudRow(123, 1760000001000)], { bp: 'end', has_more: false });
+  };
+  online.setCloudActive(true);
+  await waitFor(() => online.cloud.loaded && !online.cloud.loading);
+  assert.equal(online.cloud.records[0].playedAt, 1760000005000);
+
+  const operatedAt = 1700000000;
+  const deletedAt = operatedAt * 1000;
+  online.removeAcknowledgedCloud([123], operatedAt);
+  assert.equal(online.cloud.records.length, 0);
+  // 墓碑缺 ot（playedAt=-1）时也要清理删除水位，后续同秒新增可以重新出现
+  apiState.getHistory = async () =>
+    cloudPage([{ mxid: '123', op: 0, pc: 0 }, cloudRow(123, deletedAt)]);
+  online.refreshCloud();
+  await waitFor(() => online.cloud.loaded && !online.cloud.loading);
+  assert.deepEqual(
+    online.cloud.records.map((record) => record.id),
+    ['123'],
+  );
+  assert.equal(online.cloud.records[0].playedAt, deletedAt);
 });

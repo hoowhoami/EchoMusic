@@ -946,7 +946,9 @@ defineExpose({
             >
               {{
                 props.showListenCount
-                  ? `${entry.data.listenCount ?? 0}次`
+                  ? entry.data.listenCount === undefined || entry.data.listenCount === null
+                    ? '—'
+                    : `${entry.data.listenCount}次`
                   : formatDuration(entry.data.duration)
               }}
             </div>

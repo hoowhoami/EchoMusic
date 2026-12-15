@@ -5,7 +5,11 @@ import type { Song } from '@/models/song';
 import { useHistoryStore } from '@/stores/historyStore';
 import { useHistoryOnlineStore } from '@/stores/historyOnlineStore';
 import { useUserStore } from '@/stores/user';
-import { extractCloudErrorMessage, resolveCloudSongId } from '@/utils/cloudHistory';
+import {
+  assertYouthHistoryUploadAccepted,
+  extractCloudErrorMessage,
+  resolveCloudSongId,
+} from '@/utils/cloudHistory';
 import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { resolveSongId } from '../../shared/historyStats';
 
@@ -173,7 +177,9 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
         continue;
       }
       try {
-        await removeYouthPlayHistory(batchIds, operatedAt);
+        const response = await removeYouthPlayHistory(batchIds, operatedAt);
+        // 整体成功不等于逐条生效：校验 uploaded_mix_ids / upload_result，未全部接受不删本机
+        assertYouthHistoryUploadAccepted(response, batchIds, '删除云端播放历史失败');
       } catch (error) {
         if (epoch !== commandEpoch || (commandSession && !commandSession())) return;
         fail(extractCloudErrorMessage(error, '删除云端播放历史失败'));
@@ -191,16 +197,37 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
     if (deleting.value) return;
     const selected = buildTargets(ids);
     if (!selected.length) return;
-    pending = selected;
-    batch = [];
+    const onlineStore = useHistoryOnlineStore();
+    const hasPendingRetry = pending.length > 0;
+    if (hasPendingRetry) {
+      // 上次失败仍有待重试批次：合并新选择，不能静默覆盖旧 pending
+      const existing = new Map(pending.map((record) => [record.id, record]));
+      for (const target of selected) {
+        const found = existing.get(target.id);
+        if (!found) {
+          pending.push(target);
+          existing.set(target.id, target);
+          continue;
+        }
+        found.localKeys = [...new Set([...found.localKeys, ...target.localKeys])];
+        if (!found.songId && target.songId) found.songId = target.songId;
+      }
+    } else {
+      pending = selected;
+      batch = [];
+    }
     processedCount = 0;
     operatedAt = Math.floor(Date.now() / 1000);
     errorMessage.value = '';
     deleting.value = true;
     pendingCount.value = pending.length;
-    const onlineStore = useHistoryOnlineStore();
-    cloudWasActive = onlineStore.cloud.active;
-    if (cloudWasActive) onlineStore.setCloudActive(false);
+    if (!hasPendingRetry) {
+      cloudWasActive = onlineStore.cloud.active;
+      if (cloudWasActive) onlineStore.setCloudActive(false);
+    } else if (!cloudWasActive && onlineStore.cloud.active) {
+      cloudWasActive = true;
+      onlineStore.setCloudActive(false);
+    }
     const epoch = ++commandEpoch;
     commandSession = captureUserSession(useUserStore());
     await runNext(epoch);
