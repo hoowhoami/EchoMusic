@@ -1174,6 +1174,38 @@ test('pure matching rules mirror Next keywords, rank and thresholds', () => {
   assert.equal(matching.clampRetryAfter(-5), 0);
 });
 
+test('cloud upload request channel injects account and device authorization', async () => {
+  const requests = [];
+  const api = load(
+    '../src/renderer/api/cloudUpload.ts',
+    {
+      '@/utils/cloudUploadMatching': {},
+      '@/utils/request': { buildAuthHeader: () => 'token=one; userid=7; dfid=D; KUGOU_API_MID=M' },
+    },
+    {
+      window: {
+        electron: {
+          api: {
+            request: async (config) => {
+              requests.push(config);
+              return { status: 200, body: { status: 1 } };
+            },
+            cancel: async () => ({ ok: true }),
+          },
+        },
+      },
+    },
+  );
+  await api.searchCloudUploadSongs('Song', 3, 'req-1');
+  await api.matchCloudUploadHash(HASH, 'req-2');
+  await api.requestCloudUploadStage({ stage: 'auth', hash: HASH }, 'req-3');
+  assert.equal(requests.length, 3);
+  for (const request of requests) {
+    assert.equal(request.headers.Authorization, 'token=one; userid=7; dfid=D; KUGOU_API_MID=M');
+    assert.equal(request.method, 'POST');
+  }
+});
+
 test('pure matching prefers closest duration and respects identity and ties', () => {
   const target = { title: 'Song', artist: 'Artist', duration: 200000 };
   const song = (ms, artist = 'Artist') => ({

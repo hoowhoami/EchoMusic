@@ -17,6 +17,11 @@ export const cancelCloudRequest = (requestId: string): void => {
   void window.electron.api.cancel(requestId).catch(() => undefined);
 };
 
+const cloudAuthHeaders = (): Record<string, string> => {
+  const auth = buildAuthHeader(false, false);
+  return auth ? { Authorization: auth } : {};
+};
+
 const requestUploadEndpoint = async (
   url: string,
   params: Record<string, unknown>,
@@ -24,7 +29,13 @@ const requestUploadEndpoint = async (
 ): Promise<CloudUploadRawResult> => {
   let response: { status: number; body: any };
   try {
-    response = await window.electron.api.request({ method: 'POST', url, params, requestId });
+    response = await window.electron.api.request({
+      method: 'POST',
+      url,
+      params,
+      headers: cloudAuthHeaders(),
+      requestId,
+    });
   } catch {
     return { ok: false, error: { kind: 'transport', message: '网络请求失败' } };
   }
@@ -64,10 +75,12 @@ export const requestCloudUploadVerificationApi = async (
   url: string,
   params: Record<string, string | number>,
 ): Promise<any> => {
-  const headers: Record<string, string> = {};
-  const auth = buildAuthHeader(false, false);
-  if (auth) headers.Authorization = auth;
-  const response = await window.electron.api.request({ method: 'GET', url, params, headers });
+  const response = await window.electron.api.request({
+    method: 'GET',
+    url,
+    params,
+    headers: cloudAuthHeaders(),
+  });
   if (response.status >= 400) {
     const error = new Error(`API Error: ${response.status}`) as Error & { response?: unknown };
     error.response = response;

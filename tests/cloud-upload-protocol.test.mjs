@@ -230,7 +230,7 @@ test('upload validation and stage request shapes mirror Next', async () => {
   assert.equal(initiate.status, 200);
   const initConfig = f.calls[f.calls.length - 1];
   assert.equal(initConfig.method, 'POST');
-  assert.equal(initConfig.url, 'http://bssulbig.kugou.com/v2/multipart/initiate/music');
+  assert.equal(initConfig.url, 'https://bssulbig.kugou.com/v2/multipart/initiate/music');
   assert.equal(initConfig.params.ssl, '1');
   assert.equal(initConfig.params.extendname, 'mp3');
   assert.equal(initConfig.params.authorization, 'AUTH');
@@ -260,6 +260,9 @@ test('upload validation and stage request shapes mirror Next', async () => {
   for (const badHost of [
     'https://evil.example',
     'https://kugou.com.attacker.invalid',
+    'https://evil.kugou.com',
+    'https://gateway.kugou.com',
+    'ftp://bss.kugou.com',
     'https://user:password@x.kugou.com',
     'https://bss.kugou.com/?token=x',
     'https://bss.kugou.com/extra',
@@ -283,6 +286,18 @@ test('upload validation and stage request shapes mirror Next', async () => {
   assert.equal(partConfig.headers.Authorization, 'AUTH');
   assert.equal(partConfig.headers['Content-Type'], 'application/octet-stream');
 
+  // 上游返回 http:// 或裸主机名时全部升级为 HTTPS
+  const upgraded = await f.upload(
+    { ...partBase, transfer_host: 'http://bssulbig.service.kugou.com/' },
+    null,
+    {},
+  );
+  assert.equal(upgraded.status, 200);
+  assert.equal(
+    f.calls[f.calls.length - 1].url,
+    'https://bssulbig.service.kugou.com/v3/multipart/upload',
+  );
+
   // complete
   const badParts = await f.upload(
     f.params({ stage: 'complete', hash: HASH, parts: 0, transfer_host: 'bss.kugou.com' }),
@@ -304,7 +319,7 @@ test('upload validation and stage request shapes mirror Next', async () => {
   );
   assert.equal(complete.status, 200);
   const completeConfig = f.calls[f.calls.length - 1];
-  assert.equal(completeConfig.url, 'http://bss.kugou.com/v3/multipart/complete');
+  assert.equal(completeConfig.url, 'https://bss.kugou.com/v3/multipart/complete');
   assert.equal(completeConfig.params.md5, HASH);
   assert.equal(completeConfig.params.partnumber, '2');
   assert.equal(completeConfig.params.if_id3, '1');

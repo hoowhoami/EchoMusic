@@ -1,6 +1,7 @@
 // 云盘上传阶段接口（对齐 EchoMusicNext echo-api 的 user_cloud_upload）。
 // 由前端按 stage 分步调用：auth → initiate → part → complete → add。
 // 每个阶段只发一个上游请求，可取消；写请求不做隐式重试。
+// 上传凭据随 query 与 Authorization 头发送，所有阶段强制 HTTPS。
 const {
   APPID,
   CLIENTVER,
@@ -85,27 +86,33 @@ const readTransfer = (params) => {
   return { host, authorization, uploadId };
 };
 
-/** BSS 上传地址校验：仅允许 *.kugou.com、无凭据/查询/片段、根路径 */
+/** BSS 上传地址校验：仅允许 *.kugou.com 的 BSS 上传子域，统一升级为 HTTPS */
 const validateTransferHost = (value) => {
   const raw = textValue(value).trim();
-  const candidate = raw.includes('://') ? raw : `http://${raw}`;
+  const candidate = raw.includes('://') ? raw : `https://${raw}`;
   let url;
   try {
     url = new URL(candidate);
   } catch {
     fail('decode', '无效的云盘上传地址');
   }
+  const labels = url.hostname.split('.');
+  const prefix = labels.slice(0, -2);
+  if (prefix.length > 1 && prefix[prefix.length - 1] === 'service') prefix.pop();
   const valid =
     (url.protocol === 'http:' || url.protocol === 'https:') &&
-    Boolean(url.hostname) &&
-    url.hostname.endsWith('.kugou.com') &&
+    labels.length >= 3 &&
+    labels[labels.length - 2] === 'kugou' &&
+    labels[labels.length - 1] === 'com' &&
+    prefix.length === 1 &&
+    /^bss[a-z0-9-]*$/.test(prefix[0]) &&
     !url.username &&
     !url.password &&
     !url.search &&
     !url.hash &&
     url.pathname === '/';
   if (!valid) fail('decode', '无效的云盘上传地址');
-  return candidate.replace(/\/+$/, '');
+  return `https://${url.host}`;
 };
 
 const addTransfer = (paramsMap, transfer) => {
@@ -214,7 +221,7 @@ const runStage = async (identity, params, signal) => {
     p.signature = androidSignature(p, null);
     const response = await rawRequest({
       method: 'POST',
-      url: 'http://bssulbig.kugou.com/v2/multipart/initiate/music',
+      url: 'https://bssulbig.kugou.com/v2/multipart/initiate/music',
       params: p,
       headers: bssHeaders({
         Authorization: authorization,
