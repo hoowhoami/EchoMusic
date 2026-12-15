@@ -117,6 +117,8 @@ export interface Song {
   /** 私人 FM 当前推荐标记（click_red / cancel_red 等操作建议回传）。 */
   curMark?: string;
   playCount?: number;
+  /** 听歌排行中的听歌次数（仅排行列表使用，不参与本地历史统计） */
+  listenCount?: number;
   lastPlayedAt?: number;
   historyKey?: string;
 }

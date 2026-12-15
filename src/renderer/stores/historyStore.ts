@@ -386,6 +386,37 @@ export const useHistoryStore = defineStore('history', () => {
     }, EXIT_ANIM_MS);
   };
 
+  /**
+   * 合并历史删除本机记录（无退场动画）：等待存储层确认，失败时返回错误供上层重试。
+   * 只删除传入的 historyKey——删除期间同一首歌的新播放会生成新的 historyKey，不会被误删。
+   */
+  const removeStoredEntries = async (
+    historyKeys: string[],
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const keys = [...new Set(historyKeys.filter((key) => Boolean(key)))];
+    if (!keys.length) return { ok: true };
+    const storage = window.electron?.storage;
+    if (!storage?.removeHistoryEntries) return { ok: false, error: '本机播放历史暂不可用' };
+    const accountId = currentAccountId();
+    const requestGeneration = generation;
+    try {
+      const result = await storage.removeHistoryEntries({ accountId, historyKeys: keys });
+      if (result && (result as { ok?: boolean }).ok === false) {
+        return { ok: false, error: '本机播放历史删除失败' };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error && error.message ? error.message : '本机播放历史删除失败',
+      };
+    }
+    if (requestGeneration === generation && currentAccountId() === accountId) {
+      const keySet = new Set(keys);
+      entries.value = entries.value.filter((entry) => !keySet.has(entry.historyKey));
+    }
+    return { ok: true };
+  };
+
   /** 获取全部条目（返回副本，避免外部修改响应式数组） */
   const getAllEntries = (): LocalHistoryEntry[] => [...entries.value];
 
@@ -413,6 +444,7 @@ export const useHistoryStore = defineStore('history', () => {
     clear,
     removeEntry,
     removeEntries,
+    removeStoredEntries,
     getAllEntries,
     getEntries,
   };

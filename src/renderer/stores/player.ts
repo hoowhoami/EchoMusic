@@ -621,6 +621,7 @@ export const usePlayerStore = defineStore(
           completePlaybackIntent(state, requestSeq, { isPlaying: wasPlaying && resumed });
           setEnginePlaybackStatus(state, wasPlaying && resumed ? 'playing' : 'paused');
         }
+        if (wasPlaying && resumed) historyManager.observeCloudHistory();
       } finally {
         if (state.audioSourceRefreshRequestSeq === requestSeq) {
           state.audioSourceRefreshRequestSeq = null;
@@ -813,6 +814,7 @@ export const usePlayerStore = defineStore(
 
       setPlaybackIntentPlayback(state, Boolean(playerState.playing));
       setEnginePlaybackStatus(state, playerState.playing ? 'playing' : 'paused');
+      if (playerState.playing) historyManager.observeCloudHistory();
       settingStore.syncPreventSleep(Boolean(playerState.playing));
       engine.updateMediaPlaybackState(buildMediaState(state));
     };
@@ -1499,8 +1501,6 @@ export const usePlayerStore = defineStore(
 
       let lastMediaSessionSync = 0;
       const MEDIA_SESSION_SYNC_MS = 2000;
-      let lastHistoryCheck = 0;
-      const HISTORY_CHECK_MS = 5000;
       let lastEventTimeUpdate = 0;
       const EVENT_TIMEUPDATE_MS = 1000;
       const isCurrentNativePlaybackContext = (payload?: { trackSeq?: number }) => {
@@ -1557,10 +1557,6 @@ export const usePlayerStore = defineStore(
           if (now - lastEventTimeUpdate >= EVENT_TIMEUPDATE_MS) {
             lastEventTimeUpdate = now;
             emitPlayerEvent('timeupdate');
-          }
-          if (now - lastHistoryCheck >= HISTORY_CHECK_MS) {
-            lastHistoryCheck = now;
-            void historyManager.commitListeningHistory();
           }
           if (now - lastMediaSessionSync >= MEDIA_SESSION_SYNC_MS) {
             lastMediaSessionSync = now;
@@ -1695,6 +1691,8 @@ export const usePlayerStore = defineStore(
           settingStore.syncPreventSleep(true);
           engine.updateMediaPlaybackState(buildMediaState(state));
           emitPlayerEvent('play');
+          // 实际起播确认后才上报云端播放历史；同一次起播内暂停/恢复由提交标记去重
+          historyManager.observeCloudHistory();
           // 本地历史记录已在 playback.ts 的 playTrack 中调用
           // 此处不再重复调用，避免同一首歌被记录两次
         },
@@ -1918,7 +1916,7 @@ export const usePlayerStore = defineStore(
       fetchClimaxMarks: resolver.fetchClimaxMarks,
 
       resetHistoryUploadState: historyManager.resetHistoryUploadState,
-      commitListeningHistory: historyManager.commitListeningHistory,
+      observeCloudHistory: historyManager.observeCloudHistory,
       flushListeningTime: listeningTimeManager.flush,
 
       setVolume: audioManager.setVolume,

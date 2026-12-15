@@ -109,7 +109,7 @@ const routes: RouteRecordRaw[] = [
         path: 'history',
         name: 'history',
         component: () => import('@/views/History.vue'),
-        meta: { tabQueryKeys: ['tab'] },
+        meta: { tabQueryKeys: ['tab', 'period'] },
       },
       {
         path: 'favorites',
