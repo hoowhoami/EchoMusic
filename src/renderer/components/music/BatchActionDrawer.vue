@@ -32,6 +32,8 @@ interface Props {
   ) => void | Promise<void>;
   /** 删除操作的上下文，用于显示正确的确认对话框文案 */
   removeContext?: 'playlist' | 'history' | 'cloud' | 'favorites';
+  /** 覆盖删除确认说明（播放历史删除失败后展示错误并允许重试） */
+  removeDialogDescriptionOverride?: string;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -237,8 +239,9 @@ const removeDialogTitle = computed(() => {
 });
 
 const removeDialogDescription = computed(() => {
+  if (props.removeDialogDescriptionOverride) return props.removeDialogDescriptionOverride;
   if (props.removeContext === 'history') {
-    return `确认从播放历史移除选中的 ${selectedSongs.value.length} 首歌曲？此操作无法撤销。`;
+    return `确认从本机及当前账号的云端历史移除选中的 ${selectedSongs.value.length} 首歌曲？云端记录也会从其他设备移除，此操作无法撤销。`;
   }
   if (props.removeContext === 'cloud') {
     return `确认从云盘删除选中的 ${selectedSongs.value.length} 首歌曲？此操作无法撤销。`;

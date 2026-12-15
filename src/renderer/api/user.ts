@@ -399,7 +399,55 @@ export function getServerNow() {
 }
 
 /**
- * 上传播放历史
+ * 获取概念版云端听歌历史（分页游标 bp 为空时从最新记录开始拉取）
+ */
+export function getYouthPlayHistory(bp?: string) {
+  return request.get('/youth/playhistory/get', {
+    params: bp ? { bp } : undefined,
+  });
+}
+
+/**
+ * 起播后立即上传一次概念版云端听歌历史
+ * @param songId 曲库 mxid（专辑音乐 id）
+ * @param playedAt 播放时间（秒级时间戳）
+ */
+export function uploadYouthPlayHistory(songId: number | string, playedAt: number) {
+  return request.post('/youth/playhistory/upload', {
+    songs: [{ mxid: Number(songId), ot: playedAt, pc: 1, op: 1 }],
+  });
+}
+
+/**
+ * 从云端播放历史移除记录（op=0 墓碑日志），单批最多 100 首
+ * @param songIds 要移除的曲库 mxid 列表
+ * @param operatedAt 操作时间（秒级时间戳，同一批命令共用）
+ */
+export function removeYouthPlayHistory(songIds: Array<number | string>, operatedAt: number) {
+  return request.post('/youth/playhistory/upload', {
+    songs: songIds.map((songId) => ({ mxid: Number(songId), ot: operatedAt, pc: 1, op: 0 })),
+  });
+}
+
+/**
+ * 获取概念版听歌排行
+ * @param type 0=最近一周榜，1=累计总榜
+ */
+export function getYouthListenRank(type: 0 | 1) {
+  return request.get('/youth/listen/rank', {
+    params: { type },
+  });
+}
+
+/**
+ * 获取概念版听歌排行总数与封面
+ */
+export function getYouthListenRankTotal() {
+  return request.get('/youth/listen/rank/total');
+}
+
+/**
+ * 上传播放历史（旧版接口，保留兼容）
  * @param mixSongId 歌曲 mixSongId
  */
 export function uploadPlayHistory(mxid: number | string) {

@@ -29,12 +29,29 @@ new Function(
   'exports',
   transformSync(read('../src/shared/historyStats.ts'), { loader: 'ts', format: 'cjs' }).code,
 )(historyStatsModule, historyStatsModule.exports);
+// 合并历史纯函数：视图的 songs 计算依赖它
+const cloudHistoryModule = { exports: {} };
+new Function(
+  'require',
+  'module',
+  'exports',
+  transformSync(read('../src/renderer/utils/cloudHistory.ts'), { loader: 'ts', format: 'cjs' })
+    .code,
+)(
+  (name) => {
+    assert.equal(name, '../../shared/historyStats');
+    return historyStatsModule.exports;
+  },
+  cloudHistoryModule,
+  cloudHistoryModule.exports,
+);
 
 function fixture(t) {
   const callbacks = [],
     hooks = {};
   let hydrations = 0;
   let clears = 0;
+  const selectCalls = [];
   const route = vue.reactive({ name: 'history' });
   const user = vue.reactive({
     isLoggedIn: true,
@@ -44,6 +61,7 @@ function fixture(t) {
   const history = vue.reactive({
     entries: [],
     playRecordVersion: 0,
+    loadState: 'ready',
     clear: () => {
       clears++;
       history.entries = [];
@@ -54,9 +72,71 @@ function fixture(t) {
     completeMetadata: async (isCurrent) => {
       callbacks.push(isCurrent);
     },
+    removeStoredEntries: async () => ({ ok: true }),
+  });
+  const onlineCalls = [];
+  const online = vue.reactive({
+    cloud: {
+      active: false,
+      loading: false,
+      loaded: true,
+      hasMore: false,
+      errorMessage: '',
+      summary: {},
+      records: [],
+    },
+    week: {
+      active: false,
+      loading: false,
+      loaded: false,
+      errorMessage: '',
+      summary: {},
+      items: [],
+    },
+    all: { active: false, loading: false, loaded: false, errorMessage: '', summary: {}, items: [] },
+    isAuthenticated: () => true,
+    setCloudActive(active) {
+      onlineCalls.push(['cloudActive', active]);
+      online.cloud.active = active;
+    },
+    refreshCloud() {
+      onlineCalls.push(['cloudRefresh']);
+    },
+    retryCloud() {
+      onlineCalls.push(['cloudRetry']);
+    },
+    loadMoreCloud() {},
+    removeAcknowledgedCloud() {},
+    setRankActive(kind, active) {
+      onlineCalls.push(['rankActive', kind, active]);
+      (kind === 0 ? online.week : online.all).active = active;
+    },
+    refreshRank(kind) {
+      onlineCalls.push(['rankRefresh', kind]);
+    },
+    retryRank(kind) {
+      onlineCalls.push(['rankRetry', kind]);
+    },
+    resetAll() {},
+  });
+  const recentCalls = [];
+  const recent = vue.reactive({
+    deleting: false,
+    errorMessage: '',
+    retryAvailable: false,
+    removedVersion: 0,
+    removeMany: async (ids) => {
+      recentCalls.push(['removeMany', [...ids]]);
+    },
+    retryDeletion: async () => {
+      recentCalls.push(['retryDeletion']);
+    },
   });
   const dependencies = {
     '../../shared/historyStats': historyStatsModule.exports,
+    '@/utils/cloudHistory': cloudHistoryModule.exports,
+    '@/stores/historyOnlineStore': { useHistoryOnlineStore: () => online },
+    '@/stores/historyRecentStore': { useHistoryRecentStore: () => recent },
     vue: {
       ...vue,
       ...Object.fromEntries(
@@ -112,7 +192,12 @@ function fixture(t) {
     },
     '@/composables/useStickyTabsLayout': { useStickyTabsLayout: () => ({}) },
     '@/composables/useRouteTabs': {
-      useRouteTabs: () => ({ state: { tab: vue.ref('songs') }, select: async () => {} }),
+      useRouteTabs: () => ({
+        state: { tab: vue.ref('songs'), period: vue.ref('week') },
+        select: async (patch) => {
+          selectCalls.push(patch);
+        },
+      }),
     },
     '@/icons': {},
     '@/stores/toast': { useToastStore: () => ({ success() {} }) },
@@ -143,6 +228,11 @@ function fixture(t) {
     route,
     user,
     history,
+    online,
+    recent,
+    onlineCalls,
+    recentCalls,
+    selectCalls,
     view,
     invoke,
     stop,
@@ -162,45 +252,89 @@ const addHistory = (f) => {
   ];
 };
 
-test('clear history requires the open confirmation and clears immediately after confirming', (t) => {
+test('single removal confirms in dialog and goes through merged removal store', async (t) => {
   const f = fixture(t);
   addHistory(f);
-  f.view.confirmClear();
-  assert.equal(f.clears(), 0);
-  f.view.historySecondaryActions.value[0].onTap();
-  assert.equal(f.view.showClearDialog.value, true);
-  assert.equal(f.clears(), 0);
-  f.view.confirmClear();
-  assert.equal(f.clears(), 1);
-  assert.equal(f.history.entries.length, 0);
-  assert.equal(f.view.showClearDialog.value, false);
-  f.view.confirmClear();
-  assert.equal(f.clears(), 1);
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  assert.equal(f.view.showSingleRemoveDialog.value, true);
+  assert.match(f.view.singleRemoveDescription.value, /云端/);
+  await f.view.confirmSingleRemove();
+  assert.deepEqual(f.recentCalls, [['removeMany', ['1']]]);
 });
 
-test('cancelling or unmounting clear confirmation keeps history', async (t) => {
+test('single removal failure shows error in dialog and retries the pending batch', async (t) => {
   const f = fixture(t);
   addHistory(f);
-  f.view.openClearDialog();
-  await vue.nextTick();
-  f.view.showClearDialog.value = false;
-  await vue.nextTick();
-  assert.equal(f.clears(), 0);
-  assert.equal(f.history.entries.length, 1);
-  f.view.openClearDialog();
-  await vue.nextTick();
-  f.stop();
-  assert.equal(f.clears(), 0);
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  f.recent.errorMessage = '删除被拒绝';
+  f.recent.retryAvailable = true;
+  await f.view.confirmSingleRemove();
+  assert.equal(f.view.singleRemoveDescription.value, '删除被拒绝');
+  await f.view.confirmSingleRemove();
+  assert.deepEqual(f.recentCalls, [['removeMany', ['1']], ['retryDeletion']]);
 });
 
-test('empty history disables the header action and cannot open or confirm clearing', (t) => {
+test('rank period filter updates route query and toggles week/all sources', async (t) => {
   const f = fixture(t);
-  assert.equal(f.view.historySecondaryActions.value[0].disabled, true);
-  f.view.openClearDialog();
-  assert.equal(f.view.showClearDialog.value, false);
-  f.view.showClearDialog.value = true;
-  f.view.confirmClear();
-  assert.equal(f.clears(), 0);
+  f.view.activeTab.value = 'rank';
+  await vue.nextTick();
+  assert.ok(
+    f.onlineCalls.some((call) => call[0] === 'rankActive' && call[1] === 0 && call[2] === true),
+  );
+  f.view.handlePeriodChange('all');
+  assert.deepEqual(f.selectCalls, [{ period: 'all' }]);
+  f.view.rankPeriod.value = 'all';
+  await vue.nextTick();
+  assert.ok(
+    f.onlineCalls.some((call) => call[0] === 'rankActive' && call[1] === 1 && call[2] === true),
+  );
+  assert.equal(f.view.activePlayableCount.value, 0);
+});
+
+test('history page merges local and cloud records sorted by latest play time and maps rank songs', async (t) => {
+  const f = fixture(t);
+  addHistory(f);
+  f.online.cloud.records = [
+    {
+      id: '2',
+      song: {
+        id: '2',
+        mixSongId: 2,
+        title: '云端歌曲',
+        artist: '歌手',
+        duration: 200,
+        coverUrl: '',
+      },
+      playedAt: 100,
+      sequence: 1,
+    },
+  ];
+  await vue.nextTick();
+  assert.deepEqual(
+    f.view.songs.value.map((song) => song.id),
+    ['2', '1'],
+  );
+  assert.equal(f.view.songs.value[0].historyKey, 'cloud:2');
+
+  f.view.activeTab.value = 'rank';
+  f.online.week.items = [
+    {
+      id: '50001',
+      song: {
+        id: '50001',
+        mixSongId: 50001,
+        title: '排行歌曲',
+        artist: '歌手',
+        duration: 200,
+        coverUrl: '',
+      },
+      listenCount: 18,
+    },
+  ];
+  f.online.week.summary = { listen_total: 1077 };
+  await vue.nextTick();
+  assert.equal(f.view.rankSongsAll.value[0].listenCount, 18);
+  assert.match(f.view.headerDescription.value, /云端累计听歌 1077 次/);
 });
 
 test('history page requests completion when local rows load without recording another play', async (t) => {

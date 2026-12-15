@@ -21,8 +21,11 @@ import { resumeRecordForScope } from '@/stores/player/resume';
 import { useSettingStore } from '@/stores/setting';
 import { useThemeStore } from '@/stores/theme';
 import { createThemedIconCoverUrl } from '@/utils/cover';
-import { useHistoryStore, type LocalHistoryEntry } from '@/stores/historyStore';
+import { useHistoryStore } from '@/stores/historyStore';
+import { useHistoryOnlineStore } from '@/stores/historyOnlineStore';
+import { useHistoryRecentStore } from '@/stores/historyRecentStore';
 import { useUserStore } from '@/stores/user';
+import { mergeRecentHistory } from '@/utils/cloudHistory';
 import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { registerSongContextMenuExtension } from '@/components/music/songContextMenuExtensions';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
@@ -46,6 +49,7 @@ import { replaceQueueAndPlay } from '@/utils/playback';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import Dialog from '@/components/ui/Dialog.vue';
+import Select from '@/components/ui/Select.vue';
 import { useToastStore } from '@/stores/toast';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import { filterSongsByQuery, sortSongs } from '@/utils/songList';
@@ -66,6 +70,8 @@ const settingStore = useSettingStore();
 const toastStore = useToastStore();
 const themeStore = useThemeStore();
 const historyStore = useHistoryStore();
+const onlineStore = useHistoryOnlineStore();
+const recentStore = useHistoryRecentStore();
 const route = useRoute();
 const userStore = useUserStore();
 const metadataActive = ref(true);
@@ -90,10 +96,15 @@ watch(
 );
 onActivated(() => {
   metadataActive.value = true;
+  if (pageActive.value) return;
+  pageActive.value = true;
+  syncOnlineSources(false);
 });
 onDeactivated(() => {
   metadataActive.value = false;
   metadataGeneration++;
+  pageActive.value = false;
+  syncOnlineSources(false);
 });
 
 /** 动画状态：切歌置顶时触发列表滚动效果 */
@@ -118,28 +129,82 @@ watch(
 
 const searchQuery = ref('');
 const showBatchDrawer = ref(false);
-const showClearDialog = ref(false);
-const confirmClear = () => {
-  if (!showClearDialog.value || songCount.value === 0) return;
-  historyStore.clear();
-  showClearDialog.value = false;
-  toastStore.success('播放历史已清空');
-};
+const showSingleRemoveDialog = ref(false);
+const pendingRemoveId = ref('');
+const singleRemoveSubmitted = ref(false);
+const batchRemoveSubmitted = ref(false);
 
 const songListRef = ref<{ scrollToActive?: () => Promise<boolean> } | null>(null);
+const rankListRef = ref<{ scrollToActive?: () => Promise<boolean> } | null>(null);
 const sliverHeaderRef = ref<{ currentHeight?: number } | null>(null);
 const { tabsTop, tabsMinHeight } = useStickyTabsLayout(sliverHeaderRef);
 const sortField = ref<SortField | null>(null);
 const sortOrder = ref<SortOrder>(null);
+const rankSortField = ref<SortField | null>(null);
+const rankSortOrder = ref<SortOrder>(null);
 const {
-  state: { tab: activeTab },
+  state: { tab: activeTab, period: rankPeriod },
   select: selectTabs,
-} = useRouteTabs({ tab: ['songs', 'album', 'audiobook', 'artist', 'playlist', 'stats'] });
+} = useRouteTabs({
+  tab: ['songs', 'album', 'audiobook', 'artist', 'playlist', 'rank', 'stats'],
+  period: ['week', 'all'],
+});
 const historyStatsRef = ref<{ $el: HTMLElement } | null>(null);
+
+const pageActive = ref(true);
+const isRankTab = computed(() => activeTab.value === 'rank');
+const allTimeSelected = computed(() => rankPeriod.value === 'all');
+const rankKind = computed<0 | 1>(() => (allTimeSelected.value ? 1 : 0));
+const rankSource = computed(() => (allTimeSelected.value ? onlineStore.all : onlineStore.week));
+const rankPeriodOptions = [
+  { label: '最近7天', value: 'week' },
+  { label: '全部时间', value: 'all' },
+];
+
+/** 根据当前页签与页签可见性激活/刷新对应的云端来源（与 Next 的 setActive / refresh 对齐） */
+const syncOnlineSources = (refresh: boolean) => {
+  const active = pageActive.value;
+  const songsTab = active && activeTab.value === 'songs';
+  if (songsTab) {
+    if (refresh) onlineStore.refreshCloud();
+    else onlineStore.setCloudActive(true);
+  } else {
+    onlineStore.setCloudActive(false);
+  }
+  const rankTab = active && activeTab.value === 'rank';
+  const wants: Record<0 | 1, boolean> = {
+    0: rankTab && !allTimeSelected.value,
+    1: rankTab && allTimeSelected.value,
+  };
+  for (const kind of [0, 1] as const) {
+    if (wants[kind]) {
+      if (refresh) onlineStore.refreshRank(kind);
+      else onlineStore.setRankActive(kind, true);
+    } else {
+      onlineStore.setRankActive(kind, false);
+    }
+  }
+};
+
+watch([activeTab, rankPeriod], () => {
+  if (pageActive.value) syncOnlineSources(false);
+});
+watch(
+  userSessionSources(userStore),
+  () => {
+    if (pageActive.value) syncOnlineSources(false);
+  },
+  { flush: 'sync' },
+);
 
 const handleTabChange = (value: string | number) => {
   const next = String(value);
   void selectTabs({ tab: next });
+};
+
+const handlePeriodChange = (value: string | number | Array<string | number>) => {
+  if (value !== 'week' && value !== 'all') return;
+  void selectTabs({ period: value });
 };
 
 const pageScrollRef = ref<PageScrollHandle | null>(null);
@@ -266,15 +331,47 @@ const resumeSearchPlaceholder = computed(() =>
   resumeKind.value ? `搜索${RESUME_TAB_META[resumeKind.value].label}...` : '搜索...',
 );
 
-const mapLocalEntryToSong = (entry: LocalHistoryEntry): Song => ({
-  ...entry.song,
-  lastPlayedAt: entry.lastPlayedAt,
-  playCount: entry.playCount,
-  historyKey: entry.historyKey,
-});
+const localEntriesForMerge = computed(() =>
+  historyStore.entries.map((entry) => {
+    const song = {
+      ...entry.song,
+      lastPlayedAt: entry.lastPlayedAt,
+      playCount: entry.playCount,
+      historyKey: entry.historyKey,
+    };
+    return { song, lastPlayedAt: entry.lastPlayedAt, historyKey: entry.historyKey };
+  }),
+);
 
-// 只展示本地历史
-const songs = computed(() => historyStore.entries.map(mapLocalEntryToSong));
+// 本机与云端记录合并：按曲目身份归并、按最近播放时间倒序；云端不参与本机统计
+const mergedEntries = computed(() =>
+  mergeRecentHistory(localEntriesForMerge.value, onlineStore.cloud.records),
+);
+const songs = computed(() => mergedEntries.value.map((entry) => entry.song));
+
+// 听歌排行：周榜（0）/ 总榜（1），沿用来源顺序，支持搜索与表头排序
+const rankItems = computed(() => (isRankTab.value ? rankSource.value.items : []));
+const rankSongsAll = computed(() =>
+  rankItems.value.map((item) => ({
+    ...item.song,
+    ...(item.listenCount !== undefined ? { listenCount: item.listenCount } : {}),
+  })),
+);
+const rankQueries = reactive<Record<'week' | 'all', string>>({ week: '', all: '' });
+const activeRankQueryKey = computed<'week' | 'all'>(() => (allTimeSelected.value ? 'all' : 'week'));
+const rankSearchQuery = computed({
+  get: () => rankQueries[activeRankQueryKey.value],
+  set: (value: string) => {
+    rankQueries[activeRankQueryKey.value] = value;
+  },
+});
+const activeSearchQuery = computed({
+  get: () => (isRankTab.value ? rankSearchQuery.value : searchQuery.value),
+  set: (value: string) => {
+    if (isRankTab.value) rankSearchQuery.value = value;
+    else searchQuery.value = value;
+  },
+});
 
 const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
 
@@ -311,21 +408,52 @@ const playStatSong = async (id: string) => {
 };
 
 const songCount = computed(() => songs.value.length);
-const displayedCountLabel = computed(() => `${songCount.value}`);
-const openClearDialog = () => {
-  if (songCount.value === 0) return;
-  showClearDialog.value = true;
-};
-const historySecondaryActions = computed(() => [
-  {
-    icon: iconTrash,
-    label: '清空历史',
-    onTap: openClearDialog,
-    disabled: songCount.value === 0,
-  },
-]);
+const activePlayableCount = computed(() =>
+  isRankTab.value ? rankSongsAll.value.length : songCount.value,
+);
+const displayedCountLabel = computed(() => `${activePlayableCount.value}`);
 
 const historyCoverUrl = computed(() => createThemedIconCoverUrl(themeStore.sourceColor, iconClock));
+
+const rankListenTotal = computed(() => {
+  const value = rankSource.value.summary.listen_total;
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+});
+const historyTitle = computed(() => (isRankTab.value ? '我的听歌排行' : '播放历史'));
+const headerDescription = computed(() => {
+  if (resumeHero.value) return resumeHero.value.description;
+  if (isRankTab.value) {
+    return rankListenTotal.value !== null
+      ? `${rankSongsAll.value.length} 首歌曲 · 云端累计听歌 ${rankListenTotal.value} 次，最多展示 120 首。`
+      : '酷狗云端听歌排行，最多展示 120 首歌曲。';
+  }
+  if (activeTab.value === 'stats') return '统计仅包含本机记录的播放次数与收听时长。';
+  if (recentStore.deleting) return '正在移除播放历史…';
+  if (onlineStore.cloud.loading) return '正在合并云端记录 · 本机播放会即时显示';
+  return '本机与云端记录合并，按最近播放时间展示。';
+});
+
+const cloudErrorText = computed(() => recentStore.errorMessage || onlineStore.cloud.errorMessage);
+const rankErrorText = computed(() => rankSource.value.errorMessage);
+const songsLoading = computed(
+  () =>
+    songCount.value === 0 &&
+    (onlineStore.cloud.loading ||
+      historyStore.loadState === 'idle' ||
+      historyStore.loadState === 'loading'),
+);
+const retryCloudHistory = () => {
+  if (recentStore.retryAvailable) {
+    void recentStore.retryDeletion();
+    return;
+  }
+  void onlineStore.retryCloud();
+};
+const retryRank = () => {
+  void onlineStore.retryRank(rankKind.value);
+};
 
 const handleSort = (field: SortField) => {
   if (sortField.value === field) {
@@ -348,47 +476,148 @@ const sortedSongs = computed(() => {
 });
 const displayedSongs = computed(() => filterSongsByQuery(sortedSongs.value, searchQuery.value));
 
+const handleRankSort = (field: SortField) => {
+  if (rankSortField.value === field) {
+    if (rankSortOrder.value === 'asc') {
+      rankSortOrder.value = 'desc';
+    } else if (rankSortOrder.value === 'desc') {
+      rankSortField.value = null;
+      rankSortOrder.value = null;
+    }
+  } else {
+    rankSortField.value = field;
+    rankSortOrder.value = 'asc';
+  }
+};
+const rankSortedSongs = computed(() =>
+  sortSongs(rankSongsAll.value, rankSortField.value, rankSortOrder.value, {
+    indexSource: rankSongsAll.value,
+  }),
+);
+const rankDisplayedSongs = computed(() =>
+  filterSongsByQuery(rankSortedSongs.value, rankSearchQuery.value),
+);
+const activeSortField = computed(() => (isRankTab.value ? rankSortField.value : sortField.value));
+const activeSortOrder = computed(() => (isRankTab.value ? rankSortOrder.value : sortOrder.value));
+const handleActiveSort = (field: SortField) => {
+  if (isRankTab.value) handleRankSort(field);
+  else handleSort(field);
+};
+
+const rankQueueOptions = computed(() => ({
+  queueId: `queue:history:${rankKind.value}`,
+  title: '听歌排行',
+  subtitle: '',
+  type: 'history' as const,
+  dynamic: false,
+}));
+const activeQueueOptions = computed(() =>
+  isRankTab.value
+    ? rankQueueOptions.value
+    : {
+        queueId: 'queue:history',
+        title: '播放历史',
+        subtitle: '',
+        type: 'history' as const,
+        dynamic: false,
+      },
+);
+const activeDisplayedSongs = computed(() =>
+  isRankTab.value ? rankDisplayedSongs.value : displayedSongs.value,
+);
+
 const handleSongDoubleTapPlay = async (song: Song) => {
-  const queueSongs = displayedSongs.value.slice() as Song[];
+  const queueSongs = activeDisplayedSongs.value.slice() as Song[];
   if (queueSongs.length === 0) return;
   await replaceQueueAndPlay(playlistStore, playerStore, queueSongs, 0, song, {
-    queueId: 'queue:history',
-    title: '播放历史',
-    subtitle: '',
-    type: 'history',
-    dynamic: false,
+    ...activeQueueOptions.value,
   });
 };
 
 const handlePlayAll = async () => {
-  const queueSongs = displayedSongs.value.slice() as Song[];
+  const queueSongs = activeDisplayedSongs.value.slice() as Song[];
   if (queueSongs.length === 0) return;
   await replaceQueueAndPlay(playlistStore, playerStore, queueSongs, 0, undefined, {
-    queueId: 'queue:history',
-    title: '播放历史',
-    subtitle: '',
-    type: 'history',
-    dynamic: false,
+    ...activeQueueOptions.value,
   });
 };
 
 const openBatchDrawer = () => {
-  if (songs.value.length === 0) return;
+  if (activePlayableCount.value === 0) return;
+  batchRemoveSubmitted.value = false;
   showBatchDrawer.value = true;
 };
 
-const handleBatchRemove = (selected: Song[]) => {
-  const keys = selected.map((s) => s.historyKey).filter(Boolean) as string[];
-  if (keys.length > 0) {
-    historyStore.removeEntries(keys);
-  }
-  toastStore.actionCompleted(`已从播放历史移除 ${selected.length} 首`);
+const handleBatchRemove = async (selected: Song[]) => {
+  const ids = selected.map((song) => resolveSongId(song)).filter((id) => Boolean(id));
+  if (!ids.length) return;
+  const retryExisting = batchRemoveSubmitted.value && recentStore.retryAvailable;
+  batchRemoveSubmitted.value = true;
+  if (retryExisting) await recentStore.retryDeletion();
+  else await recentStore.removeMany(ids);
+  if (recentStore.errorMessage) throw new Error(recentStore.errorMessage);
 };
 
-// 定位当前播放：被搜索词过滤掉时先清空搜索词再滚；真的不在历史里才提示一句
+const batchRemoveDescription = computed(() =>
+  batchRemoveSubmitted.value && recentStore.errorMessage ? recentStore.errorMessage : undefined,
+);
+
+const openSingleRemove = (song: Song) => {
+  const id = resolveSongId(song);
+  if (!id) return;
+  pendingRemoveId.value = id;
+  singleRemoveSubmitted.value = false;
+  showSingleRemoveDialog.value = true;
+};
+const singleRemoveDescription = computed(() =>
+  singleRemoveSubmitted.value && recentStore.errorMessage
+    ? recentStore.errorMessage
+    : '从本机及当前账号的云端历史移除这首歌曲？其他设备的云端记录也会移除，此操作无法撤销。',
+);
+const confirmSingleRemove = async () => {
+  if (!pendingRemoveId.value || recentStore.deleting) return;
+  const retryExisting = singleRemoveSubmitted.value && recentStore.retryAvailable;
+  singleRemoveSubmitted.value = true;
+  if (retryExisting) await recentStore.retryDeletion();
+  else await recentStore.removeMany([pendingRemoveId.value]);
+};
+
+watch(
+  () => recentStore.removedVersion,
+  () => {
+    showBatchDrawer.value = false;
+    showSingleRemoveDialog.value = false;
+    singleRemoveSubmitted.value = false;
+    batchRemoveSubmitted.value = false;
+    toastStore.success('已从播放历史移除');
+    // 删除期间云端来源被暂停，完成后按当前页签恢复激活
+    syncOnlineSources(false);
+  },
+);
+watch(showBatchDrawer, (open) => {
+  if (!open) batchRemoveSubmitted.value = false;
+});
+
+// 定位当前播放：被搜索词过滤掉时先清空搜索词再滚；真的不在列表里才提示一句
 const handleLocate = async () => {
   const currentId = String(playerStore.currentTrackId ?? '');
   if (!currentId) return;
+  if (isRankTab.value) {
+    if (!rankSongsAll.value.some((song) => String(song.id) === currentId)) {
+      toastStore.info('当前播放不在听歌排行里');
+      return;
+    }
+    if (
+      rankSearchQuery.value &&
+      !rankDisplayedSongs.value.some((song) => String(song.id) === currentId)
+    ) {
+      rankSearchQuery.value = '';
+      await nextTick();
+    }
+    const reached = await rankListRef.value?.scrollToActive?.();
+    if (!reached) toastStore.info('当前播放不在听歌排行里');
+    return;
+  }
   if (!songs.value.some((song) => String(song.id) === currentId)) {
     toastStore.info('当前播放不在播放历史里');
     return;
@@ -421,19 +650,22 @@ let unregisterContextMenu: (() => void) | null = null;
 
 onMounted(() => {
   void historyStore.hydrate();
+  syncOnlineSources(true);
   unregisterContextMenu = registerSongContextMenuExtension({
     id: 'history-remove-song',
     label: '从播放历史中移除',
     order: 1000,
     danger: true,
-    visible: () => route.name === 'history',
+    visible: () => route.name === 'history' && activeTab.value === 'songs',
     onSelect: (song: Song) => {
-      if (song.historyKey) historyStore.removeEntry(song.historyKey);
+      openSingleRemove(song);
     },
   });
 });
 
 onUnmounted(() => {
+  pageActive.value = false;
+  syncOnlineSources(false);
   metadataDisposed = true;
   metadataGeneration++;
   unregisterContextMenu?.();
@@ -447,7 +679,7 @@ onUnmounted(() => {
       <SliverHeader
         ref="sliverHeaderRef"
         typeLabel="HISTORY"
-        title="最近播放"
+        :title="historyTitle"
         :coverUrl="historyCoverUrl"
         :hasDetails="true"
         distribute-details
@@ -457,11 +689,7 @@ onUnmounted(() => {
         <template #details>
           <div class="contents">
             <div class="text-[13px] font-semibold text-text-secondary">
-              {{
-                resumeHero
-                  ? resumeHero.description
-                  : '记录过往播放轨迹，快速回溯曾听过的歌曲与内容。'
-              }}
+              {{ headerDescription }}
             </div>
             <div
               class="flex flex-wrap items-center gap-x-3 gap-y-2 text-[11px] font-semibold text-text-secondary"
@@ -482,10 +710,9 @@ onUnmounted(() => {
 
         <template #actions>
           <ActionRow
-            v-if="activeTab === 'songs'"
-            :playDisabled="songCount === 0"
-            :batchDisabled="songCount === 0"
-            :secondaryActions="historySecondaryActions"
+            v-if="activeTab === 'songs' || activeTab === 'rank'"
+            :playDisabled="activePlayableCount === 0"
+            :batchDisabled="activePlayableCount === 0"
             @play="handlePlayAll"
             @batch="openBatchDrawer"
           />
@@ -502,11 +729,11 @@ onUnmounted(() => {
         </template>
 
         <template #collapsed-actions>
-          <template v-if="activeTab === 'songs'">
+          <template v-if="activeTab === 'songs' || activeTab === 'rank'">
             <Button
               variant="unstyled"
               size="icon"
-              :disabled="songCount === 0"
+              :disabled="activePlayableCount === 0"
               @click="handlePlayAll"
               class="action-icon hover:bg-[var(--control-hover-bg)] text-primary-text"
             >
@@ -515,22 +742,13 @@ onUnmounted(() => {
             <Button
               variant="unstyled"
               size="icon"
-              :disabled="songCount === 0"
+              :disabled="activePlayableCount === 0"
               @click="openBatchDrawer"
               class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
+              tooltip="批量操作"
+              aria-label="批量操作"
             >
               <Icon :icon="iconList" width="18" height="18" />
-            </Button>
-            <Button
-              variant="unstyled"
-              size="icon"
-              :disabled="songCount === 0"
-              @click="openClearDialog"
-              class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
-              tooltip="清空播放历史"
-              aria-label="清空播放历史"
-            >
-              <Icon :icon="iconTrash" width="18" height="18" />
             </Button>
           </template>
 
@@ -576,11 +794,12 @@ onUnmounted(() => {
 
       <BatchActionDrawer
         v-model:open="showBatchDrawer"
-        :songs="songs"
-        item-key-field="historyKey"
-        source-id="history"
-        remove-context="history"
-        :on-batch-remove="handleBatchRemove"
+        :songs="isRankTab ? rankSongsAll : songs"
+        :item-key-field="isRankTab ? 'id' : 'historyKey'"
+        :source-id="isRankTab ? '' : 'history'"
+        :remove-context="isRankTab ? 'playlist' : 'history'"
+        :on-batch-remove="isRankTab ? undefined : handleBatchRemove"
+        :remove-dialog-description-override="isRankTab ? undefined : batchRemoveDescription"
       />
 
       <Tabs
@@ -602,7 +821,7 @@ onUnmounted(() => {
                   @dblclick="onTabDoubleClick"
                 >
                   <TabsTrigger value="songs">
-                    <span class="badge-label">歌曲 <Badge :count="displayedCountLabel" /></span>
+                    <span class="badge-label">最近播放 <Badge :count="displayedCountLabel" /></span>
                   </TabsTrigger>
                   <TabsTrigger value="album">
                     <span class="badge-label"> 专辑 <Badge :count="resumeCounts.album" /> </span>
@@ -618,16 +837,37 @@ onUnmounted(() => {
                   <TabsTrigger value="playlist">
                     <span class="badge-label"> 歌单 <Badge :count="resumeCounts.playlist" /> </span>
                   </TabsTrigger>
+                  <TabsTrigger value="rank">
+                    <span class="badge-label">
+                      听歌排行
+                      <Badge
+                        v-if="rankSource.loaded || rankItems.length > 0"
+                        :count="rankSongsAll.length"
+                      />
+                    </span>
+                  </TabsTrigger>
                   <TabsTrigger value="stats">
-                    <span class="relative">统计</span>
+                    <span class="relative">本机统计</span>
                   </TabsTrigger>
                 </TabsList>
 
-                <div v-if="activeTab === 'songs' || resumeKind" class="flex items-center gap-2">
+                <div
+                  v-if="activeTab === 'songs' || activeTab === 'rank' || resumeKind"
+                  class="flex items-center gap-2"
+                >
+                  <Select
+                    v-if="activeTab === 'rank'"
+                    :model-value="rankPeriod"
+                    :options="rankPeriodOptions"
+                    aria-label="排行时间"
+                    content-align="end"
+                    class="w-[108px] shrink-0"
+                    @update:model-value="handlePeriodChange"
+                  />
                   <SongSearchInput
-                    v-if="!resumeKind"
-                    v-model="searchQuery"
-                    :disabled="songCount === 0"
+                    v-if="activeTab === 'songs' || activeTab === 'rank'"
+                    v-model="activeSearchQuery"
+                    :disabled="activePlayableCount === 0"
                   />
                   <SongSearchInput
                     v-else
@@ -638,7 +878,7 @@ onUnmounted(() => {
                   <Button
                     variant="unstyled"
                     size="icon"
-                    :disabled="resumeKind ? resumeEmpty : songCount === 0"
+                    :disabled="resumeKind ? resumeEmpty : activePlayableCount === 0"
                     @click="resumeKind ? locateResumeCurrent() : handleLocate()"
                     class="action-icon song-locate-btn"
                     tooltip="定位当前播放"
@@ -658,19 +898,61 @@ onUnmounted(() => {
           </div>
 
           <SongListHeader
-            v-if="activeTab === 'songs'"
-            :sortField="sortField"
-            :sortOrder="sortOrder"
+            v-if="activeTab === 'songs' || activeTab === 'rank'"
+            :sortField="activeSortField"
+            :sortOrder="activeSortOrder"
             :showCover="true"
             paddingClass="px-6"
-            @sort="handleSort"
+            :trailingLabel="isRankTab ? '听歌次数' : '时长'"
+            :trailingSortable="!isRankTab"
+            @sort="handleActiveSort"
           />
         </PageStickyHeader>
 
         <div class="pb-12">
           <TabsContent value="songs" class="px-6">
             <div
-              v-if="songCount === 0"
+              v-if="cloudErrorText && songCount > 0"
+              class="mb-3 flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] px-4 py-2.5 text-[12px] text-text-secondary"
+            >
+              <span class="min-w-0 flex-1">{{ cloudErrorText }}</span>
+              <button
+                type="button"
+                class="shrink-0 font-semibold text-primary-text hover:underline"
+                @click="retryCloudHistory"
+              >
+                重试
+              </button>
+            </div>
+            <div
+              v-if="songCount === 0 && cloudErrorText"
+              class="history-empty flex flex-col items-center justify-center py-24 text-center"
+            >
+              <div
+                class="w-16 h-16 rounded-card bg-primary/10 text-primary-text flex items-center justify-center mb-4"
+              >
+                <Icon :icon="iconClock" width="28" height="28" />
+              </div>
+              <div class="text-[18px] font-semibold text-text-main">读取播放历史失败</div>
+              <div class="mt-2 max-w-md text-[13px] font-medium text-text-secondary">
+                {{ cloudErrorText }}
+              </div>
+              <button
+                type="button"
+                class="mt-4 text-[13px] font-semibold text-primary-text hover:underline"
+                @click="retryCloudHistory"
+              >
+                重试
+              </button>
+            </div>
+            <div
+              v-else-if="songsLoading"
+              class="history-empty flex flex-col items-center justify-center py-24 text-center"
+            >
+              <div class="text-[14px] font-medium text-text-secondary">正在加载播放历史…</div>
+            </div>
+            <div
+              v-else-if="songCount === 0"
               class="history-empty flex flex-col items-center justify-center py-24 text-center"
             >
               <div
@@ -718,6 +1000,88 @@ onUnmounted(() => {
                   type: 'history',
                   dynamic: false,
                 }"
+                :enableDefaultDoubleTapPlay="true"
+                :onSongDoubleTapPlay="
+                  settingStore.playbackQueueMode === 'context' ? handleSongDoubleTapPlay : undefined
+                "
+              />
+            </div>
+          </TabsContent>
+
+          <TabsContent value="rank" class="px-6 pt-5">
+            <div
+              v-if="rankErrorText"
+              class="history-empty flex flex-col items-center justify-center py-24 text-center"
+            >
+              <div
+                class="w-16 h-16 rounded-card bg-primary/10 text-primary-text flex items-center justify-center mb-4"
+              >
+                <Icon :icon="iconList" width="28" height="28" />
+              </div>
+              <div class="text-[18px] font-semibold text-text-main">读取听歌排行失败</div>
+              <div class="mt-2 max-w-md text-[13px] font-medium text-text-secondary">
+                {{ rankErrorText }}
+              </div>
+              <button
+                type="button"
+                class="mt-4 text-[13px] font-semibold text-primary-text hover:underline"
+                @click="retryRank"
+              >
+                重试
+              </button>
+            </div>
+            <div
+              v-else-if="!onlineStore.isAuthenticated()"
+              class="history-empty flex flex-col items-center justify-center py-24 text-center"
+            >
+              <div
+                class="w-16 h-16 rounded-card bg-primary/10 text-primary-text flex items-center justify-center mb-4"
+              >
+                <Icon :icon="iconList" width="28" height="28" />
+              </div>
+              <div class="text-[18px] font-semibold text-text-main">登录后查看云端听歌记录</div>
+            </div>
+            <div
+              v-else-if="rankSongsAll.length === 0 && rankSource.loading"
+              class="history-empty flex flex-col items-center justify-center py-24 text-center"
+            >
+              <div class="text-[14px] font-medium text-text-secondary">正在读取听歌排行…</div>
+            </div>
+            <div
+              v-else-if="rankDisplayedSongs.length === 0"
+              class="history-empty flex flex-col items-center justify-center py-24 text-center"
+            >
+              <div
+                class="w-16 h-16 rounded-card bg-primary/10 text-primary-text flex items-center justify-center mb-4"
+              >
+                <Icon
+                  :icon="rankSongsAll.length === 0 ? iconList : iconSearch"
+                  width="28"
+                  height="28"
+                />
+              </div>
+              <div class="text-[18px] font-semibold text-text-main">
+                {{ rankSongsAll.length === 0 ? '这个时间范围还没有听歌排行' : '未找到相关歌曲' }}
+              </div>
+              <div
+                v-if="rankSongsAll.length > 0"
+                class="mt-2 text-[13px] font-medium text-text-secondary"
+              >
+                换个关键词试试
+              </div>
+            </div>
+            <div v-else class="history-ranked-list">
+              <SongList
+                ref="rankListRef"
+                :songs="rankDisplayedSongs"
+                :contextSongs="rankSortedSongs"
+                itemKeyField="id"
+                :searchQuery="rankSearchQuery"
+                :disableInternalFilter="true"
+                :activeId="activeSongId"
+                :showCover="true"
+                :showListenCount="true"
+                :queueOptions="rankQueueOptions"
                 :enableDefaultDoubleTapPlay="true"
                 :onSongDoubleTapPlay="
                   settingStore.playbackQueueMode === 'context' ? handleSongDoubleTapPlay : undefined
@@ -774,16 +1138,31 @@ onUnmounted(() => {
   </PageScrollContainer>
 
   <Dialog
-    v-model:open="showClearDialog"
-    title="清空播放历史"
-    description="确认清空全部本地播放历史？此操作不可撤销。"
+    v-model:open="showSingleRemoveDialog"
+    title="从播放历史移除"
+    :description="singleRemoveDescription"
+    :closeOnEscape="!recentStore.deleting"
+    :closeOnInteractOutside="!recentStore.deleting"
+    contentClass="max-w-[440px]"
   >
     <template #footer>
       <div class="flex justify-end gap-3">
-        <Button variant="danger" size="default" :disabled="songCount === 0" @click="confirmClear">
-          确认清空
+        <Button
+          variant="outline"
+          size="default"
+          :disabled="recentStore.deleting"
+          @click="showSingleRemoveDialog = false"
+        >
+          取消
         </Button>
-        <Button variant="outline" size="default" @click="showClearDialog = false"> 取消 </Button>
+        <Button
+          variant="danger"
+          size="default"
+          :disabled="recentStore.deleting"
+          @click="confirmSingleRemove"
+        >
+          {{ recentStore.deleting ? '移除中' : '确认移除' }}
+        </Button>
       </div>
     </template>
   </Dialog>

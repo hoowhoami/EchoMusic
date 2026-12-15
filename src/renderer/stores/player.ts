@@ -130,6 +130,29 @@ export const usePlayerStore = defineStore(
       useSongQualityAccessStore(),
     );
     const historyManager = createHistoryManager(state);
+    // 歌曲实际起播后才上传云端历史；同一次起播内暂停/恢复、切源不会重复上传
+    watch(
+      [
+        () => state.enginePlayback.status,
+        () => state.playbackIntent.phase,
+        () => state.currentTrackId,
+        () => state.currentTrackSnapshot,
+        () => state.currentResolvedSourceKind,
+        () => state.awaitingTrackLoad,
+      ],
+      () => {
+        if (
+          state.enginePlayback.status !== 'playing' ||
+          state.playbackIntent.phase === 'loading' ||
+          state.awaitingTrackLoad ||
+          getPlaybackHasFailed(state)
+        ) {
+          return;
+        }
+        historyManager.observeCloudHistory();
+      },
+      { flush: 'sync' },
+    );
     const listeningTimeManager = createListeningTimeManager(state);
     // 本地收听时长累计：与登录/远端上报无关，纯本地历史统计
     const localListenHistory = createListenHistory({
@@ -1499,8 +1522,6 @@ export const usePlayerStore = defineStore(
 
       let lastMediaSessionSync = 0;
       const MEDIA_SESSION_SYNC_MS = 2000;
-      let lastHistoryCheck = 0;
-      const HISTORY_CHECK_MS = 5000;
       let lastEventTimeUpdate = 0;
       const EVENT_TIMEUPDATE_MS = 1000;
       const isCurrentNativePlaybackContext = (payload?: { trackSeq?: number }) => {
@@ -1557,10 +1578,6 @@ export const usePlayerStore = defineStore(
           if (now - lastEventTimeUpdate >= EVENT_TIMEUPDATE_MS) {
             lastEventTimeUpdate = now;
             emitPlayerEvent('timeupdate');
-          }
-          if (now - lastHistoryCheck >= HISTORY_CHECK_MS) {
-            lastHistoryCheck = now;
-            void historyManager.commitListeningHistory();
           }
           if (now - lastMediaSessionSync >= MEDIA_SESSION_SYNC_MS) {
             lastMediaSessionSync = now;
@@ -1865,6 +1882,9 @@ export const usePlayerStore = defineStore(
         setEnginePlaybackStatus(state, 'idle', null);
         return;
       }
+      // 只读镜像窗口只转发主窗口状态，不产生播放事实：先占住本轮起播标记，禁止触发云端历史上报
+      state.historyUploadCommitted = true;
+      state.historyUploadTrackId = String(playback.trackId ?? '');
       state.currentTrackId = playback.trackId || null;
       // 镜像窗口没有音源：这里只留渲染要用的元信息，audioUrl 为空表示不可播。
       state.currentTrackSnapshot = {
@@ -1918,7 +1938,7 @@ export const usePlayerStore = defineStore(
       fetchClimaxMarks: resolver.fetchClimaxMarks,
 
       resetHistoryUploadState: historyManager.resetHistoryUploadState,
-      commitListeningHistory: historyManager.commitListeningHistory,
+      observeCloudHistory: historyManager.observeCloudHistory,
       flushListeningTime: listeningTimeManager.flush,
 
       setVolume: audioManager.setVolume,
