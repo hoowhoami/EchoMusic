@@ -97,7 +97,11 @@ export {
   PERSONAL_FM_MODE,
   PERSONAL_FM_QUEUE_ID,
 } from './constants';
-export { getPersonalFmModePresentation, getPersonalFmSongPoolPresentation } from './helpers';
+export {
+  getPersonalFmModePresentation,
+  getPersonalFmSongPoolPresentation,
+  resolveSongQueueKey,
+} from './helpers';
 
 export const usePlaylistStore = defineStore('playlist', {
   state: () => ({

@@ -37,6 +37,8 @@ import { useToastStore } from '@/stores/toast';
 import {
   addUserFollow,
   deleteUserFollow,
+  getBatchUnionVipinfo,
+  getConceptListeningRank,
   getUserFans,
   getUserFollow,
   getUserFriends,
@@ -64,16 +66,30 @@ import {
 } from '@/icons';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import {
+  buildMembershipGrowth,
+  buildProfileMemberships,
   getAccountVipStatus,
   getPrimaryVipBadge,
+  parseBatchVipProducts,
   type AccountVipInfo as VipInfoState,
-  type VipProduct as VipLevelInfo,
+  type BatchVipProduct,
+  type ProfileMembershipKind,
 } from '@/utils/accountVip';
+import {
+  buildListeningRankGrowth,
+  listeningRankHasNext,
+  listeningRankLabels,
+  listeningRankOwnPoints,
+  listeningRankOwnRank,
+  normalizeListeningRankPage,
+  type ConceptListeningRankEntry,
+  type ConceptListeningRankSummary,
+} from '@/utils/listeningRank';
 import { formatBirthdayForInput } from '../../shared/birthday';
 import {
   formatAccountAge,
   formatListeningDuration,
-  getGradeProgress,
+  getListeningGrowthProgress,
 } from '../../shared/profileStats';
 
 interface DetailState {
@@ -96,15 +112,73 @@ const showKickConfirm = ref(false);
 const pendingKickDevice = ref<LoginDeviceSession | null>(null);
 const showProfileEditor = ref(false);
 const showGradeDetail = ref(false);
+const showMembershipGrowth = ref(false);
+const membershipRefreshing = ref(false);
+const batchVipProducts = ref<BatchVipProduct[]>([]);
+let profileBusinessRequestSeq = 0;
 const gradeLoading = ref(false);
-const gradeProgress = computed(() => getGradeProgress(detail.value));
+const profileGradeLoading = ref(false);
+const profileGrowth = computed(() => getListeningGrowthProgress(detail.value));
 const listeningDuration = computed(() =>
   formatListeningDuration(detail.value.d_sec, detail.value.duration),
 );
+const accountAge = computed(() => formatAccountAge(detail.value.rtime));
+
+interface ListeningRankBucket {
+  entries: ConceptListeningRankEntry[];
+  summary: ConceptListeningRankSummary | null;
+  loaded: boolean;
+  loading: boolean;
+  error: string;
+  page: number;
+  requestedPage: number;
+  lastCount: number;
+  loadedAt: number;
+  token: number;
+}
+
+const LISTENING_RANK_PAGE_SIZE = 30;
+const LISTENING_RANK_CACHE_MS = 30_000;
+const createListeningRankBucket = (): ListeningRankBucket => ({
+  entries: [],
+  summary: null,
+  loaded: false,
+  loading: false,
+  error: '',
+  page: 1,
+  requestedPage: 1,
+  lastCount: 0,
+  loadedAt: 0,
+  token: 0,
+});
+const listeningRankBuckets = reactive<ListeningRankBucket[]>([
+  createListeningRankBucket(),
+  createListeningRankBucket(),
+  createListeningRankBucket(),
+]);
+const listeningRankCategory = ref(0);
+const listeningRankActive = ref(false);
+const listeningRankGrowthSummary = ref<ConceptListeningRankSummary | null>(null);
+const loadProfileBusinessProducts = async () => {
+  const userId = String(userStore.info?.userid ?? '');
+  if (!userId || disposed) return;
+  const isCurrent = captureProfileScope();
+  const sequence = ++profileBusinessRequestSeq;
+  try {
+    const response = await getBatchUnionVipinfo([userId]);
+    if (!isCurrent() || sequence !== profileBusinessRequestSeq) return;
+    batchVipProducts.value = parseBatchVipProducts(response, userId);
+  } catch (error) {
+    if (!isCurrent() || sequence !== profileBusinessRequestSeq) return;
+    batchVipProducts.value = [];
+    logger.warn('Profile', 'Load membership payment products failed:', error);
+  }
+};
 const openGradeDetail = async () => {
   if (!userStore.isLoggedIn || disposed || gradeLoading.value) return;
   const isCurrent = captureProfileScope();
   showGradeDetail.value = true;
+  activateListeningRank();
   gradeLoading.value = true;
   try {
     await userStore.fetchGradeInfo();
@@ -331,8 +405,14 @@ const resetProfileState = () => {
   isSavingProfile.value = false;
   isUploadingAvatar.value = false;
   gradeLoading.value = false;
+  profileGradeLoading.value = false;
   showProfileEditor.value = false;
   showGradeDetail.value = false;
+  showMembershipGrowth.value = false;
+  membershipRefreshing.value = false;
+  batchVipProducts.value = [];
+  profileBusinessRequestSeq++;
+  resetListeningRankState();
   showDeviceManager.value = false;
   showKickConfirm.value = false;
   pendingKickDevice.value = null;
@@ -350,26 +430,52 @@ const resetProfileState = () => {
   });
 };
 
-const tvip = computed(() => vipStatus.value.musicVip);
-const svip = computed(() => vipStatus.value.conceptVip);
-const superVip = computed(() => vipStatus.value.superVip);
-const deluxeVip = computed(() => vipStatus.value.deluxeVip);
-const superVipMembership = computed<VipLevelInfo | undefined>(() =>
-  superVip.value
-    ? {
-        vip_begin_time: vipInfo.value.su_vip_begin_time,
-        vip_end_time: vipInfo.value.su_vip_end_time,
-      }
-    : undefined,
+const PROFILE_MEMBERSHIP_DEFS: Array<{ kind: ProfileMembershipKind; label: string }> = [
+  { kind: 'super', label: '超级VIP' },
+  { kind: 'deluxe', label: '豪华VIP' },
+  { kind: 'concept', label: '概念会员' },
+  { kind: 'music', label: '畅听会员' },
+];
+const profileMembershipCards = computed(() => {
+  const memberships = buildProfileMemberships(vipInfo.value, batchVipProducts.value);
+  return PROFILE_MEMBERSHIP_DEFS.map((definition) => {
+    const membership = memberships.find((entry) => entry.kind === definition.kind);
+    return {
+      kind: definition.kind,
+      label: definition.label,
+      active: Boolean(membership),
+      annualLabel: membership?.annualLabel ?? '',
+      annual: membership?.annual === true,
+      paidLabel: membership?.paidLabel ?? '',
+      expires: membership?.expires ?? '未开通',
+      beginsAt: membership?.beginsAt ?? '--',
+      expiresAt: membership?.expiresAt ?? '--',
+    };
+  });
+});
+const membershipGrowth = computed(() =>
+  buildMembershipGrowth(vipInfo.value, batchVipProducts.value),
 );
-const deluxeVipMembership = computed<VipLevelInfo | undefined>(() =>
-  deluxeVip.value
-    ? {
-        vip_begin_time: vipInfo.value.vip_begin_time,
-        vip_end_time: vipInfo.value.vip_end_time,
-      }
-    : undefined,
-);
+const membershipGrowthLabel = computed(() => {
+  const growth = membershipGrowth.value;
+  const grade = growth.membershipGrade >= 0 ? `Lv.${growth.membershipGrade}` : '—';
+  const score = growth.membershipScore >= 0 ? growth.membershipScore.toLocaleString() : '—';
+  return `概念版成长 ${grade} · ${score} 成长值`;
+});
+const refreshMembershipProfile = async () => {
+  if (!userStore.isLoggedIn || disposed || membershipRefreshing.value) return;
+  const isCurrent = captureProfileScope();
+  membershipRefreshing.value = true;
+  try {
+    await Promise.allSettled([
+      userStore.fetchUserInfo(),
+      userStore.fetchGradeInfo(),
+      loadProfileBusinessProducts(),
+    ]);
+  } finally {
+    if (isCurrent()) membershipRefreshing.value = false;
+  }
+};
 
 const gender = computed(() => {
   const g = detail.value?.gender;
@@ -544,42 +650,6 @@ const ipLocation = computed(() => {
   const value = detail.value?.loc;
   return typeof value === 'string' ? value.trim() : '';
 });
-
-const getVipExpireText = (vipData: any) => {
-  if (!vipData?.vip_end_time) return null;
-  try {
-    const expireDate = new Date(vipData.vip_end_time);
-    const now = new Date();
-    const diff = expireDate.getTime() - now.getTime();
-    if (diff < 0) return '已过期';
-    const totalMinutes = Math.floor(diff / (1000 * 60));
-    const totalHours = Math.floor(diff / (1000 * 60 * 60));
-    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-    if (days > 365) return `${Math.floor(days / 365)}年后到期`;
-    if (days > 30) return `${Math.floor(days / 30)}个月后到期`;
-    if (days > 0) return `${days}天后到期`;
-    if (totalHours > 0) return `${totalHours}小时后到期`;
-    if (totalMinutes > 0) return `${totalMinutes}分钟后到期`;
-    return '即将到期';
-  } catch {
-    return null;
-  }
-};
-
-// 格式化原始时间字符串为 yyyy-MM-dd HH:mm
-const formatVipDate = (value?: string | number) => {
-  if (!value) return '--';
-  try {
-    const d = new Date(value);
-    if (Number.isNaN(d.getTime())) return String(value);
-    const pad = (n: number) => n.toString().padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
-      d.getHours(),
-    )}:${pad(d.getMinutes())}`;
-  } catch {
-    return String(value);
-  }
-};
 
 const joinDeviceParts = (...parts: Array<string | number | undefined | null>) =>
   parts
@@ -929,6 +999,139 @@ const getSocialErrorMessage = (error: unknown, fallback: string) => {
     error instanceof Error ? error.message : '',
   );
   return message && !message.startsWith('API Error:') ? message : fallback;
+};
+
+const resetListeningRankState = () => {
+  listeningRankActive.value = false;
+  listeningRankCategory.value = 0;
+  listeningRankGrowthSummary.value = null;
+  for (const bucket of listeningRankBuckets) {
+    bucket.token++;
+    bucket.entries = [];
+    bucket.summary = null;
+    bucket.loaded = false;
+    bucket.loading = false;
+    bucket.error = '';
+    bucket.page = 1;
+    bucket.requestedPage = 1;
+    bucket.lastCount = 0;
+    bucket.loadedAt = 0;
+  }
+};
+
+const deactivateListeningRank = () => {
+  listeningRankActive.value = false;
+  for (const bucket of listeningRankBuckets) {
+    bucket.token++;
+    bucket.loading = false;
+  }
+};
+
+const loadListeningRank = async (page: number) => {
+  if (!listeningRankActive.value || disposed || !userStore.isLoggedIn || page < 1) return;
+  const category = listeningRankCategory.value;
+  const bucket = listeningRankBuckets[category];
+  if (bucket.loading) return;
+  const isCurrent = captureProfileScope();
+  const token = ++bucket.token;
+  bucket.requestedPage = page;
+  bucket.error = '';
+  bucket.loading = true;
+  try {
+    const response = await getConceptListeningRank({
+      rankType: (category + 2) as 2 | 3 | 4,
+      page,
+      pageSize: LISTENING_RANK_PAGE_SIZE,
+    });
+    if (!isCurrent() || token !== bucket.token || !listeningRankActive.value) return;
+    const body = isPlainRecord(response) ? response : {};
+    const status = body.status === undefined ? 1 : Number(body.status);
+    const errorCode = Number(body.error_code ?? body.errcode ?? 0);
+    if (status === 0 || errorCode !== 0) {
+      bucket.error = readSocialText(body.msg, body.error, body.errmsg) || '听歌榜单加载失败';
+      return;
+    }
+    const pageData = normalizeListeningRankPage(response);
+    bucket.entries = pageData.entries;
+    bucket.summary = pageData.summary;
+    bucket.loaded = true;
+    bucket.page = page;
+    bucket.lastCount = pageData.entries.length;
+    bucket.loadedAt = Date.now();
+    bucket.error = '';
+    listeningRankGrowthSummary.value = pageData.summary;
+  } catch (error) {
+    if (!isCurrent() || token !== bucket.token || !listeningRankActive.value) return;
+    bucket.error = getSocialErrorMessage(error, '听歌榜单加载失败');
+  } finally {
+    if (isCurrent() && token === bucket.token) bucket.loading = false;
+  }
+};
+
+const activateListeningRank = () => {
+  listeningRankActive.value = true;
+  const bucket = listeningRankBuckets[listeningRankCategory.value];
+  if (
+    !bucket.loaded ||
+    !bucket.loadedAt ||
+    Date.now() - bucket.loadedAt >= LISTENING_RANK_CACHE_MS
+  ) {
+    void loadListeningRank(1);
+  }
+};
+
+const selectListeningRankCategory = (index: number) => {
+  if (index < 0 || index >= listeningRankBuckets.length || index === listeningRankCategory.value)
+    return;
+  const previous = listeningRankBuckets[listeningRankCategory.value];
+  previous.token++;
+  previous.loading = false;
+  listeningRankCategory.value = index;
+  if (listeningRankActive.value && !listeningRankBuckets[index].loaded) {
+    void loadListeningRank(1);
+  }
+};
+
+const currentListeningRankBucket = computed(
+  () => listeningRankBuckets[listeningRankCategory.value],
+);
+const listeningRankEntries = computed(() => currentListeningRankBucket.value.entries);
+const listeningRankLoading = computed(() => currentListeningRankBucket.value.loading);
+const listeningRankError = computed(() => currentListeningRankBucket.value.error);
+const listeningRankLoaded = computed(() => currentListeningRankBucket.value.loaded);
+const listeningRankPage = computed(() => currentListeningRankBucket.value.page);
+const listeningRankHasNextPage = computed(() =>
+  listeningRankHasNext(
+    currentListeningRankBucket.value.summary,
+    currentListeningRankBucket.value.page,
+    currentListeningRankBucket.value.lastCount,
+  ),
+);
+const listeningRankLabelsList = computed(() =>
+  listeningRankLabels(listeningRankGrowthSummary.value),
+);
+const listeningRankOwnRankText = computed(() =>
+  listeningRankOwnRank(currentListeningRankBucket.value.summary),
+);
+const listeningRankOwnPointsText = computed(() =>
+  listeningRankOwnPoints(currentListeningRankBucket.value.summary),
+);
+const listeningRankGrowthView = computed(() =>
+  buildListeningRankGrowth(listeningRankGrowthSummary.value),
+);
+const refreshListeningRanks = () => {
+  void loadListeningRank(1);
+};
+const retryListeningRank = () => {
+  void loadListeningRank(currentListeningRankBucket.value.requestedPage);
+};
+const previousListeningRankPage = () => {
+  const page = currentListeningRankBucket.value.page;
+  if (page > 1) void loadListeningRank(page - 1);
+};
+const nextListeningRankPage = () => {
+  if (!listeningRankHasNextPage.value) return;
+  void loadListeningRank(currentListeningRankBucket.value.page + 1);
 };
 
 const applyConfirmedFollow = (users: SocialUser[], tab: SocialTabKey, change: ConfirmedFollow) => {
@@ -1376,7 +1579,11 @@ const loadData = async () => {
     await userStore.fetchUserInfo();
     if (!isCurrent()) return;
     // 并行刷新听歌等级信息（等级/积分），不阻塞主流程
-    void userStore.fetchGradeInfo();
+    profileGradeLoading.value = true;
+    void userStore.fetchGradeInfo().finally(() => {
+      if (isCurrent()) profileGradeLoading.value = false;
+    });
+    void loadProfileBusinessProducts();
     if (!isCurrent()) return;
     void loginDeviceStore.fetchDevices();
     if (!isCurrent()) return;
@@ -1431,6 +1638,13 @@ const showLogoutConfirm = ref(false);
 
 watchUserSession(userStore, resetProfileState, { flush: 'sync' });
 watchUserSession(userStore, () => void loadData());
+watch(
+  showGradeDetail,
+  (open) => {
+    if (!open) deactivateListeningRank();
+  },
+  { flush: 'sync' },
+);
 watch(
   socialDrawerOpen,
   (open) => {
@@ -1509,107 +1723,222 @@ onUnmounted(() => {
             </header>
 
             <section class="profile-overview" aria-label="个人资料">
-              <div class="profile-overview-main">
-                <div class="profile-identity">
-                  <button
-                    v-tooltip="'修改头像'"
-                    type="button"
-                    class="profile-avatar-button group relative rounded-full shrink-0"
-                    :disabled="isUploadingAvatar"
-                    aria-label="修改头像"
-                    @click="triggerAvatarPicker"
-                  >
-                    <UserAvatar
-                      :src="userInfo.pic"
-                      :size="56"
-                      :identity-inset="3"
-                      :identity-icon="userIdentity.avatarIcon"
-                      :identity-label="userIdentity.avatarLabel"
-                    />
-                    <span
-                      class="absolute inset-0 rounded-full flex items-center justify-center bg-black/45 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"
+              <div class="profile-overview-grid">
+                <div class="profile-identity-area">
+                  <div class="profile-identity">
+                    <button
+                      v-tooltip="'修改头像'"
+                      type="button"
+                      class="profile-avatar-button group relative rounded-full shrink-0"
+                      :disabled="isUploadingAvatar"
+                      aria-label="修改头像"
+                      @click="triggerAvatarPicker"
                     >
+                      <UserAvatar
+                        :src="userInfo.pic"
+                        :size="56"
+                        :identity-inset="3"
+                        :identity-icon="userIdentity.avatarIcon"
+                        :identity-label="userIdentity.avatarLabel"
+                      />
                       <span
-                        v-if="isUploadingAvatar"
-                        class="w-5 h-5 rounded-full border-2 border-white border-t-transparent animate-spin"
-                      ></span>
-                      <Icon v-else :icon="iconPencil" width="20" height="20" />
-                    </span>
-                  </button>
-
-                  <input
-                    ref="avatarInput"
-                    type="file"
-                    accept="image/jpeg,image/png,image/gif"
-                    hidden
-                    @change="handleAvatarSelected"
-                  />
-                  <div class="profile-identity-copy">
-                    <div class="profile-name-line">
-                      <h2>{{ userInfo.nickname }}</h2>
-
-                      <span
-                        v-if="primaryVipBadge"
-                        class="profile-member-badge"
-                        :class="`is-${primaryVipBadge.kind}`"
-                        >{{ primaryVipBadge.label }}</span
+                        class="absolute inset-0 rounded-full flex items-center justify-center bg-black/45 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"
                       >
-                      <Tag v-if="ipLocation" tone="muted" aria-label="地域">{{ ipLocation }}</Tag>
+                        <span
+                          v-if="isUploadingAvatar"
+                          class="w-5 h-5 rounded-full border-2 border-white border-t-transparent animate-spin"
+                        ></span>
+                        <Icon v-else :icon="iconPencil" width="20" height="20" />
+                      </span>
+                    </button>
+
+                    <input
+                      ref="avatarInput"
+                      type="file"
+                      accept="image/jpeg,image/png,image/gif"
+                      hidden
+                      @change="handleAvatarSelected"
+                    />
+                    <div class="profile-identity-copy">
+                      <div class="profile-name-line">
+                        <h2>{{ userInfo.nickname }}</h2>
+
+                        <span
+                          v-if="primaryVipBadge"
+                          class="profile-member-badge"
+                          :class="`is-${primaryVipBadge.kind}`"
+                          >{{ primaryVipBadge.label }}</span
+                        >
+                        <Tag v-if="ipLocation" tone="muted" aria-label="地域">{{ ipLocation }}</Tag>
+                      </div>
+                      <p v-if="detail.descri" class="profile-signature">{{ detail.descri }}</p>
                     </div>
-                    <p v-if="detail.descri" class="profile-signature">{{ detail.descri }}</p>
+                  </div>
+                  <UserIdentitySummary :identity="userIdentity" class="profile-identity-labels" />
+                  <div class="profile-stats">
+                    <button
+                      type="button"
+                      class="profile-stat profile-social-stat"
+                      aria-label="查看好友列表"
+                      @click="openSocialDrawer('friends')"
+                    >
+                      <span class="profile-stat-value"><RollingNumber :value="friendCount" /></span
+                      ><span class="profile-stat-label">好友</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="profile-stat profile-social-stat"
+                      aria-label="查看关注列表"
+                      @click="openSocialDrawer('follow')"
+                    >
+                      <span class="profile-stat-value"><RollingNumber :value="followCount" /></span
+                      ><span class="profile-stat-label">关注</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="profile-stat profile-social-stat"
+                      aria-label="查看粉丝列表"
+                      @click="openSocialDrawer('fans')"
+                    >
+                      <span class="profile-stat-value"
+                        ><RollingNumber :value="String(detail.fans || 0)" /></span
+                      ><span class="profile-stat-label">粉丝</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="profile-stat profile-social-stat"
+                      aria-label="查看访客列表"
+                      @click="openSocialDrawer('visitors')"
+                    >
+                      <span class="profile-stat-value"><RollingNumber :value="visitorCount" /></span
+                      ><span class="profile-stat-label">访客</span>
+                    </button>
                   </div>
                 </div>
-                <UserIdentitySummary :identity="userIdentity" class="profile-identity-labels" />
+                <section class="profile-growth-card" aria-label="听歌成长">
+                  <div class="profile-growth-head">
+                    <span class="profile-growth-title">听歌成长</span>
+                    <span class="profile-growth-kind">主站</span>
+                    <span class="profile-growth-spacer"></span>
+                    <button
+                      type="button"
+                      class="profile-growth-details app-focus-ring-soft"
+                      @click="openGradeDetail"
+                    >
+                      等级详情
+                      <Icon :icon="iconChevronRight" width="12" height="12" />
+                    </button>
+                  </div>
+                  <div class="profile-growth-level-row">
+                    <span class="profile-growth-level">{{
+                      profileGrowth.gradeKnown ? `Lv.${profileGrowth.grade}` : '—'
+                    }}</span>
+                    <span v-if="profileGrowth.available" class="profile-growth-points"
+                      >{{ profileGrowth.current?.toLocaleString() }} /
+                      {{ profileGrowth.target?.toLocaleString() }}</span
+                    >
+                  </div>
+                  <div
+                    class="profile-growth-track"
+                    role="progressbar"
+                    aria-label="听歌等级进度"
+                    :aria-valuenow="Math.round(profileGrowth.progress * 100)"
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                  >
+                    <div
+                      class="profile-growth-fill"
+                      :style="{ width: `${profileGrowth.progress * 100}%` }"
+                    ></div>
+                  </div>
+                  <p class="profile-growth-remaining">
+                    {{
+                      profileGrowth.available
+                        ? `距 Lv.${profileGrowth.nextGrade} 还差 ${profileGrowth.remaining?.toLocaleString()} 听歌值`
+                        : gradeLoading || profileGradeLoading || isLoading
+                          ? '正在获取升级进度…'
+                          : '暂未获取到升级进度'
+                    }}
+                  </p>
+                  <dl class="profile-growth-times">
+                    <div>
+                      <dd>{{ listeningDuration || '—' }}</dd>
+                      <dt>累计听歌</dt>
+                    </div>
+                    <div>
+                      <dd>{{ accountAge }}</dd>
+                      <dt>乐龄</dt>
+                    </div>
+                  </dl>
+                </section>
               </div>
-              <div class="profile-stats">
+            </section>
+
+            <section class="profile-memberships-section" aria-label="会员权益">
+              <div class="profile-memberships-head">
+                <h3>会员权益</h3>
                 <button
                   type="button"
-                  class="profile-stat profile-social-stat profile-grade-stat"
-                  aria-label="查看我的等级与升级进度"
-                  @click="openGradeDetail"
+                  class="profile-membership-growth-tag app-focus-ring-soft"
+                  @click="showMembershipGrowth = true"
                 >
-                  <span class="profile-stat-value"
-                    >Lv.{{ gradeProgress.grade ?? '—'
-                    }}<Icon :icon="iconChevronRight" width="12" /></span
-                  ><span class="profile-stat-label">等级</span>
+                  {{ membershipGrowthLabel }}
+                  <Icon :icon="iconChevronRight" width="12" height="12" />
                 </button>
-                <button
-                  type="button"
-                  class="profile-stat profile-social-stat"
-                  aria-label="查看好友列表"
-                  @click="openSocialDrawer('friends')"
+              </div>
+              <div class="profile-membership-grid">
+                <article
+                  v-for="card in profileMembershipCards"
+                  :key="card.kind"
+                  class="profile-membership-card"
+                  :class="{ 'is-active': card.active }"
                 >
-                  <span class="profile-stat-value"><RollingNumber :value="friendCount" /></span
-                  ><span class="profile-stat-label">好友</span>
-                </button>
-                <button
-                  type="button"
-                  class="profile-stat profile-social-stat"
-                  aria-label="查看关注列表"
-                  @click="openSocialDrawer('follow')"
-                >
-                  <span class="profile-stat-value"><RollingNumber :value="followCount" /></span
-                  ><span class="profile-stat-label">关注</span>
-                </button>
-                <button
-                  type="button"
-                  class="profile-stat profile-social-stat"
-                  aria-label="查看粉丝列表"
-                  @click="openSocialDrawer('fans')"
-                >
-                  <span class="profile-stat-value"
-                    ><RollingNumber :value="String(detail.fans || 0)" /></span
-                  ><span class="profile-stat-label">粉丝</span>
-                </button>
-                <button
-                  type="button"
-                  class="profile-stat profile-social-stat"
-                  aria-label="查看访客列表"
-                  @click="openSocialDrawer('visitors')"
-                >
-                  <span class="profile-stat-value"><RollingNumber :value="visitorCount" /></span
-                  ><span class="profile-stat-label">访客</span>
-                </button>
+                  <div class="profile-membership-head">
+                    <span class="profile-membership-icon" :class="`is-${card.kind}`">
+                      <Icon :icon="iconDiamond" width="18" height="18" />
+                    </span>
+                    <h4>{{ card.label }}</h4>
+                    <Tag
+                      v-if="card.active && card.annual"
+                      color="#e8a317"
+                      class="profile-membership-annual"
+                      >{{ card.annualLabel }}</Tag
+                    >
+                  </div>
+                  <div v-if="card.active" class="profile-expiry">
+                    <span>{{ card.expires }}</span>
+                    <Popover
+                      trigger="hover"
+                      side="top"
+                      align="center"
+                      :side-offset="6"
+                      contentClass="vip-expire-popover"
+                    >
+                      <template #trigger
+                        ><button
+                          type="button"
+                          class="profile-expiry-info app-focus-ring-soft"
+                          :aria-label="`查看${card.label}到期时间`"
+                        >
+                          <Icon :icon="iconInfo" width="13" height="13" /></button
+                      ></template>
+                      <dl class="profile-expiry-details">
+                        <div>
+                          <dt>开始时间</dt>
+                          <dd>{{ card.beginsAt }}</dd>
+                        </div>
+                        <div>
+                          <dt>到期时间</dt>
+                          <dd>{{ card.expiresAt }}</dd>
+                        </div>
+                      </dl>
+                    </Popover>
+                  </div>
+                  <p v-else class="profile-expiry profile-membership-inactive">未开通</p>
+                  <p v-if="card.active && card.paidLabel" class="profile-membership-paid">
+                    {{ card.paidLabel }}
+                  </p>
+                </article>
               </div>
             </section>
 
@@ -1629,16 +1958,6 @@ onUnmounted(() => {
                     <dd>{{ location }}</dd>
                   </div>
                 </dl>
-                <dl class="profile-account-times">
-                  <div>
-                    <dt>乐龄</dt>
-                    <dd>{{ formatAccountAge(detail.rtime) }}</dd>
-                  </div>
-                  <div>
-                    <dt>累计听歌</dt>
-                    <dd>{{ listeningDuration }}</dd>
-                  </div>
-                </dl>
                 <dl
                   v-if="userIdentity.studentSchool || userIdentity.studentExpireTime"
                   class="profile-account-student"
@@ -1653,61 +1972,6 @@ onUnmounted(() => {
                   </div>
                 </dl>
               </div>
-              <section class="profile-memberships" aria-label="会员状态">
-                <article
-                  v-for="membership in [
-                    { label: '超级VIP', vip: superVipMembership, icon: iconDiamond, kind: 'super' },
-                    {
-                      label: '豪华VIP',
-                      vip: deluxeVipMembership,
-                      icon: iconDiamond,
-                      kind: 'deluxe',
-                    },
-                    { label: '概念会员', vip: svip, icon: iconDiamond, kind: 'concept' },
-                    { label: '畅听会员', vip: tvip, icon: iconDiamond, kind: 'music' },
-                  ]"
-                  :key="membership.kind"
-                  class="profile-membership"
-                  :class="{ 'is-active': !!membership.vip }"
-                >
-                  <span class="profile-membership-icon" :class="`is-${membership.kind}`"
-                    ><Icon :icon="membership.icon" width="20" height="20"
-                  /></span>
-                  <div class="profile-membership-copy">
-                    <h4>{{ membership.label }}</h4>
-                    <div v-if="membership.vip" class="profile-expiry">
-                      <span>{{ getVipExpireText(membership.vip) || '已开通' }}</span>
-                      <Popover
-                        trigger="hover"
-                        side="top"
-                        align="center"
-                        :side-offset="6"
-                        contentClass="vip-expire-popover"
-                      >
-                        <template #trigger
-                          ><button
-                            type="button"
-                            class="profile-expiry-info app-focus-ring-soft"
-                            :aria-label="`查看${membership.label}到期时间`"
-                          >
-                            <Icon :icon="iconInfo" width="13" height="13" /></button
-                        ></template>
-                        <dl class="profile-expiry-details">
-                          <div>
-                            <dt>开始时间</dt>
-                            <dd>{{ formatVipDate(membership.vip.vip_begin_time) }}</dd>
-                          </div>
-                          <div>
-                            <dt>到期时间</dt>
-                            <dd>{{ formatVipDate(membership.vip.vip_end_time) }}</dd>
-                          </div>
-                        </dl>
-                      </Popover>
-                    </div>
-                    <p v-else class="profile-expiry">未开通</p>
-                  </div>
-                </article>
-              </section>
             </section>
           </div>
         </div>
@@ -1908,13 +2172,15 @@ onUnmounted(() => {
                 <div class="profile-social-user-main">
                   <div class="profile-social-user-line">
                     <strong>{{ item.nickname }}</strong>
-                    <span v-if="item.meta && item.meta !== '歌手'">{{ item.meta }}</span>
                   </div>
                   <UserIdentityBadges :badges="item.badges" class="profile-social-labels" />
                   <p v-if="item.description !== '歌手'">
                     {{ item.description || `ID ${item.userId || '-'}` }}
                   </p>
                 </div>
+                <span v-if="item.meta && item.meta !== '歌手'" class="profile-social-meta">{{
+                  item.meta
+                }}</span>
                 <div class="profile-social-user-actions">
                   <Button
                     v-if="item.friendAction"
@@ -2017,94 +2283,215 @@ onUnmounted(() => {
 
     <Dialog
       v-model:open="showGradeDetail"
-      title="我的等级"
-      description="每一次聆听，都在积累成长。"
+      title="听歌等级"
       show-close
       no-scroll
       content-class="profile-grade-dialog"
-      description-class="profile-grade-description"
     >
-      <p class="profile-grade-description">每一次聆听，都在积累成长。</p>
-      <div class="grade-card" :aria-busy="gradeLoading">
-        <div class="grade-card-hero">
-          <div class="grade-card-copy">
-            <p class="grade-card-label">当前等级</p>
-            <p class="grade-card-level">Lv.{{ gradeProgress.grade ?? '—' }}</p>
+      <div class="profile-rank-panel" :aria-busy="listeningRankLoading">
+        <div class="profile-rank-growth-card">
+          <div class="profile-rank-growth-head">
+            <span class="profile-rank-growth-title">概念版听歌等级</span>
+            <Tag v-if="listeningRankGrowthView.speed" tone="accent" class="profile-rank-speed-tag"
+              >{{ listeningRankGrowthView.speed }}
+              {{ listeningRankGrowthView.boosted ? '加速中' : '听歌值' }}</Tag
+            >
           </div>
-          <svg class="grade-planet" viewBox="0 0 128 112" fill="none" aria-hidden="true">
-            <!-- 唱片化作星球，轨道前后分层；使用主题色适配明暗外观。 -->
-            <ellipse class="grade-planet-halo" cx="64" cy="58" rx="48" ry="45" />
-            <path class="grade-planet-orbit" d="M 13 78 C -6 58 93 14 115 34" />
-            <circle class="grade-planet-disc" cx="64" cy="56" r="34" />
-            <g class="grade-planet-grooves">
-              <circle cx="64" cy="56" r="28" />
-              <circle cx="64" cy="56" r="23" />
-              <circle cx="64" cy="56" r="18" />
-            </g>
-            <path class="grade-planet-shine" d="M 39 49 A 26 26 0 0 1 59 31" />
-            <circle class="grade-planet-label" cx="64" cy="56" r="11" />
-            <circle class="grade-planet-hole" cx="64" cy="56" r="3" />
-            <path class="grade-planet-orbit" d="M 115 34 C 139 53 34 101 13 78" />
-            <circle class="grade-planet-moon" cx="101" cy="65" r="4" />
-            <path
-              class="grade-planet-star"
-              d="M 25 16 L 27 22 L 33 24 L 27 26 L 25 32 L 23 26 L 17 24 L 23 22 Z"
-            />
-            <path
-              class="grade-planet-note"
-              d="M 104 15 V 5 L 112 3 V 12 M 104 15 C 104 19 97 19 97 16 C 97 13 104 12 104 15 Z M 112 12 C 112 16 105 16 105 13 C 105 10 112 9 112 12 Z"
-            />
-            <circle class="grade-planet-star" cx="90" cy="97" r="2" />
-            <circle class="grade-planet-star" cx="13" cy="48" r="1.5" />
-          </svg>
-        </div>
-        <template v-if="gradeProgress.available">
-          <div class="grade-progress-meta">
-            <span class="grade-progress-hint"
-              >距 Lv.{{ gradeProgress.nextGrade }} 还差
-              <span class="font-semibold">{{
-                gradeProgress.remaining?.toLocaleString() ?? '—'
-              }}</span>
-              经验</span
-            >
-            <span class="grade-progress-nums"
-              ><RollingNumber :value="gradeProgress.current?.toLocaleString() ?? '—'" /> /
-              <span>{{ gradeProgress.target?.toLocaleString() ?? '—' }}</span></span
-            >
+          <div class="profile-rank-growth-score-row">
+            <span class="profile-rank-growth-level">{{ listeningRankGrowthView.level }}</span>
+            <span class="profile-rank-growth-points">{{ listeningRankGrowthView.points }}</span>
           </div>
           <div
-            class="grade-progress-track"
+            class="profile-rank-growth-track"
             role="progressbar"
-            aria-label="等级经验进度"
-            :aria-valuenow="
-              gradeProgress.current === null
-                ? 0
-                : Math.min(gradeProgress.current, gradeProgress.target ?? 0)
-            "
-            :aria-valuemin="0"
-            :aria-valuemax="gradeProgress.target ?? 100"
+            aria-label="概念版听歌等级进度"
+            :aria-valuenow="Math.round(listeningRankGrowthView.progress * 100)"
+            aria-valuemin="0"
+            aria-valuemax="100"
           >
-            <div class="grade-progress-fill" :style="{ width: `${gradeProgress.percent}%` }"></div>
+            <div
+              class="profile-rank-growth-fill"
+              :style="{ width: `${listeningRankGrowthView.progress * 100}%` }"
+            ></div>
           </div>
-        </template>
-        <p v-else class="grade-progress-empty" role="status">
-          {{ gradeLoading ? '正在获取升级进度…' : '暂未获取到下一等级进度，请稍后刷新' }}
-        </p>
-      </div>
-      <div class="grade-listen-row">
-        <span>累计听歌</span>
-        <span class="font-semibold text-text-main">{{ listeningDuration }}</span>
+          <p class="profile-rank-growth-remaining">
+            {{
+              listeningRankGrowthView.remaining ||
+              (listeningRankLoading ? '正在获取升级进度…' : '暂未提供升级进度')
+            }}
+          </p>
+          <dl class="profile-rank-growth-facts">
+            <div>
+              <dd>累计听歌 {{ listeningRankGrowthView.duration || '—' }}</dd>
+            </div>
+            <div>
+              <dd>乐龄 {{ listeningRankGrowthView.age || '—' }}</dd>
+            </div>
+          </dl>
+        </div>
+        <CustomTabBar
+          class="profile-rank-tabs"
+          :tabs="listeningRankLabelsList"
+          :model-value="listeningRankCategory"
+          aria-label="听歌排行榜"
+          @update:model-value="selectListeningRankCategory"
+        />
+        <div class="profile-rank-own-card">
+          <div class="profile-rank-own-item">
+            <span>我的排名</span>
+            <strong>{{ listeningRankOwnRankText }}</strong>
+          </div>
+          <div class="profile-rank-own-item is-right">
+            <span>本期听歌值</span>
+            <strong>{{ listeningRankOwnPointsText }}</strong>
+          </div>
+        </div>
+        <div v-if="listeningRankError" class="profile-rank-error">
+          <p>{{ listeningRankError }}</p>
+          <Button variant="outline" size="default" @click="retryListeningRank">重试</Button>
+        </div>
+        <div class="profile-rank-list" role="list">
+          <div
+            v-if="listeningRankLoading && listeningRankEntries.length === 0"
+            class="profile-rank-state"
+          >
+            <span class="profile-rank-spinner" aria-hidden="true"></span>
+            <span>正在加载榜单…</span>
+          </div>
+          <div
+            v-else-if="
+              listeningRankLoaded && !listeningRankError && listeningRankEntries.length === 0
+            "
+            class="profile-rank-state"
+          >
+            本期暂无榜单数据
+          </div>
+          <div
+            v-for="(entry, index) in listeningRankEntries"
+            :key="`${entry.userId}:${entry.rank}:${index}`"
+            class="profile-rank-row"
+            role="listitem"
+          >
+            <span
+              class="profile-rank-number"
+              :class="{ 'is-top': Number(entry.rank) > 0 && Number(entry.rank) <= 3 }"
+              >{{ entry.rank }}</span
+            >
+            <Avatar
+              :src="normalizeCoverUrl(entry.avatarUrl, 120)"
+              :size="36"
+              class="profile-rank-avatar"
+            />
+            <div class="profile-rank-user">
+              <strong>{{ entry.nickname }}</strong>
+              <span v-if="entry.speed">{{ entry.speed }} 听歌值</span>
+            </div>
+            <span class="profile-rank-points">{{ entry.points }}</span>
+          </div>
+        </div>
       </div>
       <template #footer>
-        <Button
-          variant="outline"
-          size="default"
-          :loading="gradeLoading"
-          :disabled="gradeLoading"
-          @click="openGradeDetail"
-          >刷新进度</Button
-        >
-        <Button size="default" @click="showGradeDetail = false">继续听歌</Button>
+        <div class="profile-rank-footer">
+          <Button
+            variant="outline"
+            size="default"
+            :loading="listeningRankLoading"
+            :disabled="listeningRankLoading"
+            @click="refreshListeningRanks"
+            >刷新</Button
+          >
+          <div class="profile-rank-pager">
+            <Button
+              variant="unstyled"
+              size="icon"
+              class="action-icon profile-rank-page-btn"
+              tooltip="上一页"
+              aria-label="上一页"
+              :disabled="listeningRankPage <= 1 || listeningRankLoading"
+              @click="previousListeningRankPage"
+            >
+              <Icon :icon="iconChevronLeft" width="16" height="16" />
+            </Button>
+            <span
+              v-if="listeningRankLoading && listeningRankEntries.length > 0"
+              class="profile-rank-spinner is-small"
+              aria-hidden="true"
+            ></span>
+            <span class="profile-rank-page-number">{{ listeningRankPage }}</span>
+            <Button
+              variant="unstyled"
+              size="icon"
+              class="action-icon profile-rank-page-btn"
+              tooltip="下一页"
+              aria-label="下一页"
+              :disabled="!listeningRankHasNextPage || listeningRankLoading"
+              @click="nextListeningRankPage"
+            >
+              <Icon :icon="iconChevronRight" width="16" height="16" />
+            </Button>
+          </div>
+          <Button size="default" @click="showGradeDetail = false">继续听歌</Button>
+        </div>
+      </template>
+    </Dialog>
+
+    <Dialog
+      v-model:open="showMembershipGrowth"
+      title="会员成长值"
+      show-close
+      no-scroll
+      content-class="profile-membership-growth-dialog"
+    >
+      <div class="profile-membership-growth">
+        <div class="profile-membership-growth-summary">
+          <div class="profile-membership-growth-summary-head">
+            <span>概念版会员成长</span>
+            <Tag tone="accent">{{
+              membershipGrowth.membershipGrade >= 0
+                ? `Lv.${membershipGrowth.membershipGrade}`
+                : '等级未知'
+            }}</Tag>
+          </div>
+          <strong class="profile-membership-growth-score">{{
+            membershipGrowth.membershipScore >= 0
+              ? membershipGrowth.membershipScore.toLocaleString()
+              : '—'
+          }}</strong>
+          <span class="profile-membership-growth-caption">当前成长值</span>
+        </div>
+        <dl class="profile-membership-growth-facts">
+          <div>
+            <dt>概念版会员</dt>
+            <dd>{{ membershipGrowth.conceptMembershipStatus }}</dd>
+          </div>
+          <div>
+            <dt>每日听歌配额</dt>
+            <dd>
+              {{
+                membershipGrowth.conceptDailyQuota >= 0
+                  ? membershipGrowth.conceptDailyQuota.toLocaleString()
+                  : '—'
+              }}
+            </dd>
+          </div>
+          <div>
+            <dt>主站年费类型</dt>
+            <dd>{{ membershipGrowth.annualMembershipType }}</dd>
+          </div>
+        </dl>
+      </div>
+      <template #footer>
+        <div class="profile-membership-growth-footer">
+          <Button
+            variant="outline"
+            size="default"
+            :loading="membershipRefreshing"
+            :disabled="membershipRefreshing"
+            @click="refreshMembershipProfile"
+            >刷新</Button
+          >
+          <Button size="default" @click="showMembershipGrowth = false">知道了</Button>
+        </div>
       </template>
     </Dialog>
 
@@ -2227,8 +2614,7 @@ onUnmounted(() => {
 
 <style scoped>
 .profile-content {
-  max-width: 1000px;
-  margin-inline: auto;
+  width: 100%;
   padding: 16px 24px 24px;
 }
 .profile-page-header {
@@ -2710,11 +3096,18 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.profile-social-user-line span {
+.profile-social-meta {
   flex-shrink: 0;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  max-width: 100px;
+  overflow: hidden;
   color: var(--color-text-secondary);
   font-size: 10px;
   font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .profile-social-user-main p {
   overflow: hidden;
@@ -3056,31 +3449,703 @@ onUnmounted(() => {
 .login-device-row {
   min-height: 76px;
 }
+
+/* ===== Next 个人中心：统一概览 + 听歌成长 + 会员权益 + 概念版听歌排行 ===== */
+.profile-overview {
+  container: profile-overview / inline-size;
+}
+.profile-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+}
+.profile-identity-area {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  padding: 22px;
+}
+.profile-identity-labels {
+  order: 0;
+  justify-content: flex-start;
+  align-self: stretch;
+  flex: 1 1 auto;
+  max-width: none;
+}
+.profile-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: auto;
+  padding: 0;
+  border-top: 0;
+}
+.profile-stat {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 46px;
+  padding: 0;
+}
+.profile-stat + .profile-stat::before {
+  display: none;
+}
+.profile-stat-value {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+.profile-stat-label {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+.profile-growth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 22px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--color-primary) 10%, transparent),
+    color-mix(in srgb, var(--color-primary) 2.5%, transparent)
+  );
+}
+.profile-growth-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.profile-growth-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-main);
+}
+.profile-growth-kind {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+.profile-growth-spacer {
+  flex: 1;
+}
+.profile-growth-details {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+.profile-growth-details:hover {
+  color: var(--color-primary-text);
+}
+.profile-growth-level-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+}
+.profile-growth-level {
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  color: var(--color-primary-text);
+  font-variant-numeric: tabular-nums;
+}
+.profile-growth-points {
+  padding-bottom: 4px;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.profile-growth-track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-text-secondary) 18%, transparent);
+}
+.profile-growth-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+}
+.profile-growth-remaining {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+.profile-growth-times {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 14px;
+  margin: 6px 0 0;
+}
+.profile-growth-times > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.profile-growth-times dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-main);
+  overflow-wrap: anywhere;
+}
+.profile-growth-times dt {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+.profile-memberships-section {
+  margin-bottom: 20px;
+  padding: 20px 24px 24px;
+  border-radius: var(--radius-card);
+  background: var(--content-panel-bg);
+  container: profile-memberships / inline-size;
+}
+.profile-memberships-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+.profile-memberships-head h3 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-main);
+}
+.profile-membership-growth-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  text-align: right;
+  cursor: pointer;
+}
+.profile-membership-growth-tag:hover {
+  color: var(--color-primary-text);
+}
+.profile-membership-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.profile-membership-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border-radius: var(--radius-card);
+  background: var(--control-muted-bg);
+}
+.profile-membership-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.profile-membership-head h4 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-main);
+}
+.profile-membership-card:not(.is-active) h4 {
+  color: var(--color-text-secondary);
+}
+.profile-membership-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-text-secondary);
+}
+.profile-membership-icon.is-music {
+  color: color-mix(in srgb, #10b981 68%, var(--color-text-main));
+}
+.profile-membership-icon.is-concept {
+  color: color-mix(in srgb, #8b5cf6 68%, var(--color-text-main));
+}
+.profile-membership-icon.is-super {
+  color: color-mix(in srgb, #f97316 68%, var(--color-text-main));
+}
+.profile-membership-icon.is-deluxe {
+  color: color-mix(in srgb, #e8a317 68%, var(--color-text-main));
+}
+.profile-membership-annual {
+  flex: none;
+}
+.profile-membership-card .profile-expiry {
+  margin: 0;
+}
+.profile-membership-paid {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+.profile-details {
+  display: block;
+  padding: 24px;
+  border-radius: var(--radius-card);
+  background: var(--content-panel-bg);
+  container: profile-details / inline-size;
+}
+.profile-account-summary {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.profile-account-summary dl {
+  display: grid;
+  align-content: start;
+  gap: 18px 24px;
+  min-width: 0;
+  margin: 0;
+}
+.profile-account-basics,
+.profile-account-student {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.profile-account-summary dl > div {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+.profile-account-summary dt {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.profile-account-summary dd {
+  margin: 0;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+@container profile-overview (max-width: 699px) {
+  .profile-overview-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container profile-memberships (max-width: 760px) {
+  .profile-membership-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container profile-details (max-width: 440px) {
+  .profile-account-basics,
+  .profile-account-student {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .profile-account-location {
+    grid-column: 1 / -1;
+  }
+}
+@container profile-details (max-width: 360px) {
+  .profile-account-student {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
+  .profile-content {
+    padding: 16px;
+  }
+  .profile-page-header {
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+  }
+  .profile-identity-area {
+    padding: 16px;
+    gap: 12px;
+  }
+  .profile-identity {
+    gap: 12px;
+  }
+  .profile-name-line h2 {
+    font-size: 18px;
+  }
+  .profile-growth-card {
+    padding: 16px;
+  }
+  .profile-memberships-section {
+    padding: 16px;
+  }
+  .profile-details {
+    padding: 16px;
+  }
+}
+
+.profile-rank-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+.profile-rank-growth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--color-primary) 9%, transparent);
+}
+.profile-rank-growth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.profile-rank-growth-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+.profile-rank-speed-tag {
+  flex: none;
+}
+.profile-rank-growth-score-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+.profile-rank-growth-level {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  color: var(--color-primary-text);
+  font-variant-numeric: tabular-nums;
+}
+.profile-rank-growth-points {
+  padding-bottom: 3px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.profile-rank-growth-track {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-text-secondary) 16%, transparent);
+}
+.profile-rank-growth-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+}
+.profile-rank-growth-remaining {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+.profile-rank-growth-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+}
+.profile-rank-growth-facts > div {
+  min-width: 0;
+}
+.profile-rank-growth-facts dd {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-main);
+  overflow-wrap: anywhere;
+}
+.profile-rank-tabs {
+  width: 100%;
+}
+.profile-rank-own-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  background: var(--control-muted-bg);
+}
+.profile-rank-own-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.profile-rank-own-item.is-right {
+  align-items: flex-end;
+  text-align: right;
+}
+.profile-rank-own-item span {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+.profile-rank-own-item strong {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--color-primary-text);
+  font-variant-numeric: tabular-nums;
+}
+.profile-rank-own-item.is-right strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-main);
+}
+.profile-rank-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  background: var(--control-muted-bg);
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.profile-rank-error p {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.profile-rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 160px;
+  max-height: clamp(160px, calc(100vh - 480px), 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.profile-rank-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 120px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+.profile-rank-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  flex: none;
+}
+.profile-rank-number {
+  width: 28px;
+  flex: none;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.profile-rank-number.is-top {
+  color: var(--color-primary-text);
+}
+.profile-rank-avatar {
+  flex: none;
+  border-radius: 999px;
+}
+.profile-rank-user {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.profile-rank-user strong {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-main);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.profile-rank-user span {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+.profile-rank-points {
+  flex: none;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-main);
+  font-variant-numeric: tabular-nums;
+}
+.profile-rank-spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 2px solid color-mix(in srgb, var(--color-text-secondary) 28%, transparent);
+  border-top-color: var(--color-primary);
+  border-radius: 999px;
+  animation: profile-rank-spin 0.75s linear infinite;
+}
+.profile-rank-spinner.is-small {
+  width: 14px;
+  height: 14px;
+}
+@keyframes profile-rank-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.profile-rank-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+.profile-rank-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.profile-rank-page-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-control);
+  color: var(--icon-main);
+}
+.profile-rank-page-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.profile-rank-page-number {
+  min-width: 18px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.profile-membership-growth {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.profile-membership-growth-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--color-primary) 8%, transparent);
+}
+.profile-membership-growth-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.profile-membership-growth-score {
+  font-size: 36px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+  color: var(--color-primary-text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.profile-membership-growth-caption {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.profile-membership-growth-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 0;
+}
+.profile-membership-growth-facts > div {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.profile-membership-growth-facts dt {
+  flex: none;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.profile-membership-growth-facts dd {
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-main);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.profile-membership-growth-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
 </style>
 
 <style>
 .dialog-content.profile-grade-dialog {
-  width: min(400px, 92vw);
-  max-height: min(720px, calc(100vh - 108px));
-  padding-top: 26px;
-  padding-bottom: 28px;
+  width: min(600px, 92vw);
+  max-height: min(760px, calc(100vh - 96px));
+  padding-top: 24px;
+  padding-bottom: 24px;
   overflow: hidden;
 }
 .dialog-content.profile-grade-dialog .dialog-title {
   font-size: 16px;
 }
-.dialog-content.profile-grade-dialog .profile-grade-description {
-  margin: 0 0 14px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--color-text-secondary);
-}
 .dialog-content.profile-grade-dialog .dialog-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   overflow: hidden;
 }
-.dialog-content.profile-grade-dialog .rolling-number {
-  display: inline-block;
-  font-variant-numeric: tabular-nums;
+.dialog-content.profile-membership-growth-dialog {
+  width: min(460px, 92vw);
+  max-height: min(760px, calc(100vh - 96px));
+  padding-top: 24px;
+  padding-bottom: 24px;
+}
+.dialog-content.profile-membership-growth-dialog .dialog-title {
+  font-size: 16px;
 }
 .vip-expire-popover.echo-popover-content {
   padding: 12px 14px;

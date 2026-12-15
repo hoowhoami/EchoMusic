@@ -273,6 +273,25 @@ export function getBatchUnionVipinfo(useridlist: Array<string | number>) {
 }
 
 /**
+ * 概念版听歌等级榜（全球年榜 rank_type=2 / 省月榜=3 / 市周榜=4）。
+ */
+export interface ConceptListeningRankParams {
+  rankType: 2 | 3 | 4;
+  page?: number;
+  pageSize?: number;
+}
+
+export function getConceptListeningRank(params: ConceptListeningRankParams) {
+  return request.get('/youth/listen/level/rank', {
+    params: {
+      rank_type: params.rankType,
+      page: params.page ?? 1,
+      page_size: params.pageSize ?? 30,
+    },
+  });
+}
+
+/**
  * 获取当前账号好友列表。
  */
 export function getUserFriends() {
