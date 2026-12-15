@@ -27,9 +27,7 @@ const flush = async () => {
 };
 
 function fixture(t, storeOverrides = {}) {
-  const hooks = Object.fromEntries(
-    ['onBeforeUnmount'].map((key) => [key, []]),
-  );
+  const hooks = Object.fromEntries(['onBeforeUnmount'].map((key) => [key, []]));
   const calls = {
     dismiss: 0,
     reset: 0,
@@ -212,9 +210,7 @@ test('manual step seeds form fields and keeps results hidden after edits', async
   assert.equal(f.view.manualAlbum.value, 'Seeded Album');
 
   f.view.handleManualSearch();
-  assert.deepEqual(f.calls.searchManual, [
-    { title: 'Seeded Title', artist: 'Seeded Artist' },
-  ]);
+  assert.deepEqual(f.calls.searchManual, [{ title: 'Seeded Title', artist: 'Seeded Artist' }]);
   assert.equal(f.view.manualShowResults.value, true);
   f.view.handleManualInput();
   assert.equal(f.view.manualShowResults.value, false);
@@ -242,8 +238,14 @@ test('pick handlers call picker and delegate to store selection actions', async 
 test('row labels mirror Next upload states', (t) => {
   const f = fixture(t, { isFileMatched: () => true });
   const row = (state) => ({ state, instant: false, error: '', title: '', name: '' });
-  assert.equal(f.view.rowStateLabel({ ...row('success'), instant: false, match: {} }), '成功 · 已关联曲库');
-  assert.equal(f.view.rowStateLabel({ ...row('success'), instant: true, match: {} }), '秒传成功 · 已关联曲库');
+  assert.equal(
+    f.view.rowStateLabel({ ...row('success'), instant: false, match: {} }),
+    '成功 · 已关联曲库',
+  );
+  assert.equal(
+    f.view.rowStateLabel({ ...row('success'), instant: true, match: {} }),
+    '秒传成功 · 已关联曲库',
+  );
   assert.equal(f.view.rowStateLabel(row('failed')), '失败');
   assert.equal(f.view.rowStateLabel(row('matching')), '匹配中');
   assert.equal(f.view.rowStateLabel(row('uploading')), '上传中');

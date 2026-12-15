@@ -194,10 +194,7 @@ test('scan ignores unsupported extensions, dedupes canonical paths and truncates
   ]);
   const f = fixture(t);
   const auto = await f.scan([audioA, text, audioA, audioB]);
-  assert.deepEqual(
-    auto.files.map((row) => row.name).sort(),
-    ['a.mp3', 'b.flac'],
-  );
+  assert.deepEqual(auto.files.map((row) => row.name).sort(), ['a.mp3', 'b.flac']);
   const manual = await f.scan([audioA, audioB], false, true);
   assert.equal(manual.files.length, 1);
 });
@@ -214,10 +211,7 @@ test('folder scan recurses, skips hidden entries and ignores non-audio files', a
   const f = fixture(t);
   const result = await f.scan([directory], true, false, 'folder-job');
   assert.equal(result.canceled, false);
-  assert.deepEqual(
-    result.files.map((row) => row.name).sort(),
-    ['a.mp3', 'b.flac'],
-  );
+  assert.deepEqual(result.files.map((row) => row.name).sort(), ['a.mp3', 'b.flac']);
 });
 
 test('empty and oversized files become failed rows without being hashed', async (t) => {
@@ -336,10 +330,9 @@ test('check-upload-file validates size and modification time snapshots', async (
   const later = new Date(stat.mtimeMs + 2000);
   await fs.utimes(filePath, later, later);
   assert.deepEqual(await f.checkFile(snapshot), { ok: false });
-  assert.deepEqual(
-    await f.checkFile({ ...snapshot, path: path.join(directory, 'gone.mp3') }),
-    { ok: false },
-  );
+  assert.deepEqual(await f.checkFile({ ...snapshot, path: path.join(directory, 'gone.mp3') }), {
+    ok: false,
+  });
 });
 
 test('real filesystem scan and part reads reconstruct exact bytes', async (t) => {
