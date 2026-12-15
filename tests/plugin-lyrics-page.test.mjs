@@ -32,7 +32,7 @@ const stubs = {
   '@/utils/cover':
     'export const resolveCoverDisplayUrl = (url, size = 400) => String(url ?? "").replace("{size}", String(size));',
   '@/utils/coverTrim':
-    'export const resolveTrimmedCoverUrl = async (url) => ({ url, objectUrl: false });',
+    'export const resolveTrimmedCoverUrl = (...args) => fixture.coverTrim(...args);',
 };
 const realComponents = new Set(['LyricPage.vue', 'LyricPageTitlebar.vue', 'OverlayHeader.vue']);
 const bundle = await build({
@@ -158,6 +158,7 @@ function setupFixture(t) {
     oldDocument = globalThis.document;
   const cleanups = [];
   fixture.cleanups = cleanups;
+  fixture.coverTrim = async (url) => ({ url, objectUrl: false });
   globalThis.window = {
     electron: { platform: 'linux' },
     setTimeout,
@@ -604,4 +605,57 @@ test('full cover layout stays stable while a switched track is loading lyrics', 
   fixture.lyric.displayLines = [];
   await flush();
   assert.equal(props(), false);
+});
+
+test('unmount during cover trim revokes late object URL instead of writing state', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const pending = [];
+  fixture.coverTrim = (url, options) => {
+    let resolve;
+    const promise = new Promise((res) => (resolve = res));
+    pending.push({ url, signal: options?.signal, resolve });
+    return promise;
+  };
+  const tree = node('root');
+  const app = renderer.createApp(api.Page);
+  app.component('Icon', { render: () => h('icon') });
+  app.mount(tree);
+  let unmounted = false;
+  const unmount = () => {
+    if (unmounted) return;
+    unmounted = true;
+    app.unmount();
+  };
+  fixture.cleanups.push(unmount);
+  await flush();
+  assert.ok(pending.length >= 1, '挂载后应发起封面裁边请求');
+  const last = pending.at(-1);
+  assert.equal(last.signal.aborted, false);
+  const revoked = [];
+  const originalRevoke = URL.revokeObjectURL;
+  URL.revokeObjectURL = (value) => revoked.push(value);
+  t.after(() => {
+    URL.revokeObjectURL = originalRevoke;
+  });
+  unmount();
+  assert.equal(last.signal.aborted, true, '卸载应中止进行中的裁边请求');
+  last.resolve({ url: 'blob:late-trim', objectUrl: true });
+  await flush();
+  assert.deepEqual(revoked, ['blob:late-trim']);
+  assert.ok(
+    !flatten(tree).some((el) => el.type === 'img' && el.props.src === 'blob:late-trim'),
+    '卸载后不得再把迟到的裁边结果写入展示地址',
+  );
 });

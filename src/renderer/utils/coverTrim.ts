@@ -202,7 +202,7 @@ export async function resolveTrimmedCoverUrl(
     });
     canvas.width = canvas.height = 0;
     output.width = output.height = 0;
-    if (!blob) return { url: sourceUrl, objectUrl: false };
+    if (!blob || options.signal?.aborted) return { url: sourceUrl, objectUrl: false };
     return { url: URL.createObjectURL(blob), objectUrl: true };
   } catch {
     return { url: sourceUrl, objectUrl: false };

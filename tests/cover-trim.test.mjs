@@ -119,3 +119,84 @@ test('非浏览器环境下裁边直接回退原图地址', async () => {
     objectUrl: false,
   });
 });
+
+test('toBlob 完成前被 abort 时不创建对象 URL 并回退原图', async () => {
+  const width = 64;
+  const height = 100;
+  const imageData = makeImage(width, height, (x, y) => {
+    if (y < 20 || y >= 80) return [0, 0, 0];
+    return [(x * 7 + y * 13) % 256, (x * 3 + y * 29) % 256, (x * 11 + y * 17) % 256];
+  });
+  const controller = new AbortController();
+  const originalImage = globalThis.Image;
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const originalCreateObjectURL = URL.createObjectURL;
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+  let createdUrls = 0;
+  const canvases = [];
+  class FakeImage {
+    naturalWidth = width;
+    naturalHeight = height;
+    crossOrigin = '';
+    decoding = '';
+    onload = null;
+    onerror = null;
+    set src(value) {
+      this._src = value;
+      queueMicrotask(() => this.onload?.());
+    }
+    get src() {
+      return this._src;
+    }
+  }
+  globalThis.Image = FakeImage;
+  globalThis.window = {
+    setTimeout: (...args) => setTimeout(...args),
+    clearTimeout: (...args) => clearTimeout(...args),
+  };
+  globalThis.document = {
+    createElement: () => {
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          drawImage() {},
+          getImageData: () => ({ data: imageData }),
+        }),
+        toBlob: (callback) => {
+          // 模拟 toBlob 异步完成期间组件卸载/切换触发了 abort；回调仍会拿到 Blob。
+          controller.abort();
+          callback({ size: 1 });
+        },
+      };
+      canvases.push(canvas);
+      return canvas;
+    },
+  };
+  URL.createObjectURL = () => {
+    createdUrls++;
+    return 'blob:trimmed';
+  };
+  URL.revokeObjectURL = () => {};
+  try {
+    const result = await resolveTrimmedCoverUrl('https://example.com/cover.jpg', {
+      signal: controller.signal,
+    });
+    assert.deepEqual(result, { url: 'https://example.com/cover.jpg', objectUrl: false });
+    assert.equal(createdUrls, 0);
+    assert.deepEqual(
+      canvases.map((canvas) => [canvas.width, canvas.height]),
+      [
+        [0, 0],
+        [0, 0],
+      ],
+    );
+  } finally {
+    globalThis.Image = originalImage;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  }
+});

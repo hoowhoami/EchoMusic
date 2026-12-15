@@ -258,7 +258,9 @@ const fullCoverBackdropVisible = computed(() => fullCoverLayout.value && !isClea
 let fullCoverTrimSeq = 0;
 let fullCoverTrimAbort: AbortController | null = null;
 let fullCoverObjectUrl: string | null = null;
+// 作废正在进行的裁边任务（含卸载场景），避免迟到的 Promise 回写状态或泄漏对象 URL。
 const releaseFullCoverTrim = () => {
+  fullCoverTrimSeq++;
   fullCoverTrimAbort?.abort();
   fullCoverTrimAbort = null;
   if (fullCoverObjectUrl) {
@@ -269,8 +271,8 @@ const releaseFullCoverTrim = () => {
 watch(
   [fullCoverBackdropUrl, fullCoverConditionsMet, isClearWallpaper],
   ([url, conditionsMet, clearWallpaper]) => {
-    const seq = ++fullCoverTrimSeq;
     releaseFullCoverTrim();
+    const seq = fullCoverTrimSeq;
     fullCoverDisplayUrl.value = '';
     fullCoverImgLoaded.value = false;
     fullCoverImgFailed.value = false;
