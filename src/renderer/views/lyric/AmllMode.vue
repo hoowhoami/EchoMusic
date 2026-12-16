@@ -41,6 +41,66 @@ const { settings } = useLyricSkin<LyricSkinConfigAmll>(
   LYRIC_SKIN_AMLL_DEFAULTS,
 );
 
+// 外层保持固定命中区域，仅内层封面形变，避免边缘缩小后反复触发进出事件。
+const coverSurfaceRef = ref<HTMLElement | null>(null);
+const COVER_PRESSURE_ENTER_MS = 240;
+let coverPressureFollowAt: number | null = null;
+
+const resetCoverPressure = () => {
+  coverPressureFollowAt = null;
+  const surface = coverSurfaceRef.value;
+  if (!surface) return;
+  surface.removeAttribute('data-pressed');
+  surface.removeAttribute('data-pressure-phase');
+  surface.style.removeProperty('--amll-cover-rotate-x');
+  surface.style.removeProperty('--amll-cover-rotate-y');
+};
+
+const updateCoverPressure = (event: PointerEvent, phase: 'enter' | 'move') => {
+  // 压力由悬停模拟，不依赖按键或设备 pressure；触摸滚动不触发。
+  if (
+    event.pointerType !== 'mouse' ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ) {
+    resetCoverPressure();
+    return;
+  }
+  const surface = coverSurfaceRef.value;
+  const host = event.currentTarget as HTMLElement | null;
+  if (!surface || !host) return;
+  const rect = host.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {
+    resetCoverPressure();
+    return;
+  }
+  const x = Math.max(-1, Math.min(1, ((event.clientX - rect.left) / rect.width) * 2 - 1));
+  const y = Math.max(-1, Math.min(1, ((event.clientY - rect.top) / rect.height) * 2 - 1));
+  // 指针所在一侧向远离视点的方向下压；直接写视觉层，不唤醒歌词引擎或常驻帧循环。
+  surface.style.setProperty('--amll-cover-rotate-x', `${-y * 7}deg`);
+  surface.style.setProperty('--amll-cover-rotate-y', `${x * 7}deg`);
+  surface.setAttribute('data-pressed', '');
+  surface.setAttribute('data-pressure-phase', phase);
+};
+
+const handleCoverPointerEnter = (event: PointerEvent) => {
+  coverPressureFollowAt = performance.now() + COVER_PRESSURE_ENTER_MS;
+  updateCoverPressure(event, 'enter');
+};
+
+const handleCoverPointerMove = (event: PointerEvent) => {
+  if (coverPressureFollowAt === null) {
+    handleCoverPointerEnter(event);
+    return;
+  }
+  // 进入后坐标始终立即更新，但最初的移动事件不抢占慢速下压；进入段结束后再快速跟随。
+  // 这里只区分过渡速率，没有延迟事件处理，也无需定时器或额外帧循环。
+  updateCoverPressure(event, performance.now() < coverPressureFollowAt ? 'enter' : 'move');
+};
+
+const handleCoverVisibilityChange = () => {
+  if (document.hidden) resetCoverPressure();
+};
+
 // 与 LyricScroller 共用的全局歌词过滤配置
 const lyricFilterConfig = computed(() => ({
   enabled: settingStore.lyricFilterEnabled,
@@ -281,6 +341,8 @@ const initializePlayer = () => {
 };
 
 onMounted(() => {
+  window.addEventListener('blur', resetCoverPressure);
+  document.addEventListener('visibilitychange', handleCoverVisibilityChange);
   openingOverlay = playerAreaRef.value?.closest<HTMLElement>('.lyric-overlay-host') ?? null;
   // Cover geometry is ready now. Do not make entry wait for all lyric word DOM:
   // first let the page/cover animation start and paint, then build the engine.
@@ -292,6 +354,9 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('blur', resetCoverPressure);
+  document.removeEventListener('visibilitychange', handleCoverVisibilityChange);
+  resetCoverPressure();
   cancelInitialization?.();
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   disposePageFreeze?.();
@@ -413,17 +478,26 @@ const playerAreaStyle = computed(() => ({
   <div class="amll-mode">
     <!-- 左侧：封面 + 歌曲信息（复刻 Apple Music 歌词页结构） -->
     <section class="amll-side">
-      <div class="amll-cover-wrapper" data-lyric-cover>
-        <DynamicAlbumCover
-          :enabled="settings.dynamicAlbumCover"
-          :url="currentTrack?.coverUrl"
-          :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
-          :album-id="currentTrack?.albumId"
-          :active="playerStore.isPlaying"
-          :size="800"
-          :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
-          class="amll-cover-img"
-        />
+      <div
+        class="amll-cover-wrapper"
+        data-lyric-cover
+        @pointerenter="handleCoverPointerEnter"
+        @pointermove="handleCoverPointerMove"
+        @pointerleave="resetCoverPressure"
+        @pointercancel="resetCoverPressure"
+      >
+        <div ref="coverSurfaceRef" class="amll-cover-surface">
+          <DynamicAlbumCover
+            :enabled="settings.dynamicAlbumCover"
+            :url="currentTrack?.coverUrl"
+            :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
+            :album-id="currentTrack?.albumId"
+            :active="playerStore.isPlaying"
+            :size="800"
+            :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
+            class="amll-cover-img"
+          />
+        </div>
       </div>
       <div class="amll-song-info">
         <h1 class="amll-song-title">{{ currentTrack?.name || '未在播放' }}</h1>
@@ -472,8 +546,41 @@ const playerAreaStyle = computed(() => ({
   width: clamp(220px, 80%, 380px);
   aspect-ratio: 1;
   border-radius: var(--radius-media);
+}
+
+.amll-cover-surface {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
   overflow: hidden;
+  pointer-events: none;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
+  transform: perspective(900px) translateZ(0) rotateX(0deg) rotateY(0deg) scale(1);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms ease;
+}
+
+.amll-cover-surface[data-pressed] {
+  transform: perspective(900px) translateZ(-12px) rotateX(var(--amll-cover-rotate-x, 0deg))
+    rotateY(var(--amll-cover-rotate-y, 0deg)) scale(0.97);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+.amll-cover-surface[data-pressed][data-pressure-phase='move'] {
+  transition-duration: 120ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .amll-cover-surface,
+  .amll-cover-surface[data-pressed] {
+    transform: none;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
+    transition: none;
+  }
 }
 
 .amll-cover-img {
