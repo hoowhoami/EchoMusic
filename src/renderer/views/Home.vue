@@ -373,10 +373,10 @@ const handleRejectAgreement = () => {
 
 <template>
   <PageScrollContainer class="home-view-container">
-    <div class="home-view px-6 pt-4 pb-10">
+    <div class="home-view pt-4 pb-10">
       <div class="home-header motion-section-enter">
-        <div class="text-[22px] font-semibold tracking-tight text-text-main">{{ greeting }}</div>
-        <div class="text-[12px] text-text-secondary mt-1">由此开启好心情 ~</div>
+        <div class="home-greeting">{{ greeting }}</div>
+        <div class="home-subtitle">由此开启好心情 ~</div>
       </div>
 
       <div class="home-feature-row motion-section-enter" style="--motion-order: 1">
@@ -573,13 +573,32 @@ const handleRejectAgreement = () => {
 <style scoped>
 @reference "@/style.css";
 
+.home-view {
+  padding-inline: 24px;
+}
+
 .home-header {
   margin-bottom: 28px;
 }
 
+.home-greeting {
+  font-size: clamp(18px, calc(12px + 1.2vw), 22px);
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-text-main);
+  overflow-wrap: anywhere;
+}
+
+.home-subtitle {
+  margin-top: 4px;
+  font-size: clamp(10.5px, calc(9px + 0.35vw), 12px);
+  color: var(--color-text-secondary);
+}
+
 .home-feature-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 16px;
   margin-bottom: 32px;
 }
@@ -588,6 +607,7 @@ const handleRejectAgreement = () => {
   display: flex;
   align-items: center;
   gap: 14px;
+  min-width: 0;
   height: 72px;
   padding: 0 18px;
   border-radius: var(--radius-card);
@@ -603,13 +623,14 @@ const handleRejectAgreement = () => {
 .feature-icon {
   width: 44px;
   height: 44px;
+  flex: 0 0 auto;
   border-radius: var(--radius-media);
   display: flex;
   align-items: center;
   justify-content: center;
   color: #fff;
   font-weight: 700;
-  font-size: 14px;
+  font-size: clamp(11px, calc(10px + 0.35vw), 14px);
 }
 
 .gradient-primary {
@@ -626,26 +647,37 @@ const handleRejectAgreement = () => {
 
 .feature-meta {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  overflow: hidden;
 }
 
 .feature-title {
-  font-size: 14px;
+  max-width: 100%;
+  font-size: clamp(12px, calc(10px + 0.45vw), 14px);
   font-weight: 600;
   color: var(--color-text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .feature-sub {
-  font-size: 12px;
+  max-width: 100%;
+  font-size: clamp(10px, calc(8.5px + 0.35vw), 12px);
   font-weight: 500;
   color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .feature-action {
   width: 30px;
   height: 30px;
+  flex: 0 0 auto;
   border-radius: var(--radius-control);
   display: flex;
   align-items: center;
@@ -662,13 +694,16 @@ const handleRejectAgreement = () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   margin-bottom: 16px;
 }
 
 .section-title {
-  font-size: 15px;
+  font-size: clamp(13px, calc(11px + 0.45vw), 15px);
   font-weight: 600;
   color: var(--color-text-main);
+  white-space: nowrap;
 }
 
 .playlist-source-tabs {
@@ -700,8 +735,9 @@ const handleRejectAgreement = () => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: clamp(11px, calc(9.5px + 0.3vw), 12px);
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .style-recommend-panel {
@@ -724,7 +760,7 @@ const handleRejectAgreement = () => {
   align-items: center;
   gap: 6px;
   color: var(--color-text-secondary);
-  font-size: 12px;
+  font-size: clamp(11px, calc(9.5px + 0.3vw), 12px);
   font-weight: 600;
 }
 
@@ -760,7 +796,7 @@ const handleRejectAgreement = () => {
   border-radius: var(--radius-control);
   padding: 0 12px;
   border: 1px solid transparent;
-  font-size: 12px;
+  font-size: clamp(11px, calc(9.5px + 0.3vw), 12px);
   font-weight: 700;
   color: var(--color-text-secondary);
   border-color: var(--content-panel-border);
@@ -800,6 +836,39 @@ const handleRejectAgreement = () => {
 
 .style-song-grid :deep(.song-card:hover) {
   background: var(--row-hover-bg);
+}
+
+@media (max-width: 720px) {
+  .home-view {
+    padding-inline: 16px;
+  }
+
+  .home-header {
+    margin-bottom: 20px;
+  }
+
+  .home-feature-row {
+    margin-bottom: 24px;
+  }
+
+  .home-feature-card {
+    gap: 10px;
+    height: 64px;
+    padding: 0 12px;
+  }
+
+  .feature-action {
+    width: 26px;
+    height: 26px;
+  }
+
+  .home-section {
+    margin-top: 26px;
+  }
+
+  .style-recommend-section {
+    margin-top: 22px;
+  }
 }
 
 @media (max-width: 820px) {

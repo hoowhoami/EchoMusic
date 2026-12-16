@@ -608,7 +608,9 @@ onUnmounted(() => {
       class="player-bar w-full flex items-center justify-between gap-3 select-none no-drag transition-all duration-300"
     >
       <!-- 1. 左侧：歌曲信息 - 弹性增长 -->
-      <div class="flex-1 flex items-center gap-3 min-w-30 max-w-[320px] overflow-hidden">
+      <div
+        class="player-bar-info flex-1 flex items-center gap-3 min-w-30 max-w-[320px] overflow-hidden"
+      >
         <div
           data-player-cover
           class="relative w-14 h-14 shrink-0 cursor-pointer group rounded-media overflow-hidden bg-[var(--control-muted-bg)]"
@@ -724,7 +726,7 @@ onUnmounted(() => {
       <!-- 2. 中间：播放控制 & 进度条 - 核心弹性区域 -->
       <div
         ref="centerAreaRef"
-        class="flex-[1.5] flex flex-col items-center justify-center gap-1 min-w-37.5"
+        class="player-bar-center flex-[1.5] flex flex-col items-center justify-center gap-1 min-w-37.5"
       >
         <div class="player-bar-action-strip flex items-center justify-center gap-1.5 h-10">
           <template v-for="item in centerPlayerBarActions" :key="item.key">
@@ -791,7 +793,7 @@ onUnmounted(() => {
       <!-- 3. 右侧：功能选项 - 弹性增长 -->
       <div
         ref="rightActionsRef"
-        class="player-actions player-bar-action-strip flex-1 flex justify-end items-center gap-1 min-w-30 max-w-[320px]"
+        class="player-bar-actions player-actions player-bar-action-strip flex-1 flex justify-end items-center gap-1 min-w-30 max-w-[320px]"
       >
         <template v-for="item in rightPlayerBarActions" :key="item.key">
           <PlayModePopover v-if="item.component === 'play-mode'" />
@@ -895,6 +897,29 @@ onUnmounted(() => {
   transition:
     background-color 0.3s ease,
     border-color 0.3s ease;
+}
+
+.player-bar-container {
+  container-type: inline-size;
+  container-name: player-bar;
+}
+
+/* 极窄可用宽度（如窄窗口展开侧边栏）：隐藏左侧歌曲信息，避免三栏最小宽度把右侧操作区挤出窗口；
+   对应操作会按现有容量算法自动收进「更多」菜单。 */
+@container player-bar (max-width: 430px) {
+  .player-bar {
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .player-bar-info {
+    display: none;
+  }
+  .player-bar-center {
+    min-width: 0;
+  }
+  .player-bar-actions {
+    min-width: 0;
+  }
 }
 
 .player-actions {
