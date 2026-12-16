@@ -55,7 +55,10 @@ import {
   parseDspPreset,
   type DspPresetBank,
 } from '../../shared/dspProviderSettings';
-import type { LyricPageBackgroundStyle } from '../../shared/lyricPageBackground';
+import {
+  isLyricPageBackgroundStyleConflict,
+  type LyricPageBackgroundStyle,
+} from '../../shared/lyricPageBackground';
 
 /** 本地快捷键中不随平台变化的部分 */
 const COMMON_DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
@@ -361,6 +364,18 @@ export const useSettingStore = defineStore('setting', {
             state.windowBackgroundActiveEnabled,
             state.windowBackgroundActiveFrosted,
           ),
+    /**
+     * 背景样式与窗口透明/毛玻璃效果冲突：透明度大于 95 或开启窗口毛玻璃时禁用背景样式调节。
+     * 毛玻璃同时参考主题偏好与实际生效状态，避免全屏封面临时挂起窗口效果期间漏判。
+     */
+    lyricPageBackgroundStyleConflict(): boolean {
+      const themeStore = useThemeStore();
+      return isLyricPageBackgroundStyleConflict(
+        themeStore.windowTransparency,
+        themeStore.activePreferences.windowFrosted === true ||
+          this.effectiveWindowBackground.frosted,
+      );
+    },
     windowBackgroundRestartRequired: (state) => state.windowBackgroundNeedsRestart,
     /** Transition mode guarded against unknown persisted values. */
     effectiveTrackTransitionMode: (state): TrackTransitionMode =>

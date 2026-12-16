@@ -23,6 +23,7 @@ import {
 import type { LyricSkin } from '@/plugins/lyricsPage';
 import { iconChevronLeft, iconMusic, iconSettings } from '@/icons';
 import {
+  LYRIC_PAGE_BACKGROUND_CONFLICT_HINT,
   LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS,
   resolveLyricPageBackground,
   type LyricPageBackgroundStyle,
@@ -107,6 +108,7 @@ const resolvedBackgroundStyle = computed(
 );
 
 const updateBackgroundStyle = (value: string | number | (string | number)[]) => {
+  if (settingStore.lyricPageBackgroundStyleConflict) return;
   settingStore.lyricPageBackgroundStyle = value as LyricPageBackgroundStyle;
 };
 
@@ -227,15 +229,25 @@ const cardStyle = (skin: LyricSkin, index: number) => {
         <div class="settings-body">
           <!-- 换肤：皮肤列表 -->
           <template v-if="view === 'skins'">
-            <div v-if="showBackgroundStyleRow" class="background-style-row">
-              <span class="background-style-label">背景样式</span>
-              <Select
-                :model-value="resolvedBackgroundStyle"
-                :options="LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS"
-                aria-label="背景样式"
-                class="background-style-select"
-                @update:model-value="updateBackgroundStyle($event)"
-              />
+            <div v-if="showBackgroundStyleRow" class="background-style-section">
+              <div class="background-style-row">
+                <span class="background-style-label">背景样式</span>
+                <Select
+                  :model-value="resolvedBackgroundStyle"
+                  :options="LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS"
+                  :disabled="settingStore.lyricPageBackgroundStyleConflict"
+                  aria-label="背景样式"
+                  class="background-style-select"
+                  @update:model-value="updateBackgroundStyle($event)"
+                />
+              </div>
+              <p
+                v-if="settingStore.lyricPageBackgroundStyleConflict"
+                class="background-style-conflict"
+                role="status"
+              >
+                {{ LYRIC_PAGE_BACKGROUND_CONFLICT_HINT }}
+              </p>
             </div>
             <div class="skin-groups">
               <div v-for="group in skinGroups" :key="group.key" class="skin-group">
@@ -424,12 +436,23 @@ const cardStyle = (skin: LyricSkin, index: number) => {
 }
 
 /* 换肤面板 */
+.background-style-section {
+  padding-bottom: 12px;
+}
+
 .background-style-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 2px 2px 12px;
+  padding: 2px 2px 0;
+}
+
+.background-style-conflict {
+  margin: 6px 2px 0;
+  color: var(--state-warning);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .background-style-label {

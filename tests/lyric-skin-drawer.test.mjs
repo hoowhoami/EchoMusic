@@ -187,6 +187,7 @@ function setup(t) {
     lyricPageBackgroundStyle: 'solid',
     lyricPageBackgroundBlur: false,
     lyricPageBackgroundRhythm: false,
+    lyricPageBackgroundStyleConflict: false,
   });
   fixture.skins = reactive([
     makeSkin({ key: 'host:cover', title: '封面' }),
@@ -237,6 +238,25 @@ function setup(t) {
 afterEach(() => {
   fixture.skins = [];
   fixture.settings = {};
+});
+
+test('背景样式在透明度过高或开启毛玻璃时禁用并提示功能冲突', async (t) => {
+  const { tree } = setup(t);
+  await flush();
+  const styleSelect = () =>
+    findAll(tree, (item) => item.type === 'Select' && item.props['aria-label'] === '背景样式')[0];
+  assert.equal(styleSelect().props.disabled, false);
+  assert.equal(textOf(tree).includes('功能冲突'), false);
+
+  fixture.settings.lyricPageBackgroundStyleConflict = true;
+  await flush();
+  assert.equal(styleSelect().props.disabled, true, '冲突时背景样式下拉应禁用');
+  assert.equal(textOf(tree).includes('功能冲突'), true, '冲突时应展示提示');
+
+  // 禁用期间即使触发更新也不能改写样式
+  fixture.settings.lyricPageBackgroundStyle = 'solid';
+  styleSelect().props['onUpdate:modelValue']('flow');
+  assert.equal(fixture.settings.lyricPageBackgroundStyle, 'solid');
 });
 
 test('gears open any skin settings without switching the selected skin', async (t) => {

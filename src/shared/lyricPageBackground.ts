@@ -123,3 +123,19 @@ export const resolveLyricPageBackground = (
     animated: isAnimatedLyricPageBackgroundStyle(style),
   };
 };
+
+/** 背景样式与窗口透明/毛玻璃效果冲突时展示给用户的提示。 */
+export const LYRIC_PAGE_BACKGROUND_CONFLICT_HINT =
+  '窗口透明度大于 95 或已开启窗口毛玻璃时，与背景样式功能冲突，暂不可调节';
+
+/**
+ * 播放页背景样式是否因窗口透明/毛玻璃设置而不可调节：
+ * 透明度大于 95（严格大于）或开启窗口毛玻璃任一条件满足即冲突。
+ */
+export const isLyricPageBackgroundStyleConflict = (
+  windowTransparency: unknown,
+  frosted: unknown,
+): boolean => {
+  const transparency = Number(windowTransparency);
+  return (Number.isFinite(transparency) && transparency > 95) || frosted === true;
+};

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   isAnimatedLyricPageBackgroundStyle,
+  isLyricPageBackgroundStyleConflict,
   LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS,
   normalizeLyricPageBackgroundFps,
   normalizeLyricPageBackgroundStyle,
@@ -92,4 +93,12 @@ test('默认参数与 next 一致：60 帧、暂停不冻结、低频脉动关�
   assert.equal(resolveLyricPageBackground({ freezeOnPause: true }).freezeOnPause, true);
   assert.equal(resolveLyricPageBackground({ bassPulse: true }).bassPulse, true);
   assert.equal(resolveLyricPageBackground({ style: 'flow' }).animated, true);
+});
+
+test('背景样式冲突判定：透明度严格大于 95 或开启毛玻璃任一满足', () => {
+  assert.equal(isLyricPageBackgroundStyleConflict(95, false), false);
+  assert.equal(isLyricPageBackgroundStyleConflict(96, false), true);
+  assert.equal(isLyricPageBackgroundStyleConflict(100, false), true);
+  assert.equal(isLyricPageBackgroundStyleConflict(0, true), true);
+  assert.equal(isLyricPageBackgroundStyleConflict(50, false), false);
 });
