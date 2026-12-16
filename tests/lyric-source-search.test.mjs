@@ -10,6 +10,7 @@ import * as pinia from 'pinia';
 import * as offset from '../src/shared/lyricOffset.ts';
 import * as persistence from '../src/shared/storePersistence.ts';
 import * as opencc from '../src/shared/opencc.ts';
+import * as lyrics from '../src/shared/lyrics.ts';
 import { createEmbeddedMetadataCompleter } from '../src/renderer/stores/player/embeddedMetadata.ts';
 
 const require = createRequire(import.meta.url);
@@ -240,6 +241,7 @@ function dialogFixture(t, overrides = {}, propOverrides = {}) {
     },
     '@/icons': {},
     '../../../shared/embeddedMetadata': embeddedTags,
+    '../../../shared/lyrics': lyrics,
   });
   const props = vue.reactive({
     open: true,
