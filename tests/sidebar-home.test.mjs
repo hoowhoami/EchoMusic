@@ -74,13 +74,47 @@ const pluginEntry = (options = {}) => ({
   title: '插件首页',
   ...options,
 });
-const baseLayout = (shortcutKeys) => ({ ...layout.emptySidebarLayout(), shortcutKeys });
+const baseLayout = (shortcutKeys) => ({
+  ...layout.emptySidebarLayout(),
+  shortcutDefaultsVersion: layout.SHORTCUT_DEFAULTS_VERSION,
+  shortcutKeys,
+});
 
 test('default cards are removable and minimum fallback does not reinsert both required cards', () => {
   assert.deepEqual(layout.normalizeShortcutKeys(['ranking']), ['ranking']);
   assert.deepEqual(layout.normalizeShortcutKeys(['explore', 'explore']), ['explore']);
   assert.deepEqual(layout.normalizeShortcutKeys([]), ['home']);
-  assert.deepEqual(layout.normalizeShortcutKeys(undefined), ['home', 'explore']);
+  assert.deepEqual(layout.normalizeShortcutKeys(undefined), [
+    'home',
+    'explore',
+    'playlist-categories',
+    'new-song',
+    'artist-recommendations',
+  ]);
+});
+
+test('saved shortcuts receive the migrated discovery entries once until defaults version is stamped', () => {
+  assert.deepEqual(layout.resolveShortcutKeys(['home', 'explore'], undefined), [
+    'home',
+    'explore',
+    'playlist-categories',
+    'new-song',
+    'artist-recommendations',
+  ]);
+  assert.deepEqual(
+    layout.resolveShortcutKeys(
+      ['home', 'explore', 'personal-fm', 'recommend'],
+      layout.SHORTCUT_DEFAULTS_VERSION,
+    ),
+    ['home', 'explore', 'personal-fm', 'recommend'],
+  );
+  assert.deepEqual(layout.resolveShortcutKeys(['home', 'explore', 'new-song'], undefined), [
+    'home',
+    'explore',
+    'new-song',
+    'playlist-categories',
+    'artist-recommendations',
+  ]);
 });
 
 test('home follows first card for builtins, resources and plugin actions without skipping it', async () => {

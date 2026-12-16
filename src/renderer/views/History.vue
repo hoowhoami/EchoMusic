@@ -209,6 +209,36 @@ const handlePeriodChange = (value: string | number | Array<string | number>) => 
 
 const pageScrollRef = ref<PageScrollHandle | null>(null);
 const { onTabPointerDown, onTabDoubleClick } = useTabDoubleClickTop(() => pageScrollRef.value);
+const tabsStripRef = ref<HTMLElement | null>(null);
+let tabsResizeObserver: ResizeObserver | null = null;
+
+/** 窄窗口下页签栏横向溢出时的兜底：把当前页签滚入可见区域，避免选中项被裁掉 */
+const revealActiveTab = async () => {
+  await nextTick();
+  const strip = tabsStripRef.value;
+  if (!strip) return;
+  const active = strip.querySelector<HTMLElement>('[role="tab"][data-state="active"]');
+  if (!active) return;
+  const stripRect = strip.getBoundingClientRect();
+  const tabRect = active.getBoundingClientRect();
+  if (tabRect.left < stripRect.left) {
+    strip.scrollLeft -= stripRect.left - tabRect.left;
+  } else if (tabRect.right > stripRect.right) {
+    strip.scrollLeft += tabRect.right - stripRect.right;
+  }
+};
+
+/** 页签栏横向溢出时，把纵向滚轮转换为横向滚动，方便直接滚到被遮住的页签 */
+const handleTabsWheel = (event: WheelEvent) => {
+  const strip = tabsStripRef.value;
+  if (!strip || strip.scrollWidth <= strip.clientWidth) return;
+  if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+  event.preventDefault();
+  strip.scrollLeft += event.deltaY;
+};
+watch(activeTab, () => {
+  void revealActiveTab();
+});
 
 /** 四张续播表各自的行数，用来渲染 tab 角标。 */
 const resumeCounts = computed(() => {
@@ -671,6 +701,13 @@ let unregisterContextMenu: (() => void) | null = null;
 onMounted(() => {
   void historyStore.hydrate();
   syncOnlineSources(true);
+  void revealActiveTab();
+  if (typeof ResizeObserver !== 'undefined') {
+    tabsResizeObserver = new ResizeObserver(() => {
+      void revealActiveTab();
+    });
+    if (tabsStripRef.value) tabsResizeObserver.observe(tabsStripRef.value);
+  }
   unregisterContextMenu = registerSongContextMenuExtension({
     id: 'history-remove-song',
     label: '从播放历史中移除',
@@ -688,6 +725,8 @@ onUnmounted(() => {
   syncOnlineSources(false);
   metadataDisposed = true;
   metadataGeneration++;
+  tabsResizeObserver?.disconnect();
+  tabsResizeObserver = null;
   unregisterContextMenu?.();
   if (animTimer) clearTimeout(animTimer);
 });
@@ -835,46 +874,56 @@ onUnmounted(() => {
         >
           <div class="px-6">
             <div class="border-b border-[var(--border-subtle)]">
-              <div class="flex items-center justify-between h-14">
-                <TabsList
-                  class="bg-transparent border-none gap-8"
-                  @pointerdown="onTabPointerDown"
-                  @dblclick="onTabDoubleClick"
+              <div class="flex items-center justify-between gap-3 h-14">
+                <div
+                  ref="tabsStripRef"
+                  class="history-tabs-strip min-w-0 flex-1"
+                  @wheel="handleTabsWheel"
                 >
-                  <TabsTrigger value="songs">
-                    <span class="badge-label">最近播放 <Badge :count="displayedCountLabel" /></span>
-                  </TabsTrigger>
-                  <TabsTrigger value="album">
-                    <span class="badge-label"> 专辑 <Badge :count="resumeCounts.album" /> </span>
-                  </TabsTrigger>
-                  <TabsTrigger value="audiobook">
-                    <span class="badge-label">
-                      有声 <Badge :count="resumeCounts.audiobook" />
-                    </span>
-                  </TabsTrigger>
-                  <TabsTrigger value="artist">
-                    <span class="badge-label"> 歌手 <Badge :count="resumeCounts.artist" /> </span>
-                  </TabsTrigger>
-                  <TabsTrigger value="playlist">
-                    <span class="badge-label"> 歌单 <Badge :count="resumeCounts.playlist" /> </span>
-                  </TabsTrigger>
-                  <TabsTrigger value="rank">
-                    <span class="badge-label">
-                      听歌排行
-                      <Badge
-                        v-if="rankSource.loaded || rankItems.length > 0"
-                        :count="rankSongsAll.length"
-                      />
-                    </span>
-                  </TabsTrigger>
-                  <TabsTrigger value="stats">
-                    <span class="relative">本机统计</span>
-                  </TabsTrigger>
-                </TabsList>
+                  <TabsList
+                    class="history-tabs-list bg-transparent border-none gap-8 w-max"
+                    @pointerdown="onTabPointerDown"
+                    @dblclick="onTabDoubleClick"
+                  >
+                    <TabsTrigger value="songs">
+                      <span class="badge-label"
+                        >最近播放 <Badge :count="displayedCountLabel"
+                      /></span>
+                    </TabsTrigger>
+                    <TabsTrigger value="album">
+                      <span class="badge-label"> 专辑 <Badge :count="resumeCounts.album" /> </span>
+                    </TabsTrigger>
+                    <TabsTrigger value="audiobook">
+                      <span class="badge-label">
+                        有声 <Badge :count="resumeCounts.audiobook" />
+                      </span>
+                    </TabsTrigger>
+                    <TabsTrigger value="artist">
+                      <span class="badge-label"> 歌手 <Badge :count="resumeCounts.artist" /> </span>
+                    </TabsTrigger>
+                    <TabsTrigger value="playlist">
+                      <span class="badge-label">
+                        歌单 <Badge :count="resumeCounts.playlist" />
+                      </span>
+                    </TabsTrigger>
+                    <TabsTrigger value="rank">
+                      <span class="badge-label">
+                        听歌排行
+                        <Badge
+                          v-if="rankSource.loaded || rankItems.length > 0"
+                          :count="rankSongsAll.length"
+                        />
+                      </span>
+                    </TabsTrigger>
+                    <TabsTrigger value="stats">
+                      <span class="relative">本机统计</span>
+                    </TabsTrigger>
+                  </TabsList>
+                </div>
 
                 <div
                   v-if="activeTab === 'songs' || activeTab === 'rank' || resumeKind"
-                  class="flex items-center gap-2"
+                  class="flex items-center gap-2 shrink-0"
                 >
                   <Select
                     v-if="activeTab === 'rank'"
@@ -889,12 +938,14 @@ onUnmounted(() => {
                     v-if="activeTab === 'songs' || activeTab === 'rank'"
                     v-model="activeSearchQuery"
                     :disabled="activePlayableCount === 0"
+                    input-class="w-40"
                   />
                   <SongSearchInput
                     v-else
                     v-model="resumeQuery"
                     :placeholder="resumeSearchPlaceholder"
                     :disabled="resumeEmpty"
+                    input-class="w-40"
                   />
                   <Button
                     variant="unstyled"
@@ -1194,6 +1245,29 @@ onUnmounted(() => {
 
 .history-empty {
   min-height: 320px;
+}
+
+/* 页签栏在窄窗口下横向滚动，不挤压页签文字 */
+.history-tabs-strip {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.history-tabs-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.history-tabs-strip :deep(.tab-trigger) {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* 与收藏页、参考实现一致：页签多时用更紧凑的字号，尽量在一行内放下全部页签 */
+.history-tabs-list :deep(.tab-trigger) {
+  font-size: 14px;
+  font-weight: 600;
 }
 
 /* 切歌置顶滚动动画 */

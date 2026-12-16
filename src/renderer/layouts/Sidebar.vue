@@ -370,7 +370,17 @@ const rawMenuGroups = computed<SidebarSection[]>(() => {
     sections.set(section.id, {
       ...section,
       items: section.items.filter(
-        (item) => !['home', 'explore', 'free-listen', 'personal-fm', 'purchased'].includes(item.id),
+        (item) =>
+          ![
+            'home',
+            'explore',
+            'playlist-categories',
+            'free-listen',
+            'new-song',
+            'personal-fm',
+            'artist-recommendations',
+            'purchased',
+          ].includes(item.id),
       ),
     });
   }

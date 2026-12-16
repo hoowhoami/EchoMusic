@@ -2,6 +2,7 @@ import type { SidebarShortcutResource } from './sidebarShortcutResources';
 
 export interface SidebarLayout {
   shortcutKeys?: string[];
+  shortcutDefaultsVersion?: number;
   shortcutResources?: SidebarShortcutResource[];
   sectionOrder: string[];
   itemOrder: Record<string, string[]>;
@@ -203,12 +204,29 @@ export const SIDEBAR_PLAYLIST_SECTION_ID = 'created-playlist-defaults';
 export const isSidebarPlaylistVisible = (layout?: SidebarLayout) =>
   layout?.hiddenSections?.[SIDEBAR_PLAYLIST_SECTION_ID] !== true;
 
-export const DEFAULT_SHORTCUT_KEYS = ['home', 'explore'];
+/** 快捷入口默认值版本与首批从固定菜单迁入的入口。 */
+export const SHORTCUT_DEFAULTS_VERSION = 1;
+const SHORTCUT_DEFAULTS_V1_ADDITIONS = [
+  'playlist-categories',
+  'new-song',
+  'artist-recommendations',
+];
+export const DEFAULT_SHORTCUT_KEYS = ['home', 'explore', ...SHORTCUT_DEFAULTS_V1_ADDITIONS];
 export function normalizeShortcutKeys(keys?: readonly string[]): string[] {
   const unique = [...new Set(Array.isArray(keys) ? keys : DEFAULT_SHORTCUT_KEYS)].filter(
     (key) => typeof key === 'string' && key.trim().length > 0,
   );
   return unique.length ? unique : ['home'];
+}
+/** 读取已保存的快捷入口；旧配置尚未迁移版本时补入新增默认入口。 */
+export function resolveShortcutKeys(keys?: readonly string[], defaultsVersion?: number): string[] {
+  const resolved = normalizeShortcutKeys(keys);
+  if ((Number(defaultsVersion) || 0) >= SHORTCUT_DEFAULTS_VERSION) return resolved;
+  const next = [...resolved];
+  for (const key of SHORTCUT_DEFAULTS_V1_ADDITIONS) {
+    if (!next.includes(key)) next.push(key);
+  }
+  return next;
 }
 export function reorderShortcutKeys(
   saved: readonly string[] | undefined,
@@ -225,8 +243,14 @@ export function reorderShortcutKeys(
   let index = 0;
   return keys.map((key) => (visible.includes(key) ? ordered[index++] : key));
 }
-export const resetSidebarMenus = (layout: SidebarLayout): SidebarLayout => ({
-  ...emptySidebarLayout(),
-  shortcutKeys: layout.shortcutKeys,
-  shortcutResources: layout.shortcutResources,
-});
+export const resetSidebarMenus = (layout: SidebarLayout): SidebarLayout => {
+  const reset: SidebarLayout = {
+    ...emptySidebarLayout(),
+    shortcutKeys: layout.shortcutKeys,
+    shortcutResources: layout.shortcutResources,
+  };
+  if (layout.shortcutDefaultsVersion !== undefined) {
+    reset.shortcutDefaultsVersion = layout.shortcutDefaultsVersion;
+  }
+  return reset;
+};

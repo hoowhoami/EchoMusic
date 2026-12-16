@@ -12,7 +12,7 @@ import {
   iconUsers,
 } from '@/icons';
 import { pluginShortcuts, pluginPages, type PluginIcon as IconValue } from '@/plugins/registry';
-import { normalizeShortcutKeys, type SidebarLayout } from './sidebarLayout';
+import { normalizeShortcutKeys, resolveShortcutKeys, type SidebarLayout } from './sidebarLayout';
 import {
   resourceShortcutKey,
   resourceShortcutPath,
@@ -99,8 +99,8 @@ export function resolveSidebarHomeEntry(layout: SidebarLayout): SidebarShortcutE
     path: resourceShortcutPath(resource),
     resource,
   }));
-  return resolveSidebarShortcutEntries(layout.shortcutKeys, [
-    ...getSidebarFunctionEntries(),
-    ...resources,
-  ])[0];
+  return resolveSidebarShortcutEntries(
+    resolveShortcutKeys(layout.shortcutKeys, layout.shortcutDefaultsVersion),
+    [...getSidebarFunctionEntries(), ...resources],
+  )[0];
 }
