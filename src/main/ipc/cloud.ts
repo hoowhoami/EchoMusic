@@ -32,8 +32,59 @@ interface ScanState {
 }
 const scanStates = new WeakMap<WebContents, ScanState>();
 
+/** 单个 WebContents 本次上传选择的白名单 */
+interface UploadSelection {
+  /** 原生对话框选中的规范路径（文件模式为文件、文件夹模式为目录），仅用于校验扫描请求 */
+  selected: Set<string>;
+  /** 扫描产出的规范音频文件路径，read-upload-part / check-upload-file 只允许读取这些文件 */
+  files: Set<string>;
+  /** 每次选择或扫描递增，异步流程据此判断选择是否已过期 */
+  generation: number;
+}
+const uploadSelections = new WeakMap<WebContents, UploadSelection>();
+
+const getUploadSelection = (webContents: WebContents): UploadSelection | null => {
+  if (webContents.isDestroyed()) return null;
+  let selection = uploadSelections.get(webContents);
+  if (!selection) {
+    const created: UploadSelection = { selected: new Set(), files: new Set(), generation: 0 };
+    selection = created;
+    uploadSelections.set(webContents, created);
+    if (typeof webContents.once === 'function') {
+      webContents.once('destroyed', () => {
+        created.selected.clear();
+        created.files.clear();
+        uploadSelections.delete(webContents);
+      });
+    }
+  }
+  return selection;
+};
+
 const isSenderAlive = (sender: WebContents | undefined): sender is WebContents =>
   Boolean(sender) && typeof sender!.isDestroyed === 'function' && !sender!.isDestroyed();
+
+/**
+ * 校验路径属于本次上传选择扫描出的文件，并返回 realpath 规范路径；
+ * 不在白名单内或无法解析时返回 null。
+ */
+const resolveAllowedUploadPath = async (
+  sender: WebContents | undefined,
+  rawPath: string,
+): Promise<string | null> => {
+  if (!isSenderAlive(sender) || !rawPath) return null;
+  const selection = uploadSelections.get(sender);
+  if (!selection || selection.files.size === 0) return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  try {
+    const resolved = await fs.realpath(trimmed);
+    return selection.files.has(resolved) ? resolved : null;
+  } catch {
+    // 文件已删除或无法访问时仍以白名单中的规范路径为准，交由后续读取返回“无法读取上传文件”
+    return selection.files.has(trimmed) ? trimmed : null;
+  }
+};
 
 const isSupportedExtension = (filePath: string): boolean => {
   const ext = path.extname(filePath).slice(1).toLowerCase();
@@ -293,9 +344,12 @@ const isFileUnchanged = async (
 };
 
 const readUploadPart = async (
+  sender: WebContents | undefined,
   request: Partial<CloudUploadFileSnapshot> & { part?: number },
 ): Promise<CloudUploadReadPartResult> => {
-  const filePath = String(request?.path ?? '');
+  const requestedPath = String(request?.path ?? '');
+  const filePath = await resolveAllowedUploadPath(sender, requestedPath);
+  if (!filePath) return { ok: false, error: '文件不在本次上传选择范围内' };
   const size = Number(request?.size);
   const modified = Number(request?.modified);
   const part = Number(request?.part);
@@ -346,15 +400,39 @@ export const registerCloudHandlers = () => {
     'cloud:pick-upload-files',
     async (event, mode: 'file' | 'folder', multi = true): Promise<CloudPickFilesResult> => {
       if (mode !== 'file' && mode !== 'folder') return { canceled: true, paths: [] };
-      if (!isSenderAlive(event.sender)) return { canceled: true, paths: [] };
+      const sender = event.sender;
+      if (!isSenderAlive(sender)) return { canceled: true, paths: [] };
+      const selection = getUploadSelection(sender);
+      const canceledResult = (): CloudPickFilesResult => ({ canceled: true, paths: [] });
+      if (!selection) return canceledResult();
+      const generation = ++selection.generation;
+      selection.selected = new Set();
+      selection.files.clear();
+      const isCurrent = () =>
+        !sender.isDestroyed() &&
+        uploadSelections.get(sender) === selection &&
+        selection.generation === generation;
       let result: Electron.OpenDialogReturnValue;
       try {
         result = await showPickDialog(mode, multi !== false);
       } catch (error) {
         log.debug('[CloudUpload] 打开文件对话框失败:', { error });
+        if (!isCurrent()) return canceledResult();
         throw error;
       }
-      if (result.canceled || result.filePaths.length === 0) return { canceled: true, paths: [] };
+      if (!isCurrent()) return canceledResult();
+      if (result.canceled || result.filePaths.length === 0) return canceledResult();
+      // 记录本次选择的规范路径；后续 scan-upload-files 只接受这些路径
+      const selected = new Set<string>();
+      for (const filePath of result.filePaths) {
+        try {
+          selected.add(await fs.realpath(filePath));
+        } catch {
+          // 无法解析的路径不进入白名单，扫描时会被拒绝
+        }
+      }
+      if (!isCurrent()) return canceledResult();
+      selection.selected = selected;
       return { canceled: false, paths: result.filePaths };
     },
   );
@@ -382,6 +460,13 @@ export const registerCloudHandlers = () => {
       });
       if (!isSenderAlive(sender) || urls.length === 0) return canceledResult();
 
+      const selection = getUploadSelection(sender);
+      if (!selection) return canceledResult();
+      const selectionGeneration = ++selection.generation;
+      selection.files.clear();
+      const selectionCurrent = () =>
+        uploadSelections.get(sender) === selection && selection.generation === selectionGeneration;
+
       const state: ScanState = { jobId, canceled: false };
       scanStates.set(sender, state);
       const canceled = () => state.canceled || !isSenderAlive(sender);
@@ -389,7 +474,33 @@ export const registerCloudHandlers = () => {
         if (scanStates.get(sender) === state) scanStates.delete(sender);
       };
 
-      const { paths, truncated } = await collectScanPaths(urls, folder, canceled);
+      // 只接受本次文件选择中出现的规范路径，防止渲染进程凭空指定任意路径
+      const verifiedUrls: string[] = [];
+      for (const url of urls) {
+        let resolved: string;
+        try {
+          resolved = await fs.realpath(url);
+        } catch {
+          cleanup();
+          return canceledResult();
+        }
+        if (canceled()) {
+          cleanup();
+          return canceledResult();
+        }
+        if (!selection.selected.has(resolved)) {
+          log.debug('[CloudUpload] 拒绝扫描未选择的路径:', { filePath: url });
+          cleanup();
+          return canceledResult();
+        }
+        verifiedUrls.push(resolved);
+      }
+      if (!selectionCurrent() || canceled()) {
+        cleanup();
+        return canceledResult();
+      }
+
+      const { paths, truncated } = await collectScanPaths(verifiedUrls, folder, canceled);
       if (canceled()) {
         cleanup();
         return canceledResult();
@@ -410,7 +521,9 @@ export const registerCloudHandlers = () => {
         }
       }
       cleanup();
-      if (canceled()) return canceledResult();
+      if (canceled() || !selectionCurrent()) return canceledResult();
+      // 扫描产出的规范文件路径即本次上传允许读取/校验的白名单
+      selection.files = new Set(files.map((row) => row.path));
       return { canceled: false, files, truncated };
     },
   );
@@ -427,17 +540,18 @@ export const registerCloudHandlers = () => {
 
   ipcRegistry.registerHandler(
     'cloud:read-upload-part',
-    (_event, request: Partial<CloudUploadFileSnapshot> & { part?: number }) =>
-      readUploadPart(request ?? {}),
+    (event, request: Partial<CloudUploadFileSnapshot> & { part?: number }) =>
+      readUploadPart(event.sender, request ?? {}),
   );
 
   ipcRegistry.registerHandler(
     'cloud:check-upload-file',
     async (
-      _event,
+      event,
       request: Partial<CloudUploadFileSnapshot>,
     ): Promise<CloudUploadCheckFileResult> => {
-      const filePath = String(request?.path ?? '');
+      const filePath = await resolveAllowedUploadPath(event.sender, String(request?.path ?? ''));
+      if (!filePath) return { ok: false };
       const size = Number(request?.size);
       const modified = Number(request?.modified);
       try {

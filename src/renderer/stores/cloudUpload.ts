@@ -1037,8 +1037,8 @@ export const useCloudUploadStore = defineStore('cloudUpload', () => {
 
   const startScan = (paths: string[], folder: boolean, manualMode: boolean) => {
     if (!userStore.isLoggedIn || busy.value || scanInFlight || paths.length === 0) return;
+    // reset 自己会递增 run，这里不再重复递增
     reset();
-    run += 1;
     phase.value = 'scanning';
     step.value = 'progress';
     scanJobId = `cloud-scan-${Date.now().toString(36)}-${++scanSequence}`;

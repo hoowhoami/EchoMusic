@@ -312,6 +312,12 @@ const locateResumeCurrent = () => {
   activeResumeTable.value?.locateCurrent();
 };
 
+/** 续播清空入口与弹窗标题保持「清空XX续播」的统一口径 */
+const resumeClearLabel = computed(() => {
+  const kind = resumeKind.value;
+  return kind ? `清空${RESUME_TAB_META[kind].label}续播` : '清空续播';
+});
+
 const resumeSecondaryActions = computed(() => [
   {
     icon: iconList,
@@ -321,7 +327,7 @@ const resumeSecondaryActions = computed(() => [
   },
   {
     icon: iconTrash,
-    label: '清空历史',
+    label: resumeClearLabel.value,
     onTap: openResumeClearDialog,
     disabled: resumeEmpty.value,
   },
@@ -784,8 +790,8 @@ onUnmounted(() => {
               :disabled="resumeEmpty"
               @click="openResumeClearDialog"
               class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
-              tooltip="清空历史"
-              aria-label="清空历史"
+              :tooltip="resumeClearLabel"
+              :aria-label="resumeClearLabel"
             >
               <Icon :icon="iconTrash" width="18" height="18" />
             </Button>

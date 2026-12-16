@@ -367,7 +367,6 @@ module.exports = async (params, useAxios, context = {}) => {
     if (error instanceof CloudApiError) {
       return { status: 502, body: error.payload };
     }
-    console.log(error);
     const internal = makeError('internal', '上传请求失败', { code: null });
     return { status: 502, body: internal.payload };
   }

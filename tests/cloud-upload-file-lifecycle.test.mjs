@@ -67,7 +67,7 @@ function fixture(t, overrides = {}) {
     },
   });
   api.registerCloudHandlers();
-  const sender = { isDestroyed: () => false };
+  const sender = { isDestroyed: () => false, once: () => {} };
   const invoke = (name, ...args) => handlers.get(`cloud:${name}`)({ sender }, ...args);
   return {
     dialogCalls,
@@ -86,6 +86,13 @@ function fixture(t, overrides = {}) {
     checkFile: (request) => invoke('check-upload-file', request),
   };
 }
+
+/** 模拟原生对话框完成一次选择，后续扫描/读取只认这次选择与被扫描出的文件 */
+const pickPaths = async (f, paths, mode = 'file') => {
+  f.setDialog(async () => ({ canceled: false, filePaths: paths }));
+  const picked = await f.pick(mode, mode === 'file');
+  assert.equal(picked.canceled, false, `pick ${paths.join(', ')} should succeed`);
+};
 
 const tempDir = async (t, prefix = 'echo-cloud-scan-') => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -126,6 +133,7 @@ test('scan computes md5, reads metadata and keeps pending/failed rows', async (t
   await fs.writeFile(filePath, content);
   const stat = await fs.stat(filePath);
   const f = fixture(t);
+  await pickPaths(f, [filePath]);
   f.setMetadata(async () => ({
     title: 'tag-title',
     artist: 'tag-artist',
@@ -163,6 +171,7 @@ test('metadata fallback splits filename only when tag title and artist are both 
     ),
   );
   const f = fixture(t);
+  await pickPaths(f, [splitPath, titleOnlyPath, artistOnlyPath, plainPath]);
   f.setMetadata(async (file) => {
     if (file === titleOnlyPath) return { title: 'Tag Title' };
     if (file === artistOnlyPath) return { artist: 'Tag Artist' };
@@ -193,6 +202,7 @@ test('scan ignores unsupported extensions, dedupes canonical paths and truncates
     fs.writeFile(text, Buffer.from('txt')),
   ]);
   const f = fixture(t);
+  await pickPaths(f, [audioA, text, audioB]);
   const auto = await f.scan([audioA, text, audioA, audioB]);
   assert.deepEqual(auto.files.map((row) => row.name).sort(), ['a.mp3', 'b.flac']);
   const manual = await f.scan([audioA, audioB], false, true);
@@ -209,6 +219,7 @@ test('folder scan recurses, skips hidden entries and ignores non-audio files', a
   await fs.writeFile(path.join(directory, '.hidden.mp3'), Buffer.from('hidden'));
   await fs.writeFile(path.join(directory, '.hidden-dir', 'c.mp3'), Buffer.from('c'));
   const f = fixture(t);
+  await pickPaths(f, [directory], 'folder');
   const result = await f.scan([directory], true, false, 'folder-job');
   assert.equal(result.canceled, false);
   assert.deepEqual(result.files.map((row) => row.name).sort(), ['a.mp3', 'b.flac']);
@@ -223,6 +234,7 @@ test('empty and oversized files become failed rows without being hashed', async 
   await handle.truncate(cloud.CLOUD_UPLOAD_MAX_SIZE + 1);
   await handle.close();
   const f = fixture(t);
+  await pickPaths(f, [emptyPath, bigPath]);
   const result = await f.scan([emptyPath, bigPath]);
   assert.equal(result.files.length, 2);
   for (const row of result.files) {
@@ -238,6 +250,7 @@ test('cancel scan interrupts an in-flight scan and requires a matching job id', 
   const files = Array.from({ length: 10 }, (_, index) => path.join(directory, `${index}.mp3`));
   await Promise.all(files.map((file) => fs.writeFile(file, Buffer.from('abc'))));
   const f = fixture(t);
+  await pickPaths(f, [directory], 'folder');
   const pending = f.scan([directory], true, false, 'job-cancel');
   assert.deepEqual(await f.cancelScan('other-job'), { ok: false });
   assert.deepEqual(await f.cancelScan('job-cancel'), { ok: true });
@@ -268,6 +281,7 @@ test('scan reports truncation when folder audio files exceed the 10000 limit', a
       }),
     },
   });
+  await pickPaths(f, [directory], 'folder');
   const result = await f.scan([directory], true, false, 'limit-job');
   assert.equal(result.truncated, true);
   assert.equal(result.files.length, 10000);
@@ -275,13 +289,15 @@ test('scan reports truncation when folder audio files exceed the 10000 limit', a
 
 test('read-upload-part returns base64 chunks and detects changed or missing files', async (t) => {
   const directory = await tempDir(t);
-  const filePath = path.join(directory, 'part.bin');
+  const filePath = path.join(directory, 'part.mp3');
   const content = Buffer.alloc(1024 * 1024 + 10, 7);
   for (let i = 0; i < content.length; i += 1) content[i] = (i * 31) % 251;
   await fs.writeFile(filePath, content);
   const stat = await fs.stat(filePath);
   const snapshot = { path: filePath, size: content.length, modified: Math.trunc(stat.mtimeMs) };
   const f = fixture(t);
+  await pickPaths(f, [filePath]);
+  await f.scan([filePath]);
 
   const first = await f.readPart({ ...snapshot, part: 1 });
   assert.equal(first.ok, true);
@@ -308,7 +324,7 @@ test('read-upload-part returns base64 chunks and detects changed or missing file
   });
   assert.deepEqual(
     await f.readPart({ ...snapshot, path: path.join(directory, 'missing.mp3'), part: 1 }),
-    { ok: false, error: '无法读取上传文件' },
+    { ok: false, error: '文件不在本次上传选择范围内' },
   );
 
   const later = new Date(stat.mtimeMs + 2000);
@@ -316,6 +332,13 @@ test('read-upload-part returns base64 chunks and detects changed or missing file
   assert.deepEqual(await f.readPart({ ...snapshot, part: 1 }), {
     ok: false,
     error: '上传文件已变化，请重新选择',
+  });
+
+  // 已扫描过的文件被删除后，白名单仍认得路径，但读取会明确失败
+  await fs.rm(filePath);
+  assert.deepEqual(await f.readPart({ ...snapshot, part: 1 }), {
+    ok: false,
+    error: '无法读取上传文件',
   });
 });
 
@@ -326,6 +349,8 @@ test('check-upload-file validates size and modification time snapshots', async (
   const stat = await fs.stat(filePath);
   const snapshot = { path: filePath, size: 3, modified: Math.trunc(stat.mtimeMs) };
   const f = fixture(t);
+  await pickPaths(f, [filePath]);
+  await f.scan([filePath]);
   assert.deepEqual(await f.checkFile(snapshot), { ok: true });
   const later = new Date(stat.mtimeMs + 2000);
   await fs.utimes(filePath, later, later);
@@ -342,6 +367,7 @@ test('real filesystem scan and part reads reconstruct exact bytes', async (t) =>
   for (let i = 0; i < content.length; i += 1) content[i] = (i * 17) % 253;
   await fs.writeFile(filePath, content);
   const f = fixture(t);
+  await pickPaths(f, [filePath]);
   const scan = await f.scan([filePath]);
   assert.equal(scan.files.length, 1);
   assert.equal(scan.files[0].hash, md5(content));
@@ -359,4 +385,102 @@ test('real filesystem scan and part reads reconstruct exact bytes', async (t) =>
     Buffer.from(part2.data, 'base64'),
   ]);
   assert.deepEqual(joined, content);
+});
+
+test('scan-upload-files rejects any path not picked in the current selection', async (t) => {
+  const directory = await tempDir(t);
+  const pickedPath = path.join(directory, 'picked.mp3');
+  const arbitraryPath = path.join(directory, 'arbitrary.mp3');
+  await fs.writeFile(pickedPath, Buffer.from('aaa'));
+  await fs.writeFile(arbitraryPath, Buffer.from('bbb'));
+
+  // 没有经过文件选择时，任意路径扫描一律拒绝
+  const fresh = fixture(t);
+  assert.deepEqual(await fresh.scan([arbitraryPath]), {
+    canceled: true,
+    files: [],
+    truncated: false,
+  });
+
+  // 只选择了 picked，扫描未选择的同级文件仍被拒绝
+  const f = fixture(t);
+  await pickPaths(f, [pickedPath]);
+  const rejectedSibling = await f.scan([arbitraryPath]);
+  assert.equal(rejectedSibling.canceled, true);
+  assert.deepEqual(rejectedSibling.files, []);
+  // 同一批里混入未选择路径也整批拒绝
+  const rejectedMixed = await f.scan([pickedPath, arbitraryPath]);
+  assert.equal(rejectedMixed.canceled, true);
+  assert.deepEqual(rejectedMixed.files, []);
+  // 本次选择本身仍可正常扫描
+  const accepted = await f.scan([pickedPath]);
+  assert.equal(accepted.canceled, false);
+  assert.equal(accepted.files.length, 1);
+
+  // 文件夹模式只能扫描所选目录，不能换成其他目录
+  const otherDir = await tempDir(t, 'echo-cloud-other-');
+  const folderFixture = fixture(t);
+  await pickPaths(folderFixture, [directory], 'folder');
+  const rejectedFolder = await folderFixture.scan([otherDir], true, false, 'folder-other');
+  assert.equal(rejectedFolder.canceled, true);
+  assert.deepEqual(rejectedFolder.files, []);
+  // 用已选目录配合文件夹模式之外的文件路径也拒绝
+  const rejectedOutside = await folderFixture.scan([pickedPath], false, false, 'folder-file');
+  assert.equal(rejectedOutside.canceled, true);
+});
+
+test('read-upload-part and check-upload-file reject arbitrary paths outside the scanned selection', async (t) => {
+  const directory = await tempDir(t);
+  const pickedPath = path.join(directory, 'picked.mp3');
+  const arbitraryPath = path.join(directory, 'arbitrary.mp3');
+  const content = Buffer.from('abc');
+  await fs.writeFile(pickedPath, content);
+  await fs.writeFile(arbitraryPath, content);
+  const arbitraryStat = await fs.stat(arbitraryPath);
+  const arbitrarySnapshot = {
+    path: arbitraryPath,
+    size: 3,
+    modified: Math.trunc(arbitraryStat.mtimeMs),
+  };
+  const pickedStat = await fs.stat(pickedPath);
+  const pickedSnapshot = {
+    path: pickedPath,
+    size: 3,
+    modified: Math.trunc(pickedStat.mtimeMs),
+  };
+
+  const f = fixture(t);
+  // 未经过选择与扫描时，任意路径的读取与校验一律拒绝
+  assert.deepEqual(await f.readPart({ ...arbitrarySnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  assert.deepEqual(await f.checkFile(arbitrarySnapshot), { ok: false });
+
+  // 只选了 picked 时，picked 可读，但同级任意文件仍被拒绝
+  await pickPaths(f, [pickedPath]);
+  assert.deepEqual(await f.readPart({ ...arbitrarySnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  assert.deepEqual(await f.checkFile(arbitrarySnapshot), { ok: false });
+  // 仅选择但尚未扫描时同样不允许读取
+  assert.deepEqual(await f.readPart({ ...pickedSnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  await f.scan([pickedPath]);
+  const allowed = await f.readPart({ ...pickedSnapshot, part: 1 });
+  assert.equal(allowed.ok, true);
+  assert.deepEqual(await f.checkFile(pickedSnapshot), { ok: true });
+
+  // 重新选择后旧选择的白名单立即失效
+  const secondPath = path.join(directory, 'second.mp3');
+  await fs.writeFile(secondPath, content);
+  await pickPaths(f, [secondPath]);
+  assert.deepEqual(await f.readPart({ ...pickedSnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  assert.deepEqual(await f.checkFile(pickedSnapshot), { ok: false });
 });

@@ -49,7 +49,9 @@ export const createHistoryManager = (state: PlayerState) => {
     void uploadYouthPlayHistory(mxid, playedAt)
       .then((res) => {
         const accepted =
-          res && typeof res === 'object' && 'status' in res && Number((res as any).status) === 1;
+          Boolean(res) &&
+          typeof res === 'object' &&
+          Number((res as { status?: unknown }).status) === 1;
         if (accepted && ownsSession()) {
           logger.info('PlayerHistory', 'Cloud play history uploaded', {
             track: summarizeSong(target),
