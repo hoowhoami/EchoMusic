@@ -241,7 +241,8 @@ watch([backgroundStyleKind, backgroundEffectEnabled], () => {
 });
 
 // ===== 全屏封面（复刻 EchoMusicNext 的 fullCover 样式） =====
-// 窄屏、无封面或无歌词时不启用全屏封面，回落 Apple Music 版式。
+// 窄屏或无封面时不启用全屏封面，回落 Apple Music 版式；
+// 有没有歌词（含加载中、纯文本歌词、暂无歌词）都不影响版式，始终使用全屏封面。
 // 毛玻璃与透明窗口效果不得影响全屏封面版式：窗口背景只改变底层材质/透明度，
 // 此时仍应保持整页封面布局，不能回落成双栏 Apple Music 样式。
 const FULL_COVER_MIN_WIDTH = 768;
@@ -256,10 +257,7 @@ const fullCoverConditionsMet = computed(
     isBuiltinSkin.value &&
     viewMode.value === 'fullCover' &&
     viewportWidth.value > FULL_COVER_MIN_WIDTH &&
-    Boolean(coverUrl.value) &&
-    // 切歌时旧歌词会被清空并进入加载状态：加载中也保持全屏封面版式，
-    // 否则会先闪一下 Apple Music 的封面卡片版式，等歌词回来再切回全屏封面。
-    (lyricStore.lines.length > 0 || lyricStore.isLoading === true),
+    Boolean(coverUrl.value),
 );
 // 整页封面大图：用大尺寸封面撑满左 60% 区域（next 解码上限 1600，这里取 1200 足够清晰）。
 // 酷狗等图片 CDN 的尺寸写在路径段里（如 .../stdmusic/400/20200525/...），

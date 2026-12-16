@@ -187,6 +187,7 @@ function setupFixture(t) {
   fixture.lyric = reactive({
     lines: [],
     displayLines: [],
+    rawLyric: '',
     sourceDialogOpen: false,
     currentTimeOffset: 0,
     loadedHash: '',
@@ -605,11 +606,16 @@ test('full cover layout stays stable while a switched track is loading lyrics', 
   fixture.lyric.isLoading = false;
   await flush();
   assert.equal(props(), true);
-  // 确认整首歌没有歌词时才回落 Apple Music 版式（与 next 判定一致）
+  // 无时间轴纯文本歌词走静态兜底显示，同样算有歌词，应保持全屏封面版式
   fixture.lyric.lines = [];
   fixture.lyric.displayLines = [];
+  fixture.lyric.rawLyric = 'nothing';
   await flush();
-  assert.equal(props(), false);
+  assert.equal(props(), true);
+  // 没有歌词（加载完成但无任何歌词）时也保持全屏封面版式，不再回落 Apple Music 双栏样式
+  fixture.lyric.rawLyric = '';
+  await flush();
+  assert.equal(props(), true);
 });
 
 test('切歌等待新封面期间保留旧封面，避免壁纸消失重建', async (t) => {
