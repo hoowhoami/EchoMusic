@@ -10,18 +10,20 @@ const source = readFileSync(
   'utf8',
 )
 const { descriptor } = parse(source)
-const pressureCode = source.slice(
-  source.indexOf('const coverSurfaceRef ='),
-  source.indexOf('// 与 LyricScroller 共用的全局歌词过滤配置'),
+const pressureCode = readFileSync(
+  new URL('../src/renderer/views/lyric/composables/useCoverInteraction.ts', import.meta.url),
+  'utf8',
 )
-const lifecycleCode = source.slice(
-  source.indexOf('onMounted(() => {'),
-  source.indexOf('// 歌词行变化时重建'),
+const sharedCss = readFileSync(
+  new URL('../src/renderer/views/lyric/coverInteraction.css', import.meta.url),
+  'utf8',
 )
-const code = transformSync(
-  `${pressureCode}\n${lifecycleCode}\n({ coverSurfaceRef, handleCoverPointerEnter, handleCoverPointerMove, handleCoverPointerDown, handleCoverPointerUp, resetCoverPressure, handleCoverVisibilityChange })`,
-  { loader: 'ts' },
-).code
+const coverSource = readFileSync(
+  new URL('../src/renderer/views/lyric/CoverMode.vue', import.meta.url),
+  'utf8',
+)
+const { descriptor: coverDescriptor } = parse(coverSource)
+const code = transformSync(pressureCode, { loader: 'ts', format: 'cjs' }).code
 
 function setup() {
   const properties = new Map()
@@ -44,7 +46,6 @@ function setup() {
   const documentListeners = new Map()
   const hooks = {}
   let reduced = false
-  let initialized = 0
   let now = 0
   let displayedRotation
   const document = {
@@ -54,8 +55,22 @@ function setup() {
       if (documentListeners.get(name) === callback) documentListeners.delete(name)
     },
   }
-  const api = runInNewContext(code, {
-    ref: (value) => ({ value }),
+  const module = { exports: {} }
+  const api = runInNewContext(`${code}\nmodule.exports.useCoverInteraction()`, {
+    module,
+    exports: module.exports,
+    require(name) {
+      assert.equal(name, 'vue')
+      return {
+        ref: (value) => ({ value }),
+        onMounted: (callback) => {
+          hooks.mount = callback
+        },
+        onUnmounted: (callback) => {
+          hooks.unmount = callback
+        },
+      }
+    },
     performance: { now: () => now },
     getComputedStyle: () => ({
       rotate: displayedRotation ?? properties.get('--amll-cover-highlight-rotation') ?? '0deg',
@@ -68,25 +83,6 @@ function setup() {
       },
     },
     document,
-    onMounted: (callback) => {
-      hooks.mount = callback
-    },
-    onUnmounted: (callback) => {
-      hooks.unmount = callback
-    },
-    playerAreaRef: { value: null },
-    playerRef: { value: null },
-    initializePlayer: () => {
-      initialized++
-    },
-    openingOverlay: null,
-    cancelInitialization: undefined,
-    handleVisibilityChange() {},
-    handleWindowResize() {},
-    disposePageFreeze: null,
-    cancelScheduledFrame() {},
-    rafId: null,
-    hostResizeObserver: null,
   })
   api.coverSurfaceRef.value = surface
   hooks.mount()
@@ -112,7 +108,6 @@ function setup() {
     setReduced: (value) => {
       reduced = value
     },
-    initialized: () => initialized,
     advance: (milliseconds) => {
       now += milliseconds
     },
@@ -140,7 +135,7 @@ test('鼠标进入即下压，无需按键或真实压力，中心位置也有�
   assert.equal(e.attributes.has('data-pressed'), true)
   assert.equal(e.properties.get('--amll-cover-rotate-x'), '0deg')
   assert.equal(e.properties.get('--amll-cover-rotate-y'), '0deg')
-  assert.equal(e.initialized(), 1, '封面交互不应重新初始化歌词引擎')
+  assert.doesNotMatch(pressureCode, /OpeningLyricPlayer|initializePlayer/, '封面交互不依赖歌词引擎')
   e.hooks.unmount()
 })
 
@@ -192,12 +187,12 @@ test('失焦复位后只有移动事件也能重新开始慢速下压', () => {
 })
 
 test('进入、内部跟随与离开使用不同速率，动画没有增加延迟', () => {
-  const css = descriptor.styles[0].content
-  const entering = css.match(/\.amll-cover-surface\[data-pressed\]\s*\{([^}]+)\}/)[1]
+  const css = sharedCss
+  const entering = css.match(/\.lyric-cover-surface\[data-pressed\]\s*\{([^}]+)\}/)[1]
   const moving = css.match(
-    /\.amll-cover-surface\[data-pressed\]\[data-pressure-phase='move'\]\s*\{([^}]+)\}/,
+    /\.lyric-cover-surface\[data-pressed\]\[data-pressure-phase='move'\]\s*\{([^}]+)\}/,
   )[1]
-  const resting = css.match(/\.amll-cover-surface\s*\{([^}]+)\}/)[1]
+  const resting = css.match(/\.lyric-cover-surface\s*\{([^}]+)\}/)[1]
   assert.match(entering, /transition-duration: 240ms/)
   assert.match(entering, /cubic-bezier\(0\.25, 0\.46, 0\.45, 0\.94\)/)
   assert.match(moving, /transition-duration: 120ms/)
@@ -276,9 +271,9 @@ test('左键按下的慢速段可被松开立即打断，再次按下重新柔�
 })
 
 test('按下速率放慢但悬停、内部跟随与松开速率不变，也未增加延迟', () => {
-  const css = descriptor.styles[0].content
+  const css = sharedCss
   const pressing = css.match(
-    /\.amll-cover-surface\[data-pressed\]\[data-pressure-phase='press'\]\s*\{([^}]+)\}/,
+    /\.lyric-cover-surface\[data-pressed\]\[data-pressure-phase='press'\]\s*\{([^}]+)\}/,
   )[1]
   assert.match(pressing, /transition-duration: 300ms/)
   assert.match(pressing, /cubic-bezier\(0\.25, 0\.46, 0\.45, 0\.94\)/)
@@ -347,12 +342,12 @@ test('左键轻微增加整体下压并共用倾斜过渡，CSS 原生过渡可�
   const hoverKeys = [...e.properties.keys()]
   e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
   assert.deepEqual([...e.properties.keys()], hoverKeys)
-  const css = descriptor.styles[0].content
-  const pressed = css.match(/\.amll-cover-surface\[data-pressed\]\s*\{([^}]+)\}/)[1]
+  const css = sharedCss
+  const pressed = css.match(/\.lyric-cover-surface\[data-pressed\]\s*\{([^}]+)\}/)[1]
   assert.match(pressed, /translateZ\(-12px\)/)
   assert.match(pressed, /scale\(0\.97\)/)
   const leftPressed = css.match(
-    /\.amll-cover-surface\[data-pressed\]\[data-left-pressed\]\s*\{([^}]+)\}/,
+    /\.lyric-cover-surface\[data-pressed\]\[data-left-pressed\]\s*\{([^}]+)\}/,
   )[1]
   assert.match(leftPressed, /translateZ\(-16px\)/)
   assert.match(leftPressed, /scale\(0\.965\)/)
@@ -376,12 +371,12 @@ test('左键整体下压使用 300ms，松开与倾斜同步使用 120ms 并可�
   assert.equal(e.attributes.has('data-left-pressed'), false)
   assert.equal(e.attributes.has('data-pressed'), true)
   assert.equal(e.attributes.get('data-pressure-phase'), 'move')
-  const css = descriptor.styles[0].content
+  const css = sharedCss
   const pressing = css.match(
-    /\.amll-cover-surface\[data-pressed\]\[data-pressure-phase='press'\]\s*\{([^}]+)\}/,
+    /\.lyric-cover-surface\[data-pressed\]\[data-pressure-phase='press'\]\s*\{([^}]+)\}/,
   )[1]
   const moving = css.match(
-    /\.amll-cover-surface\[data-pressed\]\[data-pressure-phase='move'\]\s*\{([^}]+)\}/,
+    /\.lyric-cover-surface\[data-pressed\]\[data-pressure-phase='move'\]\s*\{([^}]+)\}/,
   )[1]
   assert.match(pressing, /transition-duration: 300ms/)
   assert.match(moving, /transition-duration: 120ms/)
@@ -391,9 +386,9 @@ test('左键整体下压使用 300ms，松开与倾斜同步使用 120ms 并可�
 })
 
 test('减弱动态效果覆盖左键下压样式，避免更高优先级的 transform 残留', () => {
-  const css = descriptor.styles[0].content
+  const css = sharedCss
   const reduced = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'))
-  assert.match(reduced, /\.amll-cover-surface\[data-pressed\]\[data-left-pressed\]\s*\{/)
+  assert.match(reduced, /\.lyric-cover-surface\[data-pressed\]\[data-left-pressed\]\s*\{/)
   assert.match(reduced, /transform: none/)
   assert.match(reduced, /transition: none/)
 })
@@ -498,8 +493,8 @@ test('按住左键进入也直接定向，内部左键交互仍可平滑旋转',
 })
 
 test('方向独立于位置和形状，只有内部跟随样式启用角度过渡', () => {
-  const css = descriptor.styles[0].content
-  const base = css.match(/\.amll-cover-surface::after\s*\{([\s\S]*?)\n\}/)[1]
+  const css = sharedCss
+  const base = css.match(/\.lyric-cover-surface::after\s*\{([\s\S]*?)\n\}/)[1]
   const properties = base.match(/transition-property:([^;]+);/)[1]
   assert.doesNotMatch(properties, /rotate|transform/)
   assert.match(base, /rotate: var\(--amll-cover-highlight-rotation, 0deg\)/)
@@ -559,8 +554,8 @@ test('倾斜率改变光斑形状，保留用户设置的 0.60 强度并正确�
 })
 
 test('折射层覆盖静态与动态封面、不拦截指针，并继承倾斜过渡速率与缓动', () => {
-  const css = descriptor.styles[0].content
-  const highlight = css.match(/\.amll-cover-surface::after\s*\{([\s\S]*?)\n\}/)[1]
+  const css = sharedCss
+  const highlight = css.match(/\.lyric-cover-surface::after\s*\{([\s\S]*?)\n\}/)[1]
   assert.match(highlight, /position: absolute/)
   assert.match(highlight, /z-index: 1/)
   assert.match(highlight, /pointer-events: none/)
@@ -575,7 +570,7 @@ test('折射层覆盖静态与动态封面、不拦截指针，并继承倾斜�
   assert.match(highlight, /transition-timing-function: inherit/)
   assert.match(css, /opacity: var\(--amll-cover-highlight-opacity, 0\)/)
   const reduced = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'))
-  assert.match(reduced, /\.amll-cover-surface\[data-pressed\]::after\s*\{\s*opacity: 0;/)
+  assert.match(reduced, /\.lyric-cover-surface\[data-pressed\]::after\s*\{\s*opacity: 0;/)
   assert.doesNotMatch(pressureCode, /requestAnimationFrame|setTimeout/)
 })
 
@@ -643,6 +638,43 @@ test('不可测量尺寸与尚未挂载的视觉层安全跳过', () => {
   assert.doesNotThrow(() => e.hooks.unmount())
 })
 
+test('普通封面和 AM 共用同一套交互与高光样式，绑定全部指针事件', () => {
+  for (const [componentSource, currentDescriptor, hostClass, surfaceClass] of [
+    [source, descriptor, 'amll-cover-wrapper', 'amll-cover-surface'],
+    [coverSource, coverDescriptor, 'cover-wrapper', 'cover-surface'],
+  ]) {
+    assert.match(
+      componentSource,
+      /import\s+\{\s*useCoverInteraction\s*\}\s+from '\.\/composables\/useCoverInteraction'/,
+    )
+    assert.match(componentSource, /import '\.\/coverInteraction\.css'/)
+    assert.match(componentSource, /\}\s*=\s*useCoverInteraction\(\)/)
+    const template = currentDescriptor.template.content
+    assert.ok(template.includes(`class="${hostClass}"`))
+    assert.match(template, /data-lyric-cover/)
+    assert.ok(template.includes(`class="${surfaceClass} lyric-cover-surface"`))
+    assert.match(template, /ref="coverSurfaceRef"/)
+    for (const [event, handler] of [
+      ['pointerenter', 'handleCoverPointerEnter'],
+      ['pointermove', 'handleCoverPointerMove'],
+      ['pointerdown', 'handleCoverPointerDown'],
+      ['pointerup', 'handleCoverPointerUp'],
+      ['pointerleave', 'resetCoverPressure'],
+      ['pointercancel', 'resetCoverPressure'],
+    ]) {
+      assert.ok(template.includes(`@${event}="${handler}"`))
+    }
+    const localCss = currentDescriptor.styles[0].content
+    const hostStyle = localCss.match(new RegExp(`\\.${hostClass}\\s*\\{([^}]+)\\}`))[1]
+    assert.doesNotMatch(hostStyle, /transform|overflow|box-shadow/)
+    assert.match(hostStyle, /aspect-ratio: 1/)
+    assert.doesNotMatch(localCss, /\.lyric-cover-surface\s*\{/)
+    assert.match(template, /<DynamicAlbumCover/)
+    assert.match(template, /:enabled="settings.dynamicAlbumCover"/)
+    assert.match(template, /:active="playerStore.isPlaying"/)
+  }
+})
+
 test('模板在固定外层绑定进出与取消事件，形变仅作用于内层封面', () => {
   const template = descriptor.template.content
   assert.match(template, /class="amll-cover-wrapper"\s+data-lyric-cover/)
@@ -655,10 +687,10 @@ test('模板在固定外层绑定进出与取消事件，形变仅作用于内�
   assert.doesNotMatch(template, /@mousedown/)
   assert.match(
     template,
-    /<div ref="coverSurfaceRef" class="amll-cover-surface">\s*<DynamicAlbumCover/,
+    /<div ref="coverSurfaceRef" class="amll-cover-surface lyric-cover-surface">\s*<DynamicAlbumCover/,
   )
-  const css = descriptor.styles[0].content
-  const hostStyle = css.match(/\.amll-cover-wrapper\s*\{([^}]+)\}/)[1]
+  const css = sharedCss
+  const hostStyle = descriptor.styles[0].content.match(/\.amll-cover-wrapper\s*\{([^}]+)\}/)[1]
   assert.doesNotMatch(hostStyle, /transform|overflow|box-shadow/)
   assert.match(css, /pointer-events: none/)
   assert.match(css, /translateZ\(-12px\)/)

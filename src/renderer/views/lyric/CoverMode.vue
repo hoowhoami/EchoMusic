@@ -8,11 +8,21 @@ import LyricScroller from './LyricScroller.vue';
 import { useLyricSkin } from './composables/useLyricSkin';
 import { HOST_SKIN_KEYS, LYRIC_SKIN_COVER_DEFAULTS, resolveLyricSkinColor } from './skins/config';
 import { resolvePlayedColor, resolveUnplayedColor } from './skins/colorOverride';
+import './coverInteraction.css';
+import { useCoverInteraction } from './composables/useCoverInteraction';
 
 const { currentTrack } = usePlayerControls();
 const playerStore = usePlayerStore();
 const lyricStore = useLyricStore();
 const { settings } = useLyricSkin(HOST_SKIN_KEYS.cover, LYRIC_SKIN_COVER_DEFAULTS);
+const {
+  coverSurfaceRef,
+  handleCoverPointerEnter,
+  handleCoverPointerMove,
+  handleCoverPointerDown,
+  handleCoverPointerUp,
+  resetCoverPressure,
+} = useCoverInteraction();
 
 const props = defineProps<{
   /** 动态壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
@@ -38,17 +48,28 @@ const unplayedColor = computed(() =>
   <div class="cover-mode">
     <!-- 左侧：封面 + 歌曲信息 -->
     <section class="cover-side">
-      <div class="cover-wrapper" data-lyric-cover>
-        <DynamicAlbumCover
-          :enabled="settings.dynamicAlbumCover"
-          :url="currentTrack?.coverUrl"
-          :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
-          :album-id="currentTrack?.albumId"
-          :active="playerStore.isPlaying"
-          :size="800"
-          :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
-          class="cover-img"
-        />
+      <div
+        class="cover-wrapper"
+        data-lyric-cover
+        @pointerenter="handleCoverPointerEnter"
+        @pointermove="handleCoverPointerMove"
+        @pointerdown="handleCoverPointerDown"
+        @pointerup="handleCoverPointerUp"
+        @pointerleave="resetCoverPressure"
+        @pointercancel="resetCoverPressure"
+      >
+        <div ref="coverSurfaceRef" class="cover-surface lyric-cover-surface">
+          <DynamicAlbumCover
+            :enabled="settings.dynamicAlbumCover"
+            :url="currentTrack?.coverUrl"
+            :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
+            :album-id="currentTrack?.albumId"
+            :active="playerStore.isPlaying"
+            :size="800"
+            :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
+            class="cover-img"
+          />
+        </div>
       </div>
       <div class="song-info">
         <h1 class="song-title">{{ currentTrack?.name || '未在播放' }}</h1>
@@ -93,8 +114,6 @@ const unplayedColor = computed(() =>
   width: clamp(220px, 80%, 380px);
   aspect-ratio: 1;
   border-radius: var(--radius-media);
-  overflow: hidden;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
 }
 
 .cover-img {

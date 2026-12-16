@@ -1,0 +1,101 @@
+.lyric-cover-surface {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
+  transform: perspective(900px) translateZ(0) rotateX(0deg) rotateY(0deg) scale(1);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms ease;
+}
+
+/* 多层柔和椭圆光斑模拟曲面折射，只改变位移、旋转、形状与透明度，不绘制固定斜线。 */
+.lyric-cover-surface::after {
+  content: '';
+  position: absolute;
+  inset: -45%;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse 32% 20% at 50% 50%,
+      rgba(255, 255, 255, 0.65) 0%,
+      rgba(245, 250, 255, 0.32) 30%,
+      rgba(215, 235, 255, 0.1) 58%,
+      transparent 82%
+    ),
+    radial-gradient(
+      ellipse 34% 24% at 40% 42%,
+      rgba(145, 210, 255, 0.22) 0%,
+      rgba(185, 225, 255, 0.08) 42%,
+      transparent 78%
+    ),
+    radial-gradient(
+      ellipse 30% 22% at 62% 58%,
+      rgba(255, 200, 225, 0.18) 0%,
+      rgba(255, 225, 240, 0.06) 45%,
+      transparent 80%
+    );
+  mix-blend-mode: screen;
+  opacity: 0;
+  translate: var(--amll-cover-highlight-x, 0%) var(--amll-cover-highlight-y, 0%);
+  rotate: var(--amll-cover-highlight-rotation, 0deg);
+  scale: var(--amll-cover-highlight-scale-x, 1) var(--amll-cover-highlight-scale-y, 1);
+  /* 进入时直接定向再淡入，离开保持朝向；位置、形状与透明度仍平滑过渡。 */
+  transition-property: translate, scale, opacity;
+  transition-duration: inherit;
+  transition-timing-function: inherit;
+}
+
+.lyric-cover-surface[data-pressed]::after {
+  opacity: var(--amll-cover-highlight-opacity, 0);
+}
+
+/* 只有内部移动或左键交互才平滑旋转，进出封面不插值到默认方向。 */
+.lyric-cover-surface[data-pressed][data-highlight-tracking]::after {
+  transition-property: translate, scale, opacity, rotate;
+}
+
+.lyric-cover-surface[data-pressed] {
+  transform: perspective(900px) translateZ(-12px) rotateX(var(--amll-cover-rotate-x, 0deg))
+    rotateY(var(--amll-cover-rotate-y, 0deg)) scale(0.97);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+/* 左键仅在悬停基础上轻微加深，和倾斜共用按下及松开的过渡速率。 */
+.lyric-cover-surface[data-pressed][data-left-pressed] {
+  transform: perspective(900px) translateZ(-16px) rotateX(var(--amll-cover-rotate-x, 0deg))
+    rotateY(var(--amll-cover-rotate-y, 0deg)) scale(0.965);
+}
+
+.lyric-cover-surface[data-pressed][data-pressure-phase='move'] {
+  transition-duration: 120ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lyric-cover-surface[data-pressed][data-pressure-phase='press'] {
+  transition-duration: 300ms;
+  transition-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lyric-cover-surface,
+  .lyric-cover-surface[data-pressed],
+  .lyric-cover-surface[data-pressed][data-left-pressed] {
+    transform: none;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
+    transition: none;
+  }
+
+  .lyric-cover-surface::after,
+  .lyric-cover-surface[data-pressed]::after {
+    opacity: 0;
+    transition: none;
+  }
+}
