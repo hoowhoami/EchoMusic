@@ -148,6 +148,7 @@ async function setup({
     '../windowBackgroundThrottling': throttling,
     './windowBackgroundThrottling': throttling,
     'node:os': { release: () => '25.0.0' },
+    '../../shared/system': { AUTO_START_ARG: '--autostart' },
     // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
@@ -592,6 +593,7 @@ test('plugin host show-on-top explicitly raises and waits for main window presen
   const modules = {
     electron: {},
     'node:os': { release: () => '25.0.0' },
+    '../../shared/system': { AUTO_START_ARG: '--autostart' },
     // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,

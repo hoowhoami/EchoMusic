@@ -13,6 +13,7 @@ import {
 import { BrowserWindow, shell, app, nativeTheme, powerSaveBlocker, screen } from 'electron';
 import { join } from 'path';
 import { normalizeClosePreferences, normalizeThemeMode, type ThemeMode } from '../../shared/app';
+import { AUTO_START_ARG } from '../../shared/system';
 import { normalizeDevToolsDebugPort } from '../../shared/devTools';
 import {
   getMainAppSettings,
@@ -83,7 +84,16 @@ let powerSaveBlockerId = -1;
 
 // 启动时同步开机自启动状态，确保注册表与设置一致
 // dev 模式下 Electron.app 为临时构建产物且未签名，macOS 会拒绝注册登录项，跳过避免报错
-if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: initialSettings.autoLaunch });
+/** 注册/取消开机自启动；Windows 给自启动项带 AUTO_START_ARG，插件据此认出自启。 */
+const applyLoginItemSettings = (openAtLogin: boolean) => {
+  if (!app.isPackaged) return;
+  if (process.platform === 'win32') {
+    app.setLoginItemSettings({ openAtLogin, args: [AUTO_START_ARG] });
+    return;
+  }
+  app.setLoginItemSettings({ openAtLogin });
+};
+applyLoginItemSettings(initialSettings.autoLaunch);
 
 let win: BrowserWindow | null = null;
 let mainWindowStartup: Promise<void> | null = null;
@@ -414,7 +424,7 @@ export const registerMainWindowPreferenceHandlers = () => {
   ipcRegistry.registerListener('update-auto-launch', (_event, enabled: boolean) => {
     setMainAppSetting('autoLaunch', enabled);
     // dev 模式下跳过登录项注册（未签名 app 必然被 macOS 拒绝），仅持久化设置
-    if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: enabled });
+    applyLoginItemSettings(enabled);
   });
 
   ipcRegistry.registerListener('update-power-save-blocker', (_event, payload) => {
