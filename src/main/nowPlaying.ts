@@ -193,6 +193,14 @@ const sanitizeLyric = (
             .map(sanitizeLyricLine)
             .filter((line): line is LyricLinePayload => Boolean(line))
         : [];
+  // 静态兜底行与 lines 同进同退：渲染端只在行数组变化的那次快照里带它，
+  // 未携带时沿用上一条，避免进度快照反复搬运同一份纯文本歌词。
+  const staticLines =
+    payload.staticLines === undefined
+      ? (snapshot.lyric.staticLines ?? [])
+      : Array.isArray(payload.staticLines)
+        ? payload.staticLines.map((line) => String(line ?? '')).filter((line) => line.trim() !== '')
+        : [];
   const mode = ['translation', 'romanization', 'both', 'none'].includes(String(payload.mode))
     ? (String(payload.mode) as NowPlayingLyricPayload['mode'])
     : snapshot.lyric.mode;
@@ -204,6 +212,7 @@ const sanitizeLyric = (
         : String(payload.trackId || '').trim() || null,
     revision: Math.max(0, Math.round(toFiniteNumber(payload.revision, snapshot.lyric.revision))),
     lines,
+    staticLines,
     currentIndex: Math.round(toFiniteNumber(payload.currentIndex, snapshot.lyric.currentIndex)),
     timeOffset: Math.round(toFiniteNumber(payload.timeOffset, snapshot.lyric.timeOffset)),
     trackTimeOffset: Math.round(

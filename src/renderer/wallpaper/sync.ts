@@ -61,12 +61,12 @@ export function connectWallpaperSync(): () => void {
       const lines = lyricLinesFromPayload(lyric.lines ?? []);
       lyricStore.lines = lines;
       lyricStore.displayLines = lines;
+      // 纯文本歌词在歌词页靠 rawLyric 走静态兜底；壁纸不自己解析文本，只还原快照带来的行。
+      // 有带时间轴的行时保持为空，避免残留的原始文本被当成当前歌词（上一首的文本就靠这一步清掉）。
+      lyricStore.rawLyric = lines.length > 0 ? '' : (lyric.staticLines ?? []).join('\n');
       lastLineRevision = lyric.revision;
       lastLineTrackId = trackId;
     }
-    // 壁纸窗口不该自己拉歌词，rawLyric 只可能来自早期残留（例如插件刷新误触发拉取）。
-    // 每次快照都清掉，避免无歌词时静态兜底把上一首的原始歌词当成当前歌词显示。
-    lyricStore.rawLyric = '';
     lyricStore.loadedHash = lyric.trackId ?? '';
     lyricStore.hasTranslation = Boolean(lyric.hasTranslation);
     lyricStore.hasRomanization = Boolean(lyric.hasRomanization);

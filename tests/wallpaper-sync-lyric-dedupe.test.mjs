@@ -176,6 +176,32 @@ test('换了曲目但 revision 未变也要换行数组', () => {
   dispose();
 });
 
+test('纯文本歌词的静态兜底随行数组一起镜像，切歌即清空', () => {
+  const stores = createStores();
+  const api = createApi();
+  const { connectWallpaperSync } = loadSync(stores, api);
+  const dispose = connectWallpaperSync();
+
+  // 没有带时间轴的行：静态兜底只能靠快照下发的行还原，否则壁纸里是空白
+  api.emit(lyricSnapshot(4, 0, { staticLines: ['第一句', '第二句'] }));
+  assert.equal(stores.lyric.displayLines.length, 0);
+  assert.equal(stores.lyric.rawLyric, '第一句\n第二句');
+
+  // 同 revision 的进度快照不重建行数组，静态兜底同样保持不变
+  api.emit(lyricSnapshot(4, 0, { staticLines: ['第一句', '第二句'], tips: '使用内嵌文本歌词' }));
+  assert.equal(stores.lyric.rawLyric, '第一句\n第二句');
+
+  // 切到没有歌词的新曲目：随新行数组一起清掉，不残留上一首的文本
+  api.emit(lyricSnapshot(5, 0, { trackId: 'TRACK-B', staticLines: [] }));
+  assert.equal(stores.lyric.rawLyric, '');
+  assert.equal(stores.lyric.loadedHash, 'TRACK-B');
+
+  // 有带时间轴的行时不接受静态兜底
+  api.emit(lyricSnapshot(6, 3, { staticLines: ['不该出现的旧文本'] }));
+  assert.equal(stores.lyric.rawLyric, '');
+  dispose();
+});
+
 test('没有歌词快照时不清空行数组', () => {
   const stores = createStores();
   const api = createApi();
