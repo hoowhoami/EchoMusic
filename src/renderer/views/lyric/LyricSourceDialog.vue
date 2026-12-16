@@ -18,6 +18,7 @@ import { useToastStore } from '@/stores/toast';
 import Skeleton from '@/components/ui/Skeleton.vue';
 import { iconSearch, iconSparkles, iconTriangleAlert } from '@/icons';
 import { resolveMaskedMetadata } from '../../../shared/embeddedMetadata';
+import { extractStaticLyricLines } from '../../../shared/lyrics';
 
 const props = defineProps<{
   open: boolean;
@@ -168,19 +169,7 @@ const sourceLabel = (candidate: SourceCandidate) => {
   return candidate.product_from || '未知来源';
 };
 
-const getStaticLyricLines = (raw: string) =>
-  raw
-    .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/^\[\d+:\d+(?:\.\d+)?\]/, '')
-        .replace(/^\[\d+,\d+\]/, '')
-        .trim(),
-    )
-    .filter((line) => {
-      if (!line) return false;
-      return !/^\[(?:id|ar|ti|al|by|offset|hash|language|kana):/i.test(line);
-    });
+const getStaticLyricLines = (raw: string) => extractStaticLyricLines(raw);
 
 const pickInitialCandidate = () => {
   const matchKey = (key: string) => {

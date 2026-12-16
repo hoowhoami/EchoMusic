@@ -135,3 +135,32 @@ export const getLyricLinesIdentity = (lines: unknown): number => {
   }
   return id;
 };
+
+/** LRC/KRC 元信息行：`[ti:...]`、`[sign:]`、`[qq:]`、`[total:0]` 等，整行不是歌词正文。 */
+const LRC_METADATA_LINE = /^\[[a-zA-Z#][a-zA-Z0-9_-]*:[^\]]*\]$/;
+/** 行首时间戳：标准 LRC `[mm:ss.xx]` 与 KRC/QRC 行级 `[start,duration]`。 */
+const STATIC_LINE_LEADING_STAMP = /^(?:\[\d+:\d+(?:\.\d+)?\]|\[\d+,\d+\])\s*/;
+/** 行内逐字时间标签：KRC `<start,duration,flag>` 与增强 LRC `<mm:ss.xx>`。 */
+const STATIC_LINE_WORD_TAG = /<\d+,\d+,\d+>|<\d+:\d+(?:\.\d+)?>/g;
+
+/**
+ * 把未解析成时间轴歌词的原始歌词文本整理成静态展示行（内嵌纯文本歌词等兜底场景）。
+ * 元信息标签与时间标签都不是歌词正文：解析失败（例如只剩元信息、或时序标签残缺）时
+ * 直接展示原文会把整份 LRC/KRC 标记渲染到歌词页与壁纸上，必须在展示前剔除。
+ */
+export const extractStaticLyricLines = (raw: string): string[] => {
+  if (!raw) return [];
+  const sourceLines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const lines: string[] = [];
+  for (const sourceLine of sourceLines) {
+    let line = sourceLine.trim();
+    if (!line || LRC_METADATA_LINE.test(line)) continue;
+    while (STATIC_LINE_LEADING_STAMP.test(line)) {
+      line = line.replace(STATIC_LINE_LEADING_STAMP, '').trim();
+    }
+    line = line.replace(STATIC_LINE_WORD_TAG, '').trim();
+    if (!line || LRC_METADATA_LINE.test(line)) continue;
+    lines.push(line);
+  }
+  return lines;
+};

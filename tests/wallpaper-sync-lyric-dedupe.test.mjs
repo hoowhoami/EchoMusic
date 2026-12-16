@@ -22,6 +22,7 @@ const createStores = () => ({
     lyricSyncWarning: false,
     globalTimeOffsetMs: 0,
     timeOffsetMap: {},
+    rawLyric: '',
   },
   player: { applyNowPlayingMirror() {} },
   setting: {},
@@ -121,8 +122,12 @@ test('同一 revision 的重复快照不换行数组，标量照常镜像', () =
   const dispose = connectWallpaperSync();
   assert.equal(api.count(), 1);
 
+  // 壁纸不会自己拉歌词；若仍有早期残留的 rawLyric，歌词变化时必须清掉，
+  // 否则无歌词时静态兜底会把上一首的原始歌词显示出来。
+  stores.lyric.rawLyric = '[ti:残留歌词]';
   api.emit(lyricSnapshot(7, 20));
   const firstLines = stores.lyric.displayLines;
+  assert.equal(stores.lyric.rawLyric, '');
   assert.equal(firstLines.length, 20);
   assert.equal(stores.lyric.lines, firstLines);
 

@@ -64,6 +64,9 @@ export function connectWallpaperSync(): () => void {
       lastLineRevision = lyric.revision;
       lastLineTrackId = trackId;
     }
+    // 壁纸窗口不该自己拉歌词，rawLyric 只可能来自早期残留（例如插件刷新误触发拉取）。
+    // 每次快照都清掉，避免无歌词时静态兜底把上一首的原始歌词当成当前歌词显示。
+    lyricStore.rawLyric = '';
     lyricStore.loadedHash = lyric.trackId ?? '';
     lyricStore.hasTranslation = Boolean(lyric.hasTranslation);
     lyricStore.hasRomanization = Boolean(lyric.hasRomanization);
