@@ -19,7 +19,7 @@ const lifecycleCode = source.slice(
   source.indexOf('// 歌词行变化时重建'),
 )
 const code = transformSync(
-  `${pressureCode}\n${lifecycleCode}\n({ coverSurfaceRef, handleCoverPointerEnter, handleCoverPointerMove, resetCoverPressure, handleCoverVisibilityChange })`,
+  `${pressureCode}\n${lifecycleCode}\n({ coverSurfaceRef, handleCoverPointerEnter, handleCoverPointerMove, handleCoverPointerDown, handleCoverPointerUp, resetCoverPressure, handleCoverVisibilityChange })`,
   { loader: 'ts' },
 ).code
 
@@ -91,6 +91,7 @@ function setup() {
     clientY,
     pointerType,
     currentTarget: host,
+    button: -1,
     buttons: 0,
     pressure: 0,
   })
@@ -117,6 +118,7 @@ function setup() {
 function assertRestored(e) {
   assert.equal(e.attributes.has('data-pressed'), false)
   assert.equal(e.attributes.has('data-pressure-phase'), false)
+  assert.equal(e.attributes.has('data-left-pressed'), false)
   assert.equal(e.properties.size, 0)
 }
 
@@ -192,6 +194,198 @@ test('进入、内部跟随与离开使用不同速率，动画没有增加延�
   assert.doesNotMatch(pressureCode, /setTimeout|requestAnimationFrame/)
 })
 
+test('左键按下加深倾角，松开立即恢复悬停幅度', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 400))
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  assert.equal(e.properties.get('--amll-cover-rotate-x'), '-12deg')
+  assert.equal(e.properties.get('--amll-cover-rotate-y'), '12deg')
+  assert.equal(e.attributes.has('data-left-pressed'), true)
+  e.handleCoverPointerUp({ ...e.pointer(300, 400), button: 0 })
+  assert.equal(e.properties.get('--amll-cover-rotate-x'), '-7deg')
+  assert.equal(e.properties.get('--amll-cover-rotate-y'), '7deg')
+  assert.equal(e.attributes.has('data-left-pressed'), false)
+  assert.equal(e.attributes.has('data-pressed'), true, '松开后仍保留悬停下压')
+  e.hooks.unmount()
+})
+
+test('进入动画中按下与快速反复松按可以立即打断，不等待进入段结束', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 400))
+  e.advance(40)
+  assert.equal(e.attributes.get('data-pressure-phase'), 'enter')
+  for (let i = 0; i < 3; i++) {
+    e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+    assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+    assert.equal(e.properties.get('--amll-cover-rotate-y'), '12deg')
+    e.advance(10)
+    e.handleCoverPointerUp({ ...e.pointer(300, 400), button: 0 })
+    assert.equal(e.properties.get('--amll-cover-rotate-y'), '7deg')
+    assert.equal(e.attributes.get('data-pressure-phase'), 'move')
+    e.handleCoverPointerMove(e.pointer(300, 400))
+    assert.equal(e.attributes.get('data-pressure-phase'), 'move', '后续移动不恢复旧进入段')
+  }
+  e.advance(1000)
+  assert.equal(e.properties.get('--amll-cover-rotate-y'), '7deg', '没有旧动画完成回调覆盖新目标')
+  e.hooks.unmount()
+})
+
+test('左键按下独立使用慢速过渡，初期移动不抢占速率且仍立即更新坐标', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 400))
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+  e.advance(100)
+  e.handleCoverPointerMove({ ...e.pointer(100, 200), buttons: 1 })
+  assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+  assert.equal(e.properties.get('--amll-cover-rotate-y'), '-12deg')
+  e.advance(199)
+  e.handleCoverPointerMove({ ...e.pointer(100, 200), buttons: 1 })
+  assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+  e.advance(1)
+  e.handleCoverPointerMove({ ...e.pointer(100, 200), buttons: 1 })
+  assert.equal(e.attributes.get('data-pressure-phase'), 'move')
+  e.hooks.unmount()
+})
+
+test('左键按下的慢速段可被松开立即打断，再次按下重新柔和过渡', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 400))
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  e.advance(50)
+  e.handleCoverPointerUp({ ...e.pointer(300, 400), button: 0 })
+  assert.equal(e.attributes.get('data-pressure-phase'), 'move')
+  assert.equal(e.properties.get('--amll-cover-rotate-y'), '7deg')
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  e.advance(299)
+  e.handleCoverPointerMove({ ...e.pointer(300, 400), buttons: 1 })
+  assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+  e.hooks.unmount()
+})
+
+test('按下速率放慢但悬停、内部跟随与松开速率不变，也未增加延迟', () => {
+  const css = descriptor.styles[0].content
+  const pressing = css.match(
+    /\.amll-cover-surface\[data-pressed\]\[data-pressure-phase='press'\]\s*\{([^}]+)\}/,
+  )[1]
+  assert.match(pressing, /transition-duration: 300ms/)
+  assert.match(pressing, /cubic-bezier\(0\.25, 0\.46, 0\.45, 0\.94\)/)
+  assert.doesNotMatch(pressing, /transform:|box-shadow:/)
+  assert.doesNotMatch(css, /transition-delay/)
+})
+
+test('按住左键移动按位置加深倾斜，按钮位掩码兼容左右键同时按住', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer())
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  e.handleCoverPointerMove({ ...e.pointer(100, 200), buttons: 3 })
+  assert.equal(e.properties.get('--amll-cover-rotate-x'), '12deg')
+  assert.equal(e.properties.get('--amll-cover-rotate-y'), '-12deg')
+  e.handleCoverPointerMove({ ...e.pointer(100, 200), buttons: 2 })
+  assert.equal(e.properties.get('--amll-cover-rotate-x'), '7deg', '左键松开但右键仍按住也恢复')
+  assert.equal(e.attributes.has('data-left-pressed'), false)
+  e.hooks.unmount()
+})
+
+test('右键与中键不加深倾斜或打断慢速进入', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 400))
+  for (const [button, buttons] of [
+    [1, 4],
+    [2, 2],
+  ]) {
+    e.handleCoverPointerDown({ ...e.pointer(300, 400), button, buttons })
+    e.handleCoverPointerUp({ ...e.pointer(300, 400), button })
+    assert.equal(e.properties.get('--amll-cover-rotate-y'), '7deg')
+    assert.equal(e.attributes.get('data-pressure-phase'), 'enter')
+    assert.equal(e.attributes.has('data-left-pressed'), false)
+  }
+  e.hooks.unmount()
+})
+
+test('按住时移开、失焦、取消或卸载清除加深状态，重新进入无残留', () => {
+  const e = setup()
+  for (const reset of [e.resetCoverPressure, e.windowListeners.get('blur')]) {
+    e.handleCoverPointerEnter(e.pointer(300, 400))
+    e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+    reset()
+    assertRestored(e)
+    e.handleCoverPointerEnter(e.pointer(300, 400))
+    assert.equal(e.properties.get('--amll-cover-rotate-y'), '7deg')
+    assert.equal(e.attributes.get('data-pressure-phase'), 'enter')
+  }
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  e.hooks.unmount()
+  assertRestored(e)
+})
+
+test('触摸按下与减弱动态效果不会启用左键倾斜', () => {
+  const e = setup()
+  e.handleCoverPointerDown({ ...e.pointer(300, 400, 'touch'), button: 0, buttons: 1 })
+  assertRestored(e)
+  e.setReduced(true)
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  assertRestored(e)
+  e.hooks.unmount()
+})
+
+test('左键轻微增加整体下压并共用倾斜过渡，CSS 原生过渡可以从当前姿态重定向', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 400))
+  const hoverKeys = [...e.properties.keys()]
+  e.handleCoverPointerDown({ ...e.pointer(300, 400), button: 0, buttons: 1 })
+  assert.deepEqual([...e.properties.keys()], hoverKeys)
+  const css = descriptor.styles[0].content
+  const pressed = css.match(/\.amll-cover-surface\[data-pressed\]\s*\{([^}]+)\}/)[1]
+  assert.match(pressed, /translateZ\(-12px\)/)
+  assert.match(pressed, /scale\(0\.97\)/)
+  const leftPressed = css.match(
+    /\.amll-cover-surface\[data-pressed\]\[data-left-pressed\]\s*\{([^}]+)\}/,
+  )[1]
+  assert.match(leftPressed, /translateZ\(-16px\)/)
+  assert.match(leftPressed, /scale\(0\.965\)/)
+  assert.match(leftPressed, /rotateX\(var\(--amll-cover-rotate-x, 0deg\)\)/)
+  assert.match(leftPressed, /rotateY\(var\(--amll-cover-rotate-y, 0deg\)\)/)
+  assert.doesNotMatch(leftPressed, /transition/, '下压和倾斜共用同一段 transform 过渡')
+  assert.doesNotMatch(pressureCode, /\.animate\(|transitionend|setTimeout|setPointerCapture/)
+  e.hooks.unmount()
+})
+
+test('左键整体下压使用 300ms，松开与倾斜同步使用 120ms 并可中途打断', () => {
+  const e = setup()
+  // 中心没有倾角，仍通过左键状态触发少量整体下压。
+  e.handleCoverPointerEnter(e.pointer())
+  e.handleCoverPointerDown({ ...e.pointer(), button: 0, buttons: 1 })
+  assert.equal(e.attributes.has('data-left-pressed'), true)
+  assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+  assert.equal(e.properties.get('--amll-cover-rotate-x'), '0deg')
+  e.advance(50)
+  e.handleCoverPointerUp({ ...e.pointer(), button: 0 })
+  assert.equal(e.attributes.has('data-left-pressed'), false)
+  assert.equal(e.attributes.has('data-pressed'), true)
+  assert.equal(e.attributes.get('data-pressure-phase'), 'move')
+  const css = descriptor.styles[0].content
+  const pressing = css.match(
+    /\.amll-cover-surface\[data-pressed\]\[data-pressure-phase='press'\]\s*\{([^}]+)\}/,
+  )[1]
+  const moving = css.match(
+    /\.amll-cover-surface\[data-pressed\]\[data-pressure-phase='move'\]\s*\{([^}]+)\}/,
+  )[1]
+  assert.match(pressing, /transition-duration: 300ms/)
+  assert.match(moving, /transition-duration: 120ms/)
+  assert.match(css, /transform 320ms/)
+  assert.doesNotMatch(css, /transition-delay/)
+  e.hooks.unmount()
+})
+
+test('减弱动态效果覆盖左键下压样式，避免更高优先级的 transform 残留', () => {
+  const css = descriptor.styles[0].content
+  const reduced = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'))
+  assert.match(reduced, /\.amll-cover-surface\[data-pressed\]\[data-left-pressed\]\s*\{/)
+  assert.match(reduced, /transform: none/)
+  assert.match(reduced, /transition: none/)
+})
+
 test('随鼠标位置向对应边缘下压，倾角收拢到七度', () => {
   const e = setup()
   e.handleCoverPointerEnter(e.pointer(300, 400))
@@ -263,7 +457,9 @@ test('模板在固定外层绑定进出与取消事件，形变仅作用于内�
   assert.match(template, /@pointermove="handleCoverPointerMove"/)
   assert.match(template, /@pointerleave="resetCoverPressure"/)
   assert.match(template, /@pointercancel="resetCoverPressure"/)
-  assert.doesNotMatch(template, /@pointerdown|@mousedown/)
+  assert.match(template, /@pointerdown="handleCoverPointerDown"/)
+  assert.match(template, /@pointerup="handleCoverPointerUp"/)
+  assert.doesNotMatch(template, /@mousedown/)
   assert.match(
     template,
     /<div ref="coverSurfaceRef" class="amll-cover-surface">\s*<DynamicAlbumCover/,

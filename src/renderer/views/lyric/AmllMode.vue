@@ -44,20 +44,24 @@ const { settings } = useLyricSkin<LyricSkinConfigAmll>(
 // 外层保持固定命中区域，仅内层封面形变，避免边缘缩小后反复触发进出事件。
 const coverSurfaceRef = ref<HTMLElement | null>(null);
 const COVER_PRESSURE_ENTER_MS = 240;
+const COVER_PRESSURE_PRESS_MS = 300;
 let coverPressureFollowAt: number | null = null;
+let coverPressureLeftDown = false;
 
 const resetCoverPressure = () => {
   coverPressureFollowAt = null;
+  coverPressureLeftDown = false;
   const surface = coverSurfaceRef.value;
   if (!surface) return;
   surface.removeAttribute('data-pressed');
   surface.removeAttribute('data-pressure-phase');
+  surface.removeAttribute('data-left-pressed');
   surface.style.removeProperty('--amll-cover-rotate-x');
   surface.style.removeProperty('--amll-cover-rotate-y');
 };
 
-const updateCoverPressure = (event: PointerEvent, phase: 'enter' | 'move') => {
-  // 压力由悬停模拟，不依赖按键或设备 pressure；触摸滚动不触发。
+const updateCoverPressure = (event: PointerEvent, phase: 'enter' | 'move' | 'press') => {
+  // 悬停本身即可模拟压力，左键再加深倾斜与少量下压，不依赖设备 pressure；触摸滚动不触发。
   if (
     event.pointerType !== 'mouse' ||
     window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -75,9 +79,19 @@ const updateCoverPressure = (event: PointerEvent, phase: 'enter' | 'move') => {
   }
   const x = Math.max(-1, Math.min(1, ((event.clientX - rect.left) / rect.width) * 2 - 1));
   const y = Math.max(-1, Math.min(1, ((event.clientY - rect.top) / rect.height) * 2 - 1));
-  // 指针所在一侧向远离视点的方向下压；直接写视觉层，不唤醒歌词引擎或常驻帧循环。
-  surface.style.setProperty('--amll-cover-rotate-x', `${-y * 7}deg`);
-  surface.style.setProperty('--amll-cover-rotate-y', `${x * 7}deg`);
+  const leftDown = (event.buttons & 1) !== 0;
+  if (leftDown !== coverPressureLeftDown) {
+    // 按下立即打断旧目标并柔和加深倾斜，松开仍快速恢复；不延迟写入目标姿态。
+    coverPressureFollowAt = performance.now() + (leftDown ? COVER_PRESSURE_PRESS_MS : 0);
+    phase = leftDown ? 'press' : 'move';
+  }
+  coverPressureLeftDown = leftDown;
+  const maxTilt = leftDown ? 12 : 7;
+  // 倾角与左键少量下压共用同一段 transform 过渡，从当前姿态连续重定向，无需排队。
+  surface.style.setProperty('--amll-cover-rotate-x', `${-y * maxTilt}deg`);
+  surface.style.setProperty('--amll-cover-rotate-y', `${x * maxTilt}deg`);
+  if (leftDown) surface.setAttribute('data-left-pressed', '');
+  else surface.removeAttribute('data-left-pressed');
   surface.setAttribute('data-pressed', '');
   surface.setAttribute('data-pressure-phase', phase);
 };
@@ -92,9 +106,20 @@ const handleCoverPointerMove = (event: PointerEvent) => {
     handleCoverPointerEnter(event);
     return;
   }
-  // 进入后坐标始终立即更新，但最初的移动事件不抢占慢速下压；进入段结束后再快速跟随。
+  // 坐标始终立即更新，但最初的移动不抢占进入或左键按下的慢速段；结束后再快速跟随。
   // 这里只区分过渡速率，没有延迟事件处理，也无需定时器或额外帧循环。
-  updateCoverPressure(event, performance.now() < coverPressureFollowAt ? 'enter' : 'move');
+  const initialPhase = coverPressureLeftDown ? 'press' : 'enter';
+  updateCoverPressure(event, performance.now() < coverPressureFollowAt ? initialPhase : 'move');
+};
+
+const handleCoverPointerDown = (event: PointerEvent) => {
+  if (event.button !== 0) return;
+  updateCoverPressure(event, 'move');
+};
+
+const handleCoverPointerUp = (event: PointerEvent) => {
+  if (event.button !== 0) return;
+  updateCoverPressure(event, 'move');
 };
 
 const handleCoverVisibilityChange = () => {
@@ -483,6 +508,8 @@ const playerAreaStyle = computed(() => ({
         data-lyric-cover
         @pointerenter="handleCoverPointerEnter"
         @pointermove="handleCoverPointerMove"
+        @pointerdown="handleCoverPointerDown"
+        @pointerup="handleCoverPointerUp"
         @pointerleave="resetCoverPressure"
         @pointercancel="resetCoverPressure"
       >
@@ -569,14 +596,26 @@ const playerAreaStyle = computed(() => ({
   transition-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94);
 }
 
+/* 左键仅在悬停基础上轻微加深，和倾斜共用按下及松开的过渡速率。 */
+.amll-cover-surface[data-pressed][data-left-pressed] {
+  transform: perspective(900px) translateZ(-16px) rotateX(var(--amll-cover-rotate-x, 0deg))
+    rotateY(var(--amll-cover-rotate-y, 0deg)) scale(0.965);
+}
+
 .amll-cover-surface[data-pressed][data-pressure-phase='move'] {
   transition-duration: 120ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.amll-cover-surface[data-pressed][data-pressure-phase='press'] {
+  transition-duration: 300ms;
+  transition-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .amll-cover-surface,
-  .amll-cover-surface[data-pressed] {
+  .amll-cover-surface[data-pressed],
+  .amll-cover-surface[data-pressed][data-left-pressed] {
     transform: none;
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
     transition: none;
