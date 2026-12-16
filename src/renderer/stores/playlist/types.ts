@@ -16,7 +16,8 @@ export type PlaybackQueueType =
   | 'listen-together'
   | 'manual'
   | 'purchased'
-  | 'free-listen';
+  | 'free-listen'
+  | 'recommendation';
 
 export type PersonalFmMode = 'normal' | 'small' | 'peak' | 'radio';
 export type PersonalFmSongPoolId = 0 | 1 | 2;

@@ -3,6 +3,13 @@ import { emptyTitlebarLayout } from '../plugins/titlebar';
 import { emptyPlayerBarLayout } from '../layouts/playerBarActions';
 import { emptySidebarLayout } from '../layouts/sidebarLayout';
 import {
+  DEFAULT_DISCOVERY_CARD_KEYS,
+  DISCOVERY_CARD_DEFAULTS_VERSION,
+  moveDiscoveryCardKey,
+  resolveDiscoveryCardConfig,
+  toggleDiscoveryCardKey,
+} from '@/utils/discoveryCards';
+import {
   DEFAULT_WINDOW_BACKGROUND,
   normalizeWindowBackground,
   resolveWindowBackground,
@@ -134,6 +141,10 @@ export const useSettingStore = defineStore('setting', {
     titlebarLayout: emptyTitlebarLayout(),
     playerBarLayout: emptyPlayerBarLayout(),
     sidebarLayout: emptySidebarLayout(),
+    // 首页「歌曲推荐」的卡片顺序（对齐 Next Recommendations 卡片配置）。
+    // 空数组表示尚未配置，读取时由 resolveRecommendationCardOrder 回填默认顺序。
+    recommendationCardOrder: [] as string[],
+    recommendationCardDefaultsVersion: 0,
     windowBackground: { ...DEFAULT_WINDOW_BACKGROUND },
     windowBackgroundActiveEnabled: false,
     windowBackgroundLive: false,
@@ -354,6 +365,36 @@ export const useSettingStore = defineStore('setting', {
         : DEFAULT_TRACK_TRANSITION_MODE,
   },
   actions: {
+    /** 读取并规范化首页推荐卡片顺序；首次读取或迁移旧默认时回写设置。 */
+    resolveRecommendationCardOrder(): string[] {
+      const resolved = resolveDiscoveryCardConfig(
+        this.recommendationCardOrder,
+        this.recommendationCardDefaultsVersion,
+      );
+      if (resolved.changed) {
+        this.recommendationCardOrder = resolved.keys;
+        this.recommendationCardDefaultsVersion = resolved.version;
+      }
+      return resolved.keys;
+    },
+    /** 添加/移除推荐卡片；至少保留一项。 */
+    toggleRecommendationCard(key: string) {
+      const next = toggleDiscoveryCardKey(this.resolveRecommendationCardOrder(), key);
+      this.recommendationCardOrder = next;
+    },
+    /** 调整推荐卡片顺序（管理推荐弹窗拖动排序）。 */
+    moveRecommendationCard(from: number, to: number) {
+      this.recommendationCardOrder = moveDiscoveryCardKey(
+        this.resolveRecommendationCardOrder(),
+        from,
+        to,
+      );
+    },
+    /** 恢复默认推荐卡片顺序。 */
+    restoreRecommendationCardDefaults() {
+      this.recommendationCardOrder = [...DEFAULT_DISCOVERY_CARD_KEYS];
+      this.recommendationCardDefaultsVersion = DISCOVERY_CARD_DEFAULTS_VERSION;
+    },
     configureDspProvider(
       provider: Pick<DspProviderRecord, 'providerId' | 'path'>,
       mode: 'headphone' | 'speaker' = 'speaker',

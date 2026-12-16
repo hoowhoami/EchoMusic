@@ -74,7 +74,30 @@ const routes: RouteRecordRaw[] = [
         path: 'explore',
         name: 'explore',
         component: () => import('@/views/Explore.vue'),
-        meta: { tabQueryKeys: ['tab'] },
+      },
+      {
+        path: 'playlist-categories',
+        name: 'playlist-categories',
+        component: () => import('@/views/PlaylistCategories.vue'),
+        meta: { title: '分类歌单' },
+      },
+      {
+        path: 'new-song',
+        name: 'new-song',
+        component: () => import('@/views/NewSongs.vue'),
+        meta: { title: '新歌速递' },
+      },
+      {
+        path: 'artist-recommendations',
+        name: 'artist-recommendations',
+        component: () => import('@/views/ArtistRecommendations.vue'),
+        meta: { title: '歌手推荐' },
+      },
+      {
+        path: 'recommendation-detail/:key',
+        name: 'recommendation-detail',
+        component: () => import('@/views/RecommendationDetail.vue'),
+        meta: { title: '歌曲推荐' },
       },
       {
         path: 'free-listen',

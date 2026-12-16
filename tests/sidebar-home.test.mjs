@@ -297,13 +297,13 @@ test('removing either default card leaves one and last visible card cannot be re
   );
   // Render the real grid and picker controls with component dependencies stubbed.
   let html = await renderToString(vue.createSSRApp(comp).component('Icon', passthrough));
-  assert.match(html, /shortcut-remove[^>]*aria-label="移除为您推荐"/);
-  assert.match(html, /shortcut-remove[^>]*aria-label="移除探索发现"/);
+  assert.match(html, /shortcut-remove[^>]*aria-label="移除歌曲推荐"/);
+  assert.match(html, /shortcut-remove[^>]*aria-label="移除推荐歌单"/);
   settings.sidebarLayout.shortcutKeys = ['explore'];
   html = await renderToString(vue.createSSRApp(comp).component('Icon', passthrough));
   assert.doesNotMatch(html, /shortcut-remove/);
-  assert.match(html, /探索发现（首页）/);
-  assert.match(html, /disabled[^>]*aria-label="至少保留一个入口：探索发现"/);
+  assert.match(html, /推荐歌单（首页）/);
+  assert.match(html, /disabled[^>]*aria-label="至少保留一个入口：推荐歌单"/);
   assert.doesNotMatch(html, /必留/);
 });
 
