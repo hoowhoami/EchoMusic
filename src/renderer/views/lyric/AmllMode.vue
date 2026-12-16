@@ -47,20 +47,44 @@ const COVER_PRESSURE_ENTER_MS = 240;
 const COVER_PRESSURE_PRESS_MS = 300;
 let coverPressureFollowAt: number | null = null;
 let coverPressureLeftDown = false;
+let coverHighlightRotation = 0;
+let coverHighlightTracking = false;
 
 const resetCoverPressure = () => {
   coverPressureFollowAt = null;
   coverPressureLeftDown = false;
+  coverHighlightTracking = false;
+  // 保留光斑最后的朝向，离开时只淡出，避免从左上角等大角度反向转回零度。
   const surface = coverSurfaceRef.value;
   if (!surface) return;
+  // 仅在退出边界读取一次当前角度；旋转尚未结束时也从实际显示朝向淡出，不跳到旧目标。
+  const displayedRotation = Number.parseFloat(getComputedStyle(surface, '::after').rotate);
+  if (Number.isFinite(displayedRotation)) {
+    coverHighlightRotation = displayedRotation;
+    surface.style.setProperty('--amll-cover-highlight-rotation', `${displayedRotation}deg`);
+  }
   surface.removeAttribute('data-pressed');
   surface.removeAttribute('data-pressure-phase');
   surface.removeAttribute('data-left-pressed');
-  surface.style.removeProperty('--amll-cover-rotate-x');
-  surface.style.removeProperty('--amll-cover-rotate-y');
+  surface.removeAttribute('data-highlight-tracking');
+  for (const property of [
+    '--amll-cover-rotate-x',
+    '--amll-cover-rotate-y',
+    '--amll-cover-highlight-x',
+    '--amll-cover-highlight-y',
+    '--amll-cover-highlight-scale-x',
+    '--amll-cover-highlight-scale-y',
+    '--amll-cover-highlight-opacity',
+  ]) {
+    surface.style.removeProperty(property);
+  }
 };
 
-const updateCoverPressure = (event: PointerEvent, phase: 'enter' | 'move' | 'press') => {
+const updateCoverPressure = (
+  event: PointerEvent,
+  phase: 'enter' | 'move' | 'press',
+  trackHighlight = false,
+) => {
   // 悬停本身即可模拟压力，左键再加深倾斜与少量下压，不依赖设备 pressure；触摸滚动不触发。
   if (
     event.pointerType !== 'mouse' ||
@@ -90,13 +114,34 @@ const updateCoverPressure = (event: PointerEvent, phase: 'enter' | 'move' | 'pre
   // 倾角与左键少量下压共用同一段 transform 过渡，从当前姿态连续重定向，无需排队。
   surface.style.setProperty('--amll-cover-rotate-x', `${-y * maxTilt}deg`);
   surface.style.setProperty('--amll-cover-rotate-y', `${x * maxTilt}deg`);
+  // 用同一组倾角归一化折射强度，高光偏向抬起的一侧；左键加深倾斜时自然增强。
+  const tiltX = (x * maxTilt) / 12;
+  const tiltY = (y * maxTilt) / 12;
+  const highlightStrength = Math.min(1, Math.hypot(tiltX, tiltY));
+  surface.style.setProperty('--amll-cover-highlight-x', `${-tiltX * 18}%`);
+  surface.style.setProperty('--amll-cover-highlight-y', `${-tiltY * 18}%`);
+  if (highlightStrength > 0.02) {
+    // 由倾斜向量求完整方向，以最短角差连续旋转，跨越 ±180° 不会反向绕一整圈。
+    // 接近中心时保留方向并淡出，避免微小坐标噪声让光斑突然翻转。
+    const direction = (Math.atan2(tiltY, tiltX) * 180) / Math.PI;
+    const delta = ((((direction - coverHighlightRotation + 180) % 360) + 360) % 360) - 180;
+    coverHighlightRotation += delta;
+  }
+  surface.style.setProperty('--amll-cover-highlight-rotation', `${coverHighlightRotation}deg`);
+  surface.style.setProperty('--amll-cover-highlight-scale-x', `${1 + highlightStrength * 0.22}`);
+  surface.style.setProperty('--amll-cover-highlight-scale-y', `${1 - highlightStrength * 0.12}`);
+  surface.style.setProperty('--amll-cover-highlight-opacity', `${highlightStrength * 0.6}`);
   if (leftDown) surface.setAttribute('data-left-pressed', '');
   else surface.removeAttribute('data-left-pressed');
   surface.setAttribute('data-pressed', '');
   surface.setAttribute('data-pressure-phase', phase);
+  if (phase === 'move' || trackHighlight) coverHighlightTracking = true;
+  if (coverHighlightTracking) surface.setAttribute('data-highlight-tracking', '');
+  else surface.removeAttribute('data-highlight-tracking');
 };
 
 const handleCoverPointerEnter = (event: PointerEvent) => {
+  coverHighlightTracking = false;
   coverPressureFollowAt = performance.now() + COVER_PRESSURE_ENTER_MS;
   updateCoverPressure(event, 'enter');
 };
@@ -114,12 +159,12 @@ const handleCoverPointerMove = (event: PointerEvent) => {
 
 const handleCoverPointerDown = (event: PointerEvent) => {
   if (event.button !== 0) return;
-  updateCoverPressure(event, 'move');
+  updateCoverPressure(event, 'move', true);
 };
 
 const handleCoverPointerUp = (event: PointerEvent) => {
   if (event.button !== 0) return;
-  updateCoverPressure(event, 'move');
+  updateCoverPressure(event, 'move', true);
 };
 
 const handleCoverVisibilityChange = () => {
@@ -576,6 +621,8 @@ const playerAreaStyle = computed(() => ({
 }
 
 .amll-cover-surface {
+  position: relative;
+  isolation: isolate;
   width: 100%;
   height: 100%;
   border-radius: inherit;
@@ -586,6 +633,53 @@ const playerAreaStyle = computed(() => ({
   transition:
     transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 320ms ease;
+}
+
+/* 多层柔和椭圆光斑模拟曲面折射，只改变位移、旋转、形状与透明度，不绘制固定斜线。 */
+.amll-cover-surface::after {
+  content: '';
+  position: absolute;
+  inset: -45%;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse 32% 20% at 50% 50%,
+      rgba(255, 255, 255, 0.65) 0%,
+      rgba(245, 250, 255, 0.32) 30%,
+      rgba(215, 235, 255, 0.1) 58%,
+      transparent 82%
+    ),
+    radial-gradient(
+      ellipse 34% 24% at 40% 42%,
+      rgba(145, 210, 255, 0.22) 0%,
+      rgba(185, 225, 255, 0.08) 42%,
+      transparent 78%
+    ),
+    radial-gradient(
+      ellipse 30% 22% at 62% 58%,
+      rgba(255, 200, 225, 0.18) 0%,
+      rgba(255, 225, 240, 0.06) 45%,
+      transparent 80%
+    );
+  mix-blend-mode: screen;
+  opacity: 0;
+  translate: var(--amll-cover-highlight-x, 0%) var(--amll-cover-highlight-y, 0%);
+  rotate: var(--amll-cover-highlight-rotation, 0deg);
+  scale: var(--amll-cover-highlight-scale-x, 1) var(--amll-cover-highlight-scale-y, 1);
+  /* 进入时直接定向再淡入，离开保持朝向；位置、形状与透明度仍平滑过渡。 */
+  transition-property: translate, scale, opacity;
+  transition-duration: inherit;
+  transition-timing-function: inherit;
+}
+
+.amll-cover-surface[data-pressed]::after {
+  opacity: var(--amll-cover-highlight-opacity, 0);
+}
+
+/* 只有内部移动或左键交互才平滑旋转，进出封面不插值到默认方向。 */
+.amll-cover-surface[data-pressed][data-highlight-tracking]::after {
+  transition-property: translate, scale, opacity, rotate;
 }
 
 .amll-cover-surface[data-pressed] {
@@ -618,6 +712,12 @@ const playerAreaStyle = computed(() => ({
   .amll-cover-surface[data-pressed][data-left-pressed] {
     transform: none;
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
+    transition: none;
+  }
+
+  .amll-cover-surface::after,
+  .amll-cover-surface[data-pressed]::after {
+    opacity: 0;
     transition: none;
   }
 }

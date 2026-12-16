@@ -46,6 +46,7 @@ function setup() {
   let reduced = false
   let initialized = 0
   let now = 0
+  let displayedRotation
   const document = {
     hidden: false,
     addEventListener: (name, callback) => documentListeners.set(name, callback),
@@ -56,6 +57,9 @@ function setup() {
   const api = runInNewContext(code, {
     ref: (value) => ({ value }),
     performance: { now: () => now },
+    getComputedStyle: () => ({
+      rotate: displayedRotation ?? properties.get('--amll-cover-highlight-rotation') ?? '0deg',
+    }),
     window: {
       matchMedia: () => ({ matches: reduced }),
       addEventListener: (name, callback) => windowListeners.set(name, callback),
@@ -112,6 +116,9 @@ function setup() {
     advance: (milliseconds) => {
       now += milliseconds
     },
+    setDisplayedRotation: (angle) => {
+      displayedRotation = `${angle}deg`
+    },
   }
 }
 
@@ -119,7 +126,12 @@ function assertRestored(e) {
   assert.equal(e.attributes.has('data-pressed'), false)
   assert.equal(e.attributes.has('data-pressure-phase'), false)
   assert.equal(e.attributes.has('data-left-pressed'), false)
-  assert.equal(e.properties.size, 0)
+  assert.equal(e.attributes.has('data-highlight-tracking'), false)
+  // 保留最后朝向用于原方向淡出，其余压力与高光状态均已清空。
+  assert.equal(
+    [...e.properties.keys()].filter((key) => key !== '--amll-cover-highlight-rotation').length,
+    0,
+  )
 }
 
 test('鼠标进入即下压，无需按键或真实压力，中心位置也有效', () => {
@@ -384,6 +396,187 @@ test('减弱动态效果覆盖左键下压样式，避免更高优先级的 tran
   assert.match(reduced, /\.amll-cover-surface\[data-pressed\]\[data-left-pressed\]\s*\{/)
   assert.match(reduced, /transform: none/)
   assert.match(reduced, /transition: none/)
+})
+
+test('高光强度取决于倾斜率，中心无高光，偏离中心时增强并向抬起侧偏移', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer())
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-opacity')), 0)
+  e.handleCoverPointerMove(e.pointer(250, 300))
+  const mild = Number(e.properties.get('--amll-cover-highlight-opacity'))
+  assert.ok(mild > 0)
+  e.handleCoverPointerMove(e.pointer(300, 300))
+  const strong = Number(e.properties.get('--amll-cover-highlight-opacity'))
+  assert.ok(strong > mild)
+  assert.ok(Math.abs(strong - (7 / 12) * 0.6) < 1e-8)
+  assert.equal(e.properties.get('--amll-cover-highlight-x'), '-10.5%')
+  assert.equal(e.properties.get('--amll-cover-highlight-y'), '0%')
+  e.handleCoverPointerMove(e.pointer(100, 300))
+  assert.equal(e.properties.get('--amll-cover-highlight-x'), '10.5%')
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-opacity')), strong)
+  e.hooks.unmount()
+})
+
+test('左键加深倾斜时同步增强折射，松开立即恢复目标并支持连续打断', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 300))
+  const hover = Number(e.properties.get('--amll-cover-highlight-opacity'))
+  for (let i = 0; i < 3; i++) {
+    e.handleCoverPointerDown({ ...e.pointer(300, 300), button: 0, buttons: 1 })
+    assert.equal(Number(e.properties.get('--amll-cover-highlight-opacity')), 0.6)
+    assert.equal(e.properties.get('--amll-cover-highlight-x'), '-18%')
+    assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+    e.advance(30)
+    e.handleCoverPointerUp({ ...e.pointer(300, 300), button: 0 })
+    assert.equal(Number(e.properties.get('--amll-cover-highlight-opacity')), hover)
+    assert.equal(e.properties.get('--amll-cover-highlight-x'), '-10.5%')
+    assert.equal(e.attributes.get('data-pressure-phase'), 'move')
+  }
+  e.resetCoverPressure()
+  assertRestored(e)
+  e.hooks.unmount()
+})
+
+test('折射强度和位移限制在安全范围，斜角与越界不会过曝或产生无效值', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer())
+  e.handleCoverPointerDown({ ...e.pointer(900, -500), button: 0, buttons: 1 })
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-opacity')), 0.6)
+  assert.equal(e.properties.get('--amll-cover-highlight-x'), '-18%')
+  assert.equal(e.properties.get('--amll-cover-highlight-y'), '18%')
+  assert.equal(e.properties.get('--amll-cover-highlight-rotation'), '-45deg')
+  e.hooks.unmount()
+  assertRestored(e)
+})
+
+test('各象限进入时直接定向，退出保留方向，不会大幅转回零度', () => {
+  const e = setup()
+  for (const [x, y, expected] of [
+    [100, 200, -135],
+    [300, 200, -45],
+    [300, 400, 45],
+    [100, 400, 135],
+  ]) {
+    e.handleCoverPointerEnter(e.pointer(x, y))
+    const angle = parseFloat(e.properties.get('--amll-cover-highlight-rotation'))
+    assert.ok(Math.abs(angle - expected) < 1e-8)
+    assert.equal(e.attributes.has('data-highlight-tracking'), false)
+    e.handleCoverPointerMove(e.pointer(x, y))
+    assert.equal(e.attributes.has('data-highlight-tracking'), false, '紧随进入的移动不触发大幅旋转')
+    e.resetCoverPressure()
+    assert.equal(parseFloat(e.properties.get('--amll-cover-highlight-rotation')), angle)
+    assertRestored(e)
+  }
+  e.hooks.unmount()
+})
+
+test('内部旋转被离开打断时冻结实际显示角度，而不是跳到目标角度', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer(300, 300))
+  e.advance(240)
+  e.handleCoverPointerMove(e.pointer(100, 400))
+  assert.equal(e.attributes.has('data-highlight-tracking'), true)
+  assert.equal(parseFloat(e.properties.get('--amll-cover-highlight-rotation')), 135)
+  e.setDisplayedRotation(42)
+  e.resetCoverPressure()
+  assert.equal(parseFloat(e.properties.get('--amll-cover-highlight-rotation')), 42)
+  assertRestored(e)
+  e.hooks.unmount()
+})
+
+test('按住左键进入也直接定向，内部左键交互仍可平滑旋转', () => {
+  const e = setup()
+  e.handleCoverPointerEnter({ ...e.pointer(100, 200), buttons: 1 })
+  assert.equal(e.attributes.get('data-pressure-phase'), 'press')
+  assert.equal(e.attributes.has('data-highlight-tracking'), false)
+  e.advance(50)
+  e.handleCoverPointerMove({ ...e.pointer(100, 200), buttons: 1 })
+  assert.equal(e.attributes.has('data-highlight-tracking'), false)
+  e.handleCoverPointerUp({ ...e.pointer(100, 200), button: 0 })
+  assert.equal(e.attributes.has('data-highlight-tracking'), true)
+  e.hooks.unmount()
+})
+
+test('方向独立于位置和形状，只有内部跟随样式启用角度过渡', () => {
+  const css = descriptor.styles[0].content
+  const base = css.match(/\.amll-cover-surface::after\s*\{([\s\S]*?)\n\}/)[1]
+  const properties = base.match(/transition-property:([^;]+);/)[1]
+  assert.doesNotMatch(properties, /rotate|transform/)
+  assert.match(base, /rotate: var\(--amll-cover-highlight-rotation, 0deg\)/)
+  const tracking = css.match(/\[data-highlight-tracking\]::after\s*\{([^}]+)\}/)[1]
+  assert.match(tracking, /transition-property: translate, scale, opacity, rotate/)
+  assert.doesNotMatch(css, /transition-delay/)
+})
+
+test('高光随完整倾斜方向变化，不再局限于固定斜线角度', () => {
+  const e = setup()
+  for (const [x, y, direction] of [
+    [300, 300, 0],
+    [300, 400, 45],
+    [200, 400, 90],
+    [100, 400, 135],
+    [100, 300, 180],
+  ]) {
+    e.handleCoverPointerMove(e.pointer(x, y))
+    const actual = parseFloat(e.properties.get('--amll-cover-highlight-rotation'))
+    assert.ok(Math.abs(actual - direction) < 1e-8)
+  }
+  e.hooks.unmount()
+})
+
+test('高光跨越正负 180 度走最短方向，接近中心保留方向并淡出', () => {
+  const e = setup()
+  const atAngle = (angle) =>
+    e.pointer(
+      200 + Math.cos((angle * Math.PI) / 180) * 80,
+      300 + Math.sin((angle * Math.PI) / 180) * 80,
+    )
+  e.handleCoverPointerEnter(atAngle(179))
+  const before = parseFloat(e.properties.get('--amll-cover-highlight-rotation'))
+  e.handleCoverPointerMove(atAngle(-179))
+  const after = parseFloat(e.properties.get('--amll-cover-highlight-rotation'))
+  assert.ok(Math.abs(after - before - 2) < 1e-8)
+  e.handleCoverPointerMove(e.pointer())
+  assert.equal(parseFloat(e.properties.get('--amll-cover-highlight-rotation')), after)
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-opacity')), 0)
+  e.handleCoverPointerMove(e.pointer(200.01, 299.99))
+  assert.equal(parseFloat(e.properties.get('--amll-cover-highlight-rotation')), after)
+  e.hooks.unmount()
+})
+
+test('倾斜率改变光斑形状，保留用户设置的 0.60 强度并正确复位', () => {
+  const e = setup()
+  e.handleCoverPointerEnter(e.pointer())
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-scale-x')), 1)
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-scale-y')), 1)
+  e.handleCoverPointerDown({ ...e.pointer(300, 300), button: 0, buttons: 1 })
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-scale-x')), 1.22)
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-scale-y')), 0.88)
+  assert.equal(Number(e.properties.get('--amll-cover-highlight-opacity')), 0.6)
+  e.resetCoverPressure()
+  assertRestored(e)
+  e.hooks.unmount()
+})
+
+test('折射层覆盖静态与动态封面、不拦截指针，并继承倾斜过渡速率与缓动', () => {
+  const css = descriptor.styles[0].content
+  const highlight = css.match(/\.amll-cover-surface::after\s*\{([\s\S]*?)\n\}/)[1]
+  assert.match(highlight, /position: absolute/)
+  assert.match(highlight, /z-index: 1/)
+  assert.match(highlight, /pointer-events: none/)
+  assert.match(highlight, /radial-gradient/)
+  assert.equal((highlight.match(/radial-gradient/g) || []).length, 3)
+  assert.doesNotMatch(highlight, /linear-gradient/)
+  assert.match(highlight, /scale: var\(--amll-cover-highlight-scale-x/)
+  assert.match(highlight, /rotate: var\(--amll-cover-highlight-rotation/)
+  assert.match(highlight, /mix-blend-mode: screen/)
+  assert.match(highlight, /transition-property: translate, scale, opacity;/)
+  assert.match(highlight, /transition-duration: inherit/)
+  assert.match(highlight, /transition-timing-function: inherit/)
+  assert.match(css, /opacity: var\(--amll-cover-highlight-opacity, 0\)/)
+  const reduced = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'))
+  assert.match(reduced, /\.amll-cover-surface\[data-pressed\]::after\s*\{\s*opacity: 0;/)
+  assert.doesNotMatch(pressureCode, /requestAnimationFrame|setTimeout/)
 })
 
 test('随鼠标位置向对应边缘下压，倾角收拢到七度', () => {
