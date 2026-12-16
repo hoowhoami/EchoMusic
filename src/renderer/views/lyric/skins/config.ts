@@ -110,10 +110,17 @@ export const LYRIC_SKIN_AMLL_DEFAULTS: LyricSkinConfigAmll = {
  * 全屏封面皮肤配置：基于 Apple Music 样式独立成皮肤（左侧封面由背景层绘制），
  * 沿用同一套 AMLL 歌词参数，但不含左侧封面卡片的「动态专辑封面」开关。
  */
-export type LyricSkinConfigFullCover = LyricSkinConfigAmllBase;
+export type LyricSkinConfigFullCover = LyricSkinConfigAmllBase & {
+  /**
+   * 进入全屏封面歌词页时临时关闭窗口透明与毛玻璃效果，退出歌词页后恢复。
+   * 只影响歌词页显示期间的窗口外观，不改写用户的窗口背景设置；默认开启。
+   */
+  temporarilyDisableWindowEffects: boolean;
+};
 
 export const LYRIC_SKIN_FULL_COVER_DEFAULTS: LyricSkinConfigFullCover = {
   ...LYRIC_SKIN_AMLL_BASE_DEFAULTS,
+  temporarilyDisableWindowEffects: true,
 };
 
 export const AMLL_TEXT_COLOR_FALLBACK = '#ffffff';

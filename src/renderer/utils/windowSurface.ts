@@ -11,5 +11,5 @@ import { isWallpaperRoute } from '../../shared/wallpaperRoute';
 /** 当前渲染层是不是桌面壁纸（桌面层上的只读镜像窗口）。 */
 export const isWallpaperSurface = (): boolean => {
   if (typeof window === 'undefined') return false;
-  return isWallpaperRoute(window.location.hash);
+  return isWallpaperRoute(window.location?.hash ?? '');
 };

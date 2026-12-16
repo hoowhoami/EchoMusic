@@ -26,6 +26,12 @@ import { useThemeStore } from '@/stores/theme';
 import { lyricPageColorVariables } from '@/theme/colors';
 import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useLyricBackground } from './composables/useLyricBackground';
+import { useLyricSkin } from './composables/useLyricSkin';
+import {
+  HOST_SKIN_KEYS,
+  LYRIC_SKIN_FULL_COVER_DEFAULTS,
+  type LyricSkinConfigFullCover,
+} from './skins/config';
 import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { coverFallbackRevision } from '@/plugins/coverFallback';
 import { resolveCoverDisplayUrl } from '@/utils/cover';
@@ -145,6 +151,25 @@ const viewMode = computed(() => {
   return 'lyric';
 });
 
+// 全屏封面皮肤默认在歌词页展示期间临时关闭窗口透明/毛玻璃效果：
+// 只挂起渲染层效果并覆盖为不透明画面，不修改用户的窗口背景设置，退出歌词页立即恢复。
+const { settings: fullCoverSkinSettings } = useLyricSkin<LyricSkinConfigFullCover>(
+  HOST_SKIN_KEYS.fullCover,
+  LYRIC_SKIN_FULL_COVER_DEFAULTS,
+);
+const shouldSuspendWindowBackground = computed(
+  () =>
+    !isWallpaper.value &&
+    isBuiltinSkin.value &&
+    viewMode.value === 'fullCover' &&
+    fullCoverSkinSettings.value.temporarilyDisableWindowEffects !== false,
+);
+watch(
+  shouldSuspendWindowBackground,
+  (suspend) => settingStore.setWindowBackgroundSuspended(suspend),
+  { immediate: true },
+);
+
 // 背景设置：新字段未写入时按旧版「封面模糊 / 背景律动」开关推导。
 const backgroundSettings = computed(() =>
   resolveLyricPageBackground({
@@ -216,7 +241,9 @@ watch([backgroundStyleKind, backgroundEffectEnabled], () => {
 });
 
 // ===== 全屏封面（复刻 EchoMusicNext 的 fullCover 样式） =====
-// 窄屏、毛玻璃窗口、无封面或无歌词时不启用全屏封面，回落 Apple Music 版式（对齐 next 判定）。
+// 窄屏、无封面或无歌词时不启用全屏封面，回落 Apple Music 版式。
+// 毛玻璃与透明窗口效果不得影响全屏封面版式：窗口背景只改变底层材质/透明度，
+// 此时仍应保持整页封面布局，不能回落成双栏 Apple Music 样式。
 const FULL_COVER_MIN_WIDTH = 768;
 const readViewportWidth = () =>
   typeof window === 'undefined' ? 0 : Number(window.innerWidth) || 0;
@@ -229,7 +256,6 @@ const fullCoverConditionsMet = computed(
     isBuiltinSkin.value &&
     viewMode.value === 'fullCover' &&
     viewportWidth.value > FULL_COVER_MIN_WIDTH &&
-    !settingStore.effectiveWindowBackground.frosted &&
     Boolean(coverUrl.value) &&
     // 切歌时旧歌词会被清空并进入加载状态：加载中也保持全屏封面版式，
     // 否则会先闪一下 Apple Music 的封面卡片版式，等歌词回来再切回全屏封面。
@@ -246,8 +272,11 @@ const fullCoverBackdropUrl = computed(() => {
     .replace(/\/\d+(?=\/\d{8}\/)/, '/1200');
 });
 // 裁掉上下留白边后的展示地址（未裁切或裁切失败时回退原图地址）。
-const fullCoverDisplayUrl = ref('');
-const fullCoverImgLoaded = ref(false);
+// 切歌时新封面需要裁边与解码，旧封面必须继续留在画面上，等新封面加载完成后再叠上去淡入，
+// 否则每次切歌整张全屏封面会先消失再重建，壁纸看起来像被清空了一截。
+const fullCoverBaseUrl = ref('');
+const fullCoverIncomingUrl = ref('');
+const fullCoverIncomingLoaded = ref(false);
 const fullCoverImgFailed = ref(false);
 /** 背景大图加载失败时回落 Apple Music 版式（对齐 next 的 failed 回退）。 */
 const fullCoverLayout = computed(() => fullCoverConditionsMet.value && !fullCoverImgFailed.value);
@@ -255,28 +284,84 @@ const fullCoverLayout = computed(() => fullCoverConditionsMet.value && !fullCove
 const fullCoverBackdropVisible = computed(() => fullCoverLayout.value && !isClearWallpaper.value);
 
 // 自动裁边需要先跨域解码图片再做画布像素检测：用序号作废过期任务并回收对象 URL。
+const FULL_COVER_CROSSFADE_MS = 420;
 let fullCoverTrimSeq = 0;
 let fullCoverTrimAbort: AbortController | null = null;
-let fullCoverObjectUrl: string | null = null;
+let fullCoverBaseObjectUrl: string | null = null;
+let fullCoverIncomingObjectUrl: string | null = null;
+let fullCoverPromoteTimer: number | null = null;
+
+const revokeFullCoverObjectUrl = (url: string | null) => {
+  if (!url) return;
+  URL.revokeObjectURL(url);
+};
+
+// 清掉尚未淡入完成的新封面；已经显示在底层的旧封面保持不动。
+const clearFullCoverIncoming = () => {
+  if (fullCoverPromoteTimer !== null) {
+    window.clearTimeout(fullCoverPromoteTimer);
+    fullCoverPromoteTimer = null;
+  }
+  revokeFullCoverObjectUrl(fullCoverIncomingObjectUrl);
+  fullCoverIncomingObjectUrl = null;
+  fullCoverIncomingUrl.value = '';
+  fullCoverIncomingLoaded.value = false;
+};
+
+// 条件不再满足（例如整页切回 Apple Music 版式或「仅歌词」隐藏背景）时彻底释放。
+const clearFullCoverImages = () => {
+  clearFullCoverIncoming();
+  revokeFullCoverObjectUrl(fullCoverBaseObjectUrl);
+  fullCoverBaseObjectUrl = null;
+  fullCoverBaseUrl.value = '';
+};
+
+// 新封面完全淡入后再替换底图并回收旧对象 URL，保证交接期间画面上始终有封面。
+const promoteFullCoverIncoming = () => {
+  if (!fullCoverIncomingUrl.value) return;
+  revokeFullCoverObjectUrl(fullCoverBaseObjectUrl);
+  fullCoverBaseObjectUrl = fullCoverIncomingObjectUrl;
+  fullCoverIncomingObjectUrl = null;
+  fullCoverBaseUrl.value = fullCoverIncomingUrl.value;
+  fullCoverIncomingUrl.value = '';
+  fullCoverIncomingLoaded.value = false;
+};
+
+const handleFullCoverIncomingLoaded = () => {
+  if (!fullCoverIncomingUrl.value) return;
+  fullCoverIncomingLoaded.value = true;
+  if (fullCoverPromoteTimer !== null) window.clearTimeout(fullCoverPromoteTimer);
+  fullCoverPromoteTimer = window.setTimeout(() => {
+    fullCoverPromoteTimer = null;
+    promoteFullCoverIncoming();
+  }, FULL_COVER_CROSSFADE_MS);
+};
+
+const handleFullCoverIncomingError = () => {
+  clearFullCoverImages();
+  fullCoverImgFailed.value = true;
+};
+
 // 作废正在进行的裁边任务（含卸载场景），避免迟到的 Promise 回写状态或泄漏对象 URL。
 const releaseFullCoverTrim = () => {
   fullCoverTrimSeq++;
   fullCoverTrimAbort?.abort();
   fullCoverTrimAbort = null;
-  if (fullCoverObjectUrl) {
-    URL.revokeObjectURL(fullCoverObjectUrl);
-    fullCoverObjectUrl = null;
-  }
+  clearFullCoverImages();
 };
 watch(
   [fullCoverBackdropUrl, fullCoverConditionsMet, isClearWallpaper],
   ([url, conditionsMet, clearWallpaper]) => {
-    releaseFullCoverTrim();
-    const seq = fullCoverTrimSeq;
-    fullCoverDisplayUrl.value = '';
-    fullCoverImgLoaded.value = false;
+    const seq = (fullCoverTrimSeq += 1);
+    fullCoverTrimAbort?.abort();
+    fullCoverTrimAbort = null;
+    // 新请求作废还没淡入完成的上一次结果；底层已显示的封面继续保留到新图就绪。
+    clearFullCoverIncoming();
     fullCoverImgFailed.value = false;
-    if (!url || !conditionsMet || clearWallpaper) return;
+    if (!url || !conditionsMet || clearWallpaper) {
+      clearFullCoverImages();
+      return;
+    }
     const controller = new AbortController();
     fullCoverTrimAbort = controller;
     void resolveTrimmedCoverUrl(url, { signal: controller.signal }).then((result) => {
@@ -285,8 +370,9 @@ watch(
         return;
       }
       fullCoverTrimAbort = null;
-      if (result.objectUrl) fullCoverObjectUrl = result.url;
-      fullCoverDisplayUrl.value = result.url;
+      fullCoverIncomingObjectUrl = result.objectUrl ? result.url : null;
+      fullCoverIncomingLoaded.value = false;
+      fullCoverIncomingUrl.value = result.url;
     });
   },
   { immediate: true },
@@ -624,6 +710,8 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown, true);
   window.removeEventListener('resize', handleViewportResize);
   releaseFullCoverTrim();
+  // 离开歌词页时恢复窗口透明/毛玻璃效果（只清掉歌词页自己的临时挂起）。
+  settingStore.setWindowBackgroundSuspended(false);
   closePanels();
   if (mouseActiveTimer) window.clearTimeout(mouseActiveTimer);
   if (blurCoverSettleTimer !== null) window.clearTimeout(blurCoverSettleTimer);
@@ -680,15 +768,24 @@ onUnmounted(() => {
            （复刻 next lyric-fluid.frag 的 full 分支） -->
       <div v-if="fullCoverBackdropVisible" class="lyric-full-cover-bg">
         <div class="lyric-full-cover-art">
+          <!-- 底图：旧封面，新封面淡入期间保持可见；新图完全显示后才替换 -->
           <img
-            v-if="fullCoverDisplayUrl"
-            :key="fullCoverDisplayUrl"
-            :src="fullCoverDisplayUrl"
-            class="lyric-full-cover-img"
-            :class="{ 'is-loaded': fullCoverImgLoaded }"
+            v-if="fullCoverBaseUrl"
+            :key="`base:${fullCoverBaseUrl}`"
+            :src="fullCoverBaseUrl"
+            class="lyric-full-cover-img is-loaded"
             alt=""
-            @load="fullCoverImgLoaded = true"
-            @error="fullCoverImgFailed = true"
+          />
+          <!-- 新封面：加载完成后叠在旧封面上方淡入 -->
+          <img
+            v-if="fullCoverIncomingUrl"
+            :key="`incoming:${fullCoverIncomingUrl}`"
+            :src="fullCoverIncomingUrl"
+            class="lyric-full-cover-img lyric-full-cover-img--incoming"
+            :class="{ 'is-loaded': fullCoverIncomingLoaded }"
+            alt=""
+            @load="handleFullCoverIncomingLoaded"
+            @error="handleFullCoverIncomingError"
           />
           <div class="lyric-full-cover-shade"></div>
         </div>
@@ -1223,6 +1320,8 @@ onUnmounted(() => {
 }
 
 .lyric-full-cover-img {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
@@ -1236,10 +1335,16 @@ onUnmounted(() => {
   opacity: 1;
 }
 
+/* 新封面叠在旧封面上淡入：旧图保持不透明，避免切歌时封面消失一帧 */
+.lyric-full-cover-img--incoming {
+  z-index: 1;
+}
+
 /* 顶部 0~18% 压暗至 26%，底部 69~100% 压暗至 56%（按 next 的 smoothstep 采样） */
 .lyric-full-cover-shade {
   position: absolute;
   inset: 0;
+  z-index: 2;
   pointer-events: none;
   background:
     linear-gradient(

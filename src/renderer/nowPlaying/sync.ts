@@ -197,7 +197,10 @@ export const initNowPlayingSync = async () => {
 
   const buildLyricPayload = (includeLines: boolean) => {
     const playback = buildPlaybackPayload();
-    const trackId = playback?.lyricHash || playback?.trackId || null;
+    // 歌词快照的 trackId 必须与 lines 属于同一首：切歌瞬间播放状态可能先于歌词更新，
+    // 直接取播放状态的曲目标识会把上一首的行数组挂到新 trackId 下，镜像窗口据此
+    // 重建歌词、甚至在标题已换新歌时短暂显示旧歌词。优先沿用歌词 store 正在持有的曲目。
+    const trackId = loadedHash.value || playback?.lyricHash || playback?.trackId || null;
     const activeLines =
       includeLines && trackId && loadedHash.value === trackId
         ? displayLines.value.map(normalizeLinePayload)

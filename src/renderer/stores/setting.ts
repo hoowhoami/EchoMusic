@@ -152,6 +152,8 @@ export const useSettingStore = defineStore('setting', {
     windowBackgroundNeedsRestart: false,
     windowBackgroundUnavailableReason: '',
     windowBackgroundActiveFrosted: null as boolean | null,
+    // 歌词页（如全屏封面皮肤）可临时挂起窗口透明与毛玻璃效果：仅渲染期生效，不持久化、不改写用户设置。
+    windowBackgroundSuspended: false,
     windowBackgroundStrategy: 'default' as WindowBackgroundStrategyId,
     windowBackgroundTransparentMode: 'layered' as WindowBackgroundTransparentMode,
     supportsWindowFrost: false,
@@ -352,11 +354,13 @@ export const useSettingStore = defineStore('setting', {
     floatingSurfaceFrosted: () => useThemeStore().floatingSurfaceFrosted,
     theme: () => useThemeStore().displayMode,
     effectiveWindowBackground: (state) =>
-      resolveWindowBackground(
-        state.windowBackground,
-        state.windowBackgroundActiveEnabled,
-        state.windowBackgroundActiveFrosted,
-      ),
+      state.windowBackgroundSuspended
+        ? { ...DEFAULT_WINDOW_BACKGROUND }
+        : resolveWindowBackground(
+            state.windowBackground,
+            state.windowBackgroundActiveEnabled,
+            state.windowBackgroundActiveFrosted,
+          ),
     windowBackgroundRestartRequired: (state) => state.windowBackgroundNeedsRestart,
     /** Transition mode guarded against unknown persisted values. */
     effectiveTrackTransitionMode: (state): TrackTransitionMode =>
@@ -472,6 +476,15 @@ export const useSettingStore = defineStore('setting', {
       this.windowBackgroundFrostLive = result.frostLive === true;
       this.windowBackgroundNeedsRestart = result.restartRequired === true;
       this.windowBackgroundUnavailableReason = result.unavailableReason || '';
+      applyWindowBackground(this.effectiveWindowBackground, {
+        transparentMode: this.windowBackgroundTransparentMode,
+      });
+    },
+    setWindowBackgroundSuspended(suspended: boolean) {
+      if (this.windowBackgroundSuspended === suspended) return;
+      this.windowBackgroundSuspended = suspended;
+      // 立即把窗口背景的渲染态切到「无效果 / 恢复原值」，原生窗口材质本身不需要重配，
+      // 歌词页用不透明背景覆盖整窗；退出歌词页后按用户原设置恢复。
       applyWindowBackground(this.effectiveWindowBackground, {
         transparentMode: this.windowBackgroundTransparentMode,
       });
@@ -922,6 +935,7 @@ export const useSettingStore = defineStore('setting', {
       'windowBackground',
       'windowBackgroundActiveEnabled',
       'windowBackgroundActiveFrosted',
+      'windowBackgroundSuspended',
       'windowBackgroundStrategy',
       'windowBackgroundTransparentMode',
       'supportsWindowFrost',
