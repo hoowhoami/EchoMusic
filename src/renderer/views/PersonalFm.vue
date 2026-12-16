@@ -33,7 +33,69 @@ const themeStore = useThemeStore();
 const personalFmLoading = ref(false);
 const personalFmPreloading = ref(false);
 const personalFmVinylsRef = ref<HTMLElement | null>(null);
+// TransitionGroup 的 template ref 是组件实例，这里取出真实 DOM 供宽度测量使用。
+const setPersonalFmVinylsRef = (value: unknown) => {
+  const element = value as { $el?: unknown } | HTMLElement | null;
+  personalFmVinylsRef.value = (element && '$el' in element ? element.$el : element) as
+    | HTMLElement
+    | null;
+};
 const personalFmVisibleSideCount = ref(3);
+// 首屏/刷新后的数据恢复期禁用轮转动画，避免把初始曲目替换误判成切歌而播放销毁动画。
+const fmReelAnimated = ref(false);
+let fmReelEnableTimer: ReturnType<typeof setTimeout> | null = null;
+
+const REEL_DURATION = 480;
+// 离场动画的两个钩子配合：
+// - beforeLeave 在元素仍是 absolute 之前触发，此时读取它相对 reel 容器的真实位置；
+// - leave 时元素已被设为 absolute（left 默认 0，会瞬移到容器左缘/海报边），
+//   所以先写回记录的真实位置，再从「自己的位置」播放方向正确的滑出动画。
+// 切歌离场（旧当前位，带 radio-vinyl-current）→ 向左滚进海报；
+// 宽度收缩离场（侧边位）→ 向右滚出并淡出。
+type ReelLeaveOrigin = { left: number; top: number };
+const reelLeaveOrigins = new WeakMap<Element, ReelLeaveOrigin>();
+
+const onReelBeforeLeave = (el: Element) => {
+  const node = el as HTMLElement;
+  const reel = node.parentElement;
+  if (!reel) return;
+  const rect = node.getBoundingClientRect();
+  const reelRect = reel.getBoundingClientRect();
+  reelLeaveOrigins.set(el, {
+    left: rect.left - reelRect.left,
+    top: rect.top - reelRect.top,
+  });
+};
+
+const onReelLeave = (el: Element, done: () => void) => {
+  const node = el as HTMLElement;
+  const reduceMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (!fmReelAnimated.value || reduceMotion || typeof node.animate !== 'function') {
+    done();
+    return;
+  }
+  // 把 absolute 元素固定回它离场前的真实位置
+  const origin = reelLeaveOrigins.get(el);
+  if (origin) {
+    node.style.left = `${origin.left}px`;
+    node.style.top = `${origin.top}px`;
+    node.style.margin = '0';
+    reelLeaveOrigins.delete(el);
+  }
+  const isCurrent = node.classList.contains('radio-vinyl-current');
+  const keyframes = isCurrent
+    ? [{ transform: 'translateX(0)', opacity: 1 }, { transform: 'translateX(-128px)', opacity: 1 }]
+    : [{ transform: 'translateX(0)', opacity: 1 }, { transform: 'translateX(180px)', opacity: 0 }];
+  const animation = node.animate(keyframes, {
+    duration: REEL_DURATION,
+    easing: 'ease-in-out',
+    fill: 'forwards',
+  });
+  animation.onfinish = () => done();
+  animation.oncancel = () => done();
+};
 let personalFmVinylsObserver: ResizeObserver | null = null;
 let personalFmPreviewPromise: Promise<Song | null> | null = null;
 let disposed = false;
@@ -129,6 +191,13 @@ const personalFmSideTracks = computed(() => {
 const personalFmVisibleSideTracks = computed(() =>
   personalFmSideTracks.value.slice(0, personalFmVisibleSideCount.value),
 );
+// 统一的可滚动唱片序列：[当前, ...侧边]。当前位与第一张侧边位在数据中相邻，
+// 点选侧边唱片后它成为新当前，其余依次补位，TransitionGroup 用稳定 key 做 FLIP 位移。
+const fmReelTracks = computed(() => {
+  const current = personalFmCurrentDisc.value;
+  if (!current) return personalFmVisibleSideTracks.value;
+  return [current, ...personalFmVisibleSideTracks.value];
+});
 const selectedPersonalFmMode = computed(() => playlistStore.personalFmMode);
 const selectedPersonalFmSongPoolId = computed(() => playlistStore.personalFmSongPoolId);
 const personalFmPresentation = computed(() =>
@@ -420,11 +489,19 @@ watch(personalFmVinylsRef, bindVinylsObserver);
 onMounted(() => {
   ensurePreview();
   bindVinylsObserver();
+  fmReelEnableTimer = setTimeout(() => {
+    fmReelAnimated.value = true;
+    fmReelEnableTimer = null;
+  }, 900);
 });
 onBeforeUnmount(() => {
   disposed = true;
   active = false;
   invalidateOperations();
+  if (fmReelEnableTimer !== null) {
+    clearTimeout(fmReelEnableTimer);
+    fmReelEnableTimer = null;
+  }
   personalFmVinylsObserver?.disconnect();
   personalFmVinylsObserver = null;
 });
@@ -585,62 +662,64 @@ onActivated(() => {
                   </div>
                 </div>
               </div>
-              <div v-if="personalFmCurrentDisc" class="radio-current-disc">
+              <TransitionGroup
+                v-if="!isPersonalFmInitialLoading && fmReelTracks.length"
+                :ref="setPersonalFmVinylsRef"
+                tag="div"
+                :name="fmReelAnimated ? 'fm-reel' : 'fm-reel-off'"
+                class="radio-reel"
+                @before-leave="onReelBeforeLeave"
+                @leave="onReelLeave"
+              >
                 <button
+                  v-for="(track, index) in fmReelTracks"
+                  :key="`${track.id}:${track.hash ?? ''}`"
                   v-tooltip="
-                    `${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`
+                    index === 0
+                      ? `${isPersonalFmPlaying ? '暂停' : '播放'} ${track.title}`
+                      : `播放 ${track.name} · ${track.artist}`
                   "
                   type="button"
-                  class="radio-vinyl radio-vinyl-current"
-                  :aria-label="`${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`"
-                  @click="handlePlayPersonalFm"
+                  class="radio-vinyl"
+                  :class="[index === 0 ? 'radio-vinyl-current' : `radio-vinyl-${index}`]"
+                  :aria-label="
+                    index === 0
+                      ? `${isPersonalFmPlaying ? '暂停' : '播放'} ${track.title}`
+                      : `播放 ${track.name} · ${track.artist}`
+                  "
+                  @click="
+                    index === 0
+                      ? handlePlayPersonalFm()
+                      : handleSelectPersonalFmTrack(track)
+                  "
                 >
-                  <div class="radio-vinyl-core" :class="{ 'is-spinning': isPersonalFmPlaying }">
-                    <Cover
-                      :url="personalFmCurrentDisc.coverUrl"
-                      :size="320"
-                      :borderRadius="'50%'"
-                      class="w-full h-full"
-                    />
+                  <div class="radio-vinyl-core">
+                    <div
+                      class="radio-vinyl-spin"
+                      :class="{ 'is-spinning': index === 0 && isPersonalFmPlaying }"
+                    >
+                      <Cover
+                        :url="track.coverUrl"
+                        :size="320"
+                        :borderRadius="'50%'"
+                        class="w-full h-full"
+                      />
+                    </div>
                   </div>
                 </button>
-              </div>
-              <div v-else-if="isPersonalFmInitialLoading" class="radio-current-disc">
+              </TransitionGroup>
+              <div v-else ref="personalFmVinylsRef" class="radio-reel">
                 <div class="radio-vinyl radio-vinyl-current radio-vinyl-skeleton">
                   <Skeleton variant="circle" width="100%" height="100%" />
                 </div>
-              </div>
-              <div ref="personalFmVinylsRef" class="radio-vinyls">
-                <template v-if="isPersonalFmInitialLoading">
-                  <div
-                    v-for="index in 2"
-                    :key="index"
-                    class="radio-vinyl radio-vinyl-skeleton"
-                    :class="[`radio-vinyl-${index}`]"
-                  >
-                    <Skeleton variant="circle" width="100%" height="100%" />
-                  </div>
-                </template>
-
-                <template v-else>
-                  <button
-                    v-tooltip="`播放 ${track.name} · ${track.artist}`"
-                    v-for="(track, index) in personalFmVisibleSideTracks"
-                    :key="`${track.id}:${track.hash ?? ''}:${index}`"
-                    type="button"
-                    class="radio-vinyl"
-                    :class="[`radio-vinyl-${index + 1}`]"
-                    :aria-label="`播放 ${track.name} · ${track.artist}`"
-                    @click="handleSelectPersonalFmTrack(track)"
-                  >
-                    <Cover
-                      :url="track.coverUrl"
-                      :size="320"
-                      :borderRadius="'50%'"
-                      class="w-full h-full"
-                    />
-                  </button>
-                </template>
+                <div
+                  v-for="index in 2"
+                  :key="index"
+                  class="radio-vinyl radio-vinyl-skeleton"
+                  :class="[`radio-vinyl-${index}`]"
+                >
+                  <Skeleton variant="circle" width="100%" height="100%" />
+                </div>
               </div>
             </div>
           </div>
@@ -901,24 +980,19 @@ onActivated(() => {
   animation: radio-play-spin 0.75s linear infinite;
 }
 
-.radio-vinyls {
+.radio-reel {
+  /* 切歌轮转时长：比全局动效慢一档，让补位/滚入看得清。 */
+  --fm-reel-duration: 480ms;
   position: relative;
   min-height: 188px;
   display: flex;
   align-items: center;
   gap: 28px;
-  padding-left: 112px;
-  overflow: visible;
-}
-
-.radio-current-disc {
-  position: absolute;
-  top: 50%;
-  left: calc(var(--radio-card-size) - var(--radio-current-overlap));
-  width: var(--radio-current-size);
-  height: var(--radio-current-size);
-  transform: translateY(-50%);
-  z-index: 1;
+  /* 当前位是第一张，用负 margin 叠压到海报卡右缘（原 radio-current-overlap）。 */
+  margin-left: calc(-1 * var(--radio-current-overlap));
+  /* 水平裁剪：侧边唱片向右滚出时滑出边界即消失，不盖住下方内容。 */
+  overflow-x: clip;
+  overflow-y: visible;
 }
 
 .radio-vinyl {
@@ -956,7 +1030,7 @@ onActivated(() => {
 }
 
 .radio-vinyl:hover {
-  transform: translateY(-2px);
+  translate: 0 -2px;
 }
 
 .radio-vinyl-skeleton {
@@ -965,7 +1039,7 @@ onActivated(() => {
 }
 
 .radio-vinyl-skeleton:hover {
-  transform: none;
+  translate: none;
 }
 
 .radio-vinyl-skeleton :deep(.skeleton) {
@@ -997,11 +1071,17 @@ onActivated(() => {
   border-radius: 50%;
   clip-path: circle(50%);
   contain: strict;
+}
+
+.radio-vinyl-spin {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
   will-change: transform;
   transform: translateZ(0);
 }
 
-.radio-vinyl-core.is-spinning {
+.radio-vinyl-spin.is-spinning {
   animation: radio-vinyl-spin 3s cubic-bezier(0.33, 1, 0.68, 1) forwards;
 }
 
@@ -1011,6 +1091,34 @@ onActivated(() => {
   }
   to {
     transform: rotate(120deg);
+  }
+}
+
+/* 切歌轮转：稳定 key 让 Vue FLIP 把每张唱片从旧位置平滑移动到新位置，
+   被选中的唱片滚到首位、其余依次补位，新唱片从右边缘滑入。 */
+.fm-reel-move,
+.fm-reel-enter-active {
+  transition:
+    transform var(--fm-reel-duration) ease-in-out,
+    opacity var(--fm-reel-duration) ease-in-out;
+}
+
+.fm-reel-enter-from {
+  transform: translateX(40px) scale(0.82);
+}
+
+/* 离场动画由 JS 钩子 onReelLeave 用 Web Animations API 播放（方向按位置判定），
+   这里只保留脱离文档流所需的定位，避免 CSS transform 与 JS 动画冲突。 */
+.fm-reel-leave-active {
+  position: absolute;
+  z-index: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fm-reel-move,
+  .fm-reel-enter-active,
+  .fm-reel-leave-active {
+    transition: none;
   }
 }
 
