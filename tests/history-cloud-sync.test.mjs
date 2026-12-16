@@ -466,6 +466,89 @@ test('云端已确认但本机删除失败时，重试只补做本机删除', as
   assert.equal(history.entries.length, 0);
 });
 
+test('云端已确认本机失败后重试只补删旧本地记录，不重发云端删除也不影响新播放', async () => {
+  const { online, recent } = setup();
+  history.entries = [localEntry(123, 1000)];
+  apiState.getHistory = async () => cloudPage([cloudRow(123, 1760000000000)]);
+  online.setCloudActive(true);
+  await waitFor(() => online.cloud.loaded && !online.cloud.loading);
+  online.setCloudActive(false);
+
+  const removeCalls = [];
+  apiState.removeHistory = async (ids) => {
+    removeCalls.push([...ids]);
+    return uploadAck(ids);
+  };
+  historyState.removeStoredEntries = async () => ({ ok: false, error: 'database locked' });
+  await recent.removeMany(['123']);
+  assert.equal(removeCalls.length, 1);
+  assert.equal(recent.errorMessage, '云端已处理，本机记录删除失败：database locked');
+  assert.equal(recent.retryAvailable, true);
+  assert.equal(history.entries.length, 1);
+
+  // 本机删除失败后同一首歌再次播放，产生新的本地记录
+  history.entries.push(localEntry(123, 5000));
+  historyState.removeStoredEntries = async (keys) => {
+    const keySet = new Set(keys);
+    history.entries = history.entries.filter((entry) => !keySet.has(entry.historyKey));
+    return { ok: true };
+  };
+
+  await recent.retryDeletion();
+  assert.equal(removeCalls.length, 1, '点重试只补删旧的本地记录，不重发云端删除');
+  assert.equal(recent.deleting, false);
+  assert.equal(recent.errorMessage, '');
+  assert.equal(recent.removedVersion, 1);
+  assert.deepEqual(
+    history.entries.map((entry) => entry.historyKey),
+    ['123:5000'],
+    '新播放产生的新 historyKey 不受旧批次重试影响',
+  );
+});
+
+test('云端已确认本机失败后重新选中同一首歌删除，应重新提交云端删除并清理新记录', async () => {
+  const { online, recent } = setup();
+  history.entries = [localEntry(123, 1000)];
+  apiState.getHistory = async () => cloudPage([cloudRow(123, 1760000000000)]);
+  online.setCloudActive(true);
+  await waitFor(() => online.cloud.loaded && !online.cloud.loading);
+  online.setCloudActive(false);
+
+  const removeCalls = [];
+  apiState.removeHistory = async (ids, operatedAt) => {
+    removeCalls.push({ ids: [...ids], operatedAt });
+    return uploadAck(ids);
+  };
+  historyState.removeStoredEntries = async () => ({ ok: false, error: 'database locked' });
+  await recent.removeMany(['123']);
+  assert.equal(removeCalls.length, 1);
+  assert.equal(recent.errorMessage, '云端已处理，本机记录删除失败：database locked');
+  assert.equal(recent.retryAvailable, true);
+
+  // 随后再次播放同一首歌：本机多出新记录，云端也产生了晚于删除水位的新播放记录
+  history.entries.push(localEntry(123, 5000));
+  apiState.getHistory = async () =>
+    cloudPage([cloudRow(123, (removeCalls[0].operatedAt + 60) * 1000)]);
+  online.refreshCloud();
+  await waitFor(() => online.cloud.records.length === 1 && !online.cloud.loading);
+  historyState.removeStoredEntries = async (keys) => {
+    const keySet = new Set(keys);
+    history.entries = history.entries.filter((entry) => !keySet.has(entry.historyKey));
+    return { ok: true };
+  };
+
+  // 关闭弹窗后重新选中同一首歌删除：属于新的删除意图，必须重新提交云端删除
+  await recent.removeMany(['123']);
+  assert.equal(removeCalls.length, 2, '重新选中删除必须重新提交云端删除请求');
+  assert.deepEqual(removeCalls[1].ids, [123]);
+  assert.equal(recent.deleting, false);
+  assert.equal(recent.errorMessage, '');
+  assert.equal(recent.retryAvailable, false);
+  assert.equal(recent.removedVersion, 1);
+  assert.equal(history.entries.length, 0);
+  assert.equal(online.cloud.records.length, 0);
+});
+
 test('批量删除按 100 首分批，失败后保留剩余批次并显示进度错误', async () => {
   const { online, recent } = setup();
   const rows = [];

@@ -36,6 +36,7 @@ const BATCH_SIZE = 100;
  * - 先按 100 首一批提交云端墓碑（op=0），云端确认后才删除本机记录；
  * - 云端失败不乐观删除、不自动重放，保留剩余批次等待手动重试；
  * - 云端已确认但本机删除失败时，重试只重做本机删除；
+ * - 重新选中删除属于新的删除意图，即使旧批次云端已确认也要重新提交云端删除；
  * - 删除期间新播放的同名歌曲（新 historyKey）不受影响。
  */
 export const useHistoryRecentStore = defineStore('historyRecent', () => {
@@ -211,6 +212,9 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
         }
         found.localKeys = [...new Set([...found.localKeys, ...target.localKeys])];
         if (!found.songId && target.songId) found.songId = target.songId;
+        // 重新选中删除是新的删除意图：旧批次可能已确认过云端删除，但之后的新播放
+        // 会产生新的云端记录，必须重新提交云端删除，不能沿用旧的 cloudDone 回执
+        found.cloudDone = false;
       }
     } else {
       pending = selected;
