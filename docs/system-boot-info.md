@@ -22,6 +22,10 @@ interface BootInfo {
   uptimeSec: number;
   /** 本次开机的时刻（毫秒时间戳，按 uptimeSec 反推）。 */
   bootTimeMs: number;
+  /** 当前平台是否支持用 --autostart 区分自启动（目前仅 Windows）。 */
+  autoStartArgSupported: boolean;
+  /** 本次进程是否由带 --autostart 的自启动项拉起；平台不支持时恒为 false。 */
+  autoStarted: boolean;
 }
 ```
 
@@ -29,7 +33,9 @@ interface BootInfo {
 - `bootTimeMs` 是 `Date.now() - uptimeSec * 1000`，用秒级 uptime 反推出来的近似值：**最多可能差一秒**，
   而且系统休眠/时钟调整期间它不会重新对齐，所以它只适合做「大概什么时候开的机」这种粗粒度展示，
   **不要拿它算时间差、也不要当定时依据**。
-- 两个值都是采样当时的事实，不做缓存；接口本身不返回约定之外的字段，新增字段要同步改 `src/shared/system.ts`。
+- `autoStartArgSupported`：Windows 为 `true`，其它平台为 `false`。
+- `autoStarted`：Windows 上检查当前进程的 `process.argv` 是否包含 `--autostart`。应用在 `src/main/window/index.ts` 注册开机自启动时会写入该参数（`AUTO_START_ARG`），所以从自启动项拉起为 `true`、用户手动打开为 `false`；非 Windows 忽略该参数，恒为 `false`。插件据此判断"是不是开机自启"，不再受开机后多久才启动的影响。
+- 四个值都是采样当时的事实，不做缓存；接口本身不返回约定之外的字段，新增字段要同步改 `src/shared/system.ts`。
 
 ## 为什么不做成推断
 
