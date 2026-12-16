@@ -366,9 +366,10 @@ export const useSettingStore = defineStore('setting', {
           ),
     /**
      * 背景样式与窗口透明/毛玻璃效果冲突：透明度大于 95 或开启窗口毛玻璃时禁用背景样式调节。
-     * 毛玻璃同时参考主题偏好与实际生效状态，避免全屏封面临时挂起窗口效果期间漏判。
+     * 全屏封面临时挂起窗口效果时解除限制；恢复后再参考主题偏好与实际毛玻璃状态。
      */
     lyricPageBackgroundStyleConflict(): boolean {
+      if (this.windowBackgroundSuspended) return false;
       const themeStore = useThemeStore();
       return isLyricPageBackgroundStyleConflict(
         themeStore.windowTransparency,

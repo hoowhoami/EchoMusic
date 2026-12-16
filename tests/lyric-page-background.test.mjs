@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { transformSync } from 'esbuild';
+import { createPinia, defineStore } from 'pinia';
+import { computed, reactive } from 'vue';
+import * as windowBackground from '../src/shared/windowBackground.ts';
 import {
   isAnimatedLyricPageBackgroundStyle,
   isLyricPageBackgroundStyleConflict,
@@ -101,4 +106,85 @@ test('背景样式冲突判定：透明度严格大于 95 或开启毛玻璃任�
   assert.equal(isLyricPageBackgroundStyleConflict(100, false), true);
   assert.equal(isLyricPageBackgroundStyleConflict(0, true), true);
   assert.equal(isLyricPageBackgroundStyleConflict(50, false), false);
+});
+
+const { code: settingStoreCode } = transformSync(
+  readFileSync(new URL('../src/renderer/stores/setting.ts', import.meta.url), 'utf8'),
+  { loader: 'ts', format: 'cjs' },
+);
+
+function setupWindowEffects({ transparency, frosted, activeFrosted = frosted }) {
+  const theme = reactive({
+    windowTransparency: transparency,
+    activePreferences: { windowFrosted: frosted },
+  });
+  const applied = [];
+  const imports = {
+    './theme': { useThemeStore: () => theme },
+    pinia: { defineStore: (_id, options) => options },
+    '../../shared/windowBackground': windowBackground,
+    '../../shared/lyricPageBackground': { isLyricPageBackgroundStyleConflict },
+    '@/utils/windowBackground': { applyWindowBackground: (value) => applied.push(value) },
+  };
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', settingStoreCode)(
+    (id) => imports[id] ?? {},
+    module,
+    module.exports,
+  );
+  // 使用真实的 getter 与挂起动作，只替换本用例无关的设置初始值和外部依赖。
+  const options = module.exports.useSettingStore;
+  const useStore = defineStore('lyric-background-conflict-test', {
+    state: () => ({
+      windowBackground: { ...windowBackground.DEFAULT_WINDOW_BACKGROUND, transparency, frosted },
+      windowBackgroundActiveEnabled: true,
+      windowBackgroundActiveFrosted: activeFrosted,
+      windowBackgroundSuspended: false,
+      windowBackgroundTransparentMode: 'layered',
+    }),
+    getters: options.getters,
+    actions: options.actions,
+  });
+  return { setting: useStore(createPinia()), theme, applied };
+}
+
+test('全屏封面临时关闭窗口效果后解除背景样式禁用，恢复时重新判定冲突', () => {
+  for (const effects of [
+    { transparency: 96, frosted: false },
+    { transparency: 50, frosted: true, activeFrosted: false },
+    { transparency: 50, frosted: false, activeFrosted: true },
+    { transparency: 100, frosted: true },
+  ]) {
+    const { setting, theme, applied } = setupWindowEffects(effects);
+    const conflict = computed(() => setting.lyricPageBackgroundStyleConflict);
+    const savedBackground = { ...setting.windowBackground };
+    assert.equal(conflict.value, true);
+
+    setting.setWindowBackgroundSuspended(true);
+    assert.equal(conflict.value, false, '临时关闭后应允许调节背景样式');
+    assert.deepEqual(setting.effectiveWindowBackground, windowBackground.DEFAULT_WINDOW_BACKGROUND);
+    assert.deepEqual(applied.at(-1), windowBackground.DEFAULT_WINDOW_BACKGROUND);
+    assert.deepEqual(setting.windowBackground, savedBackground, '不得修改保存的窗口效果配置');
+    assert.equal(theme.windowTransparency, effects.transparency);
+    assert.equal(theme.activePreferences.windowFrosted, effects.frosted);
+
+    setting.setWindowBackgroundSuspended(false);
+    assert.equal(conflict.value, true, '关闭开关或离开全屏封面后应恢复原有冲突限制');
+    assert.deepEqual(applied.at(-1), setting.effectiveWindowBackground);
+  }
+});
+
+test('窗口效果临时关闭期间修改主题偏好，恢复后按最新偏好判断背景样式冲突', () => {
+  const { setting, theme } = setupWindowEffects({ transparency: 100, frosted: true });
+  const conflict = computed(() => setting.lyricPageBackgroundStyleConflict);
+  setting.setWindowBackgroundSuspended(true);
+  assert.equal(conflict.value, false);
+  theme.windowTransparency = 95;
+  theme.activePreferences.windowFrosted = false;
+  setting.windowBackgroundActiveFrosted = false;
+  assert.equal(conflict.value, false);
+  setting.setWindowBackgroundSuspended(false);
+  assert.equal(conflict.value, false, '最新偏好无冲突时不应重新禁用');
+  theme.windowTransparency = 96;
+  assert.equal(conflict.value, true);
 });
