@@ -369,6 +369,87 @@ test('new songs page and style/daily payloads normalize like Next discovery resp
   assert.equal(cards.parseDailyRecommendPayload({ data: { creation_date: '' } }).date, '');
 });
 
+test('discovery card songs without songname fall back to ori_audio_name and suffix', () => {
+  const raw = {
+    mixsongid: '12345',
+    author_name: '薛之谦',
+    ori_audio_name: '天外来物',
+    suffix_audio_name: '',
+    hash: 'H12345',
+    audio_info: { hash: 'H12345', timelength: 257000, timelength_128: 257252 },
+    album_info: { album_id: '9', album_name: '专辑', sizable_cover: 'https://cover/{size}.jpg' },
+  };
+  const song = cards.mapDiscoverySong(raw);
+  assert.equal(song.title, '天外来物');
+  assert.equal(song.name, '天外来物');
+  assert.equal(song.artist, '薛之谦');
+  assert.equal(song.id, '12345');
+
+  const withSuffix = cards.mapDiscoverySong({ ...raw, suffix_audio_name: 'Live' });
+  assert.equal(withSuffix.title, '天外来物 (Live)');
+
+  // 已有 songname 时保持原样
+  assert.equal(cards.mapDiscoverySong({ ...raw, songname: '自带标题' }).title, '自带标题');
+
+  const card = cards.parseDiscoveryCardPayload('3001', {
+    data: {
+      card_info: { card_title: '私人专属好歌' },
+      song_list: [raw],
+    },
+  });
+  assert.equal(card.songs[0].title, '天外来物');
+});
+
+test('discovery card songs pick a single usable cover from comma-separated pic lists', () => {
+  const base = {
+    mixsongid: '222',
+    author_name: '王杰',
+    ori_audio_name: '忘了你忘了我',
+    cover_pic: 'https://youthimg.example/cover.jpg',
+    pic: 'https://youthimg.example/1.jpg,https://youthimg.example/2.jpg',
+    album_info: {
+      album_id: '9',
+      album_name: '爱你',
+      sizable_cover: 'http://imge.kugou.com/stdmusic/{size}/20260626/a.jpg',
+    },
+  };
+  // 对齐 Next：优先 album_info.sizable_cover，并规范为 https + 400 尺寸
+  const song = cards.mapDiscoverySong(base);
+  assert.equal(song.coverUrl, 'https://imge.kugou.com/stdmusic/400/20260626/a.jpg');
+  assert.equal(song.cover, 'http://imge.kugou.com/stdmusic/400/20260626/a.jpg');
+  assert.ok(!song.coverUrl.includes(','));
+
+  // 无专辑封面时回退 cover_pic
+  const withCoverPic = cards.mapDiscoverySong({
+    ...base,
+    album_info: { album_name: '无封面专辑' },
+  });
+  assert.equal(withCoverPic.coverUrl, 'https://youthimg.example/cover.jpg');
+
+  // 仅剩多 URL 的 pic 时取第一段
+  const picOnly = cards.mapDiscoverySong({
+    ...base,
+    cover_pic: '',
+    album_info: { album_name: '无' },
+  });
+  assert.equal(picOnly.coverUrl, 'https://youthimg.example/1.jpg');
+
+  // 正常单封面歌曲不被改写
+  const normal = cards.mapDiscoverySong({
+    ...base,
+    songname: '正常封面',
+    cover: 'https://normal.example/a.jpg',
+    pic: '',
+    cover_pic: '',
+  });
+  assert.equal(normal.coverUrl, 'https://normal.example/a.jpg');
+
+  const card = cards.parseDiscoveryCardPayload('3001', {
+    data: { card_info: { card_title: '私人专属好歌' }, song_list: [base] },
+  });
+  assert.equal(card.songs[0].coverUrl, 'https://imge.kugou.com/stdmusic/400/20260626/a.jpg');
+});
+
 test('overridden single card route supports 3103 detail feed and 3107 concept defaults', async () => {
   const singleModule = require('../server-upstream-modules/discovery_card_single.js');
   const calls = [];

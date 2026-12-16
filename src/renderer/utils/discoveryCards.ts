@@ -12,6 +12,7 @@ import {
   formatPic,
   getRecord,
   isRecord,
+  normalizeCoverUrl,
   readString,
   toRecord,
   type UnknownRecord,
@@ -220,10 +221,60 @@ export function extractSongRecommendation(record: UnknownRecord): SongRecommenda
   };
 }
 
+const firstImageUrl = (value: unknown): string => {
+  const text = readString(value).trim();
+  if (!text) return '';
+  return text.split(',')[0]?.trim() ?? '';
+};
+
+/**
+ * 单卡推荐歌曲封面候选：响应里的 pic 可能是逗号分隔的多候选 URL 列表，不能直接当封面用。
+ * 优先级对齐 Next：album_info.sizable_cover → cover_pic → album_sizable_cover → cover → pic 首项。
+ */
+const pickDiscoveryCover = (record: UnknownRecord): string => {
+  const albumInfo = getRecord(record, 'album_info');
+  const candidates: unknown[] = [
+    albumInfo?.sizable_cover,
+    record.cover_pic,
+    record.album_sizable_cover,
+    record.cover,
+    record.img,
+    record.pic,
+  ];
+  for (const value of candidates) {
+    const url = firstImageUrl(value);
+    if (url) return url;
+  }
+  return '';
+};
+
 /** 发现页/新歌速递歌曲映射：在通用歌曲映射之上附加推荐元数据。 */
 export function mapDiscoverySong(raw: unknown): Song {
-  const song = mapTopSong(raw);
-  const recommendation = extractSongRecommendation(toRecord(raw));
+  const record = toRecord(raw);
+  // 单卡推荐（如 3001 私人专属好歌）的歌曲没有 songname 字段，歌名在 ori_audio_name，
+  // 版本说明在 suffix_audio_name；按 Next convert_song 口径回退拼出标题。
+  let sourceRecord: UnknownRecord = record;
+  if (!readString(record.songname).trim()) {
+    const originalName = readString(record.ori_audio_name).trim();
+    if (originalName) {
+      const suffix = readString(record.suffix_audio_name).trim();
+      sourceRecord = {
+        ...sourceRecord,
+        songname: suffix ? `${originalName} (${suffix})` : originalName,
+      };
+    }
+  }
+  let song = mapTopSong(sourceRecord);
+  // 通用映射会命中逗号分隔的 pic 列表或取不到封面：按单卡封面候选重新取单个可用链接
+  const currentCover = String(song.coverUrl || song.cover || '').trim();
+  if (!currentCover || currentCover.includes(',')) {
+    const fallback = pickDiscoveryCover(record);
+    if (fallback) {
+      const formatted = formatPic(fallback);
+      song = { ...song, cover: formatted, coverUrl: normalizeCoverUrl(formatted, 400) };
+    }
+  }
+  const recommendation = extractSongRecommendation(record);
   return recommendation ? { ...song, recommendation } : song;
 }
 
