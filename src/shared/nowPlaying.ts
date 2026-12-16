@@ -113,6 +113,11 @@ export interface NowPlayingLyricPayload {
   hasTranslation: boolean;
   hasRomanization: boolean;
   mode: NowPlayingLyricsMode;
+  /** 进度条歌词吸附开关，与主窗口「歌词吸附」设置同步 */
+  snapToLyric?: boolean;
+  /** 歌词过滤配置：吸附时跳过被隐藏的行，与主窗口规则一致 */
+  filterEnabled?: boolean;
+  filterPattern?: string;
   isLoading?: boolean;
   tips?: string;
   syncWarning?: boolean;
@@ -128,6 +133,14 @@ export interface NowPlayingAppearancePayload {
   lyricsPageProvider?: string;
   /** 歌词页视图模式（cover/portrait/lyric/amll）。 */
   lyricViewMode?: string;
+  /** 播放页背景样式（solid/mesh/soft/flow/sand/aurora/water/galaxy/dunes）。 */
+  lyricPageBackgroundStyle?: string;
+  /** 背景帧率（0 为不限）。 */
+  lyricPageBackgroundFps?: number;
+  /** 暂停时是否冻结动态背景。 */
+  lyricPageBackgroundFreezeOnPause?: boolean;
+  /** 律动样式是否随低频脉动。 */
+  lyricPageBackgroundBassPulse?: boolean;
   /** 写真皮肤歌词是否收起；壁纸窗口据此与播放页保持一致。 */
   portraitLyricCollapsed?: boolean;
 }
@@ -175,6 +188,9 @@ export const DEFAULT_NOW_PLAYING_LYRIC: NowPlayingLyricPayload = {
   hasTranslation: false,
   hasRomanization: false,
   mode: 'none',
+  snapToLyric: true,
+  filterEnabled: false,
+  filterPattern: '',
   tips: '暂无歌词',
 };
 

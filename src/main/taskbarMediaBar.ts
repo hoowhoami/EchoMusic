@@ -79,6 +79,8 @@ function broadcastState(): void {
   if (usable(main)) main.webContents.send('taskbar-player:state', value);
 }
 let appliedShape = '';
+/** 上一次记录日志的隐藏原因，用于只在原因变化/可见性切换时写日志 */
+let lastHiddenReason = '';
 function applyShape(): void {
   if (!usable(win) || !region) return;
   const width = Math.min(region.bounds.width, Math.max(MIN_SHAPE_WIDTH, Math.ceil(contentWidth)));
@@ -121,23 +123,60 @@ function applyShape(): void {
 function present(): void {
   if (!usable(win)) return;
   region = layout ? resolveTaskbarLyricRegion(layout, settings) : null;
-  if (!enabled || quitting || !region || getMainWindow()?.isFullScreen() || blankNow()) {
-    if (win.isVisible()) win.hide();
+  const mainFullscreen = getMainWindow()?.isFullScreen() === true;
+  // 隐藏原因逐一列明，排查「窗口什么时候、为什么消失」时无需靠猜
+  const hideReason = !enabled
+    ? 'disabled'
+    : quitting
+      ? 'quitting'
+      : !layout
+        ? 'no-layout'
+        : !region
+          ? layout.available
+            ? 'no-safe-region'
+            : 'taskbar-unavailable'
+          : mainFullscreen
+            ? 'main-fullscreen'
+            : blankNow()
+              ? 'blank'
+              : '';
+  const wasVisible = win.isVisible();
+  if (hideReason) {
+    if (wasVisible) win.hide();
+    if (hideReason !== lastHiddenReason && (wasVisible || lastHiddenReason !== '')) {
+      log.info('[TaskbarLyric] Window hidden:', {
+        reason: hideReason,
+        wasVisible,
+        layoutAvailable: layout?.available ?? false,
+        mainFullscreen,
+        blanked,
+      });
+    }
+    lastHiddenReason = hideReason;
   } else {
     const before = win.getBounds();
     if (
       (['x', 'y', 'width', 'height'] as const).some((key) => before[key] !== region!.bounds[key])
     ) {
-      win.setBounds(region.bounds, false);
+      win.setBounds(region!.bounds, false);
     }
     applyShape();
     if (!win.isVisible()) win.showInactive();
+    if (!wasVisible) {
+      log.info('[TaskbarLyric] Window shown:', {
+        bounds: win.getBounds(),
+        anchor: region!.anchor,
+        layoutAvailable: layout?.available ?? false,
+      });
+    }
+    lastHiddenReason = '';
   }
   broadcastState();
 }
 function release(): void {
   // 窗口要重建，上一轮的「空窗」判断不能带过来，等渲染层重新上报。
   blanked = false;
+  lastHiddenReason = '';
   stopHeartbeat();
   disposeSystem?.();
   disposeSystem = null;
@@ -240,6 +279,12 @@ async function createBar(): Promise<void> {
   contentWidth = settings.maxWidth;
   candidate.on('closed', () => {
     if (win !== candidate) return;
+    if (enabled && !quitting) {
+      log.info('[TaskbarLyric] Lyric window closed while enabled:', {
+        recoverOnClose,
+        creating: Boolean(creating),
+      });
+    }
     release();
     win = null;
     broadcastState();
@@ -250,6 +295,7 @@ async function createBar(): Promise<void> {
       recoveryTimer = setTimeout(() => {
         recoveryTimer = undefined;
         if (!enabled || quitting || win || creating) return;
+        log.info('[TaskbarLyric] Rebuilding lyric window after close');
         void setTaskbarPlayerEnabled(true).catch((error) =>
           log.error('[TaskbarLyric] Recovery failed:', error),
         );
@@ -316,6 +362,7 @@ async function createBar(): Promise<void> {
       layout = value;
       present();
     });
+    log.info('[TaskbarLyric] Native session started for lyric window');
     const refresh = () => session?.update(nativeWidth());
     const main = getMainWindow();
     screen.on('display-metrics-changed', refresh);
@@ -347,11 +394,43 @@ async function createBar(): Promise<void> {
     candidate.off('closed', finishReady);
   }
 }
+/** 当前歌词窗口与原生会话的诊断快照，写进关键生命周期日志 */
+function diagnostics(): Record<string, unknown> {
+  return {
+    enabled,
+    hasWindow: usable(win),
+    visible: usable(win) ? win.isVisible() : false,
+    hasSession: Boolean(session),
+    hasLayout: Boolean(layout),
+    layoutAvailable: layout?.available ?? false,
+    hasRegion: Boolean(region),
+    mainFullscreen: getMainWindow()?.isFullScreen() === true,
+    blanked,
+    lastLayoutAgeMs: lastLayoutAt ? Date.now() - lastLayoutAt : null,
+  };
+}
+/**
+ * 显式点击「重新显示」时，窗口还活着但一直不可见且原生会话已长时间没有布局：
+ * 说明会话可能已经停止响应，直接重建窗口与会话，而不是只发一次 update 后继续干等。
+ * 正常等待任务栏空间 / 主窗口全屏等场景下心跳仍在刷新 lastLayoutAt，不会误判。
+ */
+function shouldRebuildForRedisplay(): boolean {
+  if (creating || !usable(win) || win.isVisible()) return false;
+  if (getMainWindow()?.isFullScreen()) return false;
+  const staleAfter = layout ? HEARTBEAT_INTERVAL_MS * HEARTBEAT_MISS_LIMIT : HEARTBEAT_INTERVAL_MS;
+  return Date.now() - lastLayoutAt >= staleAfter;
+}
 export async function setTaskbarPlayerEnabled(value: boolean): Promise<ReturnType<typeof state>> {
   if (process.platform !== 'win32') throw new Error('任务栏歌词仅支持 Windows');
   loadSettings();
+  const wasEnabled = enabled;
+  log.info('[TaskbarLyric] set-enabled requested:', { value, wasEnabled, ...diagnostics() });
   enabled = value;
   if (!enabled) {
+    cancelRecovery();
+    destroyBar();
+  } else if (shouldRebuildForRedisplay()) {
+    log.warn('[TaskbarLyric] Rebuilding unresponsive hidden window for redisplay:', diagnostics());
     cancelRecovery();
     destroyBar();
   }
@@ -400,10 +479,10 @@ function ensureHeartbeat(): void {
   lastMountedTaskbar = getNativeTaskbarLyric()?.taskbarLyricMountedTaskbar?.() ?? 0;
   heartbeatTimer = setInterval(() => {
     if (!enabled || quitting || !usable(win)) return;
-    // 歌词窗口被隐藏（主窗口全屏等场景）时 native 拿不到布局，session.update 纯属浪费；
-    // 恢复可见后由下一次心跳继续。窗口隐藏期间跳过会话存活检测，
-    // 恢复显示后按 miss 计数自然补判。
-    if (!win.isVisible()) return;
+    // 隐藏窗口也必须继续做存活检测：隐藏期间会话一旦停止响应，就再也没有布局回调
+    // 能把它叫醒，跳过检测会让窗口永久停在隐藏状态（点「重新显示」也不会重建会话）。
+    // 原生 update 会清掉上一次布局缓存并强制回发一次布局（含不可用布局），
+    // 因此响应正常的会话即使在隐藏/全屏/任务栏拥挤时也会刷新 lastLayoutAt。
     session?.update(nativeWidth());
     if (Date.now() - lastLayoutAt < HEARTBEAT_INTERVAL_MS * HEARTBEAT_MISS_LIMIT) return;
     const mounted = getNativeTaskbarLyric()?.taskbarLyricMountedTaskbar?.() ?? 0;
@@ -411,11 +490,19 @@ function ensureHeartbeat(): void {
       // 任务栏句柄变了 => Explorer 正在重建，native 侧会自行重新挂载。
       // 这里只更新基线并继续等，不能重建窗口：重建又会落进下一个空窗，
       // 形成「销毁 -> 重建 -> 再次撞上空窗」的死循环。
+      log.info('[TaskbarLyric] Taskbar handle changed, waiting for native reattach:', {
+        previous: lastMountedTaskbar,
+        current: mounted,
+        visible: win.isVisible(),
+      });
       lastMountedTaskbar = mounted;
       lastLayoutAt = Date.now();
       return;
     }
-    log.warn('[TaskbarLyric] Native session stopped responding, rebuilding the window');
+    log.warn(
+      '[TaskbarLyric] Native session stopped responding, rebuilding the window:',
+      diagnostics(),
+    );
     stopHeartbeat();
     destroyBar();
   }, HEARTBEAT_INTERVAL_MS);

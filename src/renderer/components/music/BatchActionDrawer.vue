@@ -32,6 +32,10 @@ interface Props {
   ) => void | Promise<void>;
   /** 删除操作的上下文，用于显示正确的确认对话框文案 */
   removeContext?: 'playlist' | 'history' | 'cloud' | 'favorites';
+  /** 覆盖删除确认说明（播放历史删除失败后展示错误并允许重试） */
+  removeDialogDescriptionOverride?: string;
+  /** 判断单首歌曲移除时是否会同步云端（决定播放历史确认文案） */
+  cloudSyncEligible?: (song: Song) => boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -138,6 +142,7 @@ watch(
   async (value) => {
     if (!value) {
       clearSelection();
+      showRemoveConfirm.value = false;
     } else {
       // 抽屉打开时刷新虚拟列表，确保正确计算可见范围
       await nextTick();
@@ -237,8 +242,15 @@ const removeDialogTitle = computed(() => {
 });
 
 const removeDialogDescription = computed(() => {
+  if (props.removeDialogDescriptionOverride) return props.removeDialogDescriptionOverride;
   if (props.removeContext === 'history') {
-    return `确认从播放历史移除选中的 ${selectedSongs.value.length} 首歌曲？此操作无法撤销。`;
+    const count = selectedSongs.value.length;
+    const syncCloud = props.cloudSyncEligible
+      ? selectedSongs.value.some((song) => props.cloudSyncEligible?.(song))
+      : true;
+    return syncCloud
+      ? `确认从本机及当前账号的云端历史移除选中的 ${count} 首歌曲？云端记录也会从其他设备移除，此操作无法撤销。`
+      : `确认从本机播放历史移除选中的 ${count} 首歌曲？此操作无法撤销。`;
   }
   if (props.removeContext === 'cloud') {
     return `确认从云盘删除选中的 ${selectedSongs.value.length} 首歌曲？此操作无法撤销。`;
@@ -376,7 +388,9 @@ const confirmCustomBatchRemove = async () => {
   const total = selectedSongs.value.length;
   if (total === 0) return;
 
-  showRemoveConfirm.value = false;
+  // 播放历史删除失败后保留确认弹窗展示错误，用户可直接再次确认重试剩余批次
+  const keepDialogOnError = props.removeContext === 'history';
+  if (!keepDialogOnError) showRemoveConfirm.value = false;
   batchOp.value = 'remove';
   batchProgress.value = { done: 0, total };
 
@@ -387,10 +401,12 @@ const confirmCustomBatchRemove = async () => {
     if (batchProgress.value.done < batchProgress.value.total) {
       batchProgress.value = { done: total, total };
     }
+    showRemoveConfirm.value = false;
     open.value = false;
   } catch (error) {
     const message = error instanceof Error && error.message ? error.message : '批量删除失败';
     toastStore.warning(message);
+    if (!keepDialogOnError) showRemoveConfirm.value = false;
   } finally {
     batchOp.value = null;
     batchProgress.value = { done: 0, total: 0 };
@@ -575,13 +591,26 @@ const confirmRemoveFromPlaylist = async () => {
     v-model:open="showRemoveConfirm"
     :title="removeDialogTitle"
     :description="removeDialogDescription"
+    :closeOnEscape="batchOp !== 'remove'"
+    :closeOnInteractOutside="batchOp !== 'remove'"
     contentClass="max-w-[420px]"
   >
     <template #footer>
-      <Button variant="danger" size="default" @click="confirmBatchRemove">
+      <Button
+        variant="danger"
+        size="default"
+        :loading="batchOp === 'remove'"
+        :disabled="batchOp === 'remove'"
+        @click="confirmBatchRemove"
+      >
         {{ removeConfirmText }}
       </Button>
-      <Button variant="outline" size="default" @click="showRemoveConfirm = false">
+      <Button
+        variant="outline"
+        size="default"
+        :disabled="batchOp === 'remove'"
+        @click="showRemoveConfirm = false"
+      >
         {{ removeCancelText }}
       </Button>
     </template>

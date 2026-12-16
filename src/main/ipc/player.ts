@@ -94,20 +94,23 @@ export function registerPlayerIpc(ref: PlayerRef): void {
     return ref.current.beginSourceChange();
   });
 
-  ipcRegistry.registerHandler('player:load', async (_e, url: string, requestId?: number) => {
-    const output = getOutputHost();
-    if (output?.airplayActive) await output.prepareAirplayTrack();
-    if (output?.ownsTransport) return output.load(url, requestId);
-    return (await ref.current?.loadFile(url, requestId)) ?? null;
-  });
+  ipcRegistry.registerHandler(
+    'player:load',
+    async (_e, url: string, requestId?: number, startPosition?: number) => {
+      const output = getOutputHost();
+      if (output?.airplayActive) await output.prepareAirplayTrack();
+      if (output?.ownsTransport) return output.load(url, requestId);
+      return (await ref.current?.loadFile(url, requestId, startPosition)) ?? null;
+    },
+  );
 
   ipcRegistry.registerHandler(
     'player:load-mkv-track',
-    async (_e, url: string, trackId: number, requestId?: number) => {
+    async (_e, url: string, trackId: number, requestId?: number, startPosition?: number) => {
       const output = getOutputHost();
       if (output?.airplayActive) await output.prepareAirplayTrack();
       if (output?.ownsTransport) return output.load(url, requestId, trackId);
-      return (await ref.current?.loadMkvTrack(url, trackId, requestId)) ?? null;
+      return (await ref.current?.loadMkvTrack(url, trackId, requestId, startPosition)) ?? null;
     },
   );
   ipcRegistry.registerHandler(

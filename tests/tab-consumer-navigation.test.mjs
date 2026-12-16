@@ -30,47 +30,41 @@ const flush = async () => {
   await new Promise(setImmediate);
 };
 
-test('Home category tabs reload the selected API category and ignore an obsolete response', async (t) => {
+test('Explore category tabs reload the selected API category and ignore an obsolete response', async (t) => {
   const requests = [];
   const view = setup(
     t,
-    'views/Home.vue',
+    'views/Explore.vue',
     {},
     {
       'vue-router': { useRouter: () => ({ push() {} }) },
-      '@/stores/user': { useUserStore: () => ({ isLoggedIn: false }) },
-      '@/stores/setting': { useSettingStore: () => ({}) },
-      '@/stores/playlist': { usePlaylistStore: () => ({}) },
-      '@/stores/player': { usePlayerStore: () => ({}) },
-      '@/stores/toast': { useToastStore: () => ({}) },
+      '@iconify/vue': { Icon: {} },
       '@/api/playlist': {
         getPlaylistByCategory: (id) => new Promise((resolve) => requests.push({ id, resolve })),
+        getTopIP: async () => [],
       },
-      '@/utils/extractors': { extractList: (value) => value },
-      '@/utils/mappers': { mapPlaylistMeta: (value) => value },
+      '@/api/music': { getAlbumTop: async () => ({}) },
+      '@/utils/extractors': { extractList: (value) => value, extractAlbumGroups: () => ({}) },
+      '@/utils/mappers': { mapPlaylistMeta: (value) => value, mapAlbumMeta: (value) => value },
+      '../../shared/object': { isRecord: (value) => typeof value === 'object' && value !== null },
     },
   );
-  view.selectRecommendCategoryTab(1);
-  assert.equal(requests[0].id, '11292');
-  view.selectRecommendCategoryTab(0);
-  assert.equal(requests[1].id, '0');
-  requests[1].resolve([{ id: 'current' }]);
+  view.loadRecommended();
+  assert.equal(requests[0].id, '0');
+  view.selectCategory('11292');
+  assert.equal(requests[1].id, '11292');
+  view.selectCategory('0');
+  assert.equal(requests[2].id, '0');
+  requests[2].resolve([{ id: 'current' }]);
   await flush();
   requests[0].resolve([{ id: 'obsolete' }]);
+  requests[1].resolve([{ id: 'obsolete' }]);
   await flush();
-  assert.equal(view.activeRecommendCategoryId.value, '0');
-  assert.deepEqual(view.recommendedPlaylists.value, [{ id: 'current' }]);
-  view.selectRecommendCategoryTab(9);
-  assert.equal(requests.length, 2);
-  view.styleGroups.value = [
-    { name: '语种', child: [] },
-    { name: '风格', child: [] },
-  ];
-  view.selectStyleGroupTab(1);
-  assert.equal(view.activeStyleGroupName.value, '风格');
-  view.styleGroups.value.reverse();
-  view.selectStyleGroupTab(1);
-  assert.equal(view.activeStyleGroupName.value, '语种');
+  assert.equal(view.category.value, '0');
+  assert.deepEqual(
+    view.recommended.value.map((item) => item.id),
+    ['current'],
+  );
 });
 
 test('Effect plaza category/sort tabs keep stable API values and invoke the existing selection actions', (t) => {

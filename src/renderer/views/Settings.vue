@@ -204,7 +204,6 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
     label: sectionTitles.wallpaper.label,
     order: 150,
     component: WallpaperSettingsSection,
-    visible: () => currentPlatform === 'win32',
     searchKeywords: [
       '动态歌词壁纸',
       '动态壁纸',
@@ -215,6 +214,10 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '显示器',
       '前台最大化',
       '节流',
+      'macOS',
+      'Linux',
+      'X11',
+      'Wayland',
     ],
   },
   {

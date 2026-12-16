@@ -56,6 +56,7 @@ export const resolveHistorySourceBit = (type?: string | null, queueId?: string |
     case 'home-discover':
     case 'style-recommend':
     case 'free-listen':
+    case 'recommendation':
       return HISTORY_SOURCE_BIT.discover;
     case 'cloud':
     case 'purchased':

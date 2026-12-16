@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,587 +24,463 @@ function compile(file, deps) {
   );
   return module.exports;
 }
+
+const nodeRequire = createRequire(import.meta.url);
 const local = compile('../src/shared/localMusic.ts', {});
 const cloud = compile('../src/shared/cloud.ts', { './localMusic': local });
-const deferred = () => {
-  let resolve, reject;
-  const promise = new Promise((a, b) => {
-    resolve = a;
-    reject = b;
-  });
-  return { promise, resolve, reject };
-};
-const tick = () => new Promise((r) => setImmediate(r));
-const stat = (size = 3, isFile = true) => ({ size, mtimeMs: 1, isFile: () => isFile });
-const file = (name, size = 3) => ({
-  name,
-  path: `/uploads/${name}`,
-  size,
-  modifiedAt: 1,
-  extension: path.extname(name),
-  kind: 'audio',
-  relativePath: '',
-});
-class Sender extends EventEmitter {
-  destroyed = false;
-  constructor(id = 1) {
-    super();
-    this.id = id;
-  }
-  isDestroyed() {
-    return this.destroyed;
-  }
-  destroy() {
-    this.destroyed = true;
-    this.emit('destroyed');
-  }
-}
+
+const md5 = (buffer) => createHash('md5').update(buffer).digest('hex');
+
 function fixture(t, overrides = {}) {
-  const handlers = new Map(),
-    calls = { metadata: [], reads: [], closes: 0, opens: 0, realpath: [] };
-  let dialog = async () => ({ canceled: false, filePaths: ['/uploads/a.mp3'] });
-  let metadata = async () => ({ title: 'tag-title', artist: 'tag-artist', duration: 30 });
-  let scan = async () => ({ root: '/uploads', files: [file('a.mp3')], limitReached: false });
-  const bytes = Buffer.from('abc');
+  const handlers = new Map();
+  const dialogCalls = [];
+  const metadataCalls = [];
+  let dialogImpl = async () => ({ canceled: false, filePaths: [] });
+  let metadataImpl = async () => ({});
   const filesystem = {
-    realpath: async (value) => {
-      calls.realpath.push(value);
-      return value;
-    },
-    stat: async () => stat(),
-    readFile: async () => bytes,
-    open: async () => {
-      calls.opens++;
-      return {
-        stat: async () => stat(),
-        read: async (target, offset, length, position) => {
-          calls.reads.push({ length, position, capacity: target.length });
-          const bytesRead = bytes.copy(
-            target,
-            offset,
-            position,
-            Math.min(bytes.length, position + length),
-          );
-          return { bytesRead, buffer: target };
-        },
-        close: async () => {
-          calls.closes++;
-        },
-      };
-    },
+    realpath: (...args) => fs.realpath(...args),
+    stat: (...args) => fs.stat(...args),
+    open: (...args) => fs.open(...args),
+    readdir: (...args) => fs.readdir(...args),
     ...overrides.fs,
   };
   const api = compile('../src/main/ipc/cloud.ts', {
+    crypto: nodeRequire('crypto'),
     'fs/promises': filesystem,
-    path,
-    './dialogHost': { showOpenDialogSafely: (...args) => dialog(...args) },
+    path: nodeRequire('path'),
+    './dialogHost': {
+      showOpenDialogSafely: async (options) => {
+        dialogCalls.push(options);
+        return dialogImpl(options);
+      },
+    },
     './registry': {
       ipcRegistry: { registerHandler: (name, handler) => handlers.set(name, handler) },
     },
-    '../logger': { debug() {} },
+    '../logger': { debug() {}, info() {}, warn() {} },
     '../../shared/cloud': cloud,
     '../media/audioMetadata': {
       readAudioMetadata: (...args) => {
-        calls.metadata.push(args[0]);
-        return metadata(...args);
+        metadataCalls.push(args[0]);
+        return metadataImpl(...args);
       },
-      resolveAudioTitleAndArtist: (name, value) => ({
-        title: value?.title || name,
-        artist: value?.artist || '',
-      }),
-    },
-    '../media/fileScanner': {
-      normalizeFileExtension: (value) => `.${value.replace(/^\./, '').toLowerCase()}`,
-      scanLocalFiles: (...args) => scan(...args),
     },
   });
-  api.registerCloudHandlers({ getMainWindow: () => null });
-  const sender = new Sender();
-  t.after(() => sender.destroy());
-  const invoke = (name, owner, ...args) =>
-    handlers.get(`cloud:${name}`)({ sender: owner }, ...args);
+  api.registerCloudHandlers();
+  const sender = { isDestroyed: () => false, once: () => {} };
+  const invoke = (name, ...args) => handlers.get(`cloud:${name}`)({ sender }, ...args);
   return {
-    sender,
-    calls,
-    filesystem,
-    dialog: (fn) => {
-      dialog = fn;
+    dialogCalls,
+    metadataCalls,
+    setDialog: (fn) => {
+      dialogImpl = fn;
     },
-    metadata: (fn) => {
-      metadata = fn;
+    setMetadata: (fn) => {
+      metadataImpl = fn;
     },
-    scan: (fn) => {
-      scan = fn;
-    },
-    pick: (mode = 'file', owner = sender) => invoke('pick-upload-files', owner, mode),
-    read: (value = '/uploads/a.mp3', owner = sender) =>
-      invoke('read-upload-file-data', owner, value),
-    clear: (owner = sender) => invoke('clear-upload-files', owner),
+    pick: (mode = 'file', multi = true) => invoke('pick-upload-files', mode, multi),
+    scan: (paths, folder = false, manual = false, jobId = 'job') =>
+      invoke('scan-upload-files', paths, folder, manual, jobId),
+    cancelScan: (jobId) => invoke('cancel-upload-scan', jobId),
+    readPart: (request) => invoke('read-upload-part', request),
+    checkFile: (request) => invoke('check-upload-file', request),
   };
 }
-for (const stage of ['dialog', 'scan', 'metadata']) {
-  for (const invalidation of ['clear', 'destroy', 'new-pick']) {
-    test(`round15: ${invalidation} invalidates a pending ${stage} selection`, async (t) => {
-      const f = fixture(t),
-        read = deferred();
-      t.after(() =>
-        read.resolve(
-          stage === 'dialog'
-            ? { canceled: false, filePaths: ['/uploads/a.mp3'] }
-            : stage === 'scan'
-              ? { root: '/uploads', files: [file('a.mp3')], limitReached: false }
-              : {},
-        ),
-      );
-      if (stage === 'dialog') f.dialog(() => read.promise);
-      if (stage === 'scan') f.scan(() => read.promise);
-      if (stage === 'metadata') f.metadata(() => read.promise);
-      const first = f.pick(stage === 'scan' ? 'folder' : 'file');
-      await tick();
-      if (invalidation === 'clear') f.clear();
-      if (invalidation === 'destroy') f.sender.destroy();
-      if (invalidation === 'new-pick') {
-        f.dialog(async () => ({ canceled: false, filePaths: ['/uploads/b.mp3'] }));
-        f.scan(async () => ({ root: '/uploads', files: [file('b.mp3')], limitReached: false }));
-        f.metadata(async () => ({}));
-        const newer = await f.pick();
-        assert.equal(newer.files[0].path, '/uploads/b.mp3');
-      }
-      read.resolve(
-        stage === 'dialog'
-          ? { canceled: false, filePaths: ['/uploads/a.mp3'] }
-          : stage === 'scan'
-            ? { root: '/uploads', files: [file('a.mp3')], limitReached: false }
-            : {},
-      );
-      assert.deepEqual(await first, { canceled: true, files: [] });
-      assert.equal((await f.read('/uploads/a.mp3')).ok, false);
-      if (invalidation === 'new-pick') assert.equal((await f.read('/uploads/b.mp3')).ok, true);
-    });
-  }
-}
-test('round15: repeated clear and pick retain one destruction listener', async (t) => {
+
+/** 模拟原生对话框完成一次选择，后续扫描/读取只认这次选择与被扫描出的文件 */
+const pickPaths = async (f, paths, mode = 'file') => {
+  f.setDialog(async () => ({ canceled: false, filePaths: paths }));
+  const picked = await f.pick(mode, mode === 'file');
+  assert.equal(picked.canceled, false, `pick ${paths.join(', ')} should succeed`);
+};
+
+const tempDir = async (t, prefix = 'echo-cloud-scan-') => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  return directory;
+};
+
+test('pickUploadFiles only returns selected paths with Next dialog options', async (t) => {
   const f = fixture(t);
-  for (let i = 0; i < 12; i++) {
-    await f.pick();
-    f.clear();
-  }
-  assert.equal(f.sender.listenerCount('destroyed'), 1);
+  f.setDialog(async () => ({ canceled: false, filePaths: ['/uploads/a.mp3', '/uploads/b.flac'] }));
+  const picked = await f.pick('file', true);
+  assert.deepEqual(picked, { canceled: false, paths: ['/uploads/a.mp3', '/uploads/b.flac'] });
+  assert.equal(f.dialogCalls[0].title, '选择上传的音频');
+  assert.deepEqual(f.dialogCalls[0].properties, ['openFile', 'multiSelections']);
+  assert.deepEqual(f.dialogCalls[0].filters, [
+    { name: '音频文件', extensions: cloud.CLOUD_UPLOAD_EXTENSIONS },
+  ]);
+
+  f.setDialog(async () => ({ canceled: false, filePaths: ['/uploads/a.mp3'] }));
+  await f.pick('file', false);
+  assert.equal(f.dialogCalls[1].title, '选择匹配上传的音频');
+  assert.deepEqual(f.dialogCalls[1].properties, ['openFile']);
+
+  f.setDialog(async () => ({ canceled: false, filePaths: ['/uploads/folder'] }));
+  await f.pick('folder');
+  assert.equal(f.dialogCalls[2].title, '选择上传的音乐文件夹');
+  assert.deepEqual(f.dialogCalls[2].properties, ['openDirectory']);
+
+  assert.deepEqual(await f.pick('bad'), { canceled: true, paths: [] });
+  f.setDialog(async () => ({ canceled: true, filePaths: [] }));
+  assert.deepEqual(await f.pick('file'), { canceled: true, paths: [] });
 });
-test('round15: equal numeric sender IDs cannot share upload authorization', async (t) => {
-  const f = fixture(t),
-    second = new Sender(f.sender.id);
-  t.after(() => second.destroy());
-  await f.pick();
-  assert.equal((await f.read('/uploads/a.mp3', second)).ok, false);
-  f.clear(second);
-  assert.equal((await f.read()).ok, true);
-});
-test('round15: destruction and ID reuse do not authorize a replacement sender', async (t) => {
-  const f = fixture(t),
-    read = deferred();
-  f.metadata(() => read.promise);
-  const selection = f.pick();
-  await tick();
-  f.sender.destroy();
-  read.resolve({});
-  await selection;
-  const second = new Sender(f.sender.id);
-  t.after(() => second.destroy());
-  assert.equal((await f.read('/uploads/a.mp3', second)).ok, false);
-});
-test('round15: an invalid successful selection clears the preceding allow-list', async (t) => {
+
+test('scan computes md5, reads metadata and keeps pending/failed rows', async (t) => {
+  const directory = await tempDir(t);
+  const filePath = path.join(directory, 'a.mp3');
+  const content = Buffer.from('abc');
+  await fs.writeFile(filePath, content);
+  const stat = await fs.stat(filePath);
   const f = fixture(t);
-  await f.pick();
-  f.dialog(async () => ({ canceled: false, filePaths: ['/uploads/not-audio.txt'] }));
-  const result = await f.pick();
+  await pickPaths(f, [filePath]);
+  f.setMetadata(async () => ({
+    title: 'tag-title',
+    artist: 'tag-artist',
+    album: 'Tag Album',
+    duration: 30.25,
+  }));
+  const result = await f.scan([filePath], false, false, 'job-1');
   assert.equal(result.canceled, false);
-  assert.deepEqual(result.files, []);
-  assert.equal((await f.read()).ok, false);
-});
-test('round15: canceled dialog preserves the preceding successful selection', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  f.dialog(async () => ({ canceled: true, filePaths: [] }));
-  assert.deepEqual(await f.pick(), { canceled: true, files: [] });
-  assert.equal((await f.read()).ok, true);
-});
-test('round15: invalid pick mode and destroyed sender do not open a dialog', async (t) => {
-  const f = fixture(t);
-  let count = 0;
-  f.dialog(async () => {
-    count++;
-    return { canceled: true, filePaths: [] };
-  });
-  await f.pick('bad');
-  f.sender.destroy();
-  await f.pick();
-  assert.equal(count, 0);
-});
-test('round15: parallel metadata reads stay bounded and preserve selected order', async (t) => {
-  const f = fixture(t),
-    waiting = [],
-    list = Array.from({ length: 9 }, (_, i) => file(`${i}.mp3`));
-  f.scan(async () => ({ root: '/uploads', files: list, limitReached: false }));
-  let running = 0,
-    max = 0;
-  f.metadata(() => {
-    const d = deferred();
-    running++;
-    max = Math.max(max, running);
-    waiting.push(d);
-    return d.promise.finally(() => running--);
-  });
-  const operation = f.pick('folder');
-  await tick();
-  const initial = waiting.length;
-  while (waiting.length < list.length || running) {
-    for (const d of [...waiting].reverse()) d.resolve({});
-    await tick();
-  }
-  const result = await operation;
-  assert.equal(initial, 4);
-  assert.equal(max, 4);
-  assert.deepEqual(
-    result.files.map((v) => v.name),
-    list.map((v) => v.name),
-  );
-});
-test('round15: duplicate selected paths parse metadata once and return one file', async (t) => {
-  const f = fixture(t);
-  f.dialog(async () => ({ canceled: false, filePaths: ['/uploads/a.mp3', '/uploads/a.mp3'] }));
-  const result = await f.pick();
+  assert.equal(result.truncated, false);
   assert.equal(result.files.length, 1);
-  assert.equal(f.calls.metadata.length, 1);
+  const row = result.files[0];
+  assert.equal(row.path, await fs.realpath(filePath));
+  assert.equal(row.name, 'a.mp3');
+  assert.equal(row.ext, 'mp3');
+  assert.equal(row.title, 'tag-title');
+  assert.equal(row.artist, 'tag-artist');
+  assert.equal(row.album, 'Tag Album');
+  assert.equal(row.duration, 30250);
+  assert.equal(row.size, 3);
+  assert.equal(row.modified, Math.trunc(stat.mtimeMs));
+  assert.equal(row.hash, md5(content));
+  assert.equal(row.state, 'pending');
+  assert.equal(row.error, '');
 });
-test('round15: revoked metadata workers stop scheduling further files', async (t) => {
-  const f = fixture(t),
-    read = deferred();
-  f.scan(async () => ({
-    root: '/uploads',
-    files: Array.from({ length: 9 }, (_, i) => file(`${i}.mp3`)),
-    limitReached: false,
-  }));
-  f.metadata(() => read.promise);
-  const operation = f.pick('folder');
-  await tick();
-  f.clear();
-  read.resolve({});
-  assert.deepEqual(await operation, { canceled: true, files: [] });
-  assert.equal(f.calls.metadata.length, 4);
-});
-for (const stage of ['realpath', 'open', 'stat', 'read', 'close']) {
-  for (const invalidation of ['clear', 'destroy']) {
-    test(`round15: ${invalidation} during ${stage} rejects file data and closes its handle`, async (t) => {
-      const f = fixture(t);
-      await f.pick();
-      const waiting = deferred();
-      let entered = false,
-        closed = 0;
-      const pause = async () => {
-        entered = true;
-        await waiting.promise;
-      };
-      if (stage === 'realpath')
-        f.filesystem.realpath = async (v) => {
-          await pause();
-          return v;
-        };
-      const content = Buffer.from('abc');
-      f.filesystem.open = async () => {
-        if (stage === 'open') await pause();
-        return {
-          stat: async () => {
-            if (stage === 'stat') await pause();
-            return stat();
-          },
-          read: async (buffer, offset, length, position) => {
-            if (stage === 'read') await pause();
-            return {
-              bytesRead: content.copy(buffer, offset, position, Math.min(3, position + length)),
-            };
-          },
-          close: async () => {
-            closed++;
-            if (stage === 'close') await pause();
-          },
-        };
-      };
-      // The old implementation uses stat/readFile instead of file handles; pause those too.
-      f.filesystem.stat = async () => {
-        if (stage === 'stat') await pause();
-        return stat();
-      };
-      f.filesystem.readFile = async () => {
-        if (['read', 'close', 'open'].includes(stage)) await pause();
-        return content;
-      };
-      const reading = f.read();
-      await tick();
-      assert.equal(entered, true);
-      if (invalidation === 'clear') f.clear();
-      else f.sender.destroy();
-      waiting.resolve();
-      const result = await reading;
-      assert.equal(result.ok, false);
-      if (stage !== 'realpath') assert.equal(closed, 1);
-    });
-  }
-}
-for (const mutation of ['grow', 'shrink']) {
-  test(`round15: file ${mutation} after stat cannot return mismatched or unbounded data`, async (t) => {
-    const f = fixture(t);
-    await f.pick();
-    const content = Buffer.from(mutation === 'grow' ? 'abcdef' : 'a');
-    f.filesystem.readFile = async () => content;
-    f.filesystem.open = async () => ({
-      stat: async () => stat(),
-      read: async (buffer, offset, length, position) => ({
-        bytesRead: content.copy(
-          buffer,
-          offset,
-          position,
-          Math.min(content.length, position + length),
-        ),
-      }),
-      close: async () => {},
-    });
-    const result = await f.read();
-    assert.equal(result.ok, false);
-    assert.match(result.error, /读取期间/);
-  });
-}
-test('round15 control: large file reads use bounded chunks and exact ArrayBuffer length', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  const content = Buffer.alloc(1200001, 9),
-    reads = [];
-  f.filesystem.stat = async () => stat(content.length);
-  f.filesystem.readFile = async () => content;
-  f.filesystem.open = async () => ({
-    stat: async () => stat(content.length),
-    read: async (buffer, offset, length, position) => {
-      reads.push(length);
-      return {
-        bytesRead: content.copy(
-          buffer,
-          offset,
-          position,
-          Math.min(content.length, position + length),
-        ),
-      };
-    },
-    close: async () => {},
-  });
-  const result = await f.read();
-  assert.equal(result.ok, true);
-  assert.equal(result.size, content.length);
-  assert.equal(result.data.byteLength, content.length);
-  assert.deepEqual(Buffer.from(result.data), content);
-  assert.deepEqual(reads, [524288, 524288, 151425, 1]);
-});
-for (const size of [0, cloud.CLOUD_UPLOAD_MAX_SIZE + 1]) {
-  test(`round15 control: selected file size ${size} is rejected before reading data`, async (t) => {
-    const f = fixture(t);
-    await f.pick();
-    f.filesystem.stat = async () => stat(size);
-    f.filesystem.open = async () => ({
-      stat: async () => stat(size),
-      read: async () => assert.fail('must not read'),
-      close: async () => {
-        f.calls.closes++;
-      },
-    });
-    const result = await f.read();
-    assert.equal(result.ok, false);
-    assert.match(result.error, /限制/);
-    assert.equal(f.calls.closes, 1);
-  });
-}
-test('round15 control: read failure closes the handle and preserves the actionable error', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  f.filesystem.readFile = async () => {
-    throw new Error('read broken');
-  };
-  f.filesystem.open = async () => ({
-    stat: async () => stat(),
-    read: async () => {
-      throw new Error('read broken');
-    },
-    close: async () => {
-      f.calls.closes++;
-      throw new Error('close broken');
-    },
-  });
-  const result = await f.read();
-  assert.equal(result.ok, false);
-  assert.equal(result.error, 'read broken');
-  assert.equal(f.calls.closes, 1);
-});
-test('round15: metadata failures fall back to names and oversize selection remains rejected', async (t) => {
-  const f = fixture(t);
-  f.scan(async () => ({
-    root: '/uploads',
-    files: [file('bad.mp3', 0), file('a.mp3'), file('huge.mp3', cloud.CLOUD_UPLOAD_MAX_SIZE + 1)],
-    limitReached: true,
-  }));
-  f.metadata(async () => {
-    throw new Error('bad tag');
-  });
-  const result = await f.pick('folder');
-  assert.deepEqual(
-    result.files.map((v) => v.title),
-    ['a.mp3'],
+
+test('metadata fallback splits filename only when tag title and artist are both missing', async (t) => {
+  const directory = await tempDir(t);
+  const splitPath = path.join(directory, 'Artist - Song.mp3');
+  const titleOnlyPath = path.join(directory, 'TitleOnly.mp3');
+  const artistOnlyPath = path.join(directory, 'ArtistOnly.mp3');
+  const plainPath = path.join(directory, 'plain.mp3');
+  await Promise.all(
+    [splitPath, titleOnlyPath, artistOnlyPath, plainPath].map((file) =>
+      fs.writeFile(file, Buffer.from(file)),
+    ),
   );
-  assert.equal(result.errors.length, 3);
-  assert.equal(f.calls.metadata.length, 1);
-});
-test('round15: real filesystem pick read clear and reread preserve exact bytes', async (t) => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'echo-cloud-upload-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const selected = path.join(directory, 'song.mp3'),
-    content = Buffer.from([0, 1, 2, 254, 255]);
-  await fs.writeFile(selected, content);
-  const f = fixture(t, { fs });
-  f.dialog(async () => ({ canceled: false, filePaths: [selected] }));
-  const picked = await f.pick();
-  assert.equal(picked.files.length, 1);
-  const result = await f.read(picked.files[0].path);
-  assert.equal(result.ok, true);
-  assert.equal(result.size, content.length);
-  assert.deepEqual(Buffer.from(result.data), content);
-  f.clear();
-  assert.equal((await f.read(picked.files[0].path)).ok, false);
+  const f = fixture(t);
+  await pickPaths(f, [splitPath, titleOnlyPath, artistOnlyPath, plainPath]);
+  f.setMetadata(async (file) => {
+    if (file === titleOnlyPath) return { title: 'Tag Title' };
+    if (file === artistOnlyPath) return { artist: 'Tag Artist' };
+    if (file === plainPath) throw new Error('bad tag');
+    return {};
+  });
+  const result = await f.scan([splitPath, titleOnlyPath, artistOnlyPath, plainPath]);
+  const byName = Object.fromEntries(result.files.map((row) => [row.name, row]));
+  assert.equal(byName['Artist - Song.mp3'].artist, 'Artist');
+  assert.equal(byName['Artist - Song.mp3'].title, 'Song');
+  assert.equal(byName['TitleOnly.mp3'].title, 'Tag Title');
+  assert.equal(byName['TitleOnly.mp3'].artist, '');
+  assert.equal(byName['ArtistOnly.mp3'].title, 'ArtistOnly');
+  assert.equal(byName['ArtistOnly.mp3'].artist, 'Tag Artist');
+  assert.equal(byName['plain.mp3'].title, 'plain');
+  assert.equal(byName['plain.mp3'].artist, '');
+  assert.equal(byName['plain.mp3'].state, 'pending');
 });
 
-test('round15: late dialog failure after revocation becomes a canceled selection', async (t) => {
-  const f = fixture(t),
-    dialog = deferred();
-  f.dialog(() => dialog.promise);
-  const operation = f.pick();
-  f.clear();
-  dialog.reject(new Error('destroyed dialog'));
-  assert.deepEqual(await operation, { canceled: true, files: [] });
-});
-test('round15: current dialog failure remains actionable and preserves existing files', async (t) => {
+test('scan ignores unsupported extensions, dedupes canonical paths and truncates manual to one', async (t) => {
+  const directory = await tempDir(t);
+  const audioA = path.join(directory, 'a.mp3');
+  const audioB = path.join(directory, 'b.flac');
+  const text = path.join(directory, 'skip.txt');
+  await Promise.all([
+    fs.writeFile(audioA, Buffer.from('aaa')),
+    fs.writeFile(audioB, Buffer.from('bbb')),
+    fs.writeFile(text, Buffer.from('txt')),
+  ]);
   const f = fixture(t);
-  await f.pick();
-  f.dialog(async () => {
-    throw new Error('dialog failed');
-  });
-  await assert.rejects(f.pick(), /dialog failed/);
-  assert.equal((await f.read()).ok, true);
-});
-test('round15 control: successful read survives close failure without losing the buffer', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  const content = Buffer.from('abc');
-  f.filesystem.open = async () => ({
-    stat: async () => stat(),
-    read: async (buffer, offset, length, position) => ({
-      bytesRead: content.copy(
-        buffer,
-        offset,
-        position,
-        Math.min(content.length, position + length),
-      ),
-    }),
-    close: async () => {
-      f.calls.closes++;
-      throw new Error('close failed');
-    },
-  });
-  const result = await f.read();
-  assert.equal(result.ok, true);
-  assert.deepEqual(Buffer.from(result.data), content);
-  assert.equal(f.calls.closes, 1);
-});
-test('round15 control: short filesystem reads are accumulated without dropping bytes', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  const content = Buffer.from('abc');
-  let reads = 0;
-  f.filesystem.open = async () => ({
-    stat: async () => stat(),
-    read: async (buffer, offset, length, position) => {
-      reads++;
-      return {
-        bytesRead: content.copy(
-          buffer,
-          offset,
-          position,
-          Math.min(content.length, position + Math.min(1, length)),
-        ),
-      };
-    },
-    close: async () => {},
-  });
-  const result = await f.read();
-  assert.equal(result.ok, true);
-  assert.deepEqual(Buffer.from(result.data), content);
-  assert.equal(reads, 4);
-});
-test('round15: unsupported files are denied without opening a read handle', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  assert.equal((await f.read('/uploads/a.txt')).ok, false);
-  assert.equal(f.calls.opens, 0);
-});
-test('round15 control: a selected path replaced by a directory is rejected and closed', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  f.filesystem.stat = async () => stat(3, false);
-  f.filesystem.open = async () => ({
-    stat: async () => stat(3, false),
-    read: async () => assert.fail('must not read'),
-    close: async () => {
-      f.calls.closes++;
-    },
-  });
-  assert.equal((await f.read()).ok, false);
-  assert.equal(f.calls.closes, 1);
+  await pickPaths(f, [audioA, text, audioB]);
+  const auto = await f.scan([audioA, text, audioA, audioB]);
+  assert.deepEqual(auto.files.map((row) => row.name).sort(), ['a.mp3', 'b.flac']);
+  const manual = await f.scan([audioA, audioB], false, true);
+  assert.equal(manual.files.length, 1);
 });
 
-test('round15: reselecting the same file invalidates an older read without revoking new access', async (t) => {
-  const f = fixture(t);
-  await f.pick();
-  const read = deferred();
-  let first = true;
-  f.filesystem.realpath = async (value) => {
-    if (first) {
-      first = false;
-      await read.promise;
-    }
-    return value;
-  };
-  const previous = f.read();
-  await tick();
-  await f.pick();
-  read.resolve();
-  assert.equal((await previous).ok, false);
-  assert.equal((await f.read()).ok, true);
-});
-test('round15: real recursive scanner selects supported files and authorizes each exact payload', async (t) => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'echo-cloud-folder-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+test('folder scan recurses, skips hidden entries and ignores non-audio files', async (t) => {
+  const directory = await tempDir(t);
   await fs.mkdir(path.join(directory, 'nested'));
+  await fs.mkdir(path.join(directory, '.hidden-dir'));
   await fs.writeFile(path.join(directory, 'a.mp3'), Buffer.from('abc'));
   await fs.writeFile(path.join(directory, 'nested', 'b.flac'), Buffer.from('defg'));
   await fs.writeFile(path.join(directory, 'skip.txt'), Buffer.from('text'));
-  const f = fixture(t, { fs });
-  const scanner = compile('../src/main/media/fileScanner.ts', { 'fs/promises': fs, path });
-  f.scan(scanner.scanLocalFiles);
-  f.dialog(async () => ({ canceled: false, filePaths: [directory] }));
-  const selection = await f.pick('folder');
-  assert.deepEqual(
-    selection.files.map((item) => item.name),
-    ['a.mp3', 'b.flac'],
-  );
-  for (const item of selection.files) {
-    const result = await f.read(item.path);
-    assert.equal(result.ok, true);
-    assert.deepEqual(Buffer.from(result.data), await fs.readFile(item.path));
+  await fs.writeFile(path.join(directory, '.hidden.mp3'), Buffer.from('hidden'));
+  await fs.writeFile(path.join(directory, '.hidden-dir', 'c.mp3'), Buffer.from('c'));
+  const f = fixture(t);
+  await pickPaths(f, [directory], 'folder');
+  const result = await f.scan([directory], true, false, 'folder-job');
+  assert.equal(result.canceled, false);
+  assert.deepEqual(result.files.map((row) => row.name).sort(), ['a.mp3', 'b.flac']);
+});
+
+test('empty and oversized files become failed rows without being hashed', async (t) => {
+  const directory = await tempDir(t);
+  const emptyPath = path.join(directory, 'empty.mp3');
+  const bigPath = path.join(directory, 'big.mp3');
+  await fs.writeFile(emptyPath, Buffer.alloc(0));
+  const handle = await fs.open(bigPath, 'w');
+  await handle.truncate(cloud.CLOUD_UPLOAD_MAX_SIZE + 1);
+  await handle.close();
+  const f = fixture(t);
+  await pickPaths(f, [emptyPath, bigPath]);
+  const result = await f.scan([emptyPath, bigPath]);
+  assert.equal(result.files.length, 2);
+  for (const row of result.files) {
+    assert.equal(row.state, 'failed');
+    assert.equal(row.error, '文件为空或超过 100 MB');
+    assert.equal(row.hash, '');
   }
-  assert.equal((await f.read(path.join(directory, 'skip.txt'))).ok, false);
+  assert.equal(f.metadataCalls.length, 0);
+});
+
+test('cancel scan interrupts an in-flight scan and requires a matching job id', async (t) => {
+  const directory = await tempDir(t);
+  const files = Array.from({ length: 10 }, (_, index) => path.join(directory, `${index}.mp3`));
+  await Promise.all(files.map((file) => fs.writeFile(file, Buffer.from('abc'))));
+  const f = fixture(t);
+  await pickPaths(f, [directory], 'folder');
+  const pending = f.scan([directory], true, false, 'job-cancel');
+  assert.deepEqual(await f.cancelScan('other-job'), { ok: false });
+  assert.deepEqual(await f.cancelScan('job-cancel'), { ok: true });
+  const result = await pending;
+  assert.equal(result.canceled, true);
+  assert.deepEqual(result.files, []);
+});
+
+test('scan reports truncation when folder audio files exceed the 10000 limit', async (t) => {
+  const directory = await tempDir(t);
+  const entries = [];
+  for (let i = 0; i < 10005; i += 1) entries.push(`f${i}.mp3`);
+  // 用 mock fs 控制真实目录遍历量，只验证截断标记
+  const virtualFiles = entries.map((name) => ({
+    name,
+    isDirectory: () => false,
+    isFile: () => true,
+    isSymbolicLink: () => false,
+  }));
+  const f = fixture(t, {
+    fs: {
+      readdir: async () => virtualFiles,
+      realpath: async (value) => value,
+      stat: async () => ({ size: 3, mtimeMs: 1, isFile: () => true }),
+      open: async () => ({
+        read: async () => ({ bytesRead: 0 }),
+        close: async () => {},
+      }),
+    },
+  });
+  await pickPaths(f, [directory], 'folder');
+  const result = await f.scan([directory], true, false, 'limit-job');
+  assert.equal(result.truncated, true);
+  assert.equal(result.files.length, 10000);
+});
+
+test('read-upload-part returns base64 chunks and detects changed or missing files', async (t) => {
+  const directory = await tempDir(t);
+  const filePath = path.join(directory, 'part.mp3');
+  const content = Buffer.alloc(1024 * 1024 + 10, 7);
+  for (let i = 0; i < content.length; i += 1) content[i] = (i * 31) % 251;
+  await fs.writeFile(filePath, content);
+  const stat = await fs.stat(filePath);
+  const snapshot = { path: filePath, size: content.length, modified: Math.trunc(stat.mtimeMs) };
+  const f = fixture(t);
+  await pickPaths(f, [filePath]);
+  await f.scan([filePath]);
+
+  const first = await f.readPart({ ...snapshot, part: 1 });
+  assert.equal(first.ok, true);
+  assert.deepEqual(Buffer.from(first.data, 'base64'), content.subarray(0, 1024 * 1024));
+  const second = await f.readPart({ ...snapshot, part: 2 });
+  assert.equal(second.ok, true);
+  assert.deepEqual(Buffer.from(second.data, 'base64'), content.subarray(1024 * 1024));
+
+  assert.deepEqual(await f.readPart({ ...snapshot, part: 3 }), {
+    ok: false,
+    error: '无效的上传分片',
+  });
+  assert.deepEqual(await f.readPart({ ...snapshot, part: 0 }), {
+    ok: false,
+    error: '上传文件大小或分片无效',
+  });
+  assert.deepEqual(await f.readPart({ ...snapshot, part: 101 }), {
+    ok: false,
+    error: '上传文件大小或分片无效',
+  });
+  assert.deepEqual(await f.readPart({ ...snapshot, size: 0, part: 1 }), {
+    ok: false,
+    error: '上传文件大小或分片无效',
+  });
+  assert.deepEqual(
+    await f.readPart({ ...snapshot, path: path.join(directory, 'missing.mp3'), part: 1 }),
+    { ok: false, error: '文件不在本次上传选择范围内' },
+  );
+
+  const later = new Date(stat.mtimeMs + 2000);
+  await fs.utimes(filePath, later, later);
+  assert.deepEqual(await f.readPart({ ...snapshot, part: 1 }), {
+    ok: false,
+    error: '上传文件已变化，请重新选择',
+  });
+
+  // 已扫描过的文件被删除后，白名单仍认得路径，但读取会明确失败
+  await fs.rm(filePath);
+  assert.deepEqual(await f.readPart({ ...snapshot, part: 1 }), {
+    ok: false,
+    error: '无法读取上传文件',
+  });
+});
+
+test('check-upload-file validates size and modification time snapshots', async (t) => {
+  const directory = await tempDir(t);
+  const filePath = path.join(directory, 'check.mp3');
+  await fs.writeFile(filePath, Buffer.from('abc'));
+  const stat = await fs.stat(filePath);
+  const snapshot = { path: filePath, size: 3, modified: Math.trunc(stat.mtimeMs) };
+  const f = fixture(t);
+  await pickPaths(f, [filePath]);
+  await f.scan([filePath]);
+  assert.deepEqual(await f.checkFile(snapshot), { ok: true });
+  const later = new Date(stat.mtimeMs + 2000);
+  await fs.utimes(filePath, later, later);
+  assert.deepEqual(await f.checkFile(snapshot), { ok: false });
+  assert.deepEqual(await f.checkFile({ ...snapshot, path: path.join(directory, 'gone.mp3') }), {
+    ok: false,
+  });
+});
+
+test('real filesystem scan and part reads reconstruct exact bytes', async (t) => {
+  const directory = await tempDir(t);
+  const filePath = path.join(directory, 'song.mp3');
+  const content = Buffer.alloc(1024 * 1024 + 12345);
+  for (let i = 0; i < content.length; i += 1) content[i] = (i * 17) % 253;
+  await fs.writeFile(filePath, content);
+  const f = fixture(t);
+  await pickPaths(f, [filePath]);
+  const scan = await f.scan([filePath]);
+  assert.equal(scan.files.length, 1);
+  assert.equal(scan.files[0].hash, md5(content));
+  const snapshot = {
+    path: scan.files[0].path,
+    size: scan.files[0].size,
+    modified: scan.files[0].modified,
+  };
+  const part1 = await f.readPart({ ...snapshot, part: 1 });
+  const part2 = await f.readPart({ ...snapshot, part: 2 });
+  assert.equal(part1.ok, true);
+  assert.equal(part2.ok, true);
+  const joined = Buffer.concat([
+    Buffer.from(part1.data, 'base64'),
+    Buffer.from(part2.data, 'base64'),
+  ]);
+  assert.deepEqual(joined, content);
+});
+
+test('scan-upload-files rejects any path not picked in the current selection', async (t) => {
+  const directory = await tempDir(t);
+  const pickedPath = path.join(directory, 'picked.mp3');
+  const arbitraryPath = path.join(directory, 'arbitrary.mp3');
+  await fs.writeFile(pickedPath, Buffer.from('aaa'));
+  await fs.writeFile(arbitraryPath, Buffer.from('bbb'));
+
+  // 没有经过文件选择时，任意路径扫描一律拒绝
+  const fresh = fixture(t);
+  assert.deepEqual(await fresh.scan([arbitraryPath]), {
+    canceled: true,
+    files: [],
+    truncated: false,
+  });
+
+  // 只选择了 picked，扫描未选择的同级文件仍被拒绝
+  const f = fixture(t);
+  await pickPaths(f, [pickedPath]);
+  const rejectedSibling = await f.scan([arbitraryPath]);
+  assert.equal(rejectedSibling.canceled, true);
+  assert.deepEqual(rejectedSibling.files, []);
+  // 同一批里混入未选择路径也整批拒绝
+  const rejectedMixed = await f.scan([pickedPath, arbitraryPath]);
+  assert.equal(rejectedMixed.canceled, true);
+  assert.deepEqual(rejectedMixed.files, []);
+  // 本次选择本身仍可正常扫描
+  const accepted = await f.scan([pickedPath]);
+  assert.equal(accepted.canceled, false);
+  assert.equal(accepted.files.length, 1);
+
+  // 文件夹模式只能扫描所选目录，不能换成其他目录
+  const otherDir = await tempDir(t, 'echo-cloud-other-');
+  const folderFixture = fixture(t);
+  await pickPaths(folderFixture, [directory], 'folder');
+  const rejectedFolder = await folderFixture.scan([otherDir], true, false, 'folder-other');
+  assert.equal(rejectedFolder.canceled, true);
+  assert.deepEqual(rejectedFolder.files, []);
+  // 用已选目录配合文件夹模式之外的文件路径也拒绝
+  const rejectedOutside = await folderFixture.scan([pickedPath], false, false, 'folder-file');
+  assert.equal(rejectedOutside.canceled, true);
+});
+
+test('read-upload-part and check-upload-file reject arbitrary paths outside the scanned selection', async (t) => {
+  const directory = await tempDir(t);
+  const pickedPath = path.join(directory, 'picked.mp3');
+  const arbitraryPath = path.join(directory, 'arbitrary.mp3');
+  const content = Buffer.from('abc');
+  await fs.writeFile(pickedPath, content);
+  await fs.writeFile(arbitraryPath, content);
+  const arbitraryStat = await fs.stat(arbitraryPath);
+  const arbitrarySnapshot = {
+    path: arbitraryPath,
+    size: 3,
+    modified: Math.trunc(arbitraryStat.mtimeMs),
+  };
+  const pickedStat = await fs.stat(pickedPath);
+  const pickedSnapshot = {
+    path: pickedPath,
+    size: 3,
+    modified: Math.trunc(pickedStat.mtimeMs),
+  };
+
+  const f = fixture(t);
+  // 未经过选择与扫描时，任意路径的读取与校验一律拒绝
+  assert.deepEqual(await f.readPart({ ...arbitrarySnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  assert.deepEqual(await f.checkFile(arbitrarySnapshot), { ok: false });
+
+  // 只选了 picked 时，picked 可读，但同级任意文件仍被拒绝
+  await pickPaths(f, [pickedPath]);
+  assert.deepEqual(await f.readPart({ ...arbitrarySnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  assert.deepEqual(await f.checkFile(arbitrarySnapshot), { ok: false });
+  // 仅选择但尚未扫描时同样不允许读取
+  assert.deepEqual(await f.readPart({ ...pickedSnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  await f.scan([pickedPath]);
+  const allowed = await f.readPart({ ...pickedSnapshot, part: 1 });
+  assert.equal(allowed.ok, true);
+  assert.deepEqual(await f.checkFile(pickedSnapshot), { ok: true });
+
+  // 重新选择后旧选择的白名单立即失效
+  const secondPath = path.join(directory, 'second.mp3');
+  await fs.writeFile(secondPath, content);
+  await pickPaths(f, [secondPath]);
+  assert.deepEqual(await f.readPart({ ...pickedSnapshot, part: 1 }), {
+    ok: false,
+    error: '文件不在本次上传选择范围内',
+  });
+  assert.deepEqual(await f.checkFile(pickedSnapshot), { ok: false });
 });

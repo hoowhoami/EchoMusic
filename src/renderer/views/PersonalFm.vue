@@ -9,6 +9,7 @@ import {
   PERSONAL_FM_QUEUE_ID,
   getPersonalFmModePresentation,
   getPersonalFmSongPoolPresentation,
+  resolveSongQueueKey,
   usePlaylistStore,
 } from '@/stores/playlist';
 import { usePlayerStore } from '@/stores/player';
@@ -33,12 +34,26 @@ const themeStore = useThemeStore();
 const personalFmLoading = ref(false);
 const personalFmPreloading = ref(false);
 const personalFmVinylsRef = ref<HTMLElement | null>(null);
+const personalFmDiscRowRef = ref<HTMLElement | null>(null);
 const personalFmVisibleSideCount = ref(3);
 let personalFmVinylsObserver: ResizeObserver | null = null;
 let personalFmPreviewPromise: Promise<Song | null> | null = null;
 let disposed = false;
 let active = true;
 let generation = 0;
+const personalFmDiscAnimations = new Map<string, Animation>();
+let personalFmDiscPositions: Map<string, PersonalFmDiscPosition> | null = null;
+
+interface PersonalFmDisc {
+  key: string;
+  current: boolean;
+  track: Song | null;
+}
+
+interface PersonalFmDiscPosition {
+  layoutX: number;
+  presentedX: number;
+}
 const captureScope = () => {
   const token = generation;
   const isSessionCurrent = captureUserSession(userStore);
@@ -102,10 +117,27 @@ const isPersonalFmCurrentTrackActive = computed(() => {
 const isPersonalFmPlaying = computed(
   () => isPersonalFmCurrentTrackActive.value && playerStore.isPlaying,
 );
-const personalFmDisplayTracks = computed(() => playlistStore.getPersonalFmDisplayTracks(5));
+// 切歌请求一旦被播放器接受就立即展示目标曲目（对齐 next 的 presentation intent），
+// 不让页面等 URL 解析/起播提交后才切换；播放失败时随 lastError 回退到已提交曲目。
+const personalFmIntentTrack = computed<Song | null>(() => {
+  if (!isPersonalFmActive.value) return null;
+  if (playerStore.currentSourceQueueId !== PERSONAL_FM_QUEUE_ID) return null;
+  if (playerStore.lastError) return null;
+  const targetId = String(playerStore.currentTrackId ?? '');
+  if (!targetId || targetId === personalFmQueueCurrentTrackId.value) return null;
+  const fromQueue = personalFmQueue.value?.songs.find((song) => String(song.id) === targetId);
+  if (fromQueue) return fromQueue;
+  const fromBuffer = (playlistStore.personalFmBuffer ?? []).find(
+    (song) => String(song.id) === targetId,
+  );
+  if (fromBuffer) return fromBuffer;
+  const preview = personalFmCurrentTrack.value;
+  return preview && String(preview.id) === targetId ? preview : null;
+});
 const personalFmNowPlayingTrack = computed(() => {
+  if (personalFmIntentTrack.value) return personalFmIntentTrack.value;
   const queue = personalFmQueue.value;
-  const queueCurrentTrackId = String(queue?.currentTrackId ?? '');
+  const queueCurrentTrackId = personalFmQueueCurrentTrackId.value;
   if (queue && queueCurrentTrackId) {
     return (
       queue.songs.find((song) => String(song.id) === queueCurrentTrackId) ??
@@ -121,14 +153,55 @@ const isPersonalFmInitialLoading = computed(
   () => (personalFmLoading.value || personalFmPreloading.value) && !personalFmCurrentDisc.value,
 );
 const personalFmSideTracks = computed(() => {
-  const currentId = String(personalFmCurrentDisc.value?.id ?? '');
-  return personalFmDisplayTracks.value
-    .filter((track) => String(track.id) !== currentId)
-    .slice(0, 3);
+  const current = personalFmCurrentDisc.value;
+  const seen = new Set<string>();
+  if (current) seen.add(resolveSongQueueKey(current));
+  const result: Song[] = [];
+  const add = (track: Song | null | undefined) => {
+    if (!track || result.length >= 3) return;
+    const key = resolveSongQueueKey(track);
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push(track);
+  };
+  for (const track of playlistStore.personalFmBuffer ?? []) add(track);
+  if (!playlistStore.isPersonalFmSessionResetPending()) {
+    const queue = personalFmQueue.value;
+    if (queue) {
+      for (let index = queue.songs.length - 1; index >= 0; index--) add(queue.songs[index]);
+    }
+  }
+  return result;
 });
 const personalFmVisibleSideTracks = computed(() =>
   personalFmSideTracks.value.slice(0, personalFmVisibleSideCount.value),
 );
+const personalFmDiscs = computed<PersonalFmDisc[]>(() => {
+  const discs: PersonalFmDisc[] = [];
+  const current = personalFmCurrentDisc.value;
+  if (current) {
+    const currentKey = resolveSongQueueKey(current);
+    discs.push({ key: currentKey, current: true, track: current });
+    for (const track of personalFmVisibleSideTracks.value) {
+      const key = resolveSongQueueKey(track);
+      if (key === currentKey || discs.some((disc) => disc.key === key)) continue;
+      discs.push({ key, current: false, track });
+    }
+  } else if (isPersonalFmInitialLoading.value) {
+    const skeletonCount = Math.min(2, personalFmVisibleSideCount.value);
+    for (let index = 0; index <= skeletonCount; index++) {
+      discs.push({ key: `loading-${index}`, current: index === 0, track: null });
+    }
+  }
+  return discs;
+});
+const personalFmDiscLabel = (disc: PersonalFmDisc) => {
+  const track = disc.track;
+  if (!track) return '';
+  const title = track.title || track.name || '';
+  if (disc.current) return `${isPersonalFmPlaying.value ? '暂停' : '播放'} ${title}`;
+  return `播放 ${title} · ${track.artist}`;
+};
 const selectedPersonalFmMode = computed(() => playlistStore.personalFmMode);
 const selectedPersonalFmSongPoolId = computed(() => playlistStore.personalFmSongPoolId);
 const personalFmPresentation = computed(() =>
@@ -169,33 +242,105 @@ const personalFmCoverUrl = computed(() =>
   createThemedIconCoverUrl(themeStore.sourceColor, iconPulse),
 );
 
+// 与 next 的 PersonalFmHero 保持一致：唱片行从海报内 160px 处开始，唱片 176px、间距 28px。
+const PERSONAL_FM_DISC_START = 160;
+const PERSONAL_FM_DISC_WIDTH = 176;
+const PERSONAL_FM_DISC_GAP = 28;
+const PERSONAL_FM_DISC_MOTION_MS = 240;
+const PERSONAL_FM_DISC_MOTION_EASING = 'cubic-bezier(0.2, 0, 0, 1)';
+
 const updatePersonalFmVisibleSideCount = () => {
   const element = personalFmVinylsRef.value;
   if (!element) {
     personalFmVisibleSideCount.value = 3;
     return;
   }
+  const width = Number(element.clientWidth) || 0;
+  const count = Math.floor(
+    (width - PERSONAL_FM_DISC_START - PERSONAL_FM_DISC_WIDTH) /
+      (PERSONAL_FM_DISC_WIDTH + PERSONAL_FM_DISC_GAP),
+  );
+  personalFmVisibleSideCount.value = Math.max(0, Math.min(3, count));
+};
 
-  const reservedWidth = 92;
-  const gap = 28;
-  const discWidths = [186, 168, 168];
-  const availableWidth = Math.max(0, element.clientWidth - reservedWidth + 18);
+const prefersPersonalFmReducedMotion = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  let count = 0;
-  let usedWidth = 0;
+const cancelPersonalFmDiscAnimations = () => {
+  for (const animation of personalFmDiscAnimations.values()) animation.cancel();
+  personalFmDiscAnimations.clear();
+};
 
-  for (const [index, width] of discWidths.entries()) {
-    const nextWidth = width + (index > 0 ? gap : 0);
-    if (usedWidth + nextWidth > availableWidth && count > 0) break;
-    if (usedWidth + nextWidth > availableWidth && count === 0) {
-      count = 1;
-      break;
-    }
-    usedWidth += nextWidth;
-    count += 1;
+const resetPersonalFmDiscMotion = () => {
+  cancelPersonalFmDiscAnimations();
+  personalFmDiscPositions = null;
+};
+
+const capturePersonalFmDiscPositions = (previousDiscs: PersonalFmDisc[]) => {
+  const row = personalFmDiscRowRef.value;
+  if (!row || !active) return null;
+  const rowRect = row.getBoundingClientRect();
+  const children = Array.from(row.children) as HTMLElement[];
+  if (rowRect.width === 0 || children.length === 0) return null;
+  const positions = new Map<string, PersonalFmDiscPosition>();
+  for (let index = 0; index < previousDiscs.length; index++) {
+    const element = children[index];
+    if (!element) continue;
+    positions.set(previousDiscs[index].key, {
+      layoutX: element.offsetLeft,
+      presentedX: element.getBoundingClientRect().left - rowRect.left,
+    });
   }
+  return positions.size > 0 ? positions : null;
+};
 
-  personalFmVisibleSideCount.value = Math.max(1, Math.min(discWidths.length, count || 1));
+const applyPersonalFmDiscMotion = (
+  discs: PersonalFmDisc[],
+  positions: Map<string, PersonalFmDiscPosition>,
+) => {
+  const row = personalFmDiscRowRef.value;
+  if (!row) return;
+  const keys = new Set(discs.map((disc) => disc.key));
+  for (const [key, animation] of personalFmDiscAnimations) {
+    if (keys.has(key)) continue;
+    animation.cancel();
+    personalFmDiscAnimations.delete(key);
+  }
+  const motionAllowed =
+    active &&
+    typeof window !== 'undefined' &&
+    typeof document !== 'undefined' &&
+    document.visibilityState !== 'hidden' &&
+    !prefersPersonalFmReducedMotion();
+  const children = Array.from(row.children) as HTMLElement[];
+  for (let index = 0; index < discs.length; index++) {
+    const disc = discs[index];
+    const element = children[index];
+    const previous = positions.get(disc.key);
+    if (!element || !previous) continue;
+    const layoutX = element.offsetLeft;
+    if (Math.abs(previous.layoutX - layoutX) < 0.5) continue;
+    const existing = personalFmDiscAnimations.get(disc.key);
+    if (existing) {
+      existing.cancel();
+      personalFmDiscAnimations.delete(disc.key);
+    }
+    if (!motionAllowed) continue;
+    const fromX = previous.presentedX - layoutX;
+    if (Math.abs(fromX) < 0.5) continue;
+    const animation = element.animate(
+      [{ transform: `translateX(${fromX}px)` }, { transform: 'translateX(0)' }],
+      { duration: PERSONAL_FM_DISC_MOTION_MS, easing: PERSONAL_FM_DISC_MOTION_EASING },
+    );
+    personalFmDiscAnimations.set(disc.key, animation);
+    animation.onfinish = () => {
+      if (personalFmDiscAnimations.get(disc.key) === animation) {
+        personalFmDiscAnimations.delete(disc.key);
+      }
+    };
+  }
 };
 
 const playCurrentPersonalFm = async () => {
@@ -282,6 +427,12 @@ const handleSelectPersonalFmTrack = async (track: Song) => {
   } finally {
     if (isCurrent()) personalFmLoading.value = false;
   }
+};
+
+const handlePersonalFmDiscClick = (disc: PersonalFmDisc) => {
+  if (!disc.track) return;
+  if (disc.current) void handlePlayPersonalFm();
+  else void handleSelectPersonalFmTrack(disc.track);
 };
 
 const handleChangePersonalFmMode = async (mode: PersonalFmMode) => {
@@ -417,6 +568,22 @@ watchUserSession(userStore, () => {
   if (!disposed && active && isLoggedIn.value) void preloadPersonalFmPreview();
 });
 watch(personalFmVinylsRef, bindVinylsObserver);
+watch(
+  personalFmDiscs,
+  (next, previous) => {
+    personalFmDiscPositions = previous ? capturePersonalFmDiscPositions(previous) : null;
+  },
+  { flush: 'pre' },
+);
+watch(
+  personalFmDiscs,
+  (next) => {
+    const positions = personalFmDiscPositions;
+    personalFmDiscPositions = null;
+    if (positions) applyPersonalFmDiscMotion(next, positions);
+  },
+  { flush: 'post' },
+);
 onMounted(() => {
   ensurePreview();
   bindVinylsObserver();
@@ -425,12 +592,14 @@ onBeforeUnmount(() => {
   disposed = true;
   active = false;
   invalidateOperations();
+  resetPersonalFmDiscMotion();
   personalFmVinylsObserver?.disconnect();
   personalFmVinylsObserver = null;
 });
 onDeactivated(() => {
   active = false;
   invalidateOperations();
+  resetPersonalFmDiscMotion();
   personalFmVinylsObserver?.disconnect();
   personalFmVinylsObserver = null;
 });
@@ -524,7 +693,7 @@ onActivated(() => {
         <section class="fm-shell px-6 pt-3">
           <!-- 播放区随页面滚动，为低窗口中的当前播放卡片保留完整可视空间。 -->
           <div class="fm-play-section">
-            <div class="radio-hero">
+            <div ref="personalFmVinylsRef" class="radio-hero">
               <div class="radio-card">
                 <CustomTabBar
                   class="radio-mode-switch"
@@ -585,62 +754,39 @@ onActivated(() => {
                   </div>
                 </div>
               </div>
-              <div v-if="personalFmCurrentDisc" class="radio-current-disc">
-                <button
-                  v-tooltip="
-                    `${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`
-                  "
-                  type="button"
-                  class="radio-vinyl radio-vinyl-current"
-                  :aria-label="`${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`"
-                  @click="handlePlayPersonalFm"
+              <div ref="personalFmDiscRowRef" class="radio-disc-row">
+                <div
+                  v-for="(disc, index) in personalFmDiscs"
+                  :key="disc.key"
+                  class="radio-disc"
+                  :class="{ 'is-current': disc.current }"
+                  :style="{ zIndex: 4 - index }"
                 >
-                  <div class="radio-vinyl-core" :class="{ 'is-spinning': isPersonalFmPlaying }">
-                    <Cover
-                      :url="personalFmCurrentDisc.coverUrl"
-                      :size="320"
-                      :borderRadius="'50%'"
-                      class="w-full h-full"
-                    />
-                  </div>
-                </button>
-              </div>
-              <div v-else-if="isPersonalFmInitialLoading" class="radio-current-disc">
-                <div class="radio-vinyl radio-vinyl-current radio-vinyl-skeleton">
-                  <Skeleton variant="circle" width="100%" height="100%" />
-                </div>
-              </div>
-              <div ref="personalFmVinylsRef" class="radio-vinyls">
-                <template v-if="isPersonalFmInitialLoading">
-                  <div
-                    v-for="index in 2"
-                    :key="index"
-                    class="radio-vinyl radio-vinyl-skeleton"
-                    :class="[`radio-vinyl-${index}`]"
-                  >
+                  <template v-if="disc.track">
+                    <button
+                      v-tooltip="personalFmDiscLabel(disc)"
+                      type="button"
+                      class="radio-vinyl"
+                      :aria-label="personalFmDiscLabel(disc)"
+                      @click="handlePersonalFmDiscClick(disc)"
+                    >
+                      <div
+                        class="radio-vinyl-core"
+                        :class="{ 'is-spinning': disc.current && isPersonalFmPlaying }"
+                      >
+                        <Cover
+                          :url="disc.track.coverUrl"
+                          :size="320"
+                          :borderRadius="'50%'"
+                          class="w-full h-full"
+                        />
+                      </div>
+                    </button>
+                  </template>
+                  <div v-else class="radio-vinyl radio-vinyl-skeleton">
                     <Skeleton variant="circle" width="100%" height="100%" />
                   </div>
-                </template>
-
-                <template v-else>
-                  <button
-                    v-tooltip="`播放 ${track.name} · ${track.artist}`"
-                    v-for="(track, index) in personalFmVisibleSideTracks"
-                    :key="`${track.id}:${track.hash ?? ''}:${index}`"
-                    type="button"
-                    class="radio-vinyl"
-                    :class="[`radio-vinyl-${index + 1}`]"
-                    :aria-label="`播放 ${track.name} · ${track.artist}`"
-                    @click="handleSelectPersonalFmTrack(track)"
-                  >
-                    <Cover
-                      :url="track.coverUrl"
-                      :size="320"
-                      :borderRadius="'50%'"
-                      class="w-full h-full"
-                    />
-                  </button>
-                </template>
+                </div>
               </div>
             </div>
           </div>
@@ -730,8 +876,9 @@ onActivated(() => {
 .radio-hero {
   position: relative;
   --radio-card-size: 248px;
-  --radio-current-size: 176px;
-  --radio-current-overlap: 88px;
+  --radio-disc-start: 160px;
+  --radio-disc-size: 176px;
+  --radio-disc-gap: 28px;
   display: grid;
   grid-template-columns: var(--radio-card-size) minmax(0, 1fr);
   align-items: center;
@@ -901,24 +1048,22 @@ onActivated(() => {
   animation: radio-play-spin 0.75s linear infinite;
 }
 
-.radio-vinyls {
-  position: relative;
-  min-height: 188px;
-  display: flex;
-  align-items: center;
-  gap: 28px;
-  padding-left: 112px;
-  overflow: visible;
-}
-
-.radio-current-disc {
+.radio-disc-row {
   position: absolute;
   top: 50%;
-  left: calc(var(--radio-card-size) - var(--radio-current-overlap));
-  width: var(--radio-current-size);
-  height: var(--radio-current-size);
+  left: var(--radio-disc-start);
+  display: flex;
+  align-items: center;
+  gap: var(--radio-disc-gap);
   transform: translateY(-50%);
   z-index: 1;
+}
+
+.radio-disc {
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--radio-disc-size);
+  height: var(--radio-disc-size);
 }
 
 .radio-vinyl {
@@ -983,12 +1128,6 @@ onActivated(() => {
   width: 100%;
   height: 100%;
   border-radius: 50%;
-}
-
-.radio-vinyl-current {
-  position: relative;
-  width: var(--radio-current-size);
-  height: var(--radio-current-size);
 }
 
 .radio-vinyl-core {

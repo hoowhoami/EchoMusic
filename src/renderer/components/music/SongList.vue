@@ -38,6 +38,8 @@ interface Props {
   showCover?: boolean;
   showAlbum?: boolean;
   showDuration?: boolean;
+  /** 末列改为展示听歌次数（听歌排行），留空 showDuration 时保持时长列 */
+  showListenCount?: boolean;
   rowPaddingClass?: string;
   activeId?: string | number;
   searchQuery?: string;
@@ -77,6 +79,7 @@ const props = withDefaults(defineProps<Props>(), {
   showCover: true,
   showAlbum: true,
   showDuration: true,
+  showListenCount: false,
   rowPaddingClass: '',
   searchQuery: '',
   parentPlaylistId: '',
@@ -941,7 +944,13 @@ defineExpose({
               v-if="showDuration"
               class="pl-2 text-[12px] text-text-secondary text-left whitespace-nowrap"
             >
-              {{ formatDuration(entry.data.duration) }}
+              {{
+                props.showListenCount
+                  ? entry.data.listenCount === undefined || entry.data.listenCount === null
+                    ? '—'
+                    : `${entry.data.listenCount}次`
+                  : formatDuration(entry.data.duration)
+              }}
             </div>
           </div>
         </div>

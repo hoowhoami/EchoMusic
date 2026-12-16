@@ -49,14 +49,27 @@ test('只有详情页点播才认领桶，其它入口记单曲线', () => {
   );
 });
 
-test('随机播放不认领桶，其它入口播同一首也不迁移', () => {
+test('详情页点播的认领不受播放模式影响，随机播放也记桶线', () => {
   const state = fresh();
   state.resumeScopes.push(scope('playlist', 'p1', '7'));
   state.resumeClaim = { kind: 'playlist', id: 'p1' };
   assert.equal(
-    resume.resolveResumeEntry(state, { playMode: 'random', trackId: 7 }),
+    resume.resolveResumeEntry(state, {
+      playMode: 'random',
+      queueId: 'queue:playlist:p1',
+      trackId: 7,
+    }),
+    'playlist:p1',
+    '随机播放不能阻断详情页点播的桶归属',
+  );
+  assert.equal(
+    resume.resolveResumeEntry(state, {
+      playMode: 'random',
+      queueId: 'queue:playlist:p2',
+      trackId: 7,
+    }),
     'single',
-    '随机播放一律记单曲线',
+    '归属对不上时仍退回单曲线',
   );
   state.resumeClaim = null;
   assert.equal(

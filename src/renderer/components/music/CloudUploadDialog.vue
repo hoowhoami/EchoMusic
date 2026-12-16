@@ -1,10 +1,7 @@
 <script setup lang="ts">
-import { watchUserSession } from '@/utils/watchUserSession';
-
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { captureUserSession } from '@/utils/userSession';
-import { Icon } from '@iconify/vue';
 import { useVModel } from '@vueuse/core';
+import { Icon } from '@iconify/vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Button from '@/components/ui/Button.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
@@ -18,24 +15,10 @@ import {
   iconUpload,
   iconX,
 } from '@/icons';
-import { search } from '@/api/search';
-import { uploadToCloud } from '@/api/user';
-import {
-  explainCloudUploadMatchRejection,
-  findBestMatch,
-  isCloudUploadMatchAcceptable,
-  matchThinkDelay,
-  normalizePositiveNumericId,
-} from '@/utils/songMatching';
-import { useToastStore } from '@/stores/toast';
 import { useUserStore } from '@/stores/user';
 import { useSettingStore } from '@/stores/setting';
-import {
-  useCloudUploadStore,
-  type CloudUploadItem,
-  type CloudUploadRun,
-} from '@/stores/cloudUpload';
-import logger from '@/utils/logger';
+import { useToastStore } from '@/stores/toast';
+import { useCloudUploadStore, type CloudUploadItem } from '@/stores/cloudUpload';
 
 interface Props {
   open?: boolean;
@@ -43,754 +26,162 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), { open: false });
 const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>();
 const open = useVModel(props, 'open', emit, { defaultValue: false });
-// 关闭请求先经过业务确认，不能先发出 false 再回弹 true；后者会重建主弹窗，
-// 使它与确认弹窗的视觉层级、FocusScope 和 DismissableLayer 顺序错位。
+
+const userStore = useUserStore();
+const settingStore = useSettingStore();
+const toastStore = useToastStore();
+const cloudUploadStore = useCloudUploadStore();
+
+let disposed = false;
+const picking = ref(false);
+/** 后台上传确认弹窗 */
+const showBackgroundConfirm = ref(false);
+const backgroundDraft = ref(false);
+
+const requestLeave = () => {
+  if (cloudUploadStore.busy && !settingStore.cloudUploadBackgroundConfirmDismissed) {
+    showBackgroundConfirm.value = true;
+    return;
+  }
+  forceClose();
+};
+
+const forceClose = () => {
+  open.value = false;
+};
+
+// 关闭请求先经过业务确认（上传中且未静音时弹后台上传确认），不能先发出 false 再回弹 true
 const dialogOpen = computed({
   get: () => open.value,
   set: (value: boolean) => {
-    if (!value && step.value === 'uploading' && cloudUploadStore.status === 'running') {
-      if (!settingStore.cloudUploadBackgroundConfirmDismissed) {
-        showBackgroundConfirm.value = true;
-        return;
-      }
-      enterBackgroundMode();
-      step.value = 'pick';
-    }
-    open.value = value;
-  },
-});
-
-const userStore = useUserStore();
-const toastStore = useToastStore();
-const settingStore = useSettingStore();
-const cloudUploadStore = useCloudUploadStore();
-
-type PickMode = 'file' | 'folder';
-
-let disposed = false;
-let uiGeneration = 0;
-let searchGeneration = 0;
-let resetTimer: number | null = null;
-let resultFrame: number | null = null;
-const runScopes = new WeakMap<CloudUploadRun, () => boolean>();
-const captureUiScope = () => {
-  const generation = uiGeneration;
-  const isSessionCurrent = captureUserSession(userStore);
-  return () => !disposed && open.value && generation === uiGeneration && isSessionCurrent();
-};
-const cancelUiSchedules = () => {
-  if (resetTimer !== null) window.clearTimeout(resetTimer);
-  resetTimer = null;
-  if (resultFrame !== null) cancelAnimationFrame(resultFrame);
-  resultFrame = null;
-};
-const invalidateUi = () => {
-  uiGeneration++;
-  searchGeneration++;
-  picking.value = false;
-  manualSearching.value = false;
-  cancelUiSchedules();
-};
-const step = ref<'pick' | 'manual-search' | 'uploading' | 'done'>('pick');
-const items = ref<CloudUploadItem[]>([]);
-const canceled = ref(false);
-const picking = ref(false);
-
-/** 后台上传确认弹窗 */
-const showBackgroundConfirm = ref(false);
-const neverShowBackgroundConfirm = ref(false);
-
-/** 匹配并发数（复用导入歌单防风控节奏） */
-const MATCH_CONCURRENCY = 2;
-
-const doneCount = computed(() => items.value.filter((i) => i.status === 'success').length);
-const failedCount = computed(() => items.value.filter((i) => i.status === 'failed').length);
-const progressRatio = computed(() => {
-  if (items.value.length === 0) return 0;
-  const done = items.value.filter((i) => i.status === 'success' || i.status === 'failed').length;
-  return done / items.value.length;
-});
-const isUploading = computed(() => step.value === 'uploading');
-const shouldAbort = (run: CloudUploadRun) => {
-  const isSessionCurrent = runScopes.get(run);
-  if (isSessionCurrent && !isSessionCurrent()) {
-    run.abort({ feedback: false });
-    return true;
-  }
-  return !run.active || run.signal.aborted || canceled.value || cloudUploadStore.abortRequested;
-};
-const ownRun = (run: CloudUploadRun) => {
-  runScopes.set(run, captureUserSession(userStore));
-  return run;
-};
-
-const formatBytes = (value: number) => {
-  if (!Number.isFinite(value) || value <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let size = value;
-  let unitIndex = 0;
-  while (size >= 1024 && unitIndex < units.length - 1) {
-    size /= 1024;
-    unitIndex += 1;
-  }
-  const digits = size >= 100 || unitIndex === 0 ? 0 : size >= 10 ? 1 : 2;
-  return `${size.toFixed(digits)} ${units[unitIndex]}`;
-};
-
-const clearPickedUploadFiles = () => {
-  void window.electron.cloud.clearUploadFiles().catch(() => undefined);
-};
-
-const reset = () => {
-  invalidateUi();
-  step.value = 'pick';
-  items.value = [];
-  canceled.value = false;
-  manualFile.value = null;
-  manualSearchTitle.value = '';
-  manualSearchArtist.value = '';
-  manualSearchAlbum.value = '';
-  manualResults.value = [];
-  manualSearchDone.value = false;
-};
-
-const resetForNewUpload = () => {
-  if (cloudUploadStore.status === 'completed') {
-    cloudUploadStore.dismiss();
-  }
-  reset();
-};
-
-const closeDialog = () => {
-  dialogOpen.value = false;
-};
-
-watch(
-  open,
-  (v) => {
-    if (!v) {
-      // 父级关闭（如离开页面）不回弹弹窗，仍保留正在运行的后台任务。
-      if (step.value === 'uploading' && cloudUploadStore.status === 'running') {
-        enterBackgroundMode();
-        step.value = 'pick';
-      }
-      showBackgroundConfirm.value = false;
-      // 非上传中关闭：后台任务运行期间不清 allow-list，避免打断正在进行的读取
-      if (cloudUploadStore.status !== 'running') {
-        clearPickedUploadFiles();
-      }
-      // 查看结果页关闭（完成/X/遮罩）：同步清理任务中心条目
-      if (step.value === 'done' && cloudUploadStore.status === 'completed') {
-        cloudUploadStore.dismiss();
-      }
-      invalidateUi();
-      const generation = uiGeneration;
-      const isSessionCurrent = captureUserSession(userStore);
-      const timer = window.setTimeout(() => {
-        if (resetTimer !== timer) return;
-        resetTimer = null;
-        if (!disposed && !open.value && generation === uiGeneration && isSessionCurrent()) reset();
-      }, 200);
-      resetTimer = timer;
-    } else {
-      invalidateUi();
-      if (cloudUploadStore.status === 'running') {
-        resumeFromStore();
-      } else if (
-        cloudUploadStore.status === 'completed' &&
-        cloudUploadStore.openRequestMode === 'detail'
-      ) {
-        resumeFromStoreCompleted();
-      } else {
-        resetForNewUpload();
-      }
-    }
-  },
-  { flush: 'sync' },
-);
-
-// 任务面板「查看结果」触发的重开：仅在 openRequested 增量且已完成时恢复结果页，
-// 普通打开（如侧边栏发起新上传）仍进选择页
-let lastOpenRequested = 0;
-watch(
-  () => cloudUploadStore.openRequested,
-  (val) => {
-    if (val === lastOpenRequested || val <= 0) return;
-    lastOpenRequested = val;
-    if (cloudUploadStore.openRequestMode === 'start' && open.value) {
-      if (cloudUploadStore.status !== 'running') resetForNewUpload();
+    if (value) {
+      open.value = true;
       return;
     }
-    if (cloudUploadStore.status === 'completed' && cloudUploadStore.openRequestMode === 'detail') {
-      resumeFromStoreCompleted();
-    }
+    requestLeave();
   },
-);
-
-const resumeFromStore = () => {
-  step.value = 'uploading';
-  items.value = cloudUploadStore.items;
-  canceled.value = false;
-};
-
-const resumeFromStoreCompleted = () => {
-  step.value = 'done';
-  items.value = cloudUploadStore.items;
-  canceled.value = false;
-};
-
-const enterBackgroundMode = () => {
-  cloudUploadStore.enterBackground(() => {
-    canceled.value = true;
-    clearPickedUploadFiles();
-  });
-};
+});
 
 const confirmBackgroundUpload = () => {
+  settingStore.cloudUploadBackgroundConfirmDismissed = backgroundDraft.value;
   showBackgroundConfirm.value = false;
-  if (neverShowBackgroundConfirm.value) {
-    settingStore.cloudUploadBackgroundConfirmDismissed = true;
-  }
-  enterBackgroundMode();
-  // 已确认后台运行，直接关闭上传弹窗。
-  step.value = 'pick';
-  open.value = false;
+  forceClose();
 };
 
 const cancelBackgroundUpload = () => {
   showBackgroundConfirm.value = false;
 };
 
-watch([isUploading, () => cloudUploadStore.status], ([uploading, status]) => {
-  if (!uploading || status !== 'running') showBackgroundConfirm.value = false;
-});
+// 对齐弹窗 onClosed：真正关闭后调用 service.dismiss()
+watch(
+  open,
+  (value) => {
+    if (value) return;
+    showBackgroundConfirm.value = false;
+    cloudUploadStore.dismiss();
+  },
+  { flush: 'sync' },
+);
 
-const handleBackgroundRun = () => {
-  if (cloudUploadStore.status !== 'running') return;
-  enterBackgroundMode();
-  step.value = 'pick';
-  open.value = false;
-};
+// 账号失效（Next accountInvalidated）：关闭后台确认框与主弹窗
+watch(
+  () => cloudUploadStore.accountInvalidatedRevision,
+  () => {
+    showBackgroundConfirm.value = false;
+    forceClose();
+  },
+  { flush: 'sync' },
+);
 
-/**
- * 匹配单个文件：复用导入歌单的搜索机制，获取 audio_id / album_audio_id
- * 云盘写入曲库 ID 采用更保守的匹配门槛，误关联比不关联更难清理。
- */
-const matchItem = async (item: CloudUploadItem, list: CloudUploadItem[], run: CloudUploadRun) => {
-  const title = item.title || item.name.replace(/\.[^.]+$/, '');
-  if (shouldAbort(run)) return;
-  item.status = 'matching';
-  try {
-    const matchInput = {
-      file: item.name,
-      title,
-      artist: item.artist || '',
-      duration: item.duration,
-    };
-    const result = await findBestMatch(
-      {
-        title,
-        artist: item.artist || '',
-        duration: item.duration,
-      },
-      {
-        pageSize: 3,
-        maxKeywords: 3,
-        delayBetweenSearches: true,
-        shouldStopEarly: isCloudUploadMatchAcceptable,
-        isCurrent: () => !shouldAbort(run),
-      },
-    );
-    if (shouldAbort(run)) return;
-    if (!result) {
-      item.matchStatus = 'not_found';
-      item.matchReason = 'search returned no candidates';
-      logger.debug('CloudUpload', 'match not found', matchInput);
-    } else if (!isCloudUploadMatchAcceptable(result)) {
-      item.matchStatus = 'low_score';
-      item.matchReason = explainCloudUploadMatchRejection(result);
-      logger.debug('CloudUpload', 'match score too low', {
-        ...matchInput,
-        score: result.score,
-        scoreDetails: result.scoreDetails,
-        searchText: result.searchText,
-        candidate: {
-          name: result.song.name,
-          artist: result.song.artist,
-          album: result.song.albumName || result.song.album,
-          audioId: result.audioId ?? result.song.fileId,
-          albumAudioId: result.albumAudioId ?? result.song.mixSongId,
-        },
-      });
-    } else {
-      // audio_id 采用匹配歌曲的 Auditoid/audio_id/fileId，album_audio_id 采用 mixsongid。
-      // （注意与 song.id 不同：song.id 是 MixSongID，不能用作 audio_id）
-      const audioId = normalizePositiveNumericId(result.audioId ?? result.song.fileId);
-      if (audioId) {
-        item.audioId = audioId;
-      }
-      const albumAudioId = normalizePositiveNumericId(result.albumAudioId ?? result.song.mixSongId);
-      if (albumAudioId) {
-        item.albumAudioId = albumAudioId;
-      }
-      const logPayload = {
-        ...matchInput,
-        score: result.score,
-        scoreDetails: result.scoreDetails,
-        searchText: result.searchText,
-        matched: {
-          name: result.song.name,
-          artist: result.song.artist,
-          album: result.song.albumName || result.song.album,
-          audioId: item.audioId,
-          albumAudioId: item.albumAudioId,
-        },
-      };
-      if (item.audioId || item.albumAudioId) {
-        item.matchStatus = 'linked';
-        item.matchReason = undefined;
-        logger.debug('CloudUpload', 'match linked', logPayload);
-      } else {
-        item.matchStatus = 'no_cloud_ids';
-        item.matchReason = 'matched candidate has no audio_id or album_audio_id';
-        logger.debug('CloudUpload', 'match has no cloud ids', logPayload);
-      }
-    }
-  } catch (error) {
-    if (shouldAbort(run)) return;
-    item.matchStatus = 'failed';
-    item.matchReason = String(error);
-    logger.debug('CloudUpload', 'match failed', {
-      file: item.name,
-      title,
-      artist: item.artist || '',
-      error: String(error),
-    });
-    // 匹配失败不影响上传，降级为不关联
-  }
-  // 每个文件匹配后暂停一段抖动时间，避免稳定 QPS 触发风控
-  if (shouldAbort(run)) return;
-  await matchThinkDelay();
-  if (shouldAbort(run)) return;
-  item.status = 'pending';
-  const done = list.filter((i) => i.matchStatus !== 'pending').length;
-  run.updateProgress(done, list.length, { ...item });
-};
-
-/** 阶段一：并发匹配所有文件 */
-const runMatching = async (list: CloudUploadItem[], run: CloudUploadRun) => {
-  if (shouldAbort(run)) return;
-  run.setPhase('matching');
-  let nextIdx = 0;
-  const worker = async () => {
-    while (true) {
-      if (shouldAbort(run)) return;
-      const i = nextIdx++;
-      if (i >= list.length) return;
-      await matchItem(list[i], list, run);
-    }
-  };
-  await Promise.all(Array.from({ length: MATCH_CONCURRENCY }, () => worker()));
-};
-
-const handlePick = async (mode: PickMode) => {
-  if (
-    disposed ||
-    !open.value ||
-    !userStore.isLoggedIn ||
-    picking.value ||
-    cloudUploadStore.status === 'running'
-  )
-    return;
-  const isCurrent = captureUiScope();
+const pickAndStart = async (mode: 'file' | 'folder' | 'manual') => {
+  if (disposed || picking.value || cloudUploadStore.busy || !userStore.isLoggedIn) return;
   picking.value = true;
   try {
-    const result = await window.electron.cloud.pickUploadFiles(mode);
-    if (!isCurrent() || result.canceled) return;
-
-    if (result.files.length === 0) {
-      toastStore.warning(result.errors?.[0] || '没有可上传的音频文件');
+    const result =
+      mode === 'folder'
+        ? await window.electron.cloud.pickUploadFiles('folder', false)
+        : await window.electron.cloud.pickUploadFiles('file', mode === 'file');
+    if (disposed) return;
+    if (!result || result.canceled || !Array.isArray(result.paths) || result.paths.length === 0) {
       return;
     }
-    if (result.errors?.length) {
-      toastStore.warning(`${result.errors.length} 个文件被跳过（超出大小限制或读取失败）`);
+    if (mode === 'folder') cloudUploadStore.selectFolder(result.paths[0]);
+    else cloudUploadStore.selectFiles(result.paths, mode === 'manual');
+  } catch (error) {
+    if (!disposed) {
+      toastStore.danger(`选择文件失败：${(error as Error)?.message || String(error)}`);
     }
-
-    items.value = result.files.map((f) => ({
-      name: f.name,
-      path: f.path,
-      title: f.title,
-      artist: f.artist,
-      duration: f.duration,
-      size: f.size,
-      extension: f.extension,
-      modifiedAt: f.modifiedAt,
-      status: 'pending' as const,
-      matchStatus: 'pending',
-    }));
-    // 注册任务中心任务（name 参数预留，面板标题使用 total 展示）
-    const run = ownRun(
-      cloudUploadStore.start(items.value.length, () => {
-        canceled.value = true;
-        clearPickedUploadFiles();
-      }),
-    );
-    step.value = 'uploading';
-    canceled.value = false;
-    // 捕获数组引用：转入后台后组件 reset() 不会影响正在运行的上传流程
-    const uploadItems = items.value;
-    // 阶段一：并发匹配获取 audio_id / album_audio_id
-    await runMatching(uploadItems, run);
-    // 阶段二：串行上传
-    await runUpload(uploadItems, run);
-  } catch (error) {
-    if (!isCurrent()) return;
-    toastStore.danger(`选择文件失败：${(error as Error)?.message || String(error)}`);
   } finally {
-    if (isCurrent()) picking.value = false;
+    if (!disposed) picking.value = false;
   }
 };
 
-const uploadSingleItem = async (
-  item: CloudUploadItem,
-  list: CloudUploadItem[],
-  run: CloudUploadRun,
-) => {
-  if (shouldAbort(run)) return;
-  const title = item.title || item.name.replace(/\.[^.]+$/, '');
-  item.status = 'uploading';
-  try {
-    const dataResult = await window.electron.cloud.readUploadFileData(item.path);
-    if (!dataResult.ok) throw new Error(dataResult.error);
-    if (shouldAbort(run)) return;
-    const res = await uploadToCloud(dataResult.data, {
-      name: title,
-      extendname: item.extension.replace(/^\./, ''),
-      authorName: item.artist,
-      audioId: item.audioId,
-      albumAudioId: item.albumAudioId,
-    });
-    if (shouldAbort(run)) return;
-    item.isSecondUpload = !res?.uploadInfo?.upload_id;
-    item.status = 'success';
-    logger.debug('CloudUpload', 'upload success', {
-      file: item.name,
-      title,
-      artist: item.artist || '',
-      secondUpload: item.isSecondUpload,
-      matchStatus: item.matchStatus,
-      matchReason: item.matchReason,
-      audioId: item.audioId ?? 0,
-      albumAudioId: item.albumAudioId ?? 0,
-    });
-  } catch (error) {
-    if (shouldAbort(run)) return;
-    item.status = 'failed';
-    item.error = (error as Error)?.message || String(error);
-    logger.debug('CloudUpload', 'upload failed', {
-      file: item.name,
-      title,
-      artist: item.artist || '',
-      matchStatus: item.matchStatus,
-      matchReason: item.matchReason,
-      audioId: item.audioId ?? 0,
-      albumAudioId: item.albumAudioId ?? 0,
-      error: item.error,
-    });
-  }
-  const done = list.filter((i) => i.status === 'success' || i.status === 'failed').length;
-  run.updateProgress(done, list.length, { ...item });
-};
+// ===== 手动匹配表单 =====
+const manualTitle = ref('');
+const manualArtist = ref('');
+const manualAlbum = ref('');
+const querySignature = ref('');
 
-const finishedAborts = new WeakSet<CloudUploadRun>();
-const finishAbortedUpload = (list: CloudUploadItem[], run: CloudUploadRun) => {
-  if (!runScopes.get(run)?.() || finishedAborts.has(run)) return;
-  finishedAborts.add(run);
-  // 中止后仍需刷新此前已成功上传的文件，但不能通知另一个账号。
-  if (list.some((item) => item.status === 'success')) cloudUploadStore.markChanged();
-  if (run.active && cloudUploadStore.status === 'aborted') {
-    if (!disposed && open.value) step.value = 'done';
-    clearPickedUploadFiles();
-    toastStore.info('已取消上传');
-  }
-};
-
-const runUpload = async (list: CloudUploadItem[], run: CloudUploadRun) => {
-  if (shouldAbort(run)) {
-    finishAbortedUpload(list, run);
-    return;
-  }
-  run.setPhase('uploading');
-  if (list.length > 0) {
-    run.updateProgress(0, list.length, { ...list[0] });
-  }
-  for (let i = 0; i < list.length; i++) {
-    if (shouldAbort(run)) break;
-    await uploadSingleItem(list[i], list, run);
-  }
-  if (shouldAbort(run)) {
-    finishAbortedUpload(list, run);
-    return;
-  }
-  if (!disposed && open.value) step.value = 'done';
-  clearPickedUploadFiles();
-
-  const successCount = list.filter((i) => i.status === 'success').length;
-  const failedCountNow = list.filter((i) => i.status === 'failed').length;
-  const secondCount = list.filter((i) => i.isSecondUpload).length;
-
-  if (
-    !run.complete({
-      total: list.length,
-      success: successCount,
-      failed: failedCountNow,
-      secondUpload: secondCount,
-    })
-  )
-    return;
-  if (successCount > 0) cloudUploadStore.markChanged();
-
-  if (failedCountNow === 0) {
-    toastStore.success(
-      secondCount > 0
-        ? `上传完成：${successCount} 首（其中 ${secondCount} 首秒传）`
-        : `上传完成：${successCount} 首`,
-    );
-  } else {
-    toastStore.warning(`上传完成：成功 ${successCount} 首，失败 ${failedCountNow} 首`);
-  }
-};
-
-// --- 手动匹配上传 ---
-interface ManualSearchResult {
-  raw: unknown;
-  title: string;
-  artist: string;
-  album: string;
-  duration: number;
-  audioId?: string;
-  albumAudioId?: string;
-}
-const manualFile = ref<CloudUploadItem | null>(null);
-const manualSearchTitle = ref('');
-const manualSearchArtist = ref('');
-const manualSearchAlbum = ref('');
-const manualSearching = ref(false);
-const manualResults = ref<ManualSearchResult[]>([]);
-const manualSearchDone = ref(false);
-const manualSearchResultList = ref<InstanceType<typeof Scrollbar> | null>(null);
-
-const scrollResultListToTop = (isCurrent: () => boolean) => {
-  if (resultFrame !== null) cancelAnimationFrame(resultFrame);
-  const frame = requestAnimationFrame(() => {
-    if (resultFrame !== frame) return;
-    resultFrame = null;
-    if (isCurrent()) manualSearchResultList.value?.scrollTo({ top: 0 });
-  });
-  resultFrame = frame;
-};
-
-const handlePickManual = async () => {
-  if (
-    disposed ||
-    !open.value ||
-    !userStore.isLoggedIn ||
-    picking.value ||
-    cloudUploadStore.status === 'running'
-  )
-    return;
-  const isCurrent = captureUiScope();
-  picking.value = true;
-  try {
-    const result = await window.electron.cloud.pickUploadFiles('file', false);
-    if (!isCurrent() || result.canceled) return;
-    if (result.files.length === 0) {
-      toastStore.warning(result.errors?.[0] || '没有可上传的音频文件');
-      return;
-    }
-    const f = result.files[0];
-    manualFile.value = {
-      name: f.name,
-      path: f.path,
-      title: f.title || f.name.replace(/\.[^.]+$/, ''),
-      artist: f.artist || '',
-      duration: f.duration || 0,
-      size: f.size,
-      extension: f.extension,
-      modifiedAt: f.modifiedAt,
-      status: 'pending',
-      matchStatus: 'pending',
-    };
-    manualSearchTitle.value = manualFile.value.title ?? '';
-    manualSearchArtist.value = manualFile.value.artist ?? '';
-    manualSearchAlbum.value = '';
-    manualResults.value = [];
-    manualSearchDone.value = false;
-    step.value = 'manual-search';
-  } catch (error) {
-    if (!isCurrent()) return;
-    toastStore.danger(`选择文件失败：${(error as Error)?.message || String(error)}`);
-  } finally {
-    if (isCurrent()) picking.value = false;
-  }
-};
-
-const handleManualSearch = async () => {
-  if (
-    disposed ||
-    !open.value ||
-    !userStore.isLoggedIn ||
-    !manualFile.value ||
-    step.value !== 'manual-search'
-  )
-    return;
-  const file = manualFile.value;
-  const owner = captureUiScope();
-  const generation = ++searchGeneration;
-  const isCurrent = () => owner() && generation === searchGeneration && manualFile.value === file;
-  const keyword = [manualSearchTitle.value.trim(), manualSearchArtist.value.trim()]
-    .filter(Boolean)
-    .join(' ');
-  if (!keyword) {
-    toastStore.warning('请输入歌名或歌手');
-    return;
-  }
-  manualSearching.value = true;
-  manualSearchDone.value = false;
-  manualResults.value = [];
-  try {
-    const res = await search(keyword, 'song', 1, 30);
-    if (!isCurrent()) return;
-    const data = (res as { data?: { lists?: unknown[] } })?.data ?? {};
-    const lists = Array.isArray(data.lists) ? data.lists : [];
-    manualResults.value = lists.map((item) => {
-      const record = item as Record<string, unknown>;
-      const singers = record.Singers as { name?: string; AuthorName?: string }[] | undefined;
-      const artistStr =
-        singers
-          ?.map((s) => s.name || s.AuthorName || '')
-          .filter(Boolean)
-          .join(', ') ||
-        (record.SingerName as string) ||
-        '';
-      const duration = Number(record.Duration ?? 0);
-      return {
-        raw: item,
-        title: (record.SongName as string) || (record.FileName as string) || '',
-        artist: artistStr,
-        album: (record.AlbumName as string) || '',
-        duration: duration > 1000 ? Math.round(duration / 1000) : duration,
-        audioId: normalizePositiveNumericId(
-          record.Auditoid ?? record.Audioid ?? record.audio_id ?? record.fileid,
-        ),
-        albumAudioId: normalizePositiveNumericId(
-          record.MixSongID ?? record.mixsongid ?? record.album_audio_id,
-        ),
-      };
-    });
-    manualSearchDone.value = true;
-    scrollResultListToTop(isCurrent);
-    if (manualResults.value.length === 0) {
-      toastStore.warning('未找到匹配的歌曲，请修改搜索条件重试');
-    }
-  } catch (error) {
-    if (!isCurrent()) return;
-    toastStore.danger(`搜索失败：${(error as Error)?.message || String(error)}`);
-  } finally {
-    if (isCurrent()) manualSearching.value = false;
-  }
-};
-
-const handleSelectManualResult = async (result: ManualSearchResult) => {
-  if (
-    disposed ||
-    !open.value ||
-    !userStore.isLoggedIn ||
-    !manualFile.value ||
-    step.value !== 'manual-search' ||
-    cloudUploadStore.status === 'running' ||
-    !manualResults.value.includes(result)
-  )
-    return;
-  const item = manualFile.value;
-  item.audioId = result.audioId;
-  item.albumAudioId = result.albumAudioId;
-  item.matchStatus = 'linked';
-  item.status = 'uploading';
-  // 接入任务中心：手动匹配上传同样注册任务、上报进度
-  const run = ownRun(
-    cloudUploadStore.start(1, () => {
-      canceled.value = true;
-      clearPickedUploadFiles();
-    }),
-  );
-  items.value = [item];
-  canceled.value = false;
-  step.value = 'uploading';
-  await runUpload(items.value, run);
-};
+const manualEditable = computed(() => !cloudUploadStore.searching && !cloudUploadStore.paused);
+const manualShowResults = computed(
+  () =>
+    querySignature.value.length > 0 &&
+    querySignature.value === `${manualTitle.value}\n${manualArtist.value}` &&
+    !cloudUploadStore.searching,
+);
 
 watch(
-  [manualFile, manualSearchTitle, manualSearchArtist],
-  () => {
-    searchGeneration++;
-    manualSearching.value = false;
-    manualResults.value = [];
-    manualSearchDone.value = false;
+  () => cloudUploadStore.step,
+  (value) => {
+    querySignature.value = '';
+    if (value === 'manual') {
+      const file = cloudUploadStore.manualFile;
+      manualTitle.value = file?.title ?? '';
+      manualArtist.value = file?.artist ?? '';
+      manualAlbum.value = file?.album ?? '';
+    } else {
+      manualTitle.value = '';
+      manualArtist.value = '';
+      manualAlbum.value = '';
+    }
   },
-  { flush: 'sync' },
+  { immediate: true },
 );
-watchUserSession(
-  userStore,
-  () => {
-    cloudUploadStore.requestAbort({ feedback: false });
-    cloudUploadStore.dismiss();
-    clearPickedUploadFiles();
-    showBackgroundConfirm.value = false;
-    open.value = false;
-    reset();
-  },
-  { flush: 'sync' },
-);
-onBeforeUnmount(() => {
-  disposed = true;
-  invalidateUi();
-  if (cloudUploadStore.status !== 'running') clearPickedUploadFiles();
-});
 
-const formatDuration = (sec: number) => {
-  if (!sec || !Number.isFinite(sec)) return '';
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
+const handleManualInput = () => {
+  querySignature.value = '';
 };
 
-const handleCancel = () => {
-  canceled.value = true;
-  cloudUploadStore.requestAbort({ feedback: false });
-  const uploading = items.value.find((i) => i.status === 'uploading' || i.status === 'matching');
-  if (uploading) uploading.status = 'pending';
+const handleManualSearch = () => {
+  querySignature.value = `${manualTitle.value}\n${manualArtist.value}`;
+  cloudUploadStore.searchManual(manualTitle.value, manualArtist.value);
 };
 
-const statusLabel = (item: CloudUploadItem) => {
-  if (item.status === 'matching') return '匹配中';
-  if (item.status === 'uploading') return '上传中';
-  if (item.status === 'success') {
-    const uploadLabel = item.isSecondUpload ? '秒传成功' : '成功';
-    const linkLabel = item.audioId || item.albumAudioId ? '已关联曲库' : '云端自动匹配';
+const formatDurationMs = (value: unknown) => {
+  const duration = Number(value ?? 0);
+  if (!Number.isFinite(duration) || duration <= 0) return '--:--';
+  const minutes = Math.floor(duration / 60000);
+  const seconds = String(Math.floor(duration / 1000) % 60).padStart(2, '0');
+  return `${minutes}:${seconds}`;
+};
+
+// ===== 进度列表 =====
+const rowStateLabel = (item: CloudUploadItem) => {
+  if (item.state === 'success') {
+    const uploadLabel = item.instant ? '秒传成功' : '成功';
+    const linkLabel = cloudUploadStore.isFileMatched(item) ? '已关联曲库' : '云端自动匹配';
     return `${uploadLabel} · ${linkLabel}`;
   }
-  if (item.status === 'failed') return '失败';
-  if (
-    item.matchStatus === 'not_found' ||
-    item.matchStatus === 'low_score' ||
-    item.matchStatus === 'no_cloud_ids' ||
-    item.matchStatus === 'failed'
-  ) {
-    return '未关联 · 等待上传';
-  }
+  if (item.state === 'failed') return '失败';
+  if (item.state === 'matching') return '匹配中';
+  if (item.state === 'uploading') return '上传中';
+  if (item.state === 'cancelled') return '已取消';
   return '等待中';
 };
+
+onBeforeUnmount(() => {
+  disposed = true;
+});
 </script>
 
 <template>
@@ -809,9 +200,10 @@ const statusLabel = (item: CloudUploadItem) => {
       </span>
     </template>
 
-    <template v-if="step === 'pick'">
+    <!-- 选择上传方式 -->
+    <template v-if="cloudUploadStore.step === 'pick'">
       <div class="cloud-upload-pick-body">
-        <button class="cloud-upload-option" :disabled="picking" @click="handlePick('file')">
+        <button class="cloud-upload-option" :disabled="picking" @click="pickAndStart('file')">
           <div class="cloud-upload-option-icon">
             <Icon :icon="iconUpload" width="20" height="20" />
           </div>
@@ -822,7 +214,7 @@ const statusLabel = (item: CloudUploadItem) => {
             </div>
           </div>
         </button>
-        <button class="cloud-upload-option" :disabled="picking" @click="handlePick('folder')">
+        <button class="cloud-upload-option" :disabled="picking" @click="pickAndStart('folder')">
           <div class="cloud-upload-option-icon">
             <Icon :icon="iconFolderOpen" width="20" height="20" />
           </div>
@@ -833,7 +225,7 @@ const statusLabel = (item: CloudUploadItem) => {
             </div>
           </div>
         </button>
-        <button class="cloud-upload-option" :disabled="picking" @click="handlePickManual">
+        <button class="cloud-upload-option" :disabled="picking" @click="pickAndStart('manual')">
           <div class="cloud-upload-option-icon">
             <Icon :icon="iconSearch" width="20" height="20" />
           </div>
@@ -848,44 +240,38 @@ const statusLabel = (item: CloudUploadItem) => {
     </template>
 
     <!-- 手动匹配：搜索表单 -->
-    <template v-else-if="step === 'manual-search'">
-      <div
-        class="cloud-manual-search"
-        @keydown.esc="
-          step = 'pick';
-          manualFile = null;
-        "
-      >
-        <div class="cloud-manual-file-info" v-if="manualFile">
+    <template v-else-if="cloudUploadStore.step === 'manual'">
+      <div class="cloud-manual-search">
+        <div class="cloud-manual-file-info">
           <span class="text-[12px] text-text-secondary truncate">
-            {{ manualFile.name }}（{{ (manualFile.size / 1024 / 1024).toFixed(1) }} MB）
+            {{ cloudUploadStore.manualFile.name }}（{{
+              ((cloudUploadStore.manualFile.size ?? 0) / 1048576).toFixed(1)
+            }}
+            MB）
           </span>
         </div>
         <div class="cloud-manual-form">
           <input
-            v-model="manualSearchTitle"
+            v-model="manualTitle"
             class="cloud-manual-input"
             placeholder="歌名（必填）"
-            @input="
-              manualResults = [];
-              manualSearchDone = false;
-            "
+            :disabled="!manualEditable"
+            @input="handleManualInput"
             @keydown.enter="handleManualSearch"
           />
           <input
-            v-model="manualSearchArtist"
+            v-model="manualArtist"
             class="cloud-manual-input"
             placeholder="歌手"
-            @input="
-              manualResults = [];
-              manualSearchDone = false;
-            "
+            :disabled="!manualEditable"
+            @input="handleManualInput"
             @keydown.enter="handleManualSearch"
           />
           <input
-            v-model="manualSearchAlbum"
+            v-model="manualAlbum"
             class="cloud-manual-input"
             placeholder="专辑（可选）"
+            :disabled="!manualEditable"
             @keydown.enter="handleManualSearch"
           />
         </div>
@@ -893,11 +279,11 @@ const statusLabel = (item: CloudUploadItem) => {
           variant="primary"
           size="default"
           class="self-end"
-          :disabled="manualSearching || !manualSearchTitle.trim()"
+          :disabled="!manualTitle.trim() || cloudUploadStore.searching || cloudUploadStore.paused"
           @click="handleManualSearch"
         >
           <Icon
-            v-if="manualSearching"
+            v-if="cloudUploadStore.searching && !cloudUploadStore.paused"
             :icon="iconLoader2"
             width="14"
             height="14"
@@ -906,28 +292,34 @@ const statusLabel = (item: CloudUploadItem) => {
           <Icon v-else :icon="iconSearch" width="14" height="14" class="mr-1" />
           搜索
         </Button>
-        <div v-if="manualSearchDone" class="cloud-manual-results">
-          <div class="text-[12px] font-semibold text-text-main mb-2">搜索结果（点击选择）</div>
+        <div v-if="manualShowResults" class="cloud-manual-results">
+          <div class="text-[12px] font-semibold text-text-main mb-2">
+            {{
+              cloudUploadStore.candidates.length > 0 ? '搜索结果（点击选择）' : '没有找到匹配歌曲'
+            }}
+          </div>
           <Scrollbar
-            ref="manualSearchResultList"
+            v-if="cloudUploadStore.candidates.length > 0"
             class="cloud-manual-result-list"
             :scrollbar-inset="3"
             :content-props="{ class: 'cloud-manual-result-list-content' }"
           >
             <div
-              v-for="(item, idx) in manualResults"
+              v-for="(item, idx) in cloudUploadStore.candidates"
               :key="idx"
               class="cloud-manual-result-row"
-              @click="handleSelectManualResult(item)"
+              @click="cloudUploadStore.uploadMatch(idx)"
             >
               <div class="min-w-0 flex-1">
-                <div class="text-[13px] font-medium text-text-main truncate">{{ item.title }}</div>
+                <div class="text-[13px] font-medium text-text-main truncate">
+                  {{ item.title }}
+                </div>
                 <div class="text-[11px] text-text-secondary truncate">
-                  {{ [item.artist, item.album].filter(Boolean).join(' · ') }}
+                  {{ [item.artist, item.album_title].filter(Boolean).join(' · ') }}
                 </div>
               </div>
               <span class="text-[11px] text-text-secondary shrink-0">
-                {{ formatDuration(item.duration) }}
+                {{ formatDurationMs(item.duration_ms) }}
               </span>
             </div>
           </Scrollbar>
@@ -935,115 +327,141 @@ const statusLabel = (item: CloudUploadItem) => {
       </div>
     </template>
 
-    <template v-else>
-      <div class="cloud-upload-progress-body">
-        <div class="cloud-upload-progress-title text-[12px] font-semibold text-text-main">
-          <span>{{ isUploading ? '正在匹配并上传...' : '上传完成' }}</span>
-        </div>
-        <Scrollbar
-          class="cloud-upload-list"
-          :scrollbar-inset="3"
-          :content-props="{ class: 'cloud-upload-list-content' }"
-        >
-          <div class="flex flex-col">
-            <div
-              v-for="(item, idx) in items"
-              :key="idx"
-              class="cloud-upload-row"
-              :class="'status-' + item.status"
-            >
-              <Icon
-                v-if="item.status === 'uploading' || item.status === 'matching'"
-                :icon="iconLoader2"
-                width="14"
-                height="14"
-                class="cloud-upload-spinner text-primary-text"
-              />
-              <Icon
-                v-else-if="item.status === 'success'"
-                :icon="iconCheckMark"
-                width="14"
-                height="14"
-                class="text-[#10b981]"
-              />
-              <Icon
-                v-else-if="item.status === 'failed'"
-                :icon="iconX"
-                width="14"
-                height="14"
-                class="text-[#ef4444]"
-              />
-              <div class="min-w-0 flex-1">
-                <div class="text-[13px] font-medium text-text-main truncate">
-                  {{ item.title || item.name.replace(/\.[^.]+$/, '') }}
-                </div>
-                <div
-                  v-if="item.status === 'failed' && item.error"
-                  class="text-[11px] text-[#ef4444]/80 truncate"
-                >
-                  {{ item.error }}
-                </div>
-                <div v-else class="text-[11px] text-text-secondary truncate">
-                  {{
-                    [item.artist, item.title ? item.name : ''].filter(Boolean).join(' · ') ||
-                    formatBytes(item.size)
-                  }}
-                </div>
-              </div>
-              <span class="text-[11px] text-text-secondary shrink-0">
-                {{ statusLabel(item) }}
-              </span>
-            </div>
-          </div>
-        </Scrollbar>
+    <!-- 扫描 / 匹配 / 上传进度列表 -->
+    <div v-if="cloudUploadStore.step === 'progress'" class="cloud-upload-progress-body">
+      <div class="cloud-upload-progress-title text-[12px] font-semibold text-text-main">
+        <span>{{ cloudUploadStore.statusLabel }}</span>
       </div>
-    </template>
-
-    <template #footer>
-      <template v-if="step === 'pick'">
-        <Button variant="secondary" size="default" :disabled="picking" @click="closeDialog"
-          >取消</Button
-        >
-      </template>
-      <template v-else-if="step === 'manual-search'">
-        <Button
-          variant="secondary"
-          size="default"
-          @click="
-            step = 'pick';
-            manualFile = null;
-          "
-          >返回</Button
-        >
-        <Button variant="secondary" size="default" @click="closeDialog">取消</Button>
-      </template>
-      <template v-else>
-        <div class="cloud-upload-footer-content">
-          <div class="cloud-upload-footer-progress">
-            <div class="cloud-upload-progress-track">
-              <div
-                class="cloud-upload-progress-value"
-                :style="{ width: `${progressRatio * 100}%` }"
-              ></div>
+      <Scrollbar
+        class="cloud-upload-list"
+        :scrollbar-inset="3"
+        :content-props="{ class: 'cloud-upload-list-content' }"
+      >
+        <div class="flex flex-col">
+          <div
+            v-for="item in cloudUploadStore.files"
+            :key="item.path"
+            class="cloud-upload-row"
+            :class="'status-' + item.state"
+          >
+            <Icon
+              v-if="item.state === 'uploading' || item.state === 'matching'"
+              :icon="iconLoader2"
+              width="14"
+              height="14"
+              class="cloud-upload-spinner text-primary-text"
+            />
+            <Icon
+              v-else-if="item.state === 'success'"
+              :icon="iconCheckMark"
+              width="14"
+              height="14"
+              class="text-[#10b981]"
+            />
+            <Icon
+              v-else-if="item.state === 'failed'"
+              :icon="iconX"
+              width="14"
+              height="14"
+              class="text-[#ef4444]"
+            />
+            <div class="min-w-0 flex-1">
+              <div class="text-[13px] font-medium text-text-main truncate">
+                {{ item.title }}
+              </div>
+              <div v-if="item.error" class="text-[11px] text-[#ef4444]/80 truncate">
+                {{ item.error }}
+              </div>
+              <div v-else class="text-[11px] text-text-secondary truncate">
+                {{ [item.artist, item.name].filter(Boolean).join(' · ') }}
+              </div>
             </div>
-            <span class="text-[11px] font-semibold text-text-secondary shrink-0">
-              {{ doneCount + failedCount }} / {{ items.length }}
+            <span class="text-[11px] text-text-secondary shrink-0">
+              {{ rowStateLabel(item) }}
             </span>
           </div>
-          <Button v-if="isUploading" variant="secondary" size="default" @click="handleCancel">
+        </div>
+      </Scrollbar>
+    </div>
+
+    <!-- 错误 / 暂停提示：所有步骤可见 -->
+    <div
+      v-if="cloudUploadStore.errorMessage"
+      class="cloud-upload-error text-[12px] text-[#ef4444] mt-2"
+    >
+      {{ cloudUploadStore.errorMessage }}
+    </div>
+
+    <template #footer>
+      <div class="cloud-upload-footer-content">
+        <div v-if="cloudUploadStore.step === 'progress'" class="cloud-upload-footer-progress">
+          <div class="cloud-upload-progress-track">
+            <div
+              class="cloud-upload-progress-value"
+              :style="{ width: `${cloudUploadStore.progress * 100}%` }"
+            ></div>
+          </div>
+          <span class="text-[11px] font-semibold text-text-secondary shrink-0">
+            {{ cloudUploadStore.completedCount }} / {{ cloudUploadStore.total }}
+          </span>
+        </div>
+        <div v-else class="flex-1"></div>
+        <div class="flex items-center gap-2 shrink-0">
+          <Button
+            v-if="cloudUploadStore.step === 'manual' && !cloudUploadStore.paused"
+            variant="secondary"
+            size="default"
+            :disabled="cloudUploadStore.searching"
+            @click="cloudUploadStore.reset()"
+          >
+            返回
+          </Button>
+          <Button
+            v-if="
+              cloudUploadStore.step === 'pick' ||
+              (cloudUploadStore.step === 'manual' && !cloudUploadStore.paused)
+            "
+            variant="secondary"
+            size="default"
+            @click="forceClose"
+          >
+            取消
+          </Button>
+          <Button
+            v-if="cloudUploadStore.busy"
+            variant="secondary"
+            size="default"
+            @click="cloudUploadStore.stop()"
+          >
             取消上传
           </Button>
           <Button
-            v-if="isUploading && cloudUploadStore.status === 'running'"
+            v-if="cloudUploadStore.paused"
             variant="primary"
             size="default"
-            @click="handleBackgroundRun"
+            :disabled="!cloudUploadStore.canResume"
+            @click="cloudUploadStore.resume()"
+          >
+            继续
+          </Button>
+          <Button
+            v-if="cloudUploadStore.busy && !cloudUploadStore.paused"
+            variant="primary"
+            size="default"
+            @click="requestLeave"
           >
             后台运行
           </Button>
-          <Button v-else variant="primary" size="default" @click="closeDialog">完成</Button>
+          <Button
+            v-if="cloudUploadStore.step === 'progress' && !cloudUploadStore.busy"
+            variant="primary"
+            size="default"
+            @click="forceClose"
+          >
+            完成
+          </Button>
         </div>
-      </template>
+      </div>
     </template>
   </Dialog>
 
@@ -1066,18 +484,18 @@ const statusLabel = (item: CloudUploadItem) => {
       </p>
       <label class="flex items-center gap-2 cursor-pointer select-none">
         <Checkbox
-          :model-value="neverShowBackgroundConfirm"
+          :model-value="backgroundDraft"
           aria-label="以后不再提醒"
-          @update:model-value="neverShowBackgroundConfirm = $event === true"
+          @update:model-value="backgroundDraft = $event === true"
         />
         <span class="text-[12px] text-text-secondary">以后不再提醒</span>
       </label>
     </div>
     <template #footer>
-      <Button variant="primary" size="default" @click="confirmBackgroundUpload">我知道了</Button>
       <Button variant="secondary" size="default" type="button" @click="cancelBackgroundUpload">
         留在本页
       </Button>
+      <Button variant="primary" size="default" @click="confirmBackgroundUpload">我知道了</Button>
     </template>
   </Dialog>
 </template>
@@ -1214,6 +632,10 @@ const statusLabel = (item: CloudUploadItem) => {
   border-color: var(--color-primary);
 }
 
+.cloud-manual-input:disabled {
+  opacity: 0.6;
+}
+
 .cloud-manual-results {
   @apply flex flex-col min-h-0 flex-1;
 }
@@ -1234,6 +656,11 @@ const statusLabel = (item: CloudUploadItem) => {
 
 .cloud-manual-result-row:hover {
   background: var(--control-hover-bg);
+}
+
+.cloud-upload-error {
+  margin-right: 22px;
+  line-height: 1.5;
 }
 
 :global(.dialog-content.cloud-upload-background-confirm-dialog) {

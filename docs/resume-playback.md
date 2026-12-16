@@ -24,7 +24,7 @@ resumeScopes: ResumeScopeRef[]; // { kind, id, trackId, name, cover, updatedAt }
 
 ## 记在哪条线
 
-只有**详情页点播**才认领桶（`resumeClaim`）：详情页起播时把归属写在队列上（`resumeScope`），之后重启恢复、队列里切歌、上一首下一首都靠它写回对的桶。搜索、收藏、歌词搜索、歌词行双击、推荐、历史、随机播放一律记单曲线 —— 否则卡片上原来的记录会被别处的播放顶掉。
+只有**详情页点播**才认领桶（`resumeClaim`）：详情页起播时把归属写在队列上（`resumeScope`），之后重启恢复、队列里切歌、上一首下一首都靠它写回对的桶。搜索、收藏、歌词搜索、歌词行双击、推荐、历史一律记单曲线 —— 否则卡片上原来的记录会被别处的播放顶掉。播放模式（顺序/随机）不影响认领：随机播放只要归属校验通过，照样写回该详情页的桶。
 
 归属校验 `scopeOwnsTrack`：专辑/有声看曲目的 `albumId`，歌手看 `artists`+`singers` 的 id，歌单要求队列 id 是 `queue:playlist:<id>`。一次播放同时命中多个桶时按 `RESUME_SCOPE_PRIORITY` 取：**有声 > 歌手 > 专辑 > 歌单**。
 
@@ -35,7 +35,7 @@ resumeScopes: ResumeScopeRef[]; // { kind, id, trackId, name, cover, updatedAt }
 - 播放中每秒一次 + 暂停时补记一次（`src/renderer/stores/player.ts` 的 `init()`）。
 - 位置不足 1 秒不写；位置差不到 3 秒、时长差不到 1 秒时**连 `updatedAt` 都不动**，变了才写时间和 LRU 前移。
 - `registerResumeScope` 只登记元数据（名字、封面），不建桶；真正播起来才按寄存的元数据建。
-- 位置为 0 的桶（`pruneEmptyScopes`）与播放历史里已经不存在的曲目（`pruneResumeAgainstHistory`）会被清掉。
+- 位置为 0 的桶（`pruneEmptyScopes`）与播放历史里已经不存在的曲目（`pruneResumeAgainstHistory`）会被清掉。历史裁剪同时比对曲目 `song.id` 与历史身份 `resolveSongId`（`mixSongId` 优先），两者任一命中都保留。
 
 ## 怎么读
 

@@ -26,6 +26,9 @@ import TaskbarLyricLine from './TaskbarLyricLine.vue';
 import type { NowPlayingCommand } from '../../shared/nowPlaying';
 import { useTaskbarSeek } from './useTaskbarSeek';
 import { useTaskbarLyrics } from './useTaskbarLyrics';
+import { useSnappedSeek } from '@/composables/useSnappedSeek';
+import { isLyricLineFiltered } from '@/utils/lyricFilter';
+import { resolveLyricSnapTargetMs } from '@/utils/lyricSnap';
 import { resolveContentWidth, MIN_CONTENT_WIDTH } from './lyricWidth';
 const { snapshot, playback, lyric, line, nextLine, timeMs, error } = useTaskbarLyrics();
 const settings = ref({ ...DEFAULT_TASKBAR_LYRIC_SETTINGS });
@@ -81,7 +84,75 @@ const seek = useTaskbarSeek(
   () => playback.value,
   (value) => window.electron?.nowPlaying.command({ type: 'seek', value }),
 );
-const { progressValue, duration, isDragging } = seek;
+const { pendingSeekTime, progressValue, duration, isDragging } = seek;
+
+// 任务栏播放器的进度条同样支持歌词吸附：开关与过滤配置随 nowPlaying 歌词快照下发。
+const TASKBAR_SEEK_KEYS = [
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+];
+const keyboardSeek = ref(false);
+
+const resolveTaskbarLyricSnap = (timeSeconds: number) => {
+  const currentLyric = lyric.value;
+  if (!currentLyric?.snapToLyric) return null;
+  const durationMs = Math.round(Number(duration.value || 0) * 1000);
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const positionMs = Math.round(Number(timeSeconds) * 1000);
+  if (!Number.isFinite(positionMs)) return null;
+  const filterEnabled = Boolean(currentLyric.filterEnabled);
+  const filterPattern = String(currentLyric.filterPattern ?? '');
+  const filter = { enabled: filterEnabled, pattern: filterPattern };
+  const target = resolveLyricSnapTargetMs(currentLyric.lines, positionMs, durationMs, {
+    key: `${filterEnabled ? '1' : '0'}\u0000${filterEnabled ? filterPattern : ''}`,
+    isFiltered: (line) => isLyricLineFiltered(line, filter),
+  });
+  return target ? { time: target.timeMs / 1000, row: target.row } : null;
+};
+
+// 拖动且命中歌词句首时，滑块的已播填充与拇指一起吸附到目标句首（与 Next 的 horizontalPosition 一致）。
+const {
+  sliderValue: taskbarProgressValue,
+  commit: handleTaskbarCommit,
+  pointerUp: handleTaskbarPointerUpBase,
+} = useSnappedSeek({
+  pendingSeekTime,
+  isDragging,
+  progressValue,
+  resolveSnap: resolveTaskbarLyricSnap,
+  snapEnabled: () => Boolean(lyric.value?.snapToLyric),
+  suppressSnap: () => keyboardSeek.value,
+  canCommit: () => Number(duration.value) > 0,
+  handleCommit: seek.handleCommit,
+  handleEnd: seek.handleEnd,
+});
+
+const handleTaskbarPointerDown = () => {
+  keyboardSeek.value = false;
+  seek.handleStart();
+};
+
+const handleTaskbarKeydown = (event: KeyboardEvent) => {
+  if (TASKBAR_SEEK_KEYS.includes(event.key)) keyboardSeek.value = true;
+  seek.handleKeydown(event);
+};
+
+const handleTaskbarKeyup = () => {
+  keyboardSeek.value = false;
+  seek.handleEnd();
+};
+
+const handleTaskbarPointerUp = () => {
+  // 指针释放后恢复非键盘手势判定，再走公共的释放补提交逻辑。
+  keyboardSeek.value = false;
+  handleTaskbarPointerUpBase();
+};
 const lineEndTimeMs = computed(() => {
   if (!line.value) return undefined;
   if (nextLine.value) return nextLine.value.time * 1000;
@@ -477,14 +548,14 @@ onUnmounted(() => {
             :inert="!expanded"
             :min="0"
             :max="duration"
-            :model-value="progressValue"
+            :model-value="taskbarProgressValue"
             :step="0.1"
-            @pointerdown.capture="seek.handleStart"
-            @keydown.capture="seek.handleKeydown"
-            @keyup="seek.handleEnd"
+            @pointerdown.capture="handleTaskbarPointerDown"
+            @keydown.capture="handleTaskbarKeydown"
+            @keyup="handleTaskbarKeyup"
             @update:model-value="seek.handleValueUpdate"
-            @value-commit="seek.handleCommit"
-            @pointerup="seek.handleEnd"
+            @value-commit="handleTaskbarCommit"
+            @pointerup="handleTaskbarPointerUp"
             @pointercancel="seek.handleCancel"
             @blur.capture="seek.handleCancel"
           >

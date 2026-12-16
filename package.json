@@ -1,6 +1,6 @@
 {
   "name": "echo-music",
-  "version": "2.3.4-beta.1",
+  "version": "2.3.4-beta.2",
   "description": "EchoMusic desktop client.",
   "license": "GPL-3.0-only",
   "author": {
@@ -191,6 +191,13 @@
         "filter": [
           "**/*.js",
           "**/*.json"
+        ]
+      },
+      {
+        "from": "server-upstream-modules",
+        "to": "server-upstream-modules",
+        "filter": [
+          "**/*.js"
         ]
       },
       {

@@ -17,6 +17,7 @@ const QUEUE_TYPE_LABELS: Record<PlaybackQueueType, string> = {
   manual: '我的队列',
   purchased: '已购音乐',
   'free-listen': '免费听',
+  recommendation: '歌曲推荐',
 };
 
 type QueueIdentity = Pick<PlaybackQueueState, 'id' | 'type' | 'title' | 'subtitle'>;

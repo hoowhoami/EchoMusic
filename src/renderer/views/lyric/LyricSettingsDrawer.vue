@@ -4,13 +4,14 @@
  * 跟随主题的弹层配色，与歌词页沉浸式环境协调。
  * 挑选皮肤与对应设置由同一抽屉承接。
  */
-import { computed } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import Drawer from '@/components/ui/Drawer.vue';
 import DrawerHeader from '@/components/ui/DrawerHeader.vue';
 import Button from '@/components/ui/Button.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import SelectionBadge from '@/components/ui/SelectionBadge.vue';
+import Select from '@/components/ui/Select.vue';
 import LyricSkinSettingsPanel from './LyricSkinSettingsPanel.vue';
 import {
   HOST_SKIN_PREFIX,
@@ -21,8 +22,13 @@ import {
 } from '@/plugins/lyricsPage';
 import type { LyricSkin } from '@/plugins/lyricsPage';
 import { iconChevronLeft, iconMusic, iconSettings } from '@/icons';
+import {
+  LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS,
+  resolveLyricPageBackground,
+  type LyricPageBackgroundStyle,
+} from '../../../shared/lyricPageBackground';
 
-type LyricViewMode = 'cover' | 'portrait' | 'lyric' | 'amll';
+type LyricViewMode = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover';
 
 interface SkinGroup {
   label: string;
@@ -35,7 +41,7 @@ interface Props {
   view?: 'skins' | 'settings';
 }
 
-withDefaults(defineProps<Props>(), {
+const props = withDefaults(defineProps<Props>(), {
   view: 'skins',
 });
 const emit = defineEmits<{
@@ -70,6 +76,40 @@ const activeSkinKey = computed(() =>
 
 const activeSkin = computed(() => allSkins.value.find((skin) => skin.key === activeSkinKey.value));
 
+const hasSkinSettings = (skin: LyricSkin) => Boolean(skin.settings?.component);
+
+/** 正在配置设置的皮肤 key；为 null 时回落到当前选中皮肤（如从外部直接打开设置视图）。 */
+const settingsSkinKey = ref<string | null>(null);
+const settingsSkin = computed(() => {
+  if (settingsSkinKey.value) {
+    const skin = allSkins.value.find((item) => item.key === settingsSkinKey.value);
+    if (skin) return skin;
+  }
+  return activeSkin.value;
+});
+const settingsScrollbar = ref<{ scrollTo?: (options: { top?: number }) => void } | null>(null);
+
+/** 与 next 一致：换肤面板只给内置且非写真皮肤提供背景样式入口。 */
+const showBackgroundStyleRow = computed(() => {
+  const skin = activeSkin.value;
+  return (
+    !!skin && skin.key.startsWith(HOST_SKIN_PREFIX) && skin.key !== `${HOST_SKIN_PREFIX}portrait`
+  );
+});
+
+const resolvedBackgroundStyle = computed(
+  () =>
+    resolveLyricPageBackground({
+      style: settingStore.lyricPageBackgroundStyle,
+      legacyBlur: settingStore.lyricPageBackgroundBlur,
+      legacyRhythm: settingStore.lyricPageBackgroundRhythm,
+    }).style,
+);
+
+const updateBackgroundStyle = (value: string | number | (string | number)[]) => {
+  settingStore.lyricPageBackgroundStyle = value as LyricPageBackgroundStyle;
+};
+
 const applySkin = (key: string) => {
   if (key.startsWith(HOST_SKIN_PREFIX)) {
     settingStore.lyricViewMode = key.slice(HOST_SKIN_PREFIX.length) as LyricViewMode;
@@ -77,23 +117,50 @@ const applySkin = (key: string) => {
   settingStore.lyricsPageProvider = key;
 };
 
+/** 打开指定皮肤的专属设置，不切换当前选中的皮肤。 */
+const openSkinSettings = (skin: LyricSkin) => {
+  if (!isSkinAvailable(skin) || !hasSkinSettings(skin)) return;
+  settingsSkinKey.value = skin.key;
+  emit('update:view', 'settings');
+  void nextTick(() => settingsScrollbar.value?.scrollTo?.({ top: 0 }));
+};
+
 /** 皮肤卡交互：单击选中皮肤；已选中皮肤再次点击进入该皮肤的设置面板。 */
 const selectSkin = (skin: LyricSkin) => {
   if (!isSkinAvailable(skin)) return;
   if (skin.key === activeSkinKey.value) {
-    emit('update:view', 'settings');
+    if (hasSkinSettings(skin)) openSkinSettings(skin);
     return;
   }
+  settingsSkinKey.value = null;
   retryAndSelectLyricsPage(skin.key, applySkin);
 };
 
 const backToSkins = () => {
+  settingsSkinKey.value = null;
   emit('update:view', 'skins');
 };
 
 const close = () => {
   emit('update:open', false);
 };
+
+// 退出设置视图或关闭抽屉时清空编辑目标，下次进入设置跟随当前选中皮肤
+watch(
+  () => [props.view, props.open] as const,
+  ([view, open]) => {
+    if (!open || view !== 'settings') settingsSkinKey.value = null;
+  },
+);
+
+// 正在编辑的皮肤被卸载或失效时退出设置视图（对齐 Next 监听设置条目失效）
+watch(
+  () => [props.view, settingsSkinKey.value, allSkins.value] as const,
+  () => {
+    if (props.view !== 'settings' || !settingsSkinKey.value) return;
+    if (!allSkins.value.some((skin) => skin.key === settingsSkinKey.value)) backToSkins();
+  },
+);
 
 const skinDisplayTitle = (skin: LyricSkin) => skin.title;
 
@@ -129,7 +196,7 @@ const cardStyle = (skin: LyricSkin, index: number) => {
         >
         <template v-if="view === 'settings'" #description
           ><p class="settings-subtitle">
-            {{ activeSkin ? skinDisplayTitle(activeSkin) : '当前皮肤' }}
+            {{ settingsSkin ? skinDisplayTitle(settingsSkin) : '当前皮肤' }}
           </p></template
         >
         <template #actions>
@@ -156,78 +223,103 @@ const cardStyle = (skin: LyricSkin, index: number) => {
       </DrawerHeader>
 
       <!-- 内容 -->
-      <Scrollbar class="settings-scrollbar">
+      <Scrollbar ref="settingsScrollbar" class="settings-scrollbar">
         <div class="settings-body">
           <!-- 换肤：皮肤列表 -->
           <template v-if="view === 'skins'">
+            <div v-if="showBackgroundStyleRow" class="background-style-row">
+              <span class="background-style-label">背景样式</span>
+              <Select
+                :model-value="resolvedBackgroundStyle"
+                :options="LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS"
+                aria-label="背景样式"
+                class="background-style-select"
+                @update:model-value="updateBackgroundStyle($event)"
+              />
+            </div>
             <div class="skin-groups">
               <div v-for="group in skinGroups" :key="group.key" class="skin-group">
                 <div class="skin-group-label">{{ group.label }}</div>
                 <div class="skin-grid">
-                  <button
+                  <div
                     v-for="(skin, index) in group.skins"
                     :key="skin.key"
-                    type="button"
-                    :aria-pressed="skin.key === activeSkinKey"
                     class="skin-card card-hover card-hover-border"
                     :class="{
                       active: skin.key === activeSkinKey,
                       unavailable: !isSkinAvailable(skin),
+                      'has-settings': isSkinAvailable(skin) && hasSkinSettings(skin),
                     }"
-                    @click="selectSkin(skin)"
                   >
-                    <div class="skin-card-preview">
-                      <img v-if="skin.preview" :src="skin.preview" alt="" />
-                      <!-- 内置皮肤：用 CSS 绘制能体现各自特征的缩略图 -->
-                      <div
-                        v-else-if="skin.pluginId === 'host'"
-                        class="skin-thumb"
-                        :class="`skin-thumb--${skin.id}`"
-                      >
-                        <template v-if="skin.id === 'cover'">
-                          <div class="thumb-cover-art"></div>
-                          <div class="thumb-cover-lines">
-                            <span></span><span></span><span></span>
-                          </div>
-                        </template>
-                        <template v-else-if="skin.id === 'portrait'">
-                          <div class="thumb-portrait-img"></div>
-                          <div class="thumb-portrait-lines"><span></span><span></span></div>
-                        </template>
-                        <template v-else-if="skin.id === 'lyric'">
-                          <div class="thumb-lyric-lines">
-                            <span></span>
-                            <span class="is-current"></span>
-                            <span></span>
-                            <span></span>
-                          </div>
-                        </template>
-                        <template v-else-if="skin.id === 'amll'">
-                          <div class="thumb-amll-lines">
-                            <span></span>
-                            <span class="is-current"></span>
-                            <span></span>
-                          </div>
-                        </template>
+                    <button
+                      type="button"
+                      class="skin-card-main"
+                      :aria-pressed="skin.key === activeSkinKey"
+                      @click="selectSkin(skin)"
+                    >
+                      <div class="skin-card-preview">
+                        <img v-if="skin.preview" :src="skin.preview" alt="" />
+                        <!-- 内置皮肤：用 CSS 绘制能体现各自特征的缩略图 -->
+                        <div
+                          v-else-if="skin.pluginId === 'host'"
+                          class="skin-thumb"
+                          :class="`skin-thumb--${skin.id}`"
+                        >
+                          <template v-if="skin.id === 'cover'">
+                            <div class="thumb-cover-art"></div>
+                            <div class="thumb-cover-lines">
+                              <span></span><span></span><span></span>
+                            </div>
+                          </template>
+                          <template v-else-if="skin.id === 'portrait'">
+                            <div class="thumb-portrait-img"></div>
+                            <div class="thumb-portrait-lines"><span></span><span></span></div>
+                          </template>
+                          <template v-else-if="skin.id === 'lyric'">
+                            <div class="thumb-lyric-lines">
+                              <span></span>
+                              <span class="is-current"></span>
+                              <span></span>
+                              <span></span>
+                            </div>
+                          </template>
+                          <template v-else-if="skin.id === 'amll'">
+                            <div class="thumb-amll-lines">
+                              <span></span>
+                              <span class="is-current"></span>
+                              <span></span>
+                            </div>
+                          </template>
+                          <template v-else-if="skin.id === 'fullCover'">
+                            <div class="thumb-full-cover-lines">
+                              <span></span>
+                              <span></span>
+                              <span></span>
+                            </div>
+                          </template>
+                        </div>
+                        <!-- 插件皮肤：渐变背景 + 音符图标 -->
+                        <div v-else class="skin-card-placeholder" :style="cardStyle(skin, index)">
+                          <Icon :icon="iconMusic" width="26" height="26" class="skin-card-icon" />
+                        </div>
+                        <SelectionBadge v-if="skin.key === activeSkinKey" class="skin-card-check" />
                       </div>
-                      <!-- 插件皮肤：渐变背景 + 音符图标 -->
-                      <div v-else class="skin-card-placeholder" :style="cardStyle(skin, index)">
-                        <Icon :icon="iconMusic" width="26" height="26" class="skin-card-icon" />
+                      <div class="skin-card-title">{{ skinDisplayTitle(skin) }}</div>
+                      <div v-if="!isSkinAvailable(skin)" class="skin-card-unavailable-label">
+                        不可用
                       </div>
-                      <SelectionBadge v-if="skin.key === activeSkinKey" class="skin-card-check" />
-                      <span
-                        v-if="skin.key === activeSkinKey"
-                        class="skin-card-settings selection-mark-surface"
-                        aria-hidden="true"
-                      >
-                        <Icon :icon="iconSettings" width="13" height="13" />
-                      </span>
-                    </div>
-                    <div class="skin-card-title">{{ skinDisplayTitle(skin) }}</div>
-                    <div v-if="!isSkinAvailable(skin)" class="skin-card-unavailable-label">
-                      不可用
-                    </div>
-                  </button>
+                    </button>
+                    <Button
+                      v-if="isSkinAvailable(skin) && hasSkinSettings(skin)"
+                      variant="unstyled"
+                      size="none"
+                      class="skin-card-settings"
+                      :tooltip="`${skinDisplayTitle(skin)}设置`"
+                      @click="openSkinSettings(skin)"
+                    >
+                      <Icon :icon="iconSettings" width="14" height="14" />
+                    </Button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -235,8 +327,8 @@ const cardStyle = (skin: LyricSkin, index: number) => {
 
           <!-- 皮肤设置 -->
           <template v-else>
-            <div v-if="activeSkin?.settings?.component" class="skin-settings-wrap">
-              <LyricSkinSettingsPanel :skin="activeSkin" :key="activeSkin.key" />
+            <div v-if="settingsSkin?.settings?.component" class="skin-settings-wrap">
+              <LyricSkinSettingsPanel :skin="settingsSkin" :key="settingsSkin.key" />
             </div>
             <div v-else class="skin-settings-empty">
               当前皮肤没有可用的自定义设置。
@@ -332,6 +424,26 @@ const cardStyle = (skin: LyricSkin, index: number) => {
 }
 
 /* 换肤面板 */
+.background-style-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 2px 12px;
+}
+
+.background-style-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-text-secondary);
+}
+
+/* Select 的触发器位于子组件内部，scoped 样式需要 :deep 才能命中 */
+.background-style-row :deep(.background-style-select) {
+  width: 160px;
+  flex-shrink: 0;
+}
+
 .skin-groups {
   display: flex;
   flex-direction: column;
@@ -363,25 +475,39 @@ const cardStyle = (skin: LyricSkin, index: number) => {
 
 .skin-card {
   position: relative;
-  display: flex;
-  flex-direction: column;
   min-width: 0;
-  gap: 7px;
-  padding: 10px;
   border-radius: var(--radius-card);
   background: var(--content-panel-bg);
   border: 1px solid transparent;
+}
+
+.skin-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 10px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
   cursor: pointer;
   text-align: left;
 }
 
-.skin-card:focus-visible {
+.skin-card-main:focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: 2px;
 }
 
 .skin-card.unavailable {
   opacity: 0.45;
+}
+
+.skin-card.unavailable .skin-card-main {
   cursor: default;
 }
 
@@ -579,6 +705,36 @@ const cardStyle = (skin: LyricSkin, index: number) => {
   width: 65%;
 }
 
+/* 全屏封面：左封面暖色渐变 + 右侧歌词行（对齐 next 的 fullCover 皮肤卡片） */
+.skin-thumb--fullCover {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 12px;
+  background: linear-gradient(90deg, #bf5838 0%, #101216 100%);
+}
+.thumb-full-cover-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 48%;
+}
+.thumb-full-cover-lines span {
+  height: 4px;
+  border-radius: var(--radius-micro);
+  background: rgba(255, 255, 255, 0.22);
+}
+.thumb-full-cover-lines span:nth-child(1) {
+  width: 80%;
+}
+.thumb-full-cover-lines span:nth-child(2) {
+  width: 55%;
+  background: rgba(255, 255, 255, 0.4);
+}
+.thumb-full-cover-lines span:nth-child(3) {
+  width: 65%;
+}
+
 .skin-card-check {
   position: absolute;
   top: 8px;
@@ -587,28 +743,27 @@ const cardStyle = (skin: LyricSkin, index: number) => {
   transition: opacity 0.15s ease;
 }
 
-/* 已选中皮肤卡片：hover 时显示设置图标，提示再次点击可进入设置 */
+/* 皮肤卡片标题行右侧的设置按钮：有设置项的皮肤常驻显示 */
 .skin-card-settings {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  right: 6px;
+  bottom: 7px;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border-radius: var(--radius-detail);
-  z-index: 1;
-  opacity: 0;
-  transition: opacity 0.15s ease;
+  color: var(--color-text-secondary);
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease;
 }
 
-.skin-card.active:hover .skin-card-check {
-  opacity: 0;
-}
-
-.skin-card.active:hover .skin-card-settings {
-  opacity: 1;
+.skin-card-settings:hover {
+  color: var(--color-text-main);
+  background: var(--control-hover-bg);
 }
 
 .skin-card-title {
@@ -618,6 +773,10 @@ const cardStyle = (skin: LyricSkin, index: number) => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.skin-card.has-settings .skin-card-title {
+  padding-right: 22px;
 }
 
 .skin-card-unavailable-label {

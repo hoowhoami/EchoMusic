@@ -33,6 +33,7 @@ pub(super) fn open_with_route(
         match HttpAudioSource::new_with_options_and_cancel_flag(
             url,
             HttpAudioSourceOptions {
+                startup_budget: options.startup_budget.clone(),
                 connect_timeout: connect_timeout(options.network_timeout),
                 recv_timeout: options.network_timeout,
                 proxy_url: proxy_url.clone(),

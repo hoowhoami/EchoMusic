@@ -529,6 +529,43 @@ test('round14: vinyl observer binds after a late element and ignores stopped cal
   assert.deepEqual(f.observers[1].nodes, []);
 });
 
+test('round14: FM page follows accepted next intent and rolls back on failure', async (t) => {
+  const f = pageFixture(t);
+  const current = song('current');
+  const next = song('next');
+  const third = song('third');
+  const fourth = song('fourth');
+  f.pending(false);
+  f.playlist.playbackQueues[0].songs = [current];
+  f.playlist.playbackQueues[0].currentTrackId = 'current';
+  f.playlist.personalFmBuffer = [next, third, fourth];
+  await flush();
+  assert.equal(f.view.personalFmCurrentDisc.value.id, 'current');
+  assert.deepEqual(
+    f.view.personalFmDiscs.value.map((disc) => disc.track?.id),
+    ['current', 'next', 'third', 'fourth'],
+  );
+
+  // 下一首请求被播放器接受后，队列提交前页面就立即响应，唱片顺序同步前移。
+  f.player.lastError = null;
+  f.player.currentTrackId = 'next';
+  await flush();
+  assert.equal(f.view.personalFmCurrentDisc.value.id, 'next');
+  assert.deepEqual(
+    f.view.personalFmDiscs.value.map((disc) => disc.track?.id),
+    ['next', 'third', 'fourth', 'current'],
+  );
+
+  // 起播失败时撤销切歌意图，回退到队列已提交的当前曲目。
+  f.player.lastError = 'playback-failed';
+  await flush();
+  assert.equal(f.view.personalFmCurrentDisc.value.id, 'current');
+  assert.deepEqual(
+    f.view.personalFmDiscs.value.map((disc) => disc.track?.id),
+    ['current', 'next', 'third', 'fourth'],
+  );
+});
+
 test('round14: cancelled FM start cannot activate a queue or reuse its flight', async (t) => {
   const old = deferred(),
     current = deferred();

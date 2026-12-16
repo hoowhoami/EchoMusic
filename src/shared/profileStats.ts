@@ -85,3 +85,34 @@ export function getGradeProgress(detail: Record<string, unknown>) {
     percent: available ? Math.min(100, (current / target) * 100) : 0,
   };
 }
+
+/**
+ * Next 个人中心「听歌成长」进度口径：以当前等级最低听歌值（p_grade_point）为起点，
+ * 在 [p_grade_point, p_next_grade_point] 区间内归一化；与旧版整值/目标值比例区分。
+ */
+export function getListeningGrowthProgress(detail: Record<string, unknown>) {
+  const grade = nonNegativeNumber(detail.p_grade);
+  const current = nonNegativeNumber(detail.p_current_point);
+  const start = nonNegativeNumber(detail.p_grade_point) ?? 0;
+  const nextGrade = nonNegativeNumber(detail.p_next_grade);
+  const target = nonNegativeNumber(detail.p_next_grade_point);
+  const progressKnown = current !== null && nextGrade !== null && target !== null;
+  const available = progressKnown && nextGrade > (grade ?? 0) && target > 0;
+  let progress = 0;
+  if (available && target > start) {
+    const points = Math.max(current, start);
+    progress = Math.min(1, Math.max(0, (points - start) / (target - start)));
+  }
+  return {
+    grade,
+    gradeKnown: grade !== null,
+    nextGrade,
+    current,
+    start,
+    target,
+    progressKnown,
+    available,
+    progress,
+    remaining: available ? Math.max(0, target - current) : null,
+  };
+}

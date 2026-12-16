@@ -11,6 +11,9 @@ pub mod http;
 pub mod http_resource;
 
 #[cfg(feature = "http")]
+pub mod http_startup;
+
+#[cfg(feature = "http")]
 pub(crate) mod doh;
 
 #[cfg(feature = "http")]

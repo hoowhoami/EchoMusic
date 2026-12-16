@@ -3,7 +3,7 @@ import Tooltip from '@/components/ui/Tooltip.vue';
 import { vTooltip } from '@/components/ui/tooltip';
 import { computed } from 'vue';
 import PluginCardOrigin from './PluginCardOrigin.vue';
-import { getPluginSourceName } from '../../../shared/pluginSource';
+import { getMarketplacePluginSourceNames } from '../../../shared/pluginSource';
 
 import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
@@ -37,6 +37,14 @@ const props = defineProps<{
 }>();
 
 const displayTags = computed(() => [...new Set([...props.plugin.tags, ...props.featureTags])]);
+
+// 来源展示全部提供该 ID 的源名（按源优先级）；存在来源冲突时附加冲突说明
+const sourceName = computed(() => getMarketplacePluginSourceNames(props.plugin).join('、'));
+const sourceDescription = computed(() =>
+  props.plugin.sourceConflict && props.plugin.sourceConflictMessage
+    ? `${sourceName.value}\n${props.plugin.sourceConflictMessage}`
+    : '',
+);
 
 // 仅在声明了部分平台时展示平台标签；未声明或全平台支持时无需提示
 const platformTag = computed(() => {
@@ -142,7 +150,9 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
     <div class="plugin-card-details">
       <PluginCardOrigin
         :id="plugin.id"
-        :source-name="getPluginSourceName(plugin.sourceName, plugin.sourceUrl)"
+        :source-name="sourceName"
+        :source-conflict="Boolean(plugin.sourceConflict)"
+        :source-description="sourceDescription"
       />
       <div class="marketplace-stats">
         <span v-tooltip="'安装和更新总量'" class="marketplace-stat-item">
@@ -196,7 +206,7 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
         @click="emit('install', plugin)"
       >
         <Icon
-          v-if="plugin.installed && !plugin.updateAvailable"
+          v-if="plugin.installed && !plugin.updateAvailable && !plugin.replacementAvailable"
           :icon="iconCheck"
           width="14"
           height="14"

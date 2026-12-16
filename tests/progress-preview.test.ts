@@ -151,3 +151,44 @@ test('按 reka-ui contain 对齐换算：拇指两端各内缩半个拇指宽', 
     else globals.getComputedStyle = originalGetComputedStyle;
   }
 });
+
+test('歌词吸附：悬停与拖动都把预览时间/行换成吸附目标，拖动锚点跟随吸附后的拇指', () => {
+  const duration = ref(100);
+  const anchorSource = ref<HTMLElement | null>(createAnchor(100, 200));
+  const pendingSeekTime = ref<number | null>(null);
+  const isDragging = ref(false);
+  const snapEnabled = ref(true);
+  const preview = useProgressPreview({
+    anchorSource,
+    getDuration: () => duration.value,
+    pendingSeekTime,
+    isDragging,
+    resolveSnap: (time) =>
+      snapEnabled.value && time > 10 && time < 40 ? { time: 20, row: 2 } : null,
+  });
+
+  // 悬停 25% → 原始 25s，吸附到 20s；提示卡仍以指针为锚
+  preview.handlePointerEnter(pointer(150));
+  assert.equal(preview.previewTime.value, 20);
+  assert.equal(preview.previewRow.value, 2);
+  assert.equal(preview.previewPercent.value, 0.2);
+  assert.equal(preview.previewAnchorX.value, 150);
+
+  // 拖动到原始 25s → 吸附到 20s；锚点换到按拇指行程换算的吸附位置
+  isDragging.value = true;
+  pendingSeekTime.value = 25;
+  assert.equal(preview.previewTime.value, 20);
+  assert.equal(preview.previewRow.value, 2);
+  assert.equal(preview.previewAnchorX.value, 100 + 0.2 * 200);
+
+  // 吸附关闭或未命中时回到原始时间与指针锚点
+  snapEnabled.value = false;
+  assert.equal(preview.previewTime.value, 25);
+  assert.equal(preview.previewRow.value, -1);
+  assert.equal(preview.previewAnchorX.value, 150);
+  snapEnabled.value = true;
+  pendingSeekTime.value = 60;
+  assert.equal(preview.previewTime.value, 60);
+  assert.equal(preview.previewRow.value, -1);
+  assert.equal(preview.previewAnchorX.value, 150);
+});

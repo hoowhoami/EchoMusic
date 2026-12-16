@@ -13,6 +13,9 @@ import MiniLyricPanel from './MiniLyricPanel.vue';
 import { useVirtualList } from '@/composables/useVirtualList';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
+import { useSnappedSeek } from '@/composables/useSnappedSeek';
+import { isLyricLineFiltered } from '@/utils/lyricFilter';
+import { resolveLyricSnapTargetMs } from '@/utils/lyricSnap';
 import {
   iconHeart,
   iconHeartFilled,
@@ -80,7 +83,27 @@ const shellDirectionHold = ref<MiniPlayerExpandDirection | null>(null);
 const isPreparingExpand = ref(false);
 const preparingExpandedMode = ref<'queue' | 'lyric' | null>(null);
 const isHovered = ref(false);
+
+// 进度条歌词吸附：Mini 窗口不挂主窗口的 store，开关 / 过滤配置随歌词快照下发。
+const resolveMiniLyricSnap = (timeSeconds: number) => {
+  const currentLyric = lyric.value;
+  if (!currentLyric?.snapToLyric) return null;
+  const durationMs = Math.round(Number(playback.value?.duration ?? 0) * 1000);
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const positionMs = Math.round(Number(timeSeconds) * 1000);
+  if (!Number.isFinite(positionMs)) return null;
+  const filterEnabled = Boolean(currentLyric.filterEnabled);
+  const filterPattern = String(currentLyric.filterPattern ?? '');
+  const filter = { enabled: filterEnabled, pattern: filterPattern };
+  const target = resolveLyricSnapTargetMs(currentLyric.lines, positionMs, durationMs, {
+    key: `${filterEnabled ? '1' : '0'}\u0000${filterEnabled ? filterPattern : ''}`,
+    isFiltered: (line) => isLyricLineFiltered(line, filter),
+  });
+  return target ? { time: target.timeMs / 1000, row: target.row } : null;
+};
+
 const {
+  pendingSeekTime,
   isDragging: isDraggingSeek,
   progressValue,
   handleStart: handleSeekStart,
@@ -91,6 +114,22 @@ const {
 } = useDeferredSeek({
   getCurrentTime: () => playback.value?.currentTime ?? 0,
   seek: commitMiniSeek,
+});
+
+// 拖动且命中歌词句首时，滑块的已播填充与拇指一起吸附到目标句首（与 Next 的 horizontalPosition 一致）。
+const {
+  sliderValue: miniProgressSliderValue,
+  commit: handleSeekCommitWithSnap,
+  pointerUp: handleSeekPointerUp,
+} = useSnappedSeek({
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
+  progressValue,
+  resolveSnap: resolveMiniLyricSnap,
+  snapEnabled: () => Boolean(lyric.value?.snapToLyric),
+  canCommit: () => (playback.value?.duration ?? 0) > 0,
+  handleCommit: handleSeekCommit,
+  handleEnd: handleSeekEnd,
 });
 const isVolumeOpen = ref(false);
 const isDraggingVolume = ref(false);
@@ -331,6 +370,10 @@ const shouldApplyLyricSnapshot = (
   if (nextLyric.currentIndex !== currentLyric.currentIndex) return true;
   if (nextLyric.timeOffset !== currentLyric.timeOffset) return true;
   if (nextLyric.desktopLyricEnabled !== currentLyric.desktopLyricEnabled) return true;
+  if (Boolean(nextLyric.snapToLyric) !== Boolean(currentLyric.snapToLyric)) return true;
+  if (Boolean(nextLyric.filterEnabled) !== Boolean(currentLyric.filterEnabled)) return true;
+  if (String(nextLyric.filterPattern ?? '') !== String(currentLyric.filterPattern ?? ''))
+    return true;
   if (isTransientEmptySameTrack) return false;
   if (nextLyric.wantTranslation !== currentLyric.wantTranslation) return true;
   if (nextLyric.wantRomanization !== currentLyric.wantRomanization) return true;
@@ -1056,7 +1099,7 @@ onUnmounted(() => {
         <SliderRoot
           v-else
           class="mini-progress echo-slider echo-slider-progress no-drag"
-          :model-value="progressValue"
+          :model-value="miniProgressSliderValue"
           :max="playback?.duration || 100"
           :step="0.1"
           :disabled="!playback || playback.duration <= 0"
@@ -1065,8 +1108,8 @@ onUnmounted(() => {
           :aria-label="progressAriaLabel"
           @pointerdown.capture="handleSeekStart"
           @update:model-value="handleSeekUpdate"
-          @value-commit="handleSeekCommit"
-          @pointerup="handleSeekEnd"
+          @value-commit="handleSeekCommitWithSnap"
+          @pointerup="handleSeekPointerUp"
           @pointercancel="handleSeekCancel"
         >
           <SliderTrack class="echo-slider-track">

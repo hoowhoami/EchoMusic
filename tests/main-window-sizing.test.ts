@@ -42,7 +42,7 @@ test('Windows 1080p at 150% and 4K at 300% fit the logical work area', () => {
 test('Wayland omits coordinates and does not infer a monitor from saved positions', () => {
   const result = resolveWaylandWindowSize({ x: -700, y: 100, width: 1400, height: 900 });
   assert.deepEqual(result.bounds, { width: 1400, height: 900 });
-  assert.equal(result.minWidth, 1100);
+  assert.equal(result.minWidth, 600);
   assert.equal(result.minHeight, 650);
   assert.deepEqual(
     resolveWaylandWindowSize({ width: Infinity, height: -1 }).bounds,
@@ -53,6 +53,7 @@ test('Wayland omits coordinates and does not infer a monitor from saved position
 test('default size is centered and remember-disabled callers ignore all saved state', () => {
   const result = resolveMainWindowPlacement(null, [primary], 1);
   assert.deepEqual(result.bounds, { x: 385, y: 177, ...MAIN_WINDOW_DEFAULT_SIZE });
+  assert.equal(result.minWidth, 600);
   assert.equal(result.minHeight, 650);
 });
 test('invalid persisted numbers never reach native geometry APIs', () => {
@@ -74,14 +75,35 @@ test('removed monitor recenters on the primary and clamps oversized bounds', () 
   const saved = { x: -2500, y: 20, width: 2000, height: 1400 };
   assert.deepEqual(resolveMainWindowPlacement(saved, [primary], 1).bounds, primary.workArea);
 });
-test('small target displays cap BOTH minimum dimensions without a percentage heuristic', () => {
-  const tiny = display(2, 1920, 0, 1024, 600);
+test('portrait 1920x1080 at 125% fits its 864 DIP work area instead of forcing a wider minimum', () => {
+  // 1920×1080 竖屏在 125% 缩放下可用区宽度为 1080 / 1.25 = 864 DIP
+  const portrait = display(1, 0, 0, 864, 1536);
   const result = resolveMainWindowPlacement(
-    { x: 1920, y: 0, width: 1024, height: 600 },
+    { x: 0, y: 0, width: 1150, height: 750 },
+    [portrait],
+    1,
+  );
+  assert.equal(result.bounds.width, 864);
+  assert.equal(result.minWidth, 600);
+  assert.ok(result.minWidth <= portrait.workArea.width);
+});
+
+test('minimum width is capped by the work area of the display the window occupies', () => {
+  const narrow = display(2, 1920, 0, 360, 1200);
+  const saved = { x: 1920, y: 0, width: 1000, height: 1000 };
+  const result = resolveMainWindowPlacement(saved, [primary, narrow], 1);
+  assert.equal(result.bounds.width, 1000);
+  assert.equal(result.minWidth, 360);
+});
+
+test('small target displays cap BOTH minimum dimensions without a percentage heuristic', () => {
+  const tiny = display(2, 1920, 0, 360, 600);
+  const result = resolveMainWindowPlacement(
+    { x: 1920, y: 0, width: 360, height: 600 },
     [primary, tiny],
     1,
   );
-  assert.equal(result.minWidth, 1024);
+  assert.equal(result.minWidth, 360);
   assert.equal(result.minHeight, 600);
   assert.deepEqual(result.bounds, tiny.workArea);
 });

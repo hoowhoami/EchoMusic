@@ -31,10 +31,13 @@ async function setup({
   startMinimized = false,
   isMaximized = false,
   finishStartup = true,
+  isPackaged = false,
+  autoLaunch = false,
 } = {}) {
   const events = [];
   const timers = new Map();
   const listeners = new Map();
+  const loginItemCalls = [];
   let timerId = 0;
   let activeMode = 'main';
   let quitCalls = 0;
@@ -50,9 +53,14 @@ async function setup({
     windowState: { width: 1150, height: 750, isMaximized },
     windowZoomLevel: 0,
     startMinimized,
+    autoLaunch,
   };
   const app = Object.assign(new EventEmitter(), {
-    setLoginItemSettings: noop,
+    isPackaged,
+    setLoginItemSettings: (options) => {
+      // 跨 vm 传入的对象原型不同，复制成宿主对象后再断言
+      loginItemCalls.push({ ...options, ...(options.args ? { args: [...options.args] } : {}) });
+    },
     focus: noop,
     quit() {
       quitCalls++;
@@ -148,6 +156,7 @@ async function setup({
     '../windowBackgroundThrottling': throttling,
     './windowBackgroundThrottling': throttling,
     'node:os': { release: () => '25.0.0' },
+    '../../shared/system': { AUTO_START_ARG: '--autostart' },
     // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
@@ -274,7 +283,11 @@ async function setup({
     background,
     fullscreen,
     saved,
+    loginItemCalls,
     mounted,
+    setAutoLaunch(value) {
+      listeners.get('update-auto-launch')({}, value);
+    },
     statePersistenceEnabled: () => stateOptions.enabled(),
     get quitCalls() {
       return quitCalls;
@@ -592,6 +605,7 @@ test('plugin host show-on-top explicitly raises and waits for main window presen
   const modules = {
     electron: {},
     'node:os': { release: () => '25.0.0' },
+    '../../shared/system': { AUTO_START_ARG: '--autostart' },
     // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
@@ -800,4 +814,41 @@ test('closing during startup cancels automatic presentation and a pending restor
   await restoring;
   assert.equal(e.win.isVisible(), false);
   assert.equal(e.events.includes('window:show'), false);
+});
+
+test('packaged Windows login item uses --autostart on startup sync and update-auto-launch', async () => {
+  const e = await setup({ platform: 'win32', isPackaged: true, autoLaunch: true });
+  assert.deepEqual(e.loginItemCalls, [{ openAtLogin: true, args: ['--autostart'] }]);
+
+  e.setAutoLaunch(false);
+  assert.equal(e.saved.autoLaunch, false);
+  assert.deepEqual(e.loginItemCalls, [
+    { openAtLogin: true, args: ['--autostart'] },
+    { openAtLogin: false, args: ['--autostart'] },
+  ]);
+
+  e.setAutoLaunch(true);
+  assert.equal(e.saved.autoLaunch, true);
+  assert.deepEqual(e.loginItemCalls[2], {
+    openAtLogin: true,
+    args: ['--autostart'],
+  });
+});
+
+test('packaged macOS login item is registered without the Windows-only argument', async () => {
+  const e = await setup({ platform: 'darwin', isPackaged: true, autoLaunch: true });
+  assert.deepEqual(e.loginItemCalls, [{ openAtLogin: true }]);
+
+  e.setAutoLaunch(false);
+  assert.equal(e.saved.autoLaunch, false);
+  assert.deepEqual(e.loginItemCalls, [{ openAtLogin: true }, { openAtLogin: false }]);
+});
+
+test('unpackaged Windows dev run persists auto-launch preference without registering login items', async () => {
+  const e = await setup({ platform: 'win32', isPackaged: false, autoLaunch: true });
+  assert.deepEqual(e.loginItemCalls, []);
+
+  e.setAutoLaunch(false);
+  assert.equal(e.saved.autoLaunch, false);
+  assert.deepEqual(e.loginItemCalls, []);
 });

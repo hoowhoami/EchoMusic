@@ -10,6 +10,7 @@ import {
   HOST_SKIN_KEYS,
   LYRIC_SKIN_AMLL_DEFAULTS,
   LYRIC_SKIN_COVER_DEFAULTS,
+  LYRIC_SKIN_FULL_COVER_DEFAULTS,
   LYRIC_SKIN_LYRIC_DEFAULTS,
   LYRIC_SKIN_PORTRAIT_DEFAULTS,
 } from './skins/config';
@@ -17,9 +18,12 @@ import {
 /**
  * Apple Music（AMLL）皮肤采用异步组件：只有当该皮肤被使用时才加载
  * 其依赖的 AMLL / Pixi 代码，避免拖慢启动与常驻内存。
+ * 全屏封面基于同一套 AMLL 引擎独立成皮肤，同样按需加载。
  */
 const amllMode = defineAsyncComponent(() => import('./AmllMode.vue'));
 const amllSettings = defineAsyncComponent(() => import('./skins/AmllSkinSettings.vue'));
+const fullCoverMode = defineAsyncComponent(() => import('./FullCoverMode.vue'));
+const fullCoverSettings = defineAsyncComponent(() => import('./skins/FullCoverSkinSettings.vue'));
 
 const validateAmllSettings = (values: Record<string, unknown>) => {
   const align = Number(values.alignPosition);
@@ -90,6 +94,21 @@ export const builtinLyricSkins: BuiltinLyricSkin[] = [
       defaults: LYRIC_SKIN_AMLL_DEFAULTS,
       validate: validateAmllSettings,
       component: amllSettings,
+    },
+  },
+  {
+    pluginId: 'host',
+    id: 'fullCover',
+    key: HOST_SKIN_KEYS.fullCover,
+    title: '全屏封面',
+    component: fullCoverMode,
+    titlebar: 'host',
+    tools: 'host',
+    category: 'effect',
+    settings: {
+      defaults: LYRIC_SKIN_FULL_COVER_DEFAULTS,
+      validate: validateAmllSettings,
+      component: fullCoverSettings,
     },
   },
 ];

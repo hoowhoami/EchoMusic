@@ -35,6 +35,7 @@ export type SavedAccount = Pick<
 const GRADE_DETAIL_KEYS = [
   'd_sec',
   'p_grade',
+  'p_speed',
   'p_current_point',
   'p_grade_point',
   'p_next_grade',

@@ -46,6 +46,18 @@ const createApi = () => {
   };
 };
 
+const loadSharedBackground = () => {
+  const module = { exports: {} };
+  const source = transformSync(
+    readFileSync(new URL('../src/shared/lyricPageBackground.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  ).code;
+  new Function('module', 'exports', 'require', source)(module, module.exports, (id) => {
+    throw new Error('Unexpected dependency: ' + id);
+  });
+  return module.exports;
+};
+
 const loadSync = (stores, api) => {
   const module = { exports: {} };
   const source = transformSync(
@@ -66,6 +78,7 @@ const loadSync = (stores, api) => {
         globalOffsetMs: Number(globalOffsetMs) || 0,
       }),
     },
+    '../../shared/lyricPageBackground': loadSharedBackground(),
   };
   globalThis.window = { electron: { nowPlaying: api } };
   new Function('module', 'exports', 'require', source)(module, module.exports, (id) => {

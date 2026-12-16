@@ -1,5 +1,4 @@
 import type { PlayerState, ResumeClaim, ResumePosition } from './state';
-import type { PlayMode } from '../../types';
 import { HISTORY_MAX_ENTRIES } from '@/utils/historyLimits';
 
 /**
@@ -46,7 +45,6 @@ export type ResumeState = Pick<
 };
 
 export interface ResumeEntryContext {
-  playMode?: PlayMode;
   albumId?: string | number | null;
   /** 当前曲目的歌手 id，用来校验歌手页的归属。 */
   artistIds?: readonly (string | number | null | undefined)[];
@@ -188,11 +186,11 @@ const scopeOwnsTrack = (
 };
 
 export const resolveResumeEntry = (state: ResumeState, context: ResumeEntryContext): string => {
-  // 随机播放不认领任何桶：乱序跳着听不构成「在听这张专辑 / 这本书」。
-  if (context.playMode === 'random') return RESUME_SINGLE_ENTRY;
   // 只有详情页点播会带认领标记（队列上的 resumeScope）：搜索、收藏、歌词搜索、
   // 歌词行双击、推荐、历史这些入口起播的队列没有归属，哪怕这一首恰好属于某张专辑，
   // 也一律记单曲线，否则卡片上原来的记录会被别处的播放顶掉。
+  // 播放模式（顺序/随机）不参与判定：认领来的曲目只要确实属于该详情页（归属校验
+  // scopeOwnsTrack 通过）就记桶线，随机播放不应让详情页的续播记录全部失效。
   const claim = context.claim ?? state.resumeClaim ?? null;
   if (claim && scopeOwnsTrack(claim, context)) {
     return scopeEntry(claim.kind, claim.id);

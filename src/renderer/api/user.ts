@@ -273,6 +273,25 @@ export function getBatchUnionVipinfo(useridlist: Array<string | number>) {
 }
 
 /**
+ * 概念版听歌等级榜（全球年榜 rank_type=2 / 省月榜=3 / 市周榜=4）。
+ */
+export interface ConceptListeningRankParams {
+  rankType: 2 | 3 | 4;
+  page?: number;
+  pageSize?: number;
+}
+
+export function getConceptListeningRank(params: ConceptListeningRankParams) {
+  return request.get('/youth/listen/level/rank', {
+    params: {
+      rank_type: params.rankType,
+      page: params.page ?? 1,
+      page_size: params.pageSize ?? 30,
+    },
+  });
+}
+
+/**
  * 获取当前账号好友列表。
  */
 export function getUserFriends() {
@@ -399,7 +418,55 @@ export function getServerNow() {
 }
 
 /**
- * 上传播放历史
+ * 获取概念版云端听歌历史（分页游标 bp 为空时从最新记录开始拉取）
+ */
+export function getYouthPlayHistory(bp?: string) {
+  return request.get('/youth/playhistory/get', {
+    params: bp ? { bp } : undefined,
+  });
+}
+
+/**
+ * 起播后立即上传一次概念版云端听歌历史
+ * @param songId 曲库 mxid（专辑音乐 id）
+ * @param playedAt 播放时间（秒级时间戳）
+ */
+export function uploadYouthPlayHistory(songId: number | string, playedAt: number) {
+  return request.post('/youth/playhistory/upload', {
+    songs: [{ mxid: Number(songId), ot: playedAt, pc: 1, op: 1 }],
+  });
+}
+
+/**
+ * 从云端播放历史移除记录（op=0 墓碑日志），单批最多 100 首
+ * @param songIds 要移除的曲库 mxid 列表
+ * @param operatedAt 操作时间（秒级时间戳，同一批命令共用）
+ */
+export function removeYouthPlayHistory(songIds: Array<number | string>, operatedAt: number) {
+  return request.post('/youth/playhistory/upload', {
+    songs: songIds.map((songId) => ({ mxid: Number(songId), ot: operatedAt, pc: 1, op: 0 })),
+  });
+}
+
+/**
+ * 获取概念版听歌排行
+ * @param type 0=最近一周榜，1=累计总榜
+ */
+export function getYouthListenRank(type: 0 | 1) {
+  return request.get('/youth/listen/rank', {
+    params: { type },
+  });
+}
+
+/**
+ * 获取概念版听歌排行总数与封面
+ */
+export function getYouthListenRankTotal() {
+  return request.get('/youth/listen/rank/total');
+}
+
+/**
+ * 上传播放历史（旧版接口，保留兼容）
  * @param mixSongId 歌曲 mixSongId
  */
 export function uploadPlayHistory(mxid: number | string) {
@@ -508,63 +575,6 @@ export async function deleteCloudSongs(targets: DeleteCloudSongTarget[]) {
     throw new Error(String(body.msg || `删除失败（error_code=${errorCode}）`));
   }
   return response;
-}
-
-const normalizeCloudUploadSongId = (value: unknown): string | number => {
-  const text = String(value ?? '').trim();
-  if (!/^\d+$/.test(text)) return 0;
-  return /^0+$/.test(text) ? 0 : text;
-};
-
-/**
- * 上传音乐文件到用户云盘（二进制 body，支持分片上传与秒传）
- * @param data 文件二进制内容（Uint8Array / ArrayBuffer）
- * @param options 文件信息
- */
-export async function uploadToCloud(
-  data: Uint8Array | ArrayBuffer,
-  options: {
-    name: string;
-    extendname?: string;
-    authorName?: string;
-    audioId?: string | number;
-    albumAudioId?: string | number;
-  },
-) {
-  const extendname = options.extendname || options.name.split('.').pop()?.toLowerCase() || 'mp3';
-  const baseName = options.name.replace(/\.[^.]+$/, '');
-  const audioId = normalizeCloudUploadSongId(options.audioId);
-  const albumAudioId = normalizeCloudUploadSongId(options.albumAudioId);
-  try {
-    const res = await request.post('/user/cloud/upload', data, {
-      params: {
-        extendname,
-        name: baseName,
-        ...(options.authorName ? { author_name: options.authorName } : {}),
-        audio_id: audioId,
-        album_audio_id: albumAudioId,
-      },
-    });
-    // 上游可能返回 HTTP 200 但业务失败（error_code 非 0 / status 非 1），需主动抛错
-    const body = res as { error_code?: number | string; status?: number; msg?: string } | null;
-    const errorCode = Number(body?.error_code ?? 0);
-    if (body && (errorCode !== 0 || Number(body.status ?? 1) !== 1)) {
-      const err = new Error(body?.msg || `上传失败（error_code=${errorCode}）`);
-      (err as any).response = res;
-      throw err;
-    }
-
-    return res;
-  } catch (error: any) {
-    // 后端业务失败时 status=500 且 body 携带 msg，转换为可读错误
-    const msg = error?.response?.body?.msg;
-    if (msg) {
-      const err = new Error(String(msg));
-      (err as any).response = error?.response;
-      throw err;
-    }
-    throw error;
-  }
 }
 
 /**

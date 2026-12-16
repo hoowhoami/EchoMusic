@@ -125,11 +125,13 @@ const measureMenuWidth = () => {
     (width, option) => Math.max(width, context.measureText(option.label).width),
     0,
   );
-  // Reserve padding and a stable checkmark column, but don't let one device name
-  // create an excessively wide menu. CSS further constrains it to the viewport.
+  // 菜单宽度预留：内容左右内边距 12 + 选项左右内边距 20 + 勾选列与间距 22
+  // + 滚动条宽度 8 + 少量余量，避免选项滚动时文字被省略号截断；
+  // 同时不允许单个超长选项把菜单撑得过宽，CSS 会再按视口做约束。
+  const MENU_EXTRA_WIDTH = 72;
   menuWidth.value = Math.min(
     480,
-    Math.max(trigger.getBoundingClientRect().width, Math.ceil(textWidth) + 60),
+    Math.max(trigger.getBoundingClientRect().width, Math.ceil(textWidth) + MENU_EXTRA_WIDTH),
   );
 };
 watch(

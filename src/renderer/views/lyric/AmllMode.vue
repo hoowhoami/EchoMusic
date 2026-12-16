@@ -19,6 +19,7 @@ import {
   HOST_SKIN_KEYS,
   LYRIC_SKIN_AMLL_DEFAULTS,
   resolveLyricSkinColor,
+  type LyricSkinConfigAmll,
 } from './skins/config';
 import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { buildAmllLyricLines } from './amll/convertLyrics';
@@ -26,11 +27,19 @@ import { buildAmllHostStyle } from './amll/hostStyle';
 import { afterPaint } from '@/utils/afterPaint';
 import LyricScroller from './LyricScroller.vue';
 
+const props = defineProps<{
+  /** 动态壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
+  colorOverride?: string;
+}>();
+
 const lyricStore = useLyricStore();
 const playerStore = usePlayerStore();
 const settingStore = useSettingStore();
 const { currentTrack } = usePlayerControls();
-const { settings } = useLyricSkin(HOST_SKIN_KEYS.amll, LYRIC_SKIN_AMLL_DEFAULTS);
+const { settings } = useLyricSkin<LyricSkinConfigAmll>(
+  HOST_SKIN_KEYS.amll,
+  LYRIC_SKIN_AMLL_DEFAULTS,
+);
 
 // 与 LyricScroller 共用的全局歌词过滤配置
 const lyricFilterConfig = computed(() => ({
@@ -368,11 +377,6 @@ watch(
   },
 );
 
-const props = defineProps<{
-  /** 动态壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
-  colorOverride?: string;
-}>();
-
 const lyricIsDark = useLyricPageIsDark();
 // 壁纸配色命中时用它当歌词文字色，否则沿用皮肤设置。
 const textColorOverride = computed(() => props.colorOverride?.trim() ?? '');
@@ -405,6 +409,7 @@ const playerAreaStyle = computed(() => ({
 </script>
 
 <template>
+  <!-- Apple Music 原版：左侧封面 + 歌曲信息（复刻 Apple Music 歌词页结构），右侧 AMLL 歌词引擎 -->
   <div class="amll-mode">
     <!-- 左侧：封面 + 歌曲信息（复刻 Apple Music 歌词页结构） -->
     <section class="amll-side">

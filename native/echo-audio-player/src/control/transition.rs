@@ -334,7 +334,7 @@ fn ensure_tail_analysis(
             return Ok(tail.clone());
         }
     }
-    let mut decoder = open_decoder_with_interrupt(
+    let mut decoder = open_decoder_for_preparation(
         url.to_string(),
         audio_stream_ordinal,
         None,
@@ -355,7 +355,7 @@ fn ensure_tail_analysis(
             }
             // Retry with a fresh reader and the short (silence-only) window: enough for a
             // trim-correct hand-off even when the long window cannot be decoded.
-            let mut retry = open_decoder_with_interrupt(
+            let mut retry = open_decoder_for_preparation(
                 url.to_string(),
                 audio_stream_ordinal,
                 None,
@@ -421,7 +421,7 @@ pub(crate) fn prepare_transition_audio(
         if inputs.interrupt.is_cancelled() {
             return Err("next source preparation cancelled".to_string());
         }
-        open_decoder_with_interrupt(
+        open_decoder_for_preparation(
             inputs.next_url.to_string(),
             inputs.next_audio_stream_ordinal,
             Some(sample_rate),
@@ -504,7 +504,7 @@ fn plan_prepared_transition(
         let duration_secs = match inputs.current_duration_secs {
             Some(duration) if duration.is_finite() && duration > 0.0 => duration,
             _ => {
-                let current = open_decoder_with_interrupt(
+                let current = open_decoder_for_preparation(
                     current_url.to_string(),
                     inputs.current_audio_stream_ordinal,
                     None,

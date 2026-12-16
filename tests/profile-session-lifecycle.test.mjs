@@ -33,6 +33,15 @@ new Function(
     { loader: 'ts', format: 'cjs' },
   ).code,
 )(vipModule, vipModule.exports);
+const listeningRankModule = { exports: {} };
+new Function(
+  'module',
+  'exports',
+  transformSync(
+    readFileSync(new URL('../src/renderer/utils/listeningRank.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  ).code,
+)(listeningRankModule, listeningRankModule.exports);
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((a, b) => {
@@ -97,6 +106,8 @@ function fixture(t) {
     calls.push(['del', params]);
     return { status: 1 };
   };
+  api.getBatchUnionVipinfo = async () => ({ status: 1, data: { busi_vip: {} } });
+  api.getConceptListeningRank = async () => ({ status: 1, data: { rank_list: [] } });
   const deps = {
     '@/components/ui/tooltip': { vTooltip: {} },
     vue: { ...vue, onMounted() {}, onUnmounted: (fn) => unmounts.push(fn) },
@@ -104,6 +115,7 @@ function fixture(t) {
     '@/utils/watchUserSession': userSessionWatch,
     '@/utils/userSession': sessionModule.exports,
     '@/utils/accountVip': vipModule.exports,
+    '@/utils/listeningRank': listeningRankModule.exports,
     '@/utils/userIdentity': userIdentity,
     '@/stores/user': { useUserStore: () => user },
     '@/stores/loginDevices': { useLoginDeviceStore: () => devices },
@@ -123,6 +135,17 @@ function fixture(t) {
     '../../shared/birthday': { formatBirthdayForInput: (x) => x ?? '' },
     '../../shared/profileStats': {
       getGradeProgress: () => ({}),
+      getListeningGrowthProgress: () => ({
+        grade: null,
+        gradeKnown: false,
+        available: false,
+        progressKnown: false,
+        progress: 0,
+        remaining: null,
+        current: null,
+        target: null,
+        nextGrade: null,
+      }),
       formatListeningDuration: () => '',
       formatAccountAge: () => '',
     },
@@ -189,7 +212,14 @@ function fixture(t) {
   };
 }
 
-test('membership badges distinguish deluxe from super and react to refreshed VIP data', (t) => {
+const membershipCard = (view, kind) =>
+  view.profileMembershipCards.value.find((card) => card.kind === kind);
+const batchVipResponse = (userId, rows) => ({
+  status: 1,
+  data: { busi_vip: { [String(userId)]: rows } },
+});
+
+test('membership cards distinguish deluxe from super and react to refreshed VIP data', (t) => {
   const f = fixture(t);
   f.user.info.extendsInfo.vip = {
     vip_type: 6,
@@ -198,22 +228,279 @@ test('membership badges distinguish deluxe from super and react to refreshed VIP
     vip_end_time: '2026-12-31T12:00:00',
     busi_vip: [{ product_type: 'svip', is_vip: 1 }],
   };
-  assert.equal(f.view.superVip.value, false);
-  assert.equal(f.view.deluxeVip.value, true);
-  assert.equal(f.view.deluxeVipMembership.value.vip_end_time, '2026-12-31T12:00:00');
+  assert.equal(membershipCard(f.view, 'super').active, false);
+  assert.equal(membershipCard(f.view, 'deluxe').active, true);
+  assert.equal(membershipCard(f.view, 'deluxe').expiresAt, '2026-12-31 12:00');
+  assert.equal(membershipCard(f.view, 'deluxe').expires, '2026-12-31 到期');
+  assert.equal(membershipCard(f.view, 'concept').active, true);
+  assert.equal(membershipCard(f.view, 'concept').expires, '已开通');
+  assert.equal(f.view.membershipGrowth.value.membershipGrade, 4);
+  assert.equal(f.view.membershipGrowth.value.conceptMembershipStatus, '已开通');
+
   f.user.info.extendsInfo.vip = {
     vip_type: 6,
     user_type: 29,
     su_vip_end_time: '2026-11-30T12:00:00',
   };
-  assert.equal(f.view.superVip.value, true);
-  assert.equal(f.view.superVipMembership.value.vip_end_time, '2026-11-30T12:00:00');
-  assert.equal(f.view.svip.value, undefined);
+  assert.equal(membershipCard(f.view, 'super').active, true);
+  assert.equal(membershipCard(f.view, 'super').expires, '2026-11-30 到期');
+  assert.equal(membershipCard(f.view, 'deluxe').active, true);
+  assert.equal(membershipCard(f.view, 'deluxe').expires, '已开通');
+  assert.equal(membershipCard(f.view, 'concept').active, false);
+
   f.user.info.extendsInfo.vip = { vip_type: 0, user_type: 0, busi_vip: [] };
-  assert.equal(f.view.superVip.value, false);
-  assert.equal(f.view.deluxeVip.value, false);
-  assert.equal(f.view.superVipMembership.value, undefined);
-  assert.equal(f.view.deluxeVipMembership.value, undefined);
+  assert.equal(
+    f.view.profileMembershipCards.value.every((card) => !card.active),
+    true,
+  );
+});
+
+test('membership growth and paid labels follow batch vipinfo classification', (t) => {
+  const f = fixture(t);
+  f.user.info.extendsInfo.vip = {
+    user_y_type: 13,
+    svip_level: 4,
+    svip_score: 11238,
+    busi_vip: [
+      {
+        busi_type: 'concept',
+        product_type: 'svip',
+        is_vip: 1,
+        y_type: 1,
+        vip_end_time: '2029-04-09T01:57:58',
+        vip_limit_quota: { total: 500 },
+      },
+      {
+        busi_type: 'concept',
+        product_type: 'tvip',
+        is_vip: 1,
+        y_type: 0,
+        vip_begin_time: '2020-05-20T07:57:58',
+        vip_end_time: '2030-05-20T07:57:58',
+      },
+    ],
+  };
+  f.view.batchVipProducts.value = [
+    {
+      business: 'concept',
+      product: 'svip',
+      active: true,
+      activeCode: 1,
+      paid: true,
+      paidCode: 1,
+      yearCode: 1,
+    },
+    {
+      business: 'concept',
+      product: 'tvip',
+      active: true,
+      activeCode: 1,
+      paid: false,
+      paidCode: 0,
+      yearCode: 0,
+    },
+  ];
+  assert.deepEqual(f.view.membershipGrowth.value, {
+    membershipGrade: 4,
+    membershipScore: 11238,
+    conceptMembershipStatus: '付费会员 · 年费',
+    conceptDailyQuota: 500,
+    annualMembershipType: '年费VIP',
+  });
+  const concept = membershipCard(f.view, 'concept');
+  assert.equal(concept.annual, true);
+  assert.equal(concept.annualLabel, '年费');
+  assert.equal(concept.paidLabel, '付费会员');
+  assert.equal(concept.expires, '2029-04-09 到期');
+  const music = membershipCard(f.view, 'music');
+  assert.equal(music.annual, false);
+  assert.equal(music.paidLabel, '试用 / 赠送');
+  assert.equal(music.beginsAt, '2020-05-20 07:57');
+  assert.equal(
+    f.view.membershipGrowthLabel.value,
+    `概念版成长 Lv.4 · ${(11238).toLocaleString()} 成长值`,
+  );
+
+  f.view.batchVipProducts.value = [];
+  assert.equal(f.view.membershipGrowth.value.conceptMembershipStatus, '已开通');
+  assert.equal(membershipCard(f.view, 'concept').paidLabel, '');
+});
+
+test('profile loads membership payment status from batch vipinfo and clears it on logout', async (t) => {
+  const f = fixture(t);
+  f.view.batchVipProducts.value = [];
+  f.user.fetchUserInfo = async () => {};
+  f.api.getBatchUnionVipinfo = async (ids) => {
+    assert.deepEqual(ids, ['7']);
+    return batchVipResponse(7, [
+      {
+        busi_type: 'concept',
+        product_type: 'svip',
+        is_vip: 1,
+        is_paid_vip: 1,
+        y_type: 1,
+      },
+    ]);
+  };
+  f.user.info.extendsInfo.vip = {
+    busi_vip: [
+      {
+        busi_type: 'concept',
+        product_type: 'svip',
+        is_vip: 1,
+        y_type: 1,
+        vip_limit_quota: { total: 500 },
+      },
+    ],
+  };
+  await f.view.loadData();
+  await flush();
+  assert.equal(membershipCard(f.view, 'concept').paidLabel, '付费会员');
+  assert.equal(f.view.membershipGrowth.value.conceptMembershipStatus, '付费会员 · 年费');
+  assert.equal(f.view.membershipGrowth.value.conceptDailyQuota, 500);
+  f.user.isLoggedIn = false;
+  await flush();
+  assert.deepEqual(f.view.batchVipProducts.value, []);
+  assert.equal(membershipCard(f.view, 'concept').paidLabel, '');
+});
+
+const listeningRankResponse = (rankType, page = 1, entries = null) => ({
+  status: 1,
+  error_code: 0,
+  data: {
+    rank_type: rankType,
+    rank: 12,
+    rank_percent: 43,
+    point: 1234,
+    p_speed: rankType === 2 ? 2 : 1.5,
+    p_grade: 15,
+    p_grade_point: 1000,
+    p_current_point: 2500,
+    p_next_grade: 16,
+    p_next_grade_point: 3000,
+    p_remain_grade_min: 17,
+    duration: 900,
+    reg_time: '2024-05-18 00:00:00',
+    province_name: '江苏',
+    city_name: '南京',
+    total: 1000,
+    p_speed_info: { p0: '1', p1: '1.5', p2: '2', p3: '2.5' },
+    rank_list: entries ?? [
+      {
+        userid: 11,
+        rank: page === 1 ? 1 : 31,
+        nickname: page === 1 ? '听歌的每一天' : '第二页',
+        pic: 'https://example.com/a.jpg',
+        p_speed: 2,
+        point: 999,
+      },
+      { userid: 12, rank: 2, nickname: '', pic: '', p_speed: 0, point: null },
+    ],
+  },
+});
+
+test('profile listening ranks load lazily and follow Next display/paging semantics', async (t) => {
+  const f = fixture(t);
+  const requests = [];
+  f.api.getConceptListeningRank = async (params) => {
+    requests.push(params);
+    return listeningRankResponse(params.rankType, params.page);
+  };
+  await f.view.openGradeDetail();
+  await flush();
+  assert.deepEqual(requests, [{ rankType: 2, page: 1, pageSize: 30 }]);
+  assert.deepEqual(f.view.listeningRankLabelsList.value, ['全球年榜', '江苏月榜', '南京周榜']);
+  assert.deepEqual(
+    f.view.listeningRankEntries.value.map((entry) => [
+      entry.rank,
+      entry.nickname,
+      entry.speed,
+      entry.points,
+    ]),
+    [
+      ['1', '听歌的每一天', '2×', (999).toLocaleString()],
+      ['2', '未提供昵称', '', '—'],
+    ],
+  );
+  assert.equal(f.view.listeningRankOwnRankText.value, '第 12 名');
+  assert.equal(f.view.listeningRankOwnPointsText.value, (1234).toLocaleString());
+  assert.equal(f.view.listeningRankGrowthView.value.level, 'Lv.15');
+  assert.equal(
+    f.view.listeningRankGrowthView.value.points,
+    `${(2500).toLocaleString()} / ${(3000).toLocaleString()}`,
+  );
+  assert.equal(f.view.listeningRankGrowthView.value.remaining, '再听 17 分钟升至 Lv.16');
+  assert.equal(f.view.listeningRankGrowthView.value.speed, '2×');
+  assert.equal(f.view.listeningRankGrowthView.value.boosted, true);
+  assert.equal(f.view.listeningRankGrowthView.value.duration, '15 小时');
+  assert.equal(f.view.listeningRankHasNextPage.value, true);
+  assert.equal(f.view.listeningRankPage.value, 1);
+
+  f.view.selectListeningRankCategory(2);
+  await flush();
+  assert.equal(requests.at(-1).rankType, 4);
+  assert.equal(f.view.listeningRankCategory.value, 2);
+  assert.equal(f.view.listeningRankPage.value, 1);
+
+  f.view.nextListeningRankPage();
+  await flush();
+  assert.deepEqual(requests.at(-1), { rankType: 4, page: 2, pageSize: 30 });
+  assert.equal(f.view.listeningRankPage.value, 2);
+  assert.equal(f.view.listeningRankEntries.value[0].nickname, '第二页');
+
+  f.view.showGradeDetail.value = false;
+  await flush();
+  assert.equal(f.view.listeningRankActive.value, false);
+});
+
+test('late listening rank responses are dropped after category switch, close and session change', async (t) => {
+  const f = fixture(t);
+  const pending = [];
+  f.api.getConceptListeningRank = (params) => {
+    let done;
+    const promise = new Promise((resolve) => {
+      done = resolve;
+    });
+    pending.push({ params, resolve: done });
+    return promise;
+  };
+  const opening = f.view.openGradeDetail();
+  await flush();
+  assert.equal(pending.length, 1);
+  f.view.selectListeningRankCategory(1);
+  await flush();
+  assert.equal(pending.length, 2);
+  pending[0].resolve(listeningRankResponse(2));
+  await flush();
+  assert.equal(f.view.listeningRankEntries.value.length, 0);
+  assert.equal(f.view.listeningRankCategory.value, 1);
+  pending[1].resolve(listeningRankResponse(3));
+  await flush();
+  assert.equal(f.view.listeningRankEntries.value.length, 2);
+
+  const stale = pending.length;
+  f.view.nextListeningRankPage();
+  await flush();
+  assert.equal(pending.length, stale + 1);
+  f.view.showGradeDetail.value = false;
+  await flush();
+  pending.at(-1).resolve(listeningRankResponse(3, 2));
+  await flush();
+  assert.equal(f.view.listeningRankPage.value, 1);
+
+  f.view.showGradeDetail.value = true;
+  f.view.activateListeningRank();
+  await flush();
+  assert.equal(pending.length, stale + 1);
+  f.user.accountRevision++;
+  await flush();
+  assert.equal(f.view.listeningRankEntries.value.length, 0);
+  assert.equal(f.view.listeningRankCategory.value, 0);
+  assert.equal(f.view.listeningRankActive.value, false);
+  pending.at(-1).resolve(listeningRankResponse(3, 2));
+  await opening;
+  await flush();
+  assert.equal(f.view.listeningRankEntries.value.length, 0);
 });
 
 for (const signature of ['签'.repeat(100), '']) {

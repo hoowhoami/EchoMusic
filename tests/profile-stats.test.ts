@@ -5,6 +5,7 @@ import {
   formatListeningDuration,
   getListeningSeconds,
   getGradeProgress,
+  getListeningGrowthProgress,
 } from '../src/shared/profileStats.ts';
 
 const localSeconds = (year: number, month: number, day: number) =>
@@ -71,4 +72,48 @@ test('missing thresholds do not fabricate progress and pending upgrades clamp at
   });
   assert.equal(progress.percent, 100);
   assert.equal(progress.remaining, 0);
+});
+
+test('listening growth progress follows the Next level-interval baseline', () => {
+  const growth = getListeningGrowthProgress({
+    p_grade: 4,
+    p_current_point: 10019,
+    p_grade_point: 6000,
+    p_next_grade: 5,
+    p_next_grade_point: 12000,
+  });
+  assert.equal(growth.gradeKnown, true);
+  assert.equal(growth.available, true);
+  assert.equal(growth.remaining, 1981);
+  assert.ok(Math.abs(growth.progress - (10019 - 6000) / (12000 - 6000)) < 1e-9);
+
+  const missingStart = getListeningGrowthProgress({
+    p_grade: 4,
+    p_current_point: 10019,
+    p_next_grade: 5,
+    p_next_grade_point: 12000,
+  });
+  assert.equal(missingStart.available, true);
+  assert.ok(Math.abs(missingStart.progress - 10019 / 12000) < 1e-9);
+
+  assert.equal(getListeningGrowthProgress({}).available, false);
+  assert.equal(
+    getListeningGrowthProgress({
+      p_grade: 5,
+      p_current_point: 100,
+      p_grade_point: 100,
+      p_next_grade: 5,
+      p_next_grade_point: 200,
+    }).available,
+    false,
+  );
+  const clamped = getListeningGrowthProgress({
+    p_grade: 4,
+    p_current_point: 15000,
+    p_grade_point: 6000,
+    p_next_grade: 5,
+    p_next_grade_point: 12000,
+  });
+  assert.equal(clamped.progress, 1);
+  assert.equal(clamped.remaining, 0);
 });

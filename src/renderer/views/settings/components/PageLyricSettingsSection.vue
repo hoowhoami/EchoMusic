@@ -1,6 +1,13 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import { normalizeLyricPageAppearanceMode } from '../../../../shared/lyricPageAppearance';
+import {
+  LYRIC_PAGE_BACKGROUND_FPS_OPTIONS,
+  LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS,
+  resolveLyricPageBackground,
+  type LyricPageBackgroundStyle,
+} from '../../../../shared/lyricPageBackground';
 import { useLyricStore } from '@/stores/lyric';
 import { useLyricColorPicker } from '@/composables/useLyricColorPicker';
 import Select from '@/components/ui/Select.vue';
@@ -20,6 +27,31 @@ const appearanceModes = [
   { value: 'dark', label: '深色' },
   { value: 'light', label: '浅色' },
 ];
+
+// 背景设置统一走共享解析：旧版「封面模糊 / 背景律动」开关未迁移时也能显示正确档位。
+const background = computed(() =>
+  resolveLyricPageBackground({
+    style: settingStore.lyricPageBackgroundStyle,
+    fps: settingStore.lyricPageBackgroundFps,
+    freezeOnPause: settingStore.lyricPageBackgroundFreezeOnPause,
+    bassPulse: settingStore.lyricPageBackgroundBassPulse,
+    legacyBlur: settingStore.lyricPageBackgroundBlur,
+    legacyRhythm: settingStore.lyricPageBackgroundRhythm,
+  }),
+);
+
+const backgroundStyleOptions = LYRIC_PAGE_BACKGROUND_STYLE_OPTIONS;
+const backgroundFpsOptions = LYRIC_PAGE_BACKGROUND_FPS_OPTIONS.map((value) => ({
+  value,
+  label: value === 0 ? '不限制' : `${value} FPS`,
+}));
+
+const updateBackgroundStyle = (value: string | number | (string | number)[]) => {
+  settingStore.lyricPageBackgroundStyle = value as LyricPageBackgroundStyle;
+};
+const updateBackgroundFps = (value: string | number | (string | number)[]) => {
+  settingStore.lyricPageBackgroundFps = Number(value);
+};
 </script>
 
 <template>
@@ -93,22 +125,51 @@ const appearanceModes = [
     <div class="settings-divider"></div>
     <div class="settings-item">
       <div class="space-y-1">
-        <h3 class="font-semibold">封面模糊背景</h3>
-        <p class="text-sm text-text-secondary">使用模糊封面作为背景，关闭后使用主题色</p>
+        <h3 class="font-semibold">播放页背景</h3>
+        <p class="text-sm text-text-secondary">
+          纯色使用主题色；封面模糊与封面柔焦是静态封面效果；律动、流沙、极光、水光、星河、沙丘为动态背景
+        </p>
       </div>
-      <Switch v-model="settingStore.lyricPageBackgroundBlur" />
-    </div>
-    <div class="settings-divider"></div>
-    <div class="settings-item">
-      <div class="space-y-1">
-        <h3 class="font-semibold">背景律动</h3>
-        <p class="text-sm text-text-secondary">让模糊背景色块流动，会增加性能消耗</p>
-      </div>
-      <Switch
-        v-model="settingStore.lyricPageBackgroundRhythm"
-        :disabled="!settingStore.lyricPageBackgroundBlur"
+      <Select
+        :model-value="background.style"
+        :options="backgroundStyleOptions"
+        aria-label="播放页背景样式"
+        class="w-36 shrink-0"
+        @update:model-value="updateBackgroundStyle($event)"
       />
     </div>
+    <template v-if="background.animated">
+      <div class="settings-divider"></div>
+      <div class="settings-item">
+        <div class="space-y-1">
+          <h3 class="font-semibold">背景帧率</h3>
+          <p class="text-sm text-text-secondary">选择“不限制”时跟随屏幕刷新率，可能增加耗电</p>
+        </div>
+        <Select
+          :model-value="background.fps"
+          :options="backgroundFpsOptions"
+          aria-label="动态背景帧率"
+          class="w-36 shrink-0"
+          @update:model-value="updateBackgroundFps($event)"
+        />
+      </div>
+      <div v-if="background.style === 'flow'" class="settings-divider"></div>
+      <div v-if="background.style === 'flow'" class="settings-item">
+        <div class="space-y-1">
+          <h3 class="font-semibold">低频脉动</h3>
+          <p class="text-sm text-text-secondary">让律动背景随音乐低频轻微缩放</p>
+        </div>
+        <Switch v-model="settingStore.lyricPageBackgroundBassPulse" />
+      </div>
+      <div class="settings-divider"></div>
+      <div class="settings-item">
+        <div class="space-y-1">
+          <h3 class="font-semibold">暂停时冻结背景</h3>
+          <p class="text-sm text-text-secondary">暂停播放后让动态背景停在当前一帧</p>
+        </div>
+        <Switch v-model="settingStore.lyricPageBackgroundFreezeOnPause" />
+      </div>
+    </template>
 
     <ColorPickerDialog
       :open="isOpen"

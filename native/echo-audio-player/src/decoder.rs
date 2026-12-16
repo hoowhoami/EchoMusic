@@ -79,6 +79,7 @@ pub enum DecodeCommand {
 }
 
 pub struct DecoderData {
+    input_timing: Option<crate::input_timing::InputTiming>,
     reader: AudioReader,
     embedded_metadata: Arc<crate::embedded_metadata::EmbeddedMetadata>,
     interrupt: Arc<AtomicBool>,
@@ -105,6 +106,95 @@ impl DecoderData {
         packet_cache: PacketCacheOptions,
         stream_options: &StreamOptions,
     ) -> Result<Self, String> {
+        Self::open_with_startup_budget(
+            url,
+            audio_stream_ordinal,
+            mix_sample_rate,
+            interrupt,
+            packet_cache,
+            stream_options,
+            true,
+        )
+    }
+
+    /// 过渡准备/分析读者不属于首播地址探测：这里保留阶段日志，但立即结束首段 PCM 前的
+    /// 8 秒启动等待预算，改用稳态网络超时，由准备任务的中断标志负责取消。
+    /// 否则 CDN 偶发慢响应会把仍可用的音源判死，导致节奏融合退化为纯无缝切换。
+    pub fn open_for_preparation(
+        url: String,
+        audio_stream_ordinal: Option<usize>,
+        mix_sample_rate: Option<u32>,
+        interrupt: Arc<AtomicBool>,
+        packet_cache: PacketCacheOptions,
+        stream_options: &StreamOptions,
+    ) -> Result<Self, String> {
+        Self::open_with_startup_budget(
+            url,
+            audio_stream_ordinal,
+            mix_sample_rate,
+            interrupt,
+            packet_cache,
+            stream_options,
+            false,
+        )
+    }
+
+    fn open_with_startup_budget(
+        url: String,
+        audio_stream_ordinal: Option<usize>,
+        mix_sample_rate: Option<u32>,
+        interrupt: Arc<AtomicBool>,
+        packet_cache: PacketCacheOptions,
+        stream_options: &StreamOptions,
+        bound_startup: bool,
+    ) -> Result<Self, String> {
+        let mut options = stream_options.clone();
+        // 网络输入从打开到首段 PCM 之间共享一份有限的网络等待预算（最多 8 秒），
+        // 异常地址耗尽预算即失败，交由上层切换到备用地址；本地文件不受影响。
+        let timing = is_network_url(&url).then(|| {
+            let timing = crate::input_timing::InputTiming::new(
+                options.trace_sequence,
+                options.network_timeout.min(Duration::from_secs(8)),
+            );
+            if !bound_startup {
+                timing.budget.complete();
+            }
+            timing
+        });
+        options.startup_budget = timing.as_ref().map(|timing| timing.budget.clone());
+        let result = Self::open_input(
+            url,
+            audio_stream_ordinal,
+            mix_sample_rate,
+            interrupt,
+            packet_cache,
+            &options,
+        );
+        match result {
+            Ok(mut decoder) => {
+                if let Some(timing) = &timing {
+                    timing.stage("decoder_ready");
+                }
+                decoder.input_timing = timing;
+                Ok(decoder)
+            }
+            Err(error) => {
+                if let Some(timing) = &timing {
+                    timing.stage("decoder_failed");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn open_input(
+        url: String,
+        audio_stream_ordinal: Option<usize>,
+        mix_sample_rate: Option<u32>,
+        interrupt: Arc<AtomicBool>,
+        packet_cache: PacketCacheOptions,
+        stream_options: &StreamOptions,
+    ) -> Result<Self, String> {
         let (source, stream_options, icecast_live) =
             open_decoder_input(&url, interrupt.clone(), stream_options)?;
         if !is_network_url(&url) {
@@ -123,6 +213,7 @@ impl DecoderData {
         let (hls, source) = crate::stream::sniff::sniff(source).map_err(|e| e.to_string())?;
         if hls {
             let options = HttpAudioSourceOptions {
+                startup_budget: stream_options.startup_budget.clone(),
                 connect_timeout: stream_options.network_timeout.min(Duration::from_secs(10)),
                 recv_timeout: stream_options.network_timeout,
                 proxy_url: stream_options.http_proxies.first().cloned().flatten(),
@@ -189,6 +280,7 @@ impl DecoderData {
         let source_channels = source_channels(source_info);
         let mix_sample_rate = mix_sample_rate.unwrap_or_else(|| source_sample_rate(source_info));
         Ok(Self {
+            input_timing: None,
             reader,
             embedded_metadata,
             interrupt,
@@ -206,6 +298,13 @@ impl DecoderData {
 
     pub(crate) fn embedded_metadata(&self) -> Arc<crate::embedded_metadata::EmbeddedMetadata> {
         self.embedded_metadata.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_budget_active_for_test(&self) -> bool {
+        self.input_timing
+            .as_ref()
+            .is_some_and(|timing| timing.budget.active())
     }
 
     pub fn duration_secs(&self) -> f64 {
@@ -350,6 +449,11 @@ impl DecoderData {
             let Some(mut chunk) = chunk else {
                 return Ok(None);
             };
+            if chunk.frames > 0 {
+                if let Some(timing) = &self.input_timing {
+                    timing.first_pcm();
+                }
+            }
             self.apply_live_pts(&mut chunk);
             // Honour a pending sample-accurate alignment (seek landed on an earlier frame).
             if !align_switched_chunk(&mut chunk, &mut self.discard_before_secs) {
@@ -727,6 +831,24 @@ pub fn open_decoder_with_interrupt(
     )
 }
 
+pub fn open_decoder_for_preparation(
+    url: String,
+    audio_stream_ordinal: Option<usize>,
+    mix_sample_rate: Option<u32>,
+    interrupt: Arc<AtomicBool>,
+    packet_cache: PacketCacheOptions,
+    stream_options: &StreamOptions,
+) -> Result<DecoderData, String> {
+    DecoderData::open_for_preparation(
+        url,
+        audio_stream_ordinal,
+        mix_sample_rate,
+        interrupt,
+        packet_cache,
+        stream_options,
+    )
+}
+
 pub fn spawn_decode_worker(
     data: DecoderData,
     shared: Arc<SharedAudio>,
@@ -1083,6 +1205,11 @@ fn decode_worker_loop(
         match decode_result {
             Ok(Some(frame)) => match decoded_chunk_from_frame(&frame) {
                 Ok(mut chunk) => {
+                    if chunk.frames > 0 {
+                        if let Some(timing) = &data.input_timing {
+                            timing.first_pcm();
+                        }
+                    }
                     data.apply_live_pts(&mut chunk);
                     if !align_switched_chunk(&mut chunk, &mut data.discard_before_secs) {
                         continue;

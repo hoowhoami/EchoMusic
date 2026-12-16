@@ -4,7 +4,7 @@ import type { LyricsPageContext } from '../views/lyric/composables/useLyricsPage
 import type { LyricSkinHandle } from '../views/lyric/composables/useLyricSkin';
 
 export const HOST_SKIN_PREFIX = 'host:';
-export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll';
+export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover';
 
 /** 内置皮肤的功能分类，用于换肤面板分组展示。 */
 export type LyricSkinCategory = 'player' | 'effect';
@@ -43,7 +43,7 @@ export interface LyricsPageContribution extends Omit<LyricsPageRegistration, 'ti
   reportError: (error: unknown) => void;
 }
 
-/** 内置皮肤（封面 / 写真 / 歌词 / Apple Music），与自定义皮肤共用同一套选择与设置机制。 */
+/** 内置皮肤（封面 / 写真 / 歌词 / Apple Music / 全屏封面），与自定义皮肤共用同一套选择与设置机制。 */
 export interface BuiltinLyricSkin {
   pluginId: 'host';
   id: HostSkinId;
@@ -90,7 +90,12 @@ export function resolveLyricSkinKey(provider: string, viewMode: string | HostSki
   if (provider?.startsWith(HOST_SKIN_PREFIX)) return provider;
   if (provider === 'host') {
     const mode =
-      viewMode === 'portrait' || viewMode === 'lyric' || viewMode === 'amll' ? viewMode : 'cover';
+      viewMode === 'portrait' ||
+      viewMode === 'lyric' ||
+      viewMode === 'amll' ||
+      viewMode === 'fullCover'
+        ? viewMode
+        : 'cover';
     return `${HOST_SKIN_PREFIX}${mode}`;
   }
   return provider;

@@ -32,6 +32,8 @@ export const pluginUpdateEntries = computed(() => {
   const latestByKey = new Map(
     marketplacePlugins.value.map((plugin) => [marketplaceKey(plugin), plugin]),
   );
+  // 多源合并后每个 ID 只有一条主记录，按 ID 兜底匹配筛选源发起的更新任务
+  const latestById = new Map(marketplacePlugins.value.map((plugin) => [plugin.id, plugin]));
   const entries = new Map<
     string,
     {
@@ -45,9 +47,15 @@ export const pluginUpdateEntries = computed(() => {
       entries.set(updateKey(plugin), { plugin, status: 'pending' });
   }
   for (const [key, job] of Object.entries(pluginUpdateJobs.value)) {
-    const latest = latestByKey.get(marketplaceKey(job.plugin));
-    if (job.status === 'running' || (latest?.installed && latest.version === job.plugin.version))
-      entries.set(key, job);
+    const latest = latestByKey.get(marketplaceKey(job.plugin)) ?? latestById.get(job.plugin.id);
+    const stillPublished =
+      latest?.installed &&
+      (latest.version === job.plugin.version ||
+        latest.installedVersion === job.plugin.version ||
+        latest.catalogOffers?.some(
+          (offer) => offer.sourceId === job.plugin.sourceId && offer.version === job.plugin.version,
+        ));
+    if (job.status === 'running' || stillPublished) entries.set(key, job);
   }
   return [...entries.entries()]
     .filter(([key]) => !dismissedPluginUpdates.value.has(key))
@@ -110,6 +118,21 @@ export const installMarketplaceUpdate = (target: PluginMarketplacePlugin): Promi
               installed: true,
               installedVersion,
               updateAvailable: item.version === installedVersion ? false : item.updateAvailable,
+              replacementAvailable:
+                item.sourceId === plugin.sourceId ? false : item.replacementAvailable,
+              // 同步该源发布条目，筛选该源时卡片状态立即反映安装结果
+              catalogOffers: item.catalogOffers?.map((offer) =>
+                offer.sourceId === plugin.sourceId
+                  ? {
+                      ...offer,
+                      installed: true,
+                      installedVersion,
+                      updateAvailable:
+                        offer.version === installedVersion ? false : offer.updateAvailable,
+                      replacementAvailable: false,
+                    }
+                  : offer,
+              ),
             }
           : item,
       );

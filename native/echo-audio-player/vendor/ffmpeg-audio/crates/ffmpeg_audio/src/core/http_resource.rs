@@ -1,6 +1,7 @@
 //! A single HTTP client/runtime for one resource-oriented media input.
 //! The blocking AVIO facade runs only on the demux worker; response bodies are
 //! streamed and every network wait observes the input's interrupt flag.
+use super::http_startup::{HttpStartupBudget, network_wait};
 use crate::{
     AudioError, HttpAudioSourceOptions, Result,
     decode::resource::{OpenedResource, ResourceOpener},
@@ -28,6 +29,7 @@ pub struct HttpResourceSession {
     runtime: Option<Runtime>,
     client: Client,
     timeout: Duration,
+    startup_budget: Option<Arc<HttpStartupBudget>>,
     interrupt: Arc<AtomicBool>,
 }
 impl HttpResourceSession {
@@ -69,6 +71,7 @@ impl HttpResourceSession {
                 .build()
                 .map_err(|e| HttpError::Transport(e.to_string()))?,
             timeout: options.recv_timeout,
+            startup_budget: options.startup_budget,
             interrupt,
         }))
     }
@@ -103,9 +106,10 @@ impl HttpResourceSession {
             } else { request };
             let response = tokio::select! {
                 () = self.cancelled() => return Err(HttpError::Cancelled.into()),
-                result = tokio::time::timeout(self.timeout, request.send()) => result
+                result = network_wait(self.startup_budget.as_deref(), self.timeout, request.send()) => result
                     .map_err(|_| HttpError::Timeout)?.map_err(|e| HttpError::Transport(e.to_string()))?,
             };
+            if let Some(budget) = &self.startup_budget { budget.notify("response_headers"); }
             if !response.status().is_success() { return Err(HttpError::Status(response.status().as_u16()).into()); }
             if (offset > 0 || end.is_some()) && response.status() != StatusCode::PARTIAL_CONTENT {
                 return Err(HttpError::UnsupportedRange.into());
@@ -129,10 +133,11 @@ impl HttpResourceSession {
                 let mut bytes = [0; 8];
                 let count = tokio::select! {
                     () = self.cancelled() => return Err(HttpError::Cancelled.into()),
-                    result = tokio::time::timeout(self.timeout, body.read(&mut bytes[..8 - prefix.len()])) =>
+                    result = network_wait(self.startup_budget.as_deref(), self.timeout, body.read(&mut bytes[..8 - prefix.len()])) =>
                         result.map_err(|_| HttpError::Timeout)??,
                 };
                 if count == 0 { break; }
+                if count > 0 { if let Some(budget) = &self.startup_budget { budget.notify("first_byte"); } }
                 prefix.extend_from_slice(&bytes[..count]);
             }
             let is_playlist = prefix.starts_with(b"#EXTM3U");
@@ -181,7 +186,7 @@ impl Read for HttpResource {
         let count = self.session.runtime.as_ref().unwrap().block_on(async {
             tokio::select! {
                 () = self.session.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Media input cancelled")),
-                result = tokio::time::timeout(self.session.timeout, self.body.read(bytes)) =>
+                result = network_wait(self.session.startup_budget.as_deref(), self.session.timeout, self.body.read(bytes)) =>
                     result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Media resource stalled"))?,
             }
         })?;
@@ -190,6 +195,11 @@ impl Read for HttpResource {
                 io::ErrorKind::UnexpectedEof,
                 "Truncated media resource",
             ));
+        }
+        if count > 0 {
+            if let Some(budget) = &self.session.startup_budget {
+                budget.notify("first_byte");
+            }
         }
         self.position += count as u64;
         Ok(count)

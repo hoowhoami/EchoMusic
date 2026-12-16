@@ -258,7 +258,7 @@ EchoMusic 支持在线插件源和本地插件，可以扩展页面、音源、�
 
 ### 桌面集成
 
-任务栏歌词与动态歌词壁纸都要把窗口挂进 Explorer 自己的窗口树，因此踩到的是同一类坑：
+任务栏歌词与 Windows 下的动态歌词壁纸都要把窗口挂进 Explorer 自己的窗口树，因此踩到的是同一类坑：
 
 - [任务栏子窗口踩坑记录](docs/taskbar-child-window-pitfalls.md)
 - [壁纸帧率与歌词接管契约](docs/wallpaper-frame-contract.md)
@@ -330,7 +330,7 @@ xattr -cr /Applications/EchoMusic.app && codesign --force --deep --sign - /Appli
 本项目的设计与交互受到以下开源项目的启发：
 
 - [SPlayer](https://github.com/imsyy/SPlayer) - 一个简约的音乐播放器
-- [SPlayer-Next](https://github.com/SPlayer-Dev/SPlayer-Next) - 一个简约的音乐播放器
+- [SPlayer-Next](https://github.com/SPlayer-Dev/SPlayer-Next) - 一个简约的音乐播放器；播放页动态背景的设置方式参考了该项目
 - [MoeKoeMusic](https://github.com/MoeKoeMusic/MoeKoeMusic) - 一款开源简洁高颜值的酷狗第三方客户端
 
 ## 📄 免责声明
