@@ -20,6 +20,11 @@ const props = withDefaults(
     size?: number;
     borderRadius?: string | number;
     alt?: string;
+    /** 是否渲染静态封面占位图；宿主已自行绘制静态封面时可关闭。 */
+    showPoster?: boolean;
+    /** 静态封面裁切比例（顶部/底部，0~1），视频按相同比例裁切以保持缩放一致。 */
+    trimTop?: number;
+    trimBottom?: number;
   }>(),
   {
     url: '',
@@ -28,8 +33,26 @@ const props = withDefaults(
     size: 800,
     borderRadius: 'var(--radius-media, 6px)',
     alt: '专辑封面',
+    showPoster: true,
+    trimTop: 0,
+    trimBottom: 0,
   },
 );
+
+const clampTrim = (value: unknown) => {
+  const next = Number(value);
+  return Number.isFinite(next) ? Math.min(0.9, Math.max(0, next)) : 0;
+};
+const videoViewBoxStyle = computed(() => {
+  const top = clampTrim(props.trimTop);
+  const bottom = clampTrim(props.trimBottom);
+  if (top <= 0 && bottom <= 0) return undefined;
+  // object-view-box 先裁掉与静态封面相同的上下留白，再由 object-fit: cover 缩放，
+  // 使动态封面与裁切后的静态封面拥有完全一致的缩放大小。
+  return {
+    'object-view-box': `inset(${(top * 100).toFixed(4)}% 0 ${(bottom * 100).toFixed(4)}% 0)`,
+  };
+});
 
 const root = ref<HTMLElement | null>(null);
 const videoRef = ref<HTMLVideoElement | null>(null);
@@ -152,6 +175,7 @@ onBeforeUnmount(() => releaseVideo(videoRef.value));
     :style="{ borderRadius: typeof borderRadius === 'number' ? `${borderRadius}px` : borderRadius }"
   >
     <Cover
+      v-if="showPoster"
       :url="url"
       :size="size"
       :border-radius="borderRadius"
@@ -163,6 +187,7 @@ onBeforeUnmount(() => releaseVideo(videoRef.value));
       :key="videoUrl"
       ref="videoRef"
       :src="videoUrl"
+      :style="videoViewBoxStyle"
       class="dynamic-cover-video"
       :class="{ 'is-ready': ready }"
       muted

@@ -51,6 +51,7 @@ import EffectPopover from '@/components/player/EffectPopover.vue';
 import type { Song } from '@/models/song';
 import Button from '@/components/ui/Button.vue';
 import AddToPlaylistDialog from '@/components/music/AddToPlaylistDialog.vue';
+import DynamicAlbumCover from '@/components/music/DynamicAlbumCover.vue';
 import PlayerQueueDrawer from '@/components/music/PlayerQueueDrawer.vue';
 import BarrageControls from '@/components/music/BarrageControls.vue';
 import BarrageLayer from '@/components/music/BarrageLayer.vue';
@@ -276,10 +277,28 @@ const fullCoverBaseUrl = ref('');
 const fullCoverIncomingUrl = ref('');
 const fullCoverIncomingLoaded = ref(false);
 const fullCoverImgFailed = ref(false);
+// 静态封面实际裁掉的上下留白比例：动态封面视频按同一比例裁切，保持与静态封面一致的缩放。
+const fullCoverBaseTrim = ref({ top: 0, bottom: 0 });
+const fullCoverIncomingTrim = ref({ top: 0, bottom: 0 });
+/** 已完成裁边（含无需裁切）的封面地址；未匹配当前封面时动态封面不启动。 */
+const fullCoverTrimResolvedUrl = ref('');
 /** 背景大图加载失败时回落 Apple Music 版式（对齐 next 的 failed 回退）。 */
 const fullCoverLayout = computed(() => fullCoverConditionsMet.value && !fullCoverImgFailed.value);
 /** 全屏封面大图挂在页面级背景层；壁纸「仅歌词」会隐藏整块背景层。 */
 const fullCoverBackdropVisible = computed(() => fullCoverLayout.value && !isClearWallpaper.value);
+/** 全屏封面动态封面：仅在开启、版式生效且当前封面裁切比例已就绪时加载。 */
+const fullCoverDynamicEnabled = computed(
+  () =>
+    fullCoverBackdropVisible.value &&
+    fullCoverSkinSettings.value.dynamicAlbumCover === true &&
+    fullCoverTrimResolvedUrl.value !== '' &&
+    fullCoverTrimResolvedUrl.value === fullCoverBackdropUrl.value,
+);
+const fullCoverDynamicTrim = computed(() =>
+  fullCoverIncomingUrl.value && fullCoverTrimResolvedUrl.value === fullCoverBackdropUrl.value
+    ? fullCoverIncomingTrim.value
+    : fullCoverBaseTrim.value,
+);
 
 // 自动裁边需要先跨域解码图片再做画布像素检测：用序号作废过期任务并回收对象 URL。
 const FULL_COVER_CROSSFADE_MS = 420;
@@ -304,6 +323,7 @@ const clearFullCoverIncoming = () => {
   fullCoverIncomingObjectUrl = null;
   fullCoverIncomingUrl.value = '';
   fullCoverIncomingLoaded.value = false;
+  fullCoverIncomingTrim.value = { top: 0, bottom: 0 };
 };
 
 // 条件不再满足（例如整页切回 Apple Music 版式或「仅歌词」隐藏背景）时彻底释放。
@@ -312,6 +332,8 @@ const clearFullCoverImages = () => {
   revokeFullCoverObjectUrl(fullCoverBaseObjectUrl);
   fullCoverBaseObjectUrl = null;
   fullCoverBaseUrl.value = '';
+  fullCoverBaseTrim.value = { top: 0, bottom: 0 };
+  fullCoverTrimResolvedUrl.value = '';
 };
 
 // 新封面完全淡入后再替换底图并回收旧对象 URL，保证交接期间画面上始终有封面。
@@ -323,6 +345,7 @@ const promoteFullCoverIncoming = () => {
   fullCoverBaseUrl.value = fullCoverIncomingUrl.value;
   fullCoverIncomingUrl.value = '';
   fullCoverIncomingLoaded.value = false;
+  fullCoverBaseTrim.value = fullCoverIncomingTrim.value;
 };
 
 const handleFullCoverIncomingLoaded = () => {
@@ -355,6 +378,7 @@ watch(
     fullCoverTrimAbort = null;
     // 新请求作废还没淡入完成的上一次结果；底层已显示的封面继续保留到新图就绪。
     clearFullCoverIncoming();
+    fullCoverTrimResolvedUrl.value = '';
     fullCoverImgFailed.value = false;
     if (!url || !conditionsMet || clearWallpaper) {
       clearFullCoverImages();
@@ -370,6 +394,8 @@ watch(
       fullCoverTrimAbort = null;
       fullCoverIncomingObjectUrl = result.objectUrl ? result.url : null;
       fullCoverIncomingLoaded.value = false;
+      fullCoverIncomingTrim.value = result.trim ?? { top: 0, bottom: 0 };
+      fullCoverTrimResolvedUrl.value = url;
       fullCoverIncomingUrl.value = result.url;
     });
   },
@@ -784,6 +810,20 @@ onUnmounted(() => {
             alt=""
             @load="handleFullCoverIncomingLoaded"
             @error="handleFullCoverIncomingError"
+          />
+          <!-- 动态封面：使用与裁切后静态封面相同的裁切比例与缩放大小覆盖在静态封面之上 -->
+          <DynamicAlbumCover
+            v-if="fullCoverDynamicEnabled"
+            :enabled="true"
+            :url="''"
+            :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
+            :album-id="currentTrack?.albumId"
+            :active="playerStore.isPlaying"
+            :show-poster="false"
+            :border-radius="0"
+            :trim-top="fullCoverDynamicTrim.top"
+            :trim-bottom="fullCoverDynamicTrim.bottom"
+            class="lyric-full-cover-dynamic"
           />
           <div class="lyric-full-cover-shade"></div>
         </div>
@@ -1338,11 +1378,18 @@ onUnmounted(() => {
   z-index: 1;
 }
 
+/* 动态封面视频层：与静态封面占据同一个封面区域，视频未就绪时保持透明露出静态封面 */
+.lyric-full-cover-dynamic {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+}
+
 /* 顶部 0~18% 压暗至 26%，底部 69~100% 压暗至 56%（按 next 的 smoothstep 采样） */
 .lyric-full-cover-shade {
   position: absolute;
   inset: 0;
-  z-index: 2;
+  z-index: 3;
   pointer-events: none;
   background:
     linear-gradient(

@@ -65,6 +65,7 @@ const hasCustomSettings = computed(
     settings.value.enableScale !== LYRIC_SKIN_FULL_COVER_DEFAULTS.enableScale ||
     settings.value.hidePassedLines !== LYRIC_SKIN_FULL_COVER_DEFAULTS.hidePassedLines ||
     settings.value.wordFadeWidth !== LYRIC_SKIN_FULL_COVER_DEFAULTS.wordFadeWidth ||
+    settings.value.dynamicAlbumCover !== LYRIC_SKIN_FULL_COVER_DEFAULTS.dynamicAlbumCover ||
     settings.value.temporarilyDisableWindowEffects !==
       LYRIC_SKIN_FULL_COVER_DEFAULTS.temporarilyDisableWindowEffects ||
     Boolean(settings.value.textColor),
@@ -75,6 +76,21 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_FULL_COVER_DEFAULTS });
 
 <template>
   <div class="skin-settings">
+    <SkinSettingSection title="封面显示">
+      <div class="setting-row">
+        <div class="setting-text">
+          <span class="setting-label">动态专辑封面</span>
+          <span class="setting-hint"
+            >使用与静态封面裁切后相同的缩放大小播放动态封面，没有动态资源时显示静态封面</span
+          >
+        </div>
+        <Switch
+          :model-value="settings.dynamicAlbumCover"
+          aria-label="动态专辑封面"
+          @update:model-value="(v: boolean) => patch({ dynamicAlbumCover: v })"
+        />
+      </div>
+    </SkinSettingSection>
     <SkinSettingSection title="窗口效果">
       <div class="setting-row">
         <div class="setting-text">

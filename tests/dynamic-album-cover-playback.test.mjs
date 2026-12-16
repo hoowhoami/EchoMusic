@@ -221,3 +221,17 @@ test('duplicate error notifications advance to the backup once; exhausted source
   assert.equal(e.state.videoUrl.value, '');
   e.dispose();
 });
+
+test('static cover trim ratios are applied to the video view box for matching scale', async () => {
+  const e = setup();
+  await flush();
+  e.props.trimTop = 0.125;
+  e.props.trimBottom = 0.25;
+  assert.deepEqual(e.state.videoViewBoxStyle.value, {
+    'object-view-box': 'inset(12.5000% 0 25.0000% 0)',
+  });
+  e.props.trimTop = 0;
+  e.props.trimBottom = 0;
+  assert.equal(e.state.videoViewBoxStyle.value, undefined);
+  e.dispose();
+});
