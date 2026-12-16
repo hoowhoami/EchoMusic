@@ -29,65 +29,69 @@ fn wav() -> Vec<u8> {
     out
 }
 
-#[test]
-fn startup_first_pcm_disables_budget_without_dropping_audio() {
-    let bytes = wav();
+fn spawn_wav_server(
+    bytes: Vec<u8>,
+) -> (String, std::sync::mpsc::Sender<()>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/audio.wav", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let (stop, wait) = std::sync::mpsc::channel();
-    let server = thread::spawn(move || {
-        loop {
-            if wait.try_recv().is_ok() {
+    let server = thread::spawn(move || loop {
+        if wait.try_recv().is_ok() {
+            break;
+        }
+        let (mut socket, _) = match listener.accept() {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            Err(error) => panic!("fixture accept: {error}"),
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            if socket.read(&mut byte).unwrap_or(0) == 0 {
                 break;
             }
-            let (mut socket, _) = match listener.accept() {
-                Ok(value) => value,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-                Err(error) => panic!("fixture accept: {error}"),
-            };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            let mut header = Vec::new();
-            while !header.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                if socket.read(&mut byte).unwrap_or(0) == 0 {
-                    break;
-                }
-                header.extend_from_slice(&byte);
-            }
-            let request = String::from_utf8_lossy(&header).to_ascii_lowercase();
-            let range = request
-                .lines()
-                .find_map(|l| l.strip_prefix("range: bytes="));
-            let (start, end) = range
-                .map(|v| {
-                    let (start, end) = v.split_once('-').unwrap();
-                    (
-                        start.parse::<usize>().unwrap(),
-                        if end.is_empty() {
-                            bytes.len() - 1
-                        } else {
-                            end.parse::<usize>().unwrap().min(bytes.len() - 1)
-                        },
-                    )
-                })
-                .unwrap_or((0, bytes.len() - 1));
-            assert!(start <= end);
-            let body = &bytes[start..=end];
-            let _ = write!(
+            header.extend_from_slice(&byte);
+        }
+        let request = String::from_utf8_lossy(&header).to_ascii_lowercase();
+        let range = request
+            .lines()
+            .find_map(|l| l.strip_prefix("range: bytes="));
+        let (start, end) = range
+            .map(|v| {
+                let (start, end) = v.split_once('-').unwrap();
+                (
+                    start.parse::<usize>().unwrap(),
+                    if end.is_empty() {
+                        bytes.len() - 1
+                    } else {
+                        end.parse::<usize>().unwrap().min(bytes.len() - 1)
+                    },
+                )
+            })
+            .unwrap_or((0, bytes.len() - 1));
+        assert!(start <= end);
+        let body = &bytes[start..=end];
+        let _ = write!(
                 socket,
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
                 body.len(),
                 bytes.len()
             );
-            let _ = socket.write_all(body);
-        }
+        let _ = socket.write_all(body);
     });
+    (url, stop, server)
+}
+
+#[test]
+fn startup_first_pcm_disables_budget_without_dropping_audio() {
+    let (url, stop, server) = spawn_wav_server(wav());
     let mut decoder = decoder::open_decoder(
         url,
         None,
@@ -101,6 +105,30 @@ fn startup_first_pcm_disables_budget_without_dropping_audio() {
         frames += chunk.frames;
     }
     let active = decoder.startup_budget_active_for_test();
+    drop(decoder);
+    let _ = stop.send(());
+    server.join().unwrap();
+    assert_eq!(frames, 4096);
+    assert!(!active);
+}
+
+#[test]
+fn preparation_reader_skips_playback_startup_budget() {
+    let (url, stop, server) = spawn_wav_server(wav());
+    let mut decoder = decoder::open_decoder_for_preparation(
+        url,
+        None,
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        PacketCacheOptions::default(),
+        &stream::StreamOptions::default(),
+    )
+    .unwrap();
+    let active = decoder.startup_budget_active_for_test();
+    let mut frames = 0;
+    while let Some(chunk) = decoder.decode_next_chunk().unwrap() {
+        frames += chunk.frames;
+    }
     drop(decoder);
     let _ = stop.send(());
     server.join().unwrap();

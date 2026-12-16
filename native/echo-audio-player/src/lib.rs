@@ -53,7 +53,7 @@ pub use control::{seek, SeekTask};
 use crate::config::{GaplessAudioPolicy, PlayerConfig, PlayerConfigOptions, SpectrumConfig};
 use crate::decoder::{
     audio_stream_ordinal_from_track_id, list_tracks_for_url, open_decoder,
-    open_decoder_with_interrupt,
+    open_decoder_for_preparation, open_decoder_with_interrupt,
 };
 use crate::dispatcher::{
     call_core_command, call_core_command_blocking, clear_event_callback, dispatch_core_command,
