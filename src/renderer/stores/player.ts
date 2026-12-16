@@ -923,7 +923,6 @@ export const usePlayerStore = defineStore(
     // 记录线归属由起播时的认领决定（详情页点播 vs 其它入口），这里不再按队列前缀猜。
     const currentResumeEntry = () =>
       resolveResumeEntry(state, {
-        playMode: state.playMode,
         albumId: state.currentTrackSnapshot?.albumId ?? null,
         ...resumeOwnership(
           state.currentTrackSnapshot ?? null,
@@ -1291,7 +1290,6 @@ export const usePlayerStore = defineStore(
         targetTrackId,
         Number(targetTrack.duration) || 0,
         resolveResumeEntry(state, {
-          playMode: state.playMode,
           albumId: targetTrack.albumId ?? null,
           ...resumeOwnership(
             targetTrack,

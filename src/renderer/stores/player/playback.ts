@@ -1629,7 +1629,6 @@ export const createPlaybackManager = (
     // 有记录线就接着上次的位置播：≥30 秒（RESUME_MIN_DURATION_SEC）的内容都会记，
     // 长内容记在桶线上，普通歌曲记在 single 上；不足 30 秒、或已经放到结尾的不记。
     const resumeEntry = resolveResumeEntry(state, {
-      playMode: state.playMode,
       albumId: track.albumId ?? null,
       ...resumeOwnership(track, state.currentSourceQueueId),
       // 认领优先用这次起播带的；没有就退回队列上记着的归属（重启恢复的队列没有起播认领）

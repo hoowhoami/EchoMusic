@@ -34,12 +34,23 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {}) {
+function setup(
+  t,
+  {
+    mini = false,
+    hydration,
+    desktopSync,
+    autoPlay = false,
+    historyEntries = [],
+    historyHydrated = false,
+  } = {},
+) {
   const events = [],
     disposals = [],
     timers = new Map(),
     unmounts = [],
-    trayPayloads = [];
+    trayPayloads = [],
+    prunedTrackIds = [];
   let mount;
   const record = (name) => () => {
     events.push(name);
@@ -68,8 +79,11 @@ function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {
     currentTrackId: 'song',
     isPlaying: false,
     playMode: 'list',
-    // 启动时会按历史裁剪续播记录，这里只验证调用发生。
-    pruneResumeAgainstHistory: () => events.push('resume.prune'),
+    // 启动时会按历史裁剪续播记录，这里同时记录下传进去的曲目 id 集合。
+    pruneResumeAgainstHistory: (trackIds) => {
+      events.push('resume.prune');
+      prunedTrackIds.push(trackIds);
+    },
     dedupeAlbumAudiobookScopes: () => {},
     volume: 50,
     init: async () => {
@@ -117,8 +131,9 @@ function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {
     '@/stores/historyStore': {
       useHistoryStore: () => ({
         hydrate: record('history.hydrate'),
-        // 启动时要按历史裁剪续播记录，这里给空历史。
-        entries: [],
+        // 启动时要按历史裁剪续播记录，默认给空历史。
+        entries: historyEntries,
+        hydrated: historyHydrated,
         playRecordVersion: 0,
       }),
     },
@@ -222,6 +237,7 @@ function setup(t, { mini = false, hydration, desktopSync, autoPlay = false } = {
     disposals,
     timers,
     trayPayloads,
+    prunedTrackIds,
   };
 }
 
@@ -321,6 +337,27 @@ test('main startup preserves hydration order and owns each auxiliary-window publ
   ]) {
     assert.equal(f.disposals.filter((event) => event === name).length, 1, name);
   }
+});
+
+test('按历史裁剪续播时同时认曲目 id 与历史身份，避免标识不一致误删进度', async (t) => {
+  const f = setup(t, {
+    historyHydrated: true,
+    historyEntries: [
+      {
+        // 续播进度按 song.id 记，历史身份按 mixSongId 优先，两者在这类曲目上并不相等
+        song: { id: '32080845', mixSongId: '54432036', title: '黄昏' },
+        historyKey: '54432036:1',
+        lastPlayedAt: 1,
+        playCount: 1,
+        listenedMs: 0,
+        source: 0,
+      },
+    ],
+  });
+  await f.mount();
+  const ids = f.prunedTrackIds[0] ?? [];
+  assert.ok(ids.includes('32080845'), '要保留续播实际使用的曲目 id');
+  assert.ok(ids.includes('54432036'), '也要认历史侧身份 mixSongId');
 });
 
 test('Mini route loads its plugins without initializing a second player or sync publishers', async (t) => {

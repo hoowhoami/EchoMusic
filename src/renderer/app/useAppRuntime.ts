@@ -161,7 +161,13 @@ export function useAppRuntime(
     const canPruneResume = () => historyStore.hydrated && !isWallpaperRoute?.value;
     const pruneResumeWithHistory = (cleared = false) => {
       if (!canPruneResume()) return;
-      const trackIds = historyStore.entries.map((entry) => resolveSongId(entry.song));
+      // 续播进度按曲目 id（song.id）记，而历史的身份口径是 resolveSongId（mixSongId 优先），
+      // 部分曲目两者并不相等；只拿其中一种去比会把仍在历史里的续播线当孤儿删掉。
+      // 这里两种标识都收进有效集合，任何一边能对上就保留。
+      const trackIds = historyStore.entries.flatMap((entry) => {
+        const ids = [String(entry.song.id ?? '').trim(), resolveSongId(entry.song)];
+        return ids.filter((id) => id.length > 0);
+      });
       // 空列表本身不是「历史里一首都不剩」的证据：读失败、还没读完时它同样是空的，
       // 据此裁剪会把续播记录和全部桶删光。只有用户真的按了清空（clearVersion 递增）
       // 那次空才可信 —— 否则「清空播放历史」之后续播卡会一直留着，点开就是一首
