@@ -33,7 +33,8 @@ const props = withDefaults(
     colorOverride?: string;
     /**
      * 是否呈现全屏封面版式（左侧封面大图由歌词页背景层绘制）。
-     * 窄屏、毛玻璃、无封面或无歌词时为 false，回落 Apple Music 双栏版式。
+     * 窄屏、无封面或封面大图加载失败时为 false，回落 Apple Music 双栏版式；
+     * 窗口透明/毛玻璃效果与有没有歌词都不影响该判定。
      */
     fullCover?: boolean;
   }>(),

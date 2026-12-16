@@ -152,23 +152,10 @@ const viewMode = computed(() => {
   return 'lyric';
 });
 
-// 全屏封面皮肤默认在歌词页展示期间临时关闭窗口透明/毛玻璃效果：
-// 只挂起渲染层效果并覆盖为不透明画面，不修改用户的窗口背景设置，退出歌词页立即恢复。
+// 全屏封面皮肤的设置项：其中「临时关闭透明与毛玻璃」决定是否挂起窗口效果（见下方 fullCoverLayout）。
 const { settings: fullCoverSkinSettings } = useLyricSkin<LyricSkinConfigFullCover>(
   HOST_SKIN_KEYS.fullCover,
   LYRIC_SKIN_FULL_COVER_DEFAULTS,
-);
-const shouldSuspendWindowBackground = computed(
-  () =>
-    !isWallpaper.value &&
-    isBuiltinSkin.value &&
-    viewMode.value === 'fullCover' &&
-    fullCoverSkinSettings.value.temporarilyDisableWindowEffects !== false,
-);
-watch(
-  shouldSuspendWindowBackground,
-  (suspend) => settingStore.setWindowBackgroundSuspended(suspend),
-  { immediate: true },
 );
 
 // 背景设置：新字段未写入时按旧版「封面模糊 / 背景律动」开关推导。
@@ -284,6 +271,21 @@ const fullCoverIncomingTrim = ref({ top: 0, bottom: 0 });
 const fullCoverTrimResolvedUrl = ref('');
 /** 背景大图加载失败时回落 Apple Music 版式（对齐 next 的 failed 回退）。 */
 const fullCoverLayout = computed(() => fullCoverConditionsMet.value && !fullCoverImgFailed.value);
+
+// 整页封面版式实际绘制期间才临时关闭窗口透明/毛玻璃效果：只挂起渲染层效果并覆盖为不透明画面，
+// 不改用户的窗口背景设置，切走皮肤或卸载歌词页即恢复。窄屏、无封面、封面加载失败都回落
+// Apple Music 双栏版式，此时窗口效果照常生效，否则与设置项文案「进入全屏封面时」不符。
+const shouldSuspendWindowBackground = computed(
+  () =>
+    !isWallpaper.value &&
+    fullCoverLayout.value &&
+    fullCoverSkinSettings.value.temporarilyDisableWindowEffects !== false,
+);
+watch(
+  shouldSuspendWindowBackground,
+  (suspend) => settingStore.setWindowBackgroundSuspended(suspend),
+  { immediate: true },
+);
 /** 全屏封面大图挂在页面级背景层；壁纸「仅歌词」会隐藏整块背景层。 */
 const fullCoverBackdropVisible = computed(() => fullCoverLayout.value && !isClearWallpaper.value);
 /** 全屏封面动态封面：仅在开启、版式生效且当前封面裁切比例已就绪时加载。 */

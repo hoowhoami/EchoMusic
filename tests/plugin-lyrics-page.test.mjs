@@ -714,6 +714,16 @@ test('full cover layout is unaffected by frosted or transparent window effects',
 
 test('全屏封面默认临时关闭窗口透明与毛玻璃，可在皮肤配置中关闭', async (t) => {
   setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
   fixture.settings.lyricsPageProvider = 'host:fullCover';
   fixture.settings.lyricViewMode = 'fullCover';
   mountPage();
@@ -734,6 +744,40 @@ test('全屏封面默认临时关闭窗口透明与毛玻璃，可在皮肤配�
   fixture.settings.lyricViewMode = 'cover';
   await flush();
   assert.equal(fixture.suspensionCalls.at(-1), false);
+});
+
+test('回落 Apple Music 双栏版式时不挂起窗口透明与毛玻璃', async (t) => {
+  const { listeners } = setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  mountPage();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '整页封面版式生效时应挂起窗口效果');
+
+  // 窗口收窄 → 回落双栏版式，窗口效果照常生效（设置项文案只说「进入全屏封面时」）
+  globalThis.window.innerWidth = 600;
+  listeners.get('resize')();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '窄屏回落双栏版式时不应挂起窗口效果');
+
+  // 恢复宽度、换到没有封面的歌曲 → 同样回落，不再挂起
+  globalThis.window.innerWidth = 1280;
+  listeners.get('resize')();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '重新满足条件后应恢复挂起');
+  fixture.controls.currentTrack.value = { id: 'c', name: 'Song C', hash: 'hash-c' };
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '无封面回落时不应挂起窗口效果');
 });
 
 test('unmount during cover trim revokes late object URL instead of writing state', async (t) => {

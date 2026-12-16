@@ -114,8 +114,8 @@ export type LyricSkinConfigFullCover = LyricSkinConfigAmllBase & {
   /** 是否启用动态专辑封面（视频封面）；没有动态资源时回退裁切后的静态封面。 */
   dynamicAlbumCover: boolean;
   /**
-   * 进入全屏封面歌词页时临时关闭窗口透明与毛玻璃效果，退出歌词页后恢复。
-   * 只影响歌词页显示期间的窗口外观，不改写用户的窗口背景设置；默认开启。
+   * 全屏封面版式实际生效期间临时关闭窗口透明与毛玻璃效果，退出该版式（切皮肤、窄屏或
+   * 无封面回落）后恢复。只影响该版式显示期间的窗口外观，不改写用户的窗口背景设置；默认开启。
    */
   temporarilyDisableWindowEffects: boolean;
 };
