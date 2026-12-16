@@ -44,7 +44,7 @@ ctx.events.on('favoritechange', (snapshot) => {
 - TCP 支持连接生命周期及单次 read/write/end 的 `AbortSignal`（进行中取消会中止整条连接）、排空发送队列后保留读取能力的 `end()`，以及连接选项 `keepAlive` / `keepAliveInitialDelayMs`。keepalive 默认关闭；end 沿用写入超时。接口定义见 `src/shared/pluginTcp.ts`，用法见下方 TCP 网络 API 文档。
 - 宿主在内存中维护插件清单、启用状态和安全模式，业务 API 的权限检查不会扫描插件目录。启动和刷新插件列表时异步读取清单；安装、更新、卸载及备份恢复/回滚会自动失效并重建对应记录。直接编辑清单或替换插件目录后，需要刷新插件列表或重启应用；失效期间不允许用旧记录继续申请能力。
 - 声明 `backups` 能力的插件可以通过 `ctx.backups` 创建、检查和恢复备份，也可以用 `registerProvider()` 将插件提供的存储位置接入主程序“备份与恢复”界面；创建与恢复均需用户在宿主确认框中授权，备份内容本身不加密。
-- IPC 通道 `system:get-boot-info` 有意对所有渲染层（含插件窗口）开放，无发送方限制；返回仅系统运行秒数与开机时刻，不含机器名、用户名、路径等本机信息。
+- IPC 通道 `system:get-boot-info` 有意对所有渲染层（含插件窗口）开放，无发送方限制；返回系统运行秒数、开机时刻以及开机自启识别字段（`autoStartArgSupported`、`autoStarted`），不含机器名、用户名、路径等本机信息。字段语义见 [系统启动信息契约](system-boot-info.md)。
 
 ## 壁纸帧率契约
 
