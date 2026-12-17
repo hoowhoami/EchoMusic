@@ -977,6 +977,34 @@ for (const kind of ['Album', 'Artist', 'Playlist']) {
   });
 }
 
+test('playlist: replaying after removing songs keeps the edited list instead of the completed loader snapshot', async (t) => {
+  const f = fixture(t, 'Playlist');
+  const first = row(1),
+    second = row(2),
+    third = row(3);
+  f.api.getPlaylistDetail = async () => ({ status: 1, data: [{ id: 'A', name: 'A', count: 3 }] });
+  f.api.getPlaylistTracks = async () => ({ status: 1, data: { info: [first, second, third] } });
+  await f.run();
+  await bounded(f.loader().waitForAll());
+  await bounded(f.view.handlePlayAll());
+  assert.equal(f.queueUpdates.length, 0);
+
+  f.view.applyRemovedPlaylistSongs([second]);
+  assert.deepEqual(
+    f.view.songs.value.map((song) => song.id),
+    ['1', '3'],
+  );
+
+  await bounded(f.view.handlePlayAll());
+  assert.equal(f.queueUpdates.length, 0);
+  assert.deepEqual(
+    f.queues
+      .get('queue:playlist:A')
+      .songs.map((song) => song.id),
+    ['1', '3'],
+  );
+});
+
 for (const kind of ['Album', 'Artist', 'Playlist']) {
   test(`${kind}: a failed later page retains the initial partial list without marking it complete`, async (t) => {
     const f = fixture(t, kind),
