@@ -14,6 +14,7 @@ import {
 import { usePlayerStore } from '@/stores/player';
 import { useUserStore } from '@/stores/user';
 import { useThemeStore } from '@/stores/theme';
+import { resolveSongQueueKey } from '@/stores/playlist/helpers';
 import { createThemedIconCoverUrl } from '@/utils/cover';
 import { iconHeartFilled, iconHeartOff, iconPause, iconPlay, iconPulse } from '@/icons';
 import Button from '@/components/ui/Button.vue';
@@ -36,19 +37,36 @@ const personalFmVinylsRef = ref<HTMLElement | null>(null);
 // TransitionGroup 的 template ref 是组件实例，这里取出真实 DOM 供宽度测量使用。
 const setPersonalFmVinylsRef = (value: unknown) => {
   const element = value as { $el?: unknown } | HTMLElement | null;
-  personalFmVinylsRef.value = (element && '$el' in element ? element.$el : element) as
-    | HTMLElement
-    | null;
+  personalFmVinylsRef.value = (
+    element && '$el' in element ? element.$el : element
+  ) as HTMLElement | null;
 };
 const personalFmVisibleSideCount = ref(3);
 // 首屏/刷新后的数据恢复期禁用轮转动画，避免把初始曲目替换误判成切歌而播放销毁动画。
+// 不按固定时长猜测，而是等首屏数据首次渲染完成两帧后再启用。
 const fmReelAnimated = ref(false);
-let fmReelEnableTimer: ReturnType<typeof setTimeout> | null = null;
+let fmReelEnableFrame: number | null = null;
 
-const REEL_DURATION = 480;
+const DEFAULT_REEL_DURATION = 480;
+// 离场位移量按当前唱片尺寸（当前位 176px、侧边 176px）调校：
+// 当前位向左滚入海报（128px 后已完全被海报遮住），侧边位向右滚出容器边界。
+const REEL_LEAVE_INTO_CARD_PX = 128;
+const REEL_LEAVE_OUT_PX = 180;
+const prefersReducedMotion = () =>
+  typeof window !== 'undefined' &&
+  Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+// 时长以 CSS 变量为准，避免 JS/CSS 两处常量漂移。
+const getReelDurationMs = (node?: HTMLElement | null) => {
+  const target = node ?? personalFmVinylsRef.value;
+  if (!target) return DEFAULT_REEL_DURATION;
+  const cssDuration = Number.parseFloat(
+    getComputedStyle(target).getPropertyValue('--fm-reel-duration'),
+  );
+  return Number.isFinite(cssDuration) && cssDuration > 0 ? cssDuration : DEFAULT_REEL_DURATION;
+};
 // 离场动画的两个钩子配合：
-// - beforeLeave 在元素仍是 absolute 之前触发，此时读取它相对 reel 容器的真实位置；
-// - leave 时元素已被设为 absolute（left 默认 0，会瞬移到容器左缘/海报边），
+// - beforeLeave 在元素仍是文档流内、leave-active 类尚未添加时触发，此时读取它相对 reel 容器的真实位置；
+// - leave 时元素已被设为 absolute（未显式定位时会按 flex 静态位置落到容器左缘/海报边），
 //   所以先写回记录的真实位置，再从「自己的位置」播放方向正确的滑出动画。
 // 切歌离场（旧当前位，带 radio-vinyl-current）→ 向左滚进海报；
 // 宽度收缩离场（侧边位）→ 向右滚出并淡出。
@@ -69,10 +87,7 @@ const onReelBeforeLeave = (el: Element) => {
 
 const onReelLeave = (el: Element, done: () => void) => {
   const node = el as HTMLElement;
-  const reduceMotion =
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  if (!fmReelAnimated.value || reduceMotion || typeof node.animate !== 'function') {
+  if (!fmReelAnimated.value || prefersReducedMotion() || typeof node.animate !== 'function') {
     done();
     return;
   }
@@ -86,10 +101,16 @@ const onReelLeave = (el: Element, done: () => void) => {
   }
   const isCurrent = node.classList.contains('radio-vinyl-current');
   const keyframes = isCurrent
-    ? [{ transform: 'translateX(0)', opacity: 1 }, { transform: 'translateX(-128px)', opacity: 1 }]
-    : [{ transform: 'translateX(0)', opacity: 1 }, { transform: 'translateX(180px)', opacity: 0 }];
+    ? [
+        { transform: 'translateX(0)', opacity: 1 },
+        { transform: `translateX(-${REEL_LEAVE_INTO_CARD_PX}px)`, opacity: 1 },
+      ]
+    : [
+        { transform: 'translateX(0)', opacity: 1 },
+        { transform: `translateX(${REEL_LEAVE_OUT_PX}px)`, opacity: 0 },
+      ];
   const animation = node.animate(keyframes, {
-    duration: REEL_DURATION,
+    duration: getReelDurationMs(node),
     easing: 'ease-in-out',
     fill: 'forwards',
   });
@@ -198,6 +219,83 @@ const fmReelTracks = computed(() => {
   if (!current) return personalFmVisibleSideTracks.value;
   return [current, ...personalFmVisibleSideTracks.value];
 });
+
+// 旋转与滚动解耦：
+// - 旧当前曲目在切歌加载期（URL 解析/提交前）及离场过程中保持 is-spinning，继续转着滑走，不回正；
+// - 新当前曲目要等 FLIP 补位滚动结束（+1~2 帧缓冲）后才开始旋转，不出现边滚边转；
+// - 同一首内播放/暂停仍立即同步。
+const REEL_SETTLE_BUFFER_MS = 32;
+const reelSpinKey = ref<string | null>(null);
+let reelSpinSettleTimer: ReturnType<typeof setTimeout> | null = null;
+let lastReelTrackKey: string | null = null;
+const reelTrackKey = (track: Song) => resolveSongQueueKey(track);
+const personalFmCurrentKey = computed(() => {
+  const track = personalFmCurrentDisc.value;
+  return track ? reelTrackKey(track) : null;
+});
+// 切歌加载中：播放器已指向新曲目、队列当前位尚未提交，isPersonalFmPlaying 会短暂为 false。
+// 这段空窗不能摘掉旧唱片的旋转类，否则视觉上就是先回正再离场。
+const isPersonalFmTrackSwitchPending = computed(() => {
+  if (!personalFmLoading.value && !playerStore.playbackIsLoading) return false;
+  const queueTrackId = personalFmQueueCurrentTrackId.value;
+  if (!queueTrackId) {
+    // 首次起播/重建会话时队列当前位尚未提交，只要已有展示曲目就视为切换中。
+    return Boolean(personalFmCurrentDisc.value);
+  }
+  return String(playerStore.currentTrackId ?? '') !== queueTrackId;
+});
+const clearReelSpinSettle = () => {
+  if (reelSpinSettleTimer !== null) {
+    clearTimeout(reelSpinSettleTimer);
+    reelSpinSettleTimer = null;
+  }
+};
+const applySettledReelSpin = () => {
+  const key = personalFmCurrentKey.value;
+  reelSpinKey.value = key && isPersonalFmPlaying.value ? key : null;
+};
+watch(
+  [personalFmCurrentKey, isPersonalFmPlaying, isPersonalFmTrackSwitchPending],
+  ([currentKey, playing, switchPending]) => {
+    const previousKey = lastReelTrackKey;
+    lastReelTrackKey = currentKey;
+    if (currentKey === previousKey) {
+      if (reelSpinSettleTimer !== null) return;
+      if (!currentKey) {
+        reelSpinKey.value = null;
+        return;
+      }
+      if (playing) {
+        reelSpinKey.value = currentKey;
+        return;
+      }
+      // 切歌加载中保持旧当前曲目的旋转，避免 URL 解析期间回正。
+      if (!switchPending) reelSpinKey.value = null;
+      return;
+    }
+    clearReelSpinSettle();
+    if (!currentKey) {
+      reelSpinKey.value = null;
+      return;
+    }
+    if (!previousKey) {
+      // 首屏/从空到有：没有滚动补位过程，立即按播放态决定。
+      reelSpinKey.value = playing ? currentKey : null;
+      return;
+    }
+    const shouldDeferSpin = fmReelAnimated.value && !prefersReducedMotion();
+    if (!shouldDeferSpin) {
+      reelSpinKey.value = playing ? currentKey : null;
+      return;
+    }
+    // 保留旧 spinKey 让它继续转着离场；新当前曲目等补位动画结束再开始转。
+    reelSpinSettleTimer = setTimeout(() => {
+      reelSpinSettleTimer = null;
+      if (!disposed) applySettledReelSpin();
+    }, getReelDurationMs() + REEL_SETTLE_BUFFER_MS);
+  },
+  { flush: 'post', immediate: true },
+);
 const selectedPersonalFmMode = computed(() => playlistStore.personalFmMode);
 const selectedPersonalFmSongPoolId = computed(() => playlistStore.personalFmSongPoolId);
 const personalFmPresentation = computed(() =>
@@ -238,33 +336,45 @@ const personalFmCoverUrl = computed(() =>
   createThemedIconCoverUrl(themeStore.sourceColor, iconPulse),
 );
 
+// reel 通过负 margin 向左叠压到海报上，自身宽度 = 网格列宽 + 112px 悬出部分；
+// 当前位占位 = 当前唱片 176 + 尾部间距 20 + reel gap 28；侧边位宽度统一为 176。
+// 注意：悬出的 112px 属于 reel 自己的盒宽度，不能从可用宽度里扣掉。
+const REEL_CURRENT_SLOT = 176 + 20 + 28;
+const REEL_SIDE_DISC_WIDTH = 176;
+const REEL_GAP = 28;
+const REEL_SIDE_DISC_COUNT = 3;
+
 const updatePersonalFmVisibleSideCount = () => {
   const element = personalFmVinylsRef.value;
   if (!element) {
-    personalFmVisibleSideCount.value = 3;
+    personalFmVisibleSideCount.value = REEL_SIDE_DISC_COUNT;
     return;
   }
 
-  const reservedWidth = 92;
-  const gap = 28;
-  const discWidths = [186, 168, 168];
-  const availableWidth = Math.max(0, element.clientWidth - reservedWidth + 18);
+  const availableWidth = Math.max(0, element.clientWidth - REEL_CURRENT_SLOT);
 
   let count = 0;
   let usedWidth = 0;
 
-  for (const [index, width] of discWidths.entries()) {
-    const nextWidth = width + (index > 0 ? gap : 0);
-    if (usedWidth + nextWidth > availableWidth && count > 0) break;
-    if (usedWidth + nextWidth > availableWidth && count === 0) {
-      count = 1;
-      break;
-    }
+  for (let index = 0; index < REEL_SIDE_DISC_COUNT; index += 1) {
+    const nextWidth = REEL_SIDE_DISC_WIDTH + (index > 0 ? REEL_GAP : 0);
+    if (usedWidth + nextWidth > availableWidth) break;
     usedWidth += nextWidth;
     count += 1;
   }
 
-  personalFmVisibleSideCount.value = Math.max(1, Math.min(discWidths.length, count || 1));
+  personalFmVisibleSideCount.value = Math.max(1, Math.min(REEL_SIDE_DISC_COUNT, count || 1));
+};
+
+const ensurePersonalFmTrackPlayable = (track: Song) => {
+  const key = reelTrackKey(track);
+  const queue = playlistStore.getQueueById(PERSONAL_FM_QUEUE_ID);
+  const inQueue = queue?.songs.some((item) => resolveSongQueueKey(item) === key) ?? false;
+  const inBuffer = playlistStore.personalFmBuffer.some((item) => resolveSongQueueKey(item) === key);
+  if (inQueue || inBuffer) return;
+  // 展示列表与 store 短暂失步时（例如并发预览重置替换了 buffer），补进 FM 队列，
+  // 避免 playPersonalFmTrack 的候选校验失败后静默丢掉这次点击。
+  playlistStore.activatePersonalFmTrack(track);
 };
 
 const playCurrentPersonalFm = async () => {
@@ -341,12 +451,17 @@ const handleSelectPersonalFmTrack = async (track: Song) => {
         fresh: true,
         mode: selectedPersonalFmMode.value,
         recreate: true,
+        // 保留预览 buffer：点击的唱片就在其中。清空 buffer 会重新拉一批歌并忽略点击目标，
+        // 拉取期间还会因没有可展示曲目退化成骨架唱片（看起来就是三张黑色唱片且点不动）。
+        retainBuffer: true,
         isCurrent: () => isPlaybackCurrent(true),
       });
       if (!ready || !isPlaybackCurrent(true)) return;
-      await playCurrentPersonalFm();
+      ensurePersonalFmTrackPlayable(track);
+      await playerStore.playPersonalFmTrack(track);
       return;
     }
+    ensurePersonalFmTrackPlayable(track);
     await playerStore.playPersonalFmTrack(track);
   } finally {
     if (isCurrent()) personalFmLoading.value = false;
@@ -486,28 +601,53 @@ watchUserSession(userStore, () => {
   if (!disposed && active && isLoggedIn.value) void preloadPersonalFmPreview();
 });
 watch(personalFmVinylsRef, bindVinylsObserver);
+
+const cancelReelAnimationSchedule = () => {
+  if (fmReelEnableFrame !== null) {
+    cancelAnimationFrame(fmReelEnableFrame);
+    fmReelEnableFrame = null;
+  }
+};
+// 等首屏/恢复数据完成渲染两帧后再启用轮转动画，慢网下首屏曲目替换不会被当成切歌。
+const scheduleReelAnimation = () => {
+  if (disposed || fmReelAnimated.value || fmReelEnableFrame !== null) return;
+  if (typeof requestAnimationFrame !== 'function') {
+    fmReelAnimated.value = true;
+    return;
+  }
+  fmReelEnableFrame = requestAnimationFrame(() => {
+    fmReelEnableFrame = requestAnimationFrame(() => {
+      fmReelEnableFrame = null;
+      if (!disposed) fmReelAnimated.value = true;
+    });
+  });
+};
+watch(
+  () => [isPersonalFmInitialLoading.value, fmReelTracks.value.length] as const,
+  ([loading, count]) => {
+    if (!loading && count > 0) scheduleReelAnimation();
+  },
+  { flush: 'post' },
+);
 onMounted(() => {
   ensurePreview();
   bindVinylsObserver();
-  fmReelEnableTimer = setTimeout(() => {
-    fmReelAnimated.value = true;
-    fmReelEnableTimer = null;
-  }, 900);
+  if (!isPersonalFmInitialLoading.value && fmReelTracks.value.length) scheduleReelAnimation();
 });
 onBeforeUnmount(() => {
   disposed = true;
   active = false;
   invalidateOperations();
-  if (fmReelEnableTimer !== null) {
-    clearTimeout(fmReelEnableTimer);
-    fmReelEnableTimer = null;
-  }
+  cancelReelAnimationSchedule();
+  clearReelSpinSettle();
   personalFmVinylsObserver?.disconnect();
   personalFmVinylsObserver = null;
 });
 onDeactivated(() => {
   active = false;
   invalidateOperations();
+  cancelReelAnimationSchedule();
+  clearReelSpinSettle();
   personalFmVinylsObserver?.disconnect();
   personalFmVinylsObserver = null;
 });
@@ -515,6 +655,9 @@ onActivated(() => {
   active = true;
   ensurePreview();
   bindVinylsObserver();
+  // 隐藏期间的切歌/暂停没有动画可看，恢复时直接同步到当前播放态。
+  lastReelTrackKey = personalFmCurrentKey.value;
+  applySettledReelSpin();
 });
 </script>
 
@@ -673,7 +816,7 @@ onActivated(() => {
               >
                 <button
                   v-for="(track, index) in fmReelTracks"
-                  :key="`${track.id}:${track.hash ?? ''}`"
+                  :key="reelTrackKey(track)"
                   v-tooltip="
                     index === 0
                       ? `${isPersonalFmPlaying ? '暂停' : '播放'} ${track.title}`
@@ -687,16 +830,12 @@ onActivated(() => {
                       ? `${isPersonalFmPlaying ? '暂停' : '播放'} ${track.title}`
                       : `播放 ${track.name} · ${track.artist}`
                   "
-                  @click="
-                    index === 0
-                      ? handlePlayPersonalFm()
-                      : handleSelectPersonalFmTrack(track)
-                  "
+                  @click="index === 0 ? handlePlayPersonalFm() : handleSelectPersonalFmTrack(track)"
                 >
                   <div class="radio-vinyl-core">
                     <div
                       class="radio-vinyl-spin"
-                      :class="{ 'is-spinning': index === 0 && isPersonalFmPlaying }"
+                      :class="{ 'is-spinning': reelSpinKey === reelTrackKey(track) }"
                     >
                       <Cover
                         :url="track.coverUrl"
@@ -708,7 +847,11 @@ onActivated(() => {
                   </div>
                 </button>
               </TransitionGroup>
-              <div v-else ref="personalFmVinylsRef" class="radio-reel">
+              <div
+                v-else-if="isPersonalFmInitialLoading"
+                ref="personalFmVinylsRef"
+                class="radio-reel"
+              >
                 <div class="radio-vinyl radio-vinyl-current radio-vinyl-skeleton">
                   <Skeleton variant="circle" width="100%" height="100%" />
                 </div>
@@ -811,10 +954,11 @@ onActivated(() => {
   --radio-card-size: 248px;
   --radio-current-size: 176px;
   --radio-current-overlap: 88px;
+  --radio-hero-gap: 24px;
   display: grid;
   grid-template-columns: var(--radio-card-size) minmax(0, 1fr);
   align-items: center;
-  gap: 24px;
+  gap: var(--radio-hero-gap);
   width: 100%;
   min-height: 220px;
   overflow: visible;
@@ -988,8 +1132,9 @@ onActivated(() => {
   display: flex;
   align-items: center;
   gap: 28px;
-  /* 当前位是第一张，用负 margin 叠压到海报卡右缘（原 radio-current-overlap）。 */
-  margin-left: calc(-1 * var(--radio-current-overlap));
+  /* 当前位是第一张，用负 margin 叠压到海报卡右缘（原 radio-current-overlap），
+     同时抵消网格列间距，保证当前唱片仍落在 left = card-size - overlap 的旧位置。 */
+  margin-left: calc(-1 * (var(--radio-current-overlap) + var(--radio-hero-gap)));
   /* 水平裁剪：侧边唱片向右滚出时滑出边界即消失，不盖住下方内容。 */
   overflow-x: clip;
   overflow-y: visible;
@@ -1026,7 +1171,9 @@ onActivated(() => {
     0 8px 18px rgba(5, 12, 20, 0.18);
   z-index: 1;
   cursor: pointer;
-  transition: transform 0.2s ease;
+  /* hover 用独立 translate 属性（见下），避免与 FLIP 的 transform 冲突；
+     这里同步过渡 translate，保留原来的悬浮抬起手感。 */
+  transition: translate 0.2s ease;
 }
 
 .radio-vinyl:hover {
@@ -1063,6 +1210,9 @@ onActivated(() => {
   position: relative;
   width: var(--radio-current-size);
   height: var(--radio-current-size);
+  /* 旧布局中当前唱片与第一张侧边唱片的实际间距是 48px（padding-left 112 与叠压偏移差），
+     统一 gap 为 28px 后补 20px，保持侧边唱片起始位置不变。 */
+  margin-right: 20px;
 }
 
 .radio-vinyl-core {
@@ -1105,6 +1255,7 @@ onActivated(() => {
 
 .fm-reel-enter-from {
   transform: translateX(40px) scale(0.82);
+  opacity: 0;
 }
 
 /* 离场动画由 JS 钩子 onReelLeave 用 Web Animations API 播放（方向按位置判定），
@@ -1119,6 +1270,11 @@ onActivated(() => {
   .fm-reel-enter-active,
   .fm-reel-leave-active {
     transition: none;
+  }
+
+  /* 过渡已被禁用时，入场起始位移仍会闪一帧，直接清掉。 */
+  .fm-reel-enter-from {
+    transform: none;
   }
 }
 

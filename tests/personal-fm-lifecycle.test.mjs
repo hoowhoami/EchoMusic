@@ -270,6 +270,16 @@ function pageFixture(t, loggedIn = true) {
     getPersonalFmPreviewTrack: () =>
       playlist.personalFmBuffer[0] ?? playlist.playbackQueues[0]?.songs[0] ?? null,
     getPersonalFmDisplayTracks: () => playlist.personalFmBuffer,
+    getQueueById: (queueId) =>
+      playlist.playbackQueues.find((queue) => queue.id === queueId) ?? null,
+    activatePersonalFmTrack: (track) => {
+      const queue =
+        playlist.playbackQueues.find((item) => item.id === constants.PERSONAL_FM_QUEUE_ID) ?? null;
+      if (queue && !queue.songs.some((item) => String(item.id) === String(track.id))) {
+        queue.songs = [...queue.songs, track];
+      }
+      return queue?.songs.slice() ?? [];
+    },
     resetPersonalFmPreview: (...args) => {
       calls.push(['reset', ...args]);
       return reset(...args);
@@ -315,6 +325,7 @@ function pageFixture(t, loggedIn = true) {
       ),
     },
     '@/stores/playlist': { usePlaylistStore: () => playlist, ...constants, ...helpers },
+    '@/stores/playlist/helpers': helpers,
     '@/stores/player': { usePlayerStore: () => player },
     '@/stores/user': { useUserStore: () => user },
     '@/stores/theme': { useThemeStore: () => ({ sourceColor: '#fff' }) },
@@ -527,6 +538,21 @@ test('round14: vinyl observer binds after a late element and ignores stopped cal
   assert.equal(f.view.personalFmVisibleSideCount.value, 3);
   f.stop();
   assert.deepEqual(f.observers[1].nodes, []);
+});
+
+test('round14: clicking a side track while session reset is pending plays the clicked track', async (t) => {
+  const f = pageFixture(t);
+  f.pending(true);
+  f.playlist.personalFmBuffer = [song('current'), song('b')];
+  await f.view.handleSelectPersonalFmTrack(song('b'));
+  const start = f.calls.find(([kind]) => kind === 'start');
+  assert.ok(start);
+  assert.equal(start[1].retainBuffer, true);
+  assert.equal(start[1].recreate, true);
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0][0], 'play');
+  assert.equal(f.plays[0][1].id, 'b');
+  assert.equal(f.view.personalFmLoading.value, false);
 });
 
 test('round14: cancelled FM start cannot activate a queue or reuse its flight', async (t) => {
