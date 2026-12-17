@@ -48,9 +48,10 @@ const fmReelAnimated = ref(false);
 let fmReelEnableFrame: number | null = null;
 
 const DEFAULT_REEL_DURATION = 480;
-// 离场位移量按当前唱片尺寸（当前位 176px、侧边 176px）调校：
-// 当前位向左滚入海报（128px 后已完全被海报遮住），侧边位向右滚出容器边界。
-const REEL_LEAVE_INTO_CARD_PX = 128;
+// 销毁点：唱片向左滚到 reel 坐标 -128px 时完全被海报遮住（当前位 176px，海报遮到 reel 约 88px）。
+// 切歌或换模式/曲池整批换歌时，所有旧唱片都滚向同一个销毁点；
+// 仅宽度收缩导致末尾侧边唱片单独离场时，才向右滚出容器并淡出。
+const REEL_DESTROY_LEFT_PX = -128;
 const REEL_LEAVE_OUT_PX = 180;
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
@@ -65,24 +66,46 @@ const getReelDurationMs = (node?: HTMLElement | null) => {
   return Number.isFinite(cssDuration) && cssDuration > 0 ? cssDuration : DEFAULT_REEL_DURATION;
 };
 // 离场动画的两个钩子配合：
-// - beforeLeave 在元素仍是文档流内、leave-active 类尚未添加时触发，此时读取它相对 reel 容器的真实位置；
-// - leave 时元素已被设为 absolute（未显式定位时会按 flex 静态位置落到容器左缘/海报边），
-//   所以先写回记录的真实位置，再从「自己的位置」播放方向正确的滑出动画。
-// 切歌离场（旧当前位，带 radio-vinyl-current）→ 向左滚进海报；
-// 宽度收缩离场（侧边位）→ 向右滚出并淡出。
+// - beforeLeave 在同批第一个元素还在文档流内、leave-active 类尚未添加时触发；
+// - leave（用户钩子）在 leave-active 类刚加上后同步触发，此时元素已 absolute 落到容器左缘，
+//   所以取回 beforeLeave 快照的真实位置写回 inline left/top，再从「自己的位置」播放动画。
+// 同批全部旧唱片还按同一批当时的布局快照取位置，避免前一个元素 absolute 后兄弟回流到左缘。
+// 方向按同批离场元素判定：同批里旧当前位也离场（切歌/换模式/换曲池整批换歌）→
+// 所有旧唱片一起向左滚向销毁点；只有侧边位单独离场（宽度收缩）→ 向右滚出并淡出。
 type ReelLeaveOrigin = { left: number; top: number };
+type ReelLeaveDirection = 'destroy' | 'out';
 const reelLeaveOrigins = new WeakMap<Element, ReelLeaveOrigin>();
+const reelLeaveDirections = new WeakMap<Element, ReelLeaveDirection>();
+let reelLeaveBatchActive = false;
+let reelLeaveBatchHasCurrent = false;
 
 const onReelBeforeLeave = (el: Element) => {
   const node = el as HTMLElement;
   const reel = node.parentElement;
   if (!reel) return;
-  const rect = node.getBoundingClientRect();
-  const reelRect = reel.getBoundingClientRect();
-  reelLeaveOrigins.set(el, {
-    left: rect.left - reelRect.left,
-    top: rect.top - reelRect.top,
-  });
+  if (!reelLeaveBatchActive) {
+    reelLeaveBatchActive = true;
+    reelLeaveBatchHasCurrent = false;
+    // 在第一个离场元素被设为 absolute 之前，先快照整条 reel 所有子唱片的原始位置。
+    const reelRect = reel.getBoundingClientRect();
+    for (const child of Array.from(reel.children)) {
+      if (!child.classList.contains('radio-vinyl')) continue;
+      const rect = child.getBoundingClientRect();
+      reelLeaveOrigins.set(child, {
+        left: rect.left - reelRect.left,
+        top: rect.top - reelRect.top,
+      });
+    }
+    // 同一轮 patch 的离场钩子都是同步连续触发的，微任务里结束本批。
+    queueMicrotask(() => {
+      reelLeaveBatchActive = false;
+      reelLeaveBatchHasCurrent = false;
+    });
+  }
+  if (node.classList.contains('radio-vinyl-current')) {
+    reelLeaveBatchHasCurrent = true;
+  }
+  reelLeaveDirections.set(el, reelLeaveBatchHasCurrent ? 'destroy' : 'out');
 };
 
 const onReelLeave = (el: Element, done: () => void) => {
@@ -99,16 +122,24 @@ const onReelLeave = (el: Element, done: () => void) => {
     node.style.margin = '0';
     reelLeaveOrigins.delete(el);
   }
-  const isCurrent = node.classList.contains('radio-vinyl-current');
-  const keyframes = isCurrent
-    ? [
-        { transform: 'translateX(0)', opacity: 1 },
-        { transform: `translateX(-${REEL_LEAVE_INTO_CARD_PX}px)`, opacity: 1 },
-      ]
-    : [
-        { transform: 'translateX(0)', opacity: 1 },
-        { transform: `translateX(${REEL_LEAVE_OUT_PX}px)`, opacity: 0 },
-      ];
+  const direction =
+    reelLeaveDirections.get(el) ??
+    (node.classList.contains('radio-vinyl-current') ? 'destroy' : 'out');
+  reelLeaveDirections.delete(el);
+  const keyframes =
+    direction === 'destroy'
+      ? [
+          { transform: 'translateX(0)', opacity: 1 },
+          {
+            // 所有离场唱片收敛到同一个 reel 坐标销毁点（海报下方）。
+            transform: `translateX(${REEL_DESTROY_LEFT_PX - (origin?.left ?? 0)}px)`,
+            opacity: 1,
+          },
+        ]
+      : [
+          { transform: 'translateX(0)', opacity: 1 },
+          { transform: `translateX(${REEL_LEAVE_OUT_PX}px)`, opacity: 0 },
+        ];
   const animation = node.animate(keyframes, {
     duration: getReelDurationMs(node),
     easing: 'ease-in-out',
