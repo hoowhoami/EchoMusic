@@ -3,9 +3,9 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 
 const require = createRequire(import.meta.url);
-const commentMusicMain = require('../server-upstream-modules/comment_music_main.js');
-const commentRankTopliked = require('../server-upstream-modules/comment_rank_topliked.js');
-const commentRankNewest = require('../server-upstream-modules/comment_rank_newest.js');
+const commentMusicMain = require('../server/module/comment_music_main.js');
+const commentRankTopliked = require('../server/module/comment_rank_topliked.js');
+const commentRankNewest = require('../server/module/comment_rank_newest.js');
 
 // 用假的 useAxios 捕获模块生成的请求配置
 const captureConfig = (module, params) => {

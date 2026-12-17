@@ -16,49 +16,36 @@ const md5 = (value) => crypto.createHash('md5').update(value).digest('hex');
 
 /* ---------------- 服务端：评论图片上传模块 ---------------- */
 
-const createUploadProtocol = (responses) => {
+const createUploadModule = (responses) => {
   const calls = [];
-  return {
-    calls,
-    APPID: '3116',
-    CLIENTVER: '11440',
-    UPLOAD_UA: 'test-ua',
-    md5Hex: md5,
-    textValue: (value) => (typeof value === 'string' ? value : value == null ? '' : String(value)),
-    fail(kind, message, options = {}) {
-      const error = new Error(message);
-      error.name = 'CloudApiError';
-      error.payload = { kind, message, ...options };
-      throw error;
-    },
-    rawRequest: async (config) => {
-      calls.push(config);
-      const next = responses.shift();
-      if (!next) throw new Error('unexpected upload request');
-      return { status: 200, data: Buffer.from(JSON.stringify(next)) };
-    },
-    receiveResponse: (response) => response.data,
-    decodeJsonBytes: (bytes) => JSON.parse(bytes.toString('utf8')),
-    androidSignature: (params) => `sig-${md5(JSON.stringify(params))}`,
-    randomTraceHash: () => 'trace',
+  const axios = async (config) => {
+    calls.push(config);
+    const next = responses.shift();
+    if (!next) throw new Error('unexpected upload request');
+    return { status: 200, data: Buffer.from(JSON.stringify(next)) };
   };
-};
-
-const loadUploadModule = (protocol) => {
+  const util = {
+    appid: '3116',
+    clientver: '11440',
+    cryptoMd5: md5,
+    signatureAndroidParams: (params) => `sig-${md5(JSON.stringify(params))}`,
+    resolveProxy: () => null,
+  };
   const module = { exports: {} };
   const source = readFileSync(
-    new URL('../server-upstream-modules/comment_image_upload.js', import.meta.url),
+    new URL('../server/module/comment_image_upload.js', import.meta.url),
     'utf8',
   );
   new Function('require', 'module', 'exports', source)(
     (name) => {
-      assert.equal(name, './_cloudUploadProtocol');
-      return protocol;
+      if (name === 'axios') return axios;
+      if (name === '../util') return util;
+      throw new Error(`unexpected dependency: ${name}`);
     },
     module,
     module.exports,
   );
-  return module.exports;
+  return { handler: module.exports, calls };
 };
 
 const uploadParams = (extra = {}) => ({
@@ -74,7 +61,7 @@ const uploadParams = (extra = {}) => ({
 });
 
 test('comment image upload requests cmtimg authorization then uploads bytes', async () => {
-  const protocol = createUploadProtocol([
+  const { handler, calls } = createUploadModule([
     { status: 1, error_code: 0, data: { authorization: 'AUTH' } },
     {
       status: 1,
@@ -82,17 +69,16 @@ test('comment image upload requests cmtimg authorization then uploads bytes', as
       data: { 'x-bss-bucket': 'cmtimg', 'x-bss-filename': 'abc.png' },
     },
   ]);
-  const handler = loadUploadModule(protocol);
-  const response = await handler(uploadParams(), null, {});
+  const response = await handler(uploadParams());
   assert.equal(response.status, 200);
   assert.deepEqual(response.body, {
     status: 1,
     err_code: 0,
     data: { url: 'https://cmtimgbssdl.kugou.com/abc.png', ext: 'png', mime: 'image/png' },
   });
-  assert.equal(protocol.calls.length, 2);
+  assert.equal(calls.length, 2);
 
-  const auth = protocol.calls[0];
+  const auth = calls[0];
   assert.equal(auth.method, 'GET');
   assert.equal(auth.url, 'https://gateway.kugou.com/bsstrackercdngz/v1/upload/auth');
   assert.equal(auth.params.bucket, 'cmtimg');
@@ -105,7 +91,7 @@ test('comment image upload requests cmtimg authorization then uploads bytes', as
   assert.equal(auth.params.clientver, '11440');
   assert.match(auth.params.signature, /^sig-/);
 
-  const upload = protocol.calls[1];
+  const upload = calls[1];
   assert.equal(upload.method, 'POST');
   assert.equal(upload.url, 'https://bssul.service.kugou.com/v3/upload');
   assert.equal(upload.headers.Authorization, 'AUTH');
@@ -120,40 +106,48 @@ test('comment image upload requests cmtimg authorization then uploads bytes', as
 });
 
 test('comment image upload rejects missing login, invalid images and business failures', async () => {
-  const noLogin = loadUploadModule(createUploadProtocol([]));
-  const missing = await noLogin({ imgFile: `data:image/png;base64,${PNG_BASE64}` }, null, {});
-  assert.equal(missing.status, 502);
-  assert.equal(missing.body.status, 0);
-  assert.match(missing.body.msg, /登录/);
-
-  const invalid = loadUploadModule(createUploadProtocol([]));
-  const notImage = await invalid(
-    uploadParams({
-      imgFile: `data:image/png;base64,${Buffer.from('hello world!!').toString('base64')}`,
-    }),
-    null,
-    {},
+  const noLogin = createUploadModule([]);
+  await assert.rejects(
+    noLogin.handler({ imgFile: `data:image/png;base64,${PNG_BASE64}` }),
+    (error) => {
+      assert.equal(error.status, 401);
+      assert.equal(error.body.status, 0);
+      assert.match(error.body.msg, /登录/);
+      return true;
+    },
   );
-  assert.equal(notImage.status, 502);
-  assert.equal(notImage.body.status, 0);
-  assert.match(notImage.body.msg, /JPG/);
 
-  const failed = loadUploadModule(
-    createUploadProtocol([
-      { status: 1, error_code: 0, data: { authorization: 'AUTH' } },
-      { status: 0, error_code: 123, msg: '图片内容不合规' },
-    ]),
+  const invalid = createUploadModule([]);
+  await assert.rejects(
+    invalid.handler(
+      uploadParams({
+        imgFile: `data:image/png;base64,${Buffer.from('hello world!!').toString('base64')}`,
+      }),
+    ),
+    (error) => {
+      assert.equal(error.status, 400);
+      assert.equal(error.body.status, 0);
+      assert.match(error.body.msg, /JPG/);
+      return true;
+    },
   );
-  const rejected = await failed(uploadParams(), null, {});
-  assert.equal(rejected.status, 502);
-  assert.equal(rejected.body.status, 0);
-  assert.equal(rejected.body.err_code, 123);
-  assert.equal(rejected.body.msg, '图片内容不合规');
+
+  const failed = createUploadModule([
+    { status: 1, error_code: 0, data: { authorization: 'AUTH' } },
+    { status: 0, error_code: 123, msg: '图片内容不合规' },
+  ]);
+  await assert.rejects(failed.handler(uploadParams()), (error) => {
+    assert.equal(error.status, 502);
+    assert.equal(error.body.status, 0);
+    assert.equal(error.body.error_code, 123);
+    assert.equal(error.body.msg, '图片内容不合规');
+    return true;
+  });
 });
 
-/* ---------------- 服务端：覆盖的评论发送模块 ---------------- */
+/* ---------------- 服务端：评论发送模块 ---------------- */
 
-test('comment send overrides allow image-only comments and sanitize images', async () => {
+test('comment send modules allow image-only comments and sanitize images', async () => {
   for (const [file, identity, code] of [
     [
       'comment_music_send.js',
@@ -171,7 +165,7 @@ test('comment send overrides allow image-only comments and sanitize images', asy
       'ca53b96fe5a1d9c22d71c8f522ef7c4f',
     ],
   ]) {
-    const handler = require(`../server-upstream-modules/${file}`);
+    const handler = require(`../server/module/${file}`);
     const calls = [];
     const result = await handler(
       {
