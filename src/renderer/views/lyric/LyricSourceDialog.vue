@@ -9,6 +9,7 @@ import SelectionBadge from '@/components/ui/SelectionBadge.vue';
 import {
   useLyricStore,
   getLyricCandidateKey,
+  isPluginLyricOfferKey,
   type LyricLine,
   type ParsedLyricPreview,
   type LyricSearchCandidate,
@@ -107,7 +108,8 @@ const pluginCandidateOf = (offer: PluginLyricOffer): SourceCandidate => ({
   song: offer.title,
 });
 // 插件版本始终排在宿主候选之后，且从不作为隐式默认选择。
-// 同一版本复用原候选对象，避免重新拉取列表时打断正在进行的预览。
+// 同一版本（key 相同）复用原候选对象并就地刷新标题与逐字/滚动提示：对象身份不变，
+// 重新拉取列表不会打断正在进行的预览，同时提示也不会停留在旧列表的值。
 const withPluginOffers = (list: SourceCandidate[]) => {
   const base = list.filter((candidate) => !candidate.pluginOffer);
   const present = new Set(base.map(candidateKey));
@@ -122,11 +124,10 @@ const withPluginOffers = (list: SourceCandidate[]) => {
       .filter((offer) => !present.has(offer.key))
       .map((offer) => {
         const existing = previous.get(offer.key);
-        return existing &&
-          existing.pluginOffer?.title === offer.title &&
-          existing.pluginOffer.source === offer.source
-          ? existing
-          : pluginCandidateOf(offer);
+        if (!existing) return pluginCandidateOf(offer);
+        if (existing.pluginOffer !== offer) existing.pluginOffer = offer;
+        if (existing.song !== offer.title) existing.song = offer.title;
+        return existing;
       }),
   ];
 };
@@ -278,6 +279,15 @@ const pickInitialCandidate = () => {
       return;
     }
   }
+  // 正在使用或已记住的插件版本还在等待版本列表时，先不回退到在线版本，
+  // 避免列表返回前短暂选中在线版本并白白预览一次
+  if (
+    pluginListing.value &&
+    [currentCandidateKey.value, manualCandidateKey.value].some((key) => isPluginLyricOfferKey(key))
+  ) {
+    selectedKey.value = '';
+    return;
+  }
   // 插件提供的版本只在用户点选或正在使用时被选中，从不作为隐式默认
   const fallback =
     candidates.value.find((candidate) => isOnlineCandidate(candidate)) ??
@@ -290,6 +300,8 @@ const currentPluginContext = () => {
   return lyricStore.buildPluginLyricContext(normalizedHash.value, {
     track: track && String(track.hash || track.id) === normalizedHash.value ? track : undefined,
     duration: durationMs.value,
+    // 预览与应用期间当前歌词保持显示，读取成功才替换
+    preserveCurrent: true,
   });
 };
 
@@ -341,6 +353,8 @@ const loadPluginOffers = async (force = false) => {
     if (serial === pluginListSerial) {
       pluginListing.value = false;
       pluginListController = null;
+      // 等待中的插件版本已不在列表（或列表失败）时，再按常规顺序回退
+      if (open.value && !selectedCandidate.value) pickInitialCandidate();
     }
   }
 };

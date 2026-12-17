@@ -6,6 +6,7 @@ import type { Song } from '@/models/song';
 import {
   getPluginLyricOfferKey,
   hasPluginLyricCandidateProviders,
+  isPluginLyricOfferKey,
   listPluginLyricCandidates,
   loadPluginLyricCandidate,
   loadPluginLyricSelection,
@@ -17,6 +18,7 @@ import {
 } from '@/plugins/lyrics';
 
 export type { PluginLyricOffer };
+export { isPluginLyricOfferKey };
 import { convertLyricLinesForDisplay } from '@/services/opencc';
 import { useThemeStore } from './theme';
 import { LYRIC_PAGE_INK, resolveLyricPageIsDark, useSettingStore } from './setting';
@@ -1012,6 +1014,13 @@ let inflightLyricRequest: {
   update: (options: LyricFetchOptions) => void;
 } | null = null;
 let inflightManualRequest: { hash: string; serial: number } | null = null;
+// 当前 fetchLyrics 的插件请求中止源：请求被取代（切歌、清空、手动选择或新的获取）时中止，
+// 让恢复已选插件版本与自动匹配两条路径的插件 request.signal 真正被中止
+let lyricFetchAbort: AbortController | null = null;
+const abortLyricFetch = () => {
+  lyricFetchAbort?.abort();
+  lyricFetchAbort = null;
+};
 const inflightCandidateDetailMap = new Map<string, Promise<CandidateLyricDetail | null>>();
 const lyricResultCache = new Map<string, CachedLyricResult>();
 const LYRIC_RESULT_CACHE_LIMIT = 32;
@@ -1247,6 +1256,7 @@ export const useLyricStore = defineStore('lyric', {
     },
     clear(hash = '', tips = '暂无歌词') {
       this.requestSerial += 1;
+      abortLyricFetch();
       this.resetLyricsState({ hash, tips });
     },
     beginLoading(hash = '') {
@@ -1329,6 +1339,7 @@ export const useLyricStore = defineStore('lyric', {
       const lyric = content?.trim();
       if (!lyric) return false;
       this.requestSerial += 1;
+      abortLyricFetch();
       if (
         this.loadedHash === hash &&
         this.currentCandidateKey === 'embedded' &&
@@ -1357,7 +1368,8 @@ export const useLyricStore = defineStore('lyric', {
       setPersistedLyricMapEntry(this.embeddedLyricSelectionMap, normalizedHash, true);
       return true;
     },
-    // 插件回调使用的曲目上下文；与自动匹配传给解析器的结构一致
+    // 插件回调使用的曲目上下文；所有调用路径（选择歌词、恢复已选版本、自动匹配）共用，
+    // preserveCurrent 未指定时统一为 false，与 fetchLyrics 的保留判定一致
     buildPluginLyricContext(
       hash: string,
       options?: { track?: Song; duration?: number; force?: boolean; preserveCurrent?: boolean },
@@ -1367,7 +1379,7 @@ export const useLyricStore = defineStore('lyric', {
         track: options?.track,
         duration: Math.max(0, Number(options?.duration) || 0),
         force: Boolean(options?.force),
-        preserveCurrent: options?.preserveCurrent ?? true,
+        preserveCurrent: Boolean(options?.preserveCurrent),
       };
     },
     // 打开「选择歌词」时向插件提供方请求版本列表；signal 中止后结果丢弃
@@ -1452,6 +1464,7 @@ export const useLyricStore = defineStore('lyric', {
       if (!normalizedHash) return false;
 
       const serial = ++this.requestSerial;
+      abortLyricFetch();
       const request = { hash: normalizedHash, serial };
       inflightManualRequest = request;
       try {
@@ -1652,6 +1665,7 @@ export const useLyricStore = defineStore('lyric', {
       if (!normalizedHash || !isUsableCandidate(candidate)) return false;
 
       const serial = ++this.requestSerial;
+      abortLyricFetch();
       const request = { hash: normalizedHash, serial };
       inflightManualRequest = request;
       try {
@@ -1789,6 +1803,10 @@ export const useLyricStore = defineStore('lyric', {
       updateOptions(options ?? {});
       const requestSerial = this.requestSerial + 1;
       this.requestSerial = requestSerial;
+      // 新请求取代旧请求：先中止旧请求仍在等待的插件回调
+      abortLyricFetch();
+      const fetchAbort = new AbortController();
+      lyricFetchAbort = fetchAbort;
       const ownsRequest = () =>
         requestSerial === this.requestSerial && (!options?.isCurrent || options.isCurrent());
       const request = { key: cacheKey, serial: requestSerial, update: updateOptions };
@@ -1813,15 +1831,23 @@ export const useLyricStore = defineStore('lyric', {
         // 用户记住的插件版本只向对应提供方读取，不回退到在线或其它插件，
         // 也不写结果缓存——插件歌词（如本地文件）可能随时更新。
         if (pluginSelection) {
-          const pluginLyric = await loadPluginLyricSelection(
-            this.buildPluginLyricContext(normalizedHash, {
-              track: options?.track,
-              duration: options?.duration,
-              force: options?.force,
-              preserveCurrent: options?.preserveCurrent,
-            }),
-            pluginSelection,
-          );
+          let pluginLyric: Awaited<ReturnType<typeof loadPluginLyricSelection>>;
+          try {
+            pluginLyric = await loadPluginLyricSelection(
+              this.buildPluginLyricContext(normalizedHash, {
+                track: options?.track,
+                duration: options?.duration,
+                force: options?.force,
+                preserveCurrent: options?.preserveCurrent,
+              }),
+              pluginSelection,
+              fetchAbort.signal,
+            );
+          } catch (error) {
+            // 请求已被取代：插件读取已中止，结果无人等待
+            if (isAbortLike(error)) return;
+            throw error;
+          }
           if (!ownsRequest()) return;
           if (!pluginLyric) {
             if (shouldPreserveCurrentLyrics) {
@@ -1852,13 +1878,15 @@ export const useLyricStore = defineStore('lyric', {
           canUsePluginLyric && (Boolean(options?.force) || shouldPreferPluginLyric(options?.track));
         const tryResolvePluginLyric = async (): Promise<boolean> => {
           if (!canUsePluginLyric) return false;
-          const pluginLyric = await resolvePluginLyric({
-            hash: normalizedHash,
-            track: options?.track,
-            duration: Math.max(0, Number(options?.duration) || 0),
-            force: Boolean(options?.force),
-            preserveCurrent: Boolean(options?.preserveCurrent),
-          });
+          const pluginLyric = await resolvePluginLyric(
+            this.buildPluginLyricContext(normalizedHash, {
+              track: options?.track,
+              duration: options?.duration,
+              force: options?.force,
+              preserveCurrent: options?.preserveCurrent,
+            }),
+            fetchAbort.signal,
+          );
           if (!ownsRequest()) return true;
           if (!pluginLyric) return false;
 
@@ -1942,6 +1970,7 @@ export const useLyricStore = defineStore('lyric', {
       } finally {
         // 仅当当前在途标记仍属于本次请求时才清除，避免误清后续请求
         if (inflightLyricRequest === request) inflightLyricRequest = null;
+        if (lyricFetchAbort === fetchAbort) lyricFetchAbort = null;
       }
     },
   },

@@ -5,6 +5,7 @@ export interface PluginLyricResolveContext {
   track?: Song;
   duration: number;
   force: boolean;
+  /** 宿主在本次读取完成前是否保留当前显示的歌词；所有调用路径未指定时统一为 false */
   preserveCurrent: boolean;
 }
 
@@ -29,7 +30,10 @@ export interface PluginLyricResolverContribution {
   ) => PluginLyricResolveResult | Promise<PluginLyricResolveResult>;
 }
 
-/** 插件回调可感知的请求句柄：超时、切歌、关闭弹窗或插件停用时 signal 会被中止。 */
+/**
+ * 插件回调可感知的请求句柄：超时、切歌或请求被新请求取代、关闭弹窗、
+ * 提供方注销（插件停用、重载或同 id 重新注册）时 signal 会被中止。
+ */
 export interface PluginLyricRequest {
   signal: AbortSignal;
 }
@@ -108,6 +112,8 @@ interface RegisteredPluginLyricCandidateProvider {
   list: PluginLyricCandidateProviderContribution['list'];
   load: PluginLyricCandidateProviderContribution['load'];
   onError?: (source: string, error: unknown) => void;
+  /** 提供方生命周期：注销时中止，同步中止其所有在途回调的 request.signal */
+  lifetime: AbortController;
 }
 
 const lyricResolvers: RegisteredPluginLyricResolver[] = [];
@@ -170,15 +176,18 @@ const createAbortError = () => {
 };
 
 /**
- * 以可取消请求调用插件回调：超时或外部 signal 中止时，同步中止传给插件的 request.signal，
+ * 以可取消请求调用插件回调：超时或任一外部 signal 中止时，同步中止传给插件的 request.signal，
  * 让插件内接入的可取消 IO 真正停下来。外部中止按 AbortError 拒绝，调用方据此静默丢弃。
+ * timeoutMs 允许调用方按剩余预算收紧单次回调的超时。
  */
 const invokeWithRequest = async <T>(
   source: string,
   run: (request: PluginLyricRequest) => T | Promise<T>,
-  signal?: AbortSignal,
+  signals: ReadonlyArray<AbortSignal | undefined>,
+  timeoutMs = PLUGIN_LYRIC_RESOLVER_TIMEOUT_MS,
 ): Promise<T> => {
-  if (signal?.aborted) throw createAbortError();
+  const sources = signals.filter((item): item is AbortSignal => Boolean(item));
+  if (sources.some((item) => item.aborted)) throw createAbortError();
   const controller = new AbortController();
   return new Promise<T>((resolve, reject) => {
     let settled = false;
@@ -186,18 +195,21 @@ const invokeWithRequest = async <T>(
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
+      for (const item of sources) item.removeEventListener('abort', onAbort);
       callback();
     };
     const onAbort = () => {
       controller.abort();
       finish(() => reject(createAbortError()));
     };
-    const timer = window.setTimeout(() => {
-      controller.abort();
-      finish(() => reject(new Error(`${source} 超时`)));
-    }, PLUGIN_LYRIC_RESOLVER_TIMEOUT_MS);
-    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = window.setTimeout(
+      () => {
+        controller.abort();
+        finish(() => reject(new Error(`${source} 超时`)));
+      },
+      Math.max(0, timeoutMs),
+    );
+    for (const item of sources) item.addEventListener('abort', onAbort, { once: true });
 
     let task: Promise<T>;
     try {
@@ -316,7 +328,10 @@ export const registerPluginLyricCandidateProvider = (
   const existingIndex = lyricCandidateProviders.findIndex(
     (item) => item.pluginId === pluginId && item.id === providerId,
   );
-  if (existingIndex >= 0) lyricCandidateProviders.splice(existingIndex, 1);
+  if (existingIndex >= 0) {
+    // 同 id 重新注册：旧注册的在途回调一并中止
+    lyricCandidateProviders.splice(existingIndex, 1)[0].lifetime.abort();
+  }
 
   const entry: RegisteredPluginLyricCandidateProvider = {
     pluginId,
@@ -327,6 +342,7 @@ export const registerPluginLyricCandidateProvider = (
     list: contribution.list,
     load: contribution.load,
     onError,
+    lifetime: new AbortController(),
   };
   lyricCandidateProviders.push(entry);
   lyricCandidateProviders.sort(compareRegistration);
@@ -337,6 +353,7 @@ export const registerPluginLyricCandidateProvider = (
     const index = lyricCandidateProviders.indexOf(entry);
     if (index < 0) return;
     lyricCandidateProviders.splice(index, 1);
+    entry.lifetime.abort();
     notifyProvidersChanged();
   };
 };
@@ -350,7 +367,8 @@ export const removeLyricResolversByPlugin = (pluginId: string) => {
   let removedProvider = false;
   for (let index = lyricCandidateProviders.length - 1; index >= 0; index -= 1) {
     if (lyricCandidateProviders[index].pluginId === pluginId) {
-      lyricCandidateProviders.splice(index, 1);
+      // 插件停用或重载：中止该提供方所有在途 list/load 的 request.signal
+      lyricCandidateProviders.splice(index, 1)[0].lifetime.abort();
       removedProvider = true;
     }
   }
@@ -414,17 +432,33 @@ const normalizeCandidateList = (
   return offers;
 };
 
+/**
+ * 单次插件调用的上下文：signal 为调用方的中止源（切歌、关闭弹窗等），
+ * deadline 为调用方给本轮 list+load 设定的共享截止时间（performance.now 时基）。
+ */
+interface ProviderCallOptions {
+  signal?: AbortSignal;
+  deadline?: number;
+}
+
+// 按共享截止时间收紧单次回调超时，单次仍不超过 2.5 秒
+const remainingTimeout = (deadline?: number) =>
+  deadline === undefined
+    ? PLUGIN_LYRIC_RESOLVER_TIMEOUT_MS
+    : Math.min(PLUGIN_LYRIC_RESOLVER_TIMEOUT_MS, Math.max(0, deadline - performance.now()));
+
 const listProviderOffers = async (
   provider: RegisteredPluginLyricCandidateProvider,
   context: PluginLyricResolveContext,
-  signal?: AbortSignal,
+  options: ProviderCallOptions = {},
 ): Promise<PluginLyricOffer[]> => {
   const source = `歌词候选: ${provider.id}`;
   try {
     const value = await invokeWithRequest(
       source,
       (request) => provider.list({ ...context, request }),
-      signal,
+      [options.signal, provider.lifetime.signal],
+      remainingTimeout(options.deadline),
     );
     if (!isProviderActive(provider)) return [];
     return normalizeCandidateList(provider, value);
@@ -439,14 +473,15 @@ const loadProviderCandidate = async (
   context: PluginLyricResolveContext,
   candidateId: string,
   title: string,
-  signal?: AbortSignal,
+  options: ProviderCallOptions = {},
 ): Promise<ResolvedPluginLyric | null> => {
   const source = `歌词候选: ${provider.id}`;
   try {
     const value = await invokeWithRequest(
       source,
       (request) => provider.load({ ...context, candidateId, request }),
-      signal,
+      [options.signal, provider.lifetime.signal],
+      remainingTimeout(options.deadline),
     );
     if (!isProviderActive(provider)) return null;
     const result = normalizeLyricResolveResult(
@@ -462,8 +497,9 @@ const loadProviderCandidate = async (
       title,
     };
   } catch (error) {
-    if (isAbort(error)) throw error;
-    provider.onError?.(source, error);
+    // 只有调用方中止才向上抛；提供方注销引起的中止按「不可用」处理
+    if (isAbort(error) && options.signal?.aborted) throw error;
+    if (!isAbort(error)) provider.onError?.(source, error);
     return null;
   }
 };
@@ -478,7 +514,7 @@ export const listPluginLyricCandidates = async (
   const providers = lyricCandidateProviders.slice();
   if (providers.length === 0) return [];
   const parts = await Promise.all(
-    providers.map((provider) => listProviderOffers(provider, context, signal)),
+    providers.map((provider) => listProviderOffers(provider, context, { signal })),
   );
   if (signal?.aborted) return [];
   return parts.flat().slice(0, PLUGIN_LYRIC_OFFER_LIMIT);
@@ -494,30 +530,28 @@ export const loadPluginLyricCandidate = async (
     (item) => item.pluginId === ref.pluginId && item.id === ref.providerId,
   );
   if (!provider) return null;
-  return loadProviderCandidate(provider, context, ref.candidateId, ref.title ?? '', signal);
+  return loadProviderCandidate(provider, context, ref.candidateId, ref.title ?? '', { signal });
 };
 
 /**
  * 恢复用户记住的插件版本：先向该提供方重新 list 确认版本仍存在，再读取。
- * 提供方已注销、版本已不在列表或读取失败时返回 null（由调用方提示并保留选择）。
+ * 提供方已注销、版本已不在列表或读取失败时返回 null（由调用方提示并保留选择）；
+ * 外部 signal 中止（切歌或请求被取代）时抛 AbortError，并同步中止插件的 request.signal。
  */
 export const loadPluginLyricSelection = async (
   context: PluginLyricResolveContext,
   ref: PluginLyricOfferRef,
+  signal?: AbortSignal,
 ): Promise<ResolvedPluginLyric | null> => {
   const provider = lyricCandidateProviders.find(
     (item) => item.pluginId === ref.pluginId && item.id === ref.providerId,
   );
   if (!provider) return null;
-  const offer = (await listProviderOffers(provider, context)).find(
-    (item) => item.candidateId === ref.candidateId,
-  );
+  const offers = await listProviderOffers(provider, context, { signal });
+  if (signal?.aborted) throw createAbortError();
+  const offer = offers.find((item) => item.candidateId === ref.candidateId);
   if (!offer) return null;
-  try {
-    return await loadProviderCandidate(provider, context, offer.candidateId, offer.title);
-  } catch {
-    return null;
-  }
+  return loadProviderCandidate(provider, context, offer.candidateId, offer.title, { signal });
 };
 
 type AutomaticEntry =
@@ -536,10 +570,40 @@ type AutomaticEntry =
       provider: RegisteredPluginLyricCandidateProvider;
     };
 
+/**
+ * 自动匹配中单个提供方的首个版本：list 与 load 共用一份 2.5 秒预算，
+ * 单家最坏耗时不超过一次回调超时。
+ */
+const resolveProviderFirst = async (
+  provider: RegisteredPluginLyricCandidateProvider,
+  context: PluginLyricResolveContext,
+  signal: AbortSignal,
+): Promise<ResolvedPluginLyric | null> => {
+  const deadline = performance.now() + PLUGIN_LYRIC_RESOLVER_TIMEOUT_MS;
+  const [first] = await listProviderOffers(provider, context, { signal, deadline });
+  if (!first || signal.aborted) return null;
+  try {
+    return await loadProviderCandidate(provider, context, first.candidateId, first.title, {
+      signal,
+      deadline,
+    });
+  } catch {
+    // 被中止的读取已没有调用方等待结果
+    return null;
+  }
+};
+
+/**
+ * 自动匹配：解析器与显式 automatic 的候选提供方按 order 统一排队，取第一份有效歌词。
+ * 候选提供方一开始就并发读取（各自独立 2.5 秒预算），按顺序取用结果，不会逐家串行
+ * 拖慢后续的在线兜底；得到结果、外部 signal 中止时其余在途读取会被一并中止。
+ * 解析器（registerResolver）不接收 request，仍按顺序逐个调用。
+ */
 export const resolvePluginLyric = async (
   context: PluginLyricResolveContext,
+  signal?: AbortSignal,
 ): Promise<ResolvedPluginLyric | null> => {
-  // 解析器与显式 automatic 的候选提供方按 order 统一排队
+  if (signal?.aborted) return null;
   const entries: AutomaticEntry[] = [
     ...lyricResolvers.map((resolver) => ({
       kind: 'resolver' as const,
@@ -559,42 +623,50 @@ export const resolvePluginLyric = async (
       })),
   ].sort(compareRegistration);
 
+  // 本轮自动匹配的中止源：外部中止或本轮结束时，中止尚未用到的候选读取
+  const round = new AbortController();
+  const onAbort = () => round.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const pending = new Map<
+    RegisteredPluginLyricCandidateProvider,
+    Promise<ResolvedPluginLyric | null>
+  >();
   for (const entry of entries) {
     if (entry.kind === 'provider') {
-      // 自动匹配只取该提供方返回的首个版本
-      const [first] = await listProviderOffers(entry.provider, context);
-      if (!first) continue;
-      try {
-        const result = await loadProviderCandidate(
-          entry.provider,
-          context,
-          first.candidateId,
-          first.title,
-        );
-        if (result) return result;
-      } catch {
-        // 自动匹配没有外部中止源，忽略即可
-      }
-      continue;
-    }
-
-    const resolver = entry.resolver;
-    const source = `歌词解析: ${resolver.id}`;
-    try {
-      const matched = resolver.match
-        ? await withResolverTimeout(Promise.resolve(resolver.match(context)), source)
-        : true;
-      if (!matched) continue;
-
-      const result = normalizeLyricResolveResult(
-        resolver,
-        await withResolverTimeout(Promise.resolve(resolver.resolve(context)), source),
-      );
-      if (result) return result;
-    } catch (error) {
-      resolver.onError?.(source, error);
+      pending.set(entry.provider, resolveProviderFirst(entry.provider, context, round.signal));
     }
   }
 
-  return null;
+  try {
+    for (const entry of entries) {
+      if (round.signal.aborted) return null;
+      if (entry.kind === 'provider') {
+        const result = await pending.get(entry.provider);
+        if (round.signal.aborted) return null;
+        if (result) return result;
+        continue;
+      }
+
+      const resolver = entry.resolver;
+      const source = `歌词解析: ${resolver.id}`;
+      try {
+        const matched = resolver.match
+          ? await withResolverTimeout(Promise.resolve(resolver.match(context)), source)
+          : true;
+        if (!matched) continue;
+
+        const result = normalizeLyricResolveResult(
+          resolver,
+          await withResolverTimeout(Promise.resolve(resolver.resolve(context)), source),
+        );
+        if (result) return result;
+      } catch (error) {
+        resolver.onError?.(source, error);
+      }
+    }
+    return null;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    round.abort();
+  }
 };

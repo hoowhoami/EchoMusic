@@ -218,3 +218,179 @@ test('提供方注册、替换与注销会通知监听方，dispose 不会误删
   registerPluginLyricCandidateProvider('local', 'files', definition);
   assert.equal(count, 3);
 });
+
+const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('恢复已选版本时外部中止会同步中止插件 list/load 的 request.signal', async () => {
+  const signals: AbortSignal[] = [];
+  let listDone = false;
+  registerPluginLyricCandidateProvider('local', 'files', {
+    source: 'Local files',
+    list: ({ request }) => {
+      signals.push(request.signal);
+      if (!listDone) return new Promise(() => undefined);
+      return [{ id: 'lrc', title: 'Song.lrc' }];
+    },
+    load: ({ request }) => {
+      signals.push(request.signal);
+      return new Promise(() => undefined);
+    },
+  });
+  const ref = { pluginId: 'local', providerId: 'files', candidateId: 'lrc' };
+
+  // list 阶段被中止
+  const listing = new AbortController();
+  const first = loadPluginLyricSelection(context, ref, listing.signal);
+  await tick();
+  listing.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  assert.equal(signals[0].aborted, true);
+
+  // load 阶段被中止
+  listDone = true;
+  const loading = new AbortController();
+  const second = loadPluginLyricSelection(context, ref, loading.signal);
+  await tick();
+  assert.equal(signals.length, 3);
+  loading.abort();
+  await assert.rejects(second, { name: 'AbortError' });
+  assert.equal(signals[2].aborted, true);
+});
+
+test('自动匹配接收外部 signal，中止后插件 request.signal 同步中止且结果为 null', async () => {
+  let pluginSignal: AbortSignal | undefined;
+  registerPluginLyricCandidateProvider('local', 'auto', {
+    source: 'Automatic',
+    automatic: true,
+    list: ({ request }) => {
+      pluginSignal = request.signal;
+      return new Promise(() => undefined);
+    },
+    load: () => '',
+  });
+  const controller = new AbortController();
+  const pending = resolvePluginLyric(context, controller.signal);
+  await tick();
+  controller.abort();
+  assert.equal(await pending, null);
+  assert.equal(pluginSignal?.aborted, true);
+});
+
+test('插件停用或同 id 重新注册会中止该提供方在途回调的 request.signal', async () => {
+  const signals: AbortSignal[] = [];
+  const definition = {
+    source: 'Local files',
+    list: ({ request }: { request: { signal: AbortSignal } }) => {
+      signals.push(request.signal);
+      return new Promise<never>(() => undefined);
+    },
+    load: () => '',
+  };
+  registerPluginLyricCandidateProvider('local', 'files', definition);
+  const listing = listPluginLyricCandidates(context);
+  await tick();
+  removeLyricResolversByPlugin('local');
+  assert.equal(signals[0].aborted, true);
+  assert.deepEqual(await listing, []);
+
+  registerPluginLyricCandidateProvider('local', 'files', definition);
+  const replaced = loadPluginLyricSelection(context, {
+    pluginId: 'local',
+    providerId: 'files',
+    candidateId: 'lrc',
+  });
+  await tick();
+  registerPluginLyricCandidateProvider('local', 'files', definition);
+  assert.equal(signals[1].aborted, true);
+  // 提供方注销引起的中止按不可用处理，不向调用方抛 AbortError
+  assert.equal(await replaced, null);
+});
+
+test('自动匹配并发读取各提供方，按 order 取结果并中止其余在途读取', async () => {
+  const started: string[] = [];
+  let slowSignal: AbortSignal | undefined;
+  registerPluginLyricCandidateProvider('local', 'first', {
+    source: 'First',
+    order: 1,
+    automatic: true,
+    list: async () => {
+      started.push('first');
+      await tick(40);
+      return [{ id: 'a', title: 'A' }];
+    },
+    load: async () => {
+      await tick(40);
+      return '[00:01.00]first';
+    },
+  });
+  registerPluginLyricCandidateProvider('other', 'second', {
+    source: 'Second',
+    order: 2,
+    automatic: true,
+    list: ({ request }) => {
+      started.push('second');
+      slowSignal = request.signal;
+      return new Promise(() => undefined);
+    },
+    load: () => '',
+  });
+  const result = resolvePluginLyric(context);
+  await tick();
+  // 第一家尚未完成时第二家已开始，不再逐家串行
+  assert.deepEqual(started, ['first', 'second']);
+  assert.equal((await result)?.decodeContent, '[00:01.00]first');
+  assert.equal(slowSignal?.aborted, true);
+});
+
+test('自动匹配中排在前面的提供方失败时，取后一家已并发完成的结果', async () => {
+  const startedAt: number[] = [];
+  registerPluginLyricCandidateProvider('local', 'empty', {
+    source: 'Empty',
+    order: 1,
+    automatic: true,
+    list: async () => {
+      startedAt.push(Date.now());
+      await tick(60);
+      return [];
+    },
+    load: () => '',
+  });
+  registerPluginLyricCandidateProvider('other', 'hit', {
+    source: 'Hit',
+    order: 2,
+    automatic: true,
+    list: async () => {
+      startedAt.push(Date.now());
+      await tick(60);
+      return [{ id: 'b', title: 'B' }];
+    },
+    load: () => '[00:01.00]hit',
+  });
+  const begin = Date.now();
+  assert.equal((await resolvePluginLyric(context))?.decodeContent, '[00:01.00]hit');
+  // 两家并发：总耗时接近单家耗时而非两家之和
+  assert.ok(Date.now() - begin < 110, `耗时 ${Date.now() - begin}ms`);
+  assert.equal(startedAt.length, 2);
+});
+
+test('自动匹配单个提供方的 list 与 load 共用 2.5 秒预算', async () => {
+  let loadSignal: AbortSignal | undefined;
+  registerPluginLyricCandidateProvider('local', 'slow', {
+    source: 'Slow',
+    automatic: true,
+    list: async () => {
+      await tick(2000);
+      return [{ id: 'a', title: 'A' }];
+    },
+    load: ({ request }) => {
+      loadSignal = request.signal;
+      return new Promise(() => undefined);
+    },
+  });
+  const begin = Date.now();
+  assert.equal(await resolvePluginLyric(context), null);
+  const elapsed = Date.now() - begin;
+  // 旧实现 list 与 load 各自 2.5 秒，最坏约 4.5 秒；现在合计不超过一次超时
+  assert.ok(elapsed < 2800, `耗时 ${elapsed}ms`);
+  assert.equal(loadSignal?.aborted, true);
+});
