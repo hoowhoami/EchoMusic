@@ -395,16 +395,18 @@ const getPluginAccentStyle = (pluginId: string) => {
             </span>
           </template>
         </CustomTabBar>
-        <div class="plugin-safe-mode-control">
-          <Icon :icon="iconShield" width="14" height="14" class="text-primary-text" />
-          <span class="text-xs font-medium text-text-main">安全模式</span>
-          <Switch
-            aria-label="安全模式"
-            :model-value="pluginRuntimeState.safeMode"
-            :disabled="isSafeModeBusy || pluginRuntimeState.loading"
-            @update:model-value="toggleSafeMode"
-          />
-        </div>
+        <Tooltip content="禁用全部插件">
+          <div class="plugin-safe-mode-control">
+            <Icon :icon="iconShield" width="14" height="14" class="text-primary-text" />
+            <span class="text-xs font-medium text-text-main">安全模式</span>
+            <Switch
+              aria-label="安全模式"
+              :model-value="pluginRuntimeState.safeMode"
+              :disabled="isSafeModeBusy || pluginRuntimeState.loading"
+              @update:model-value="toggleSafeMode"
+            />
+          </div>
+        </Tooltip>
       </div>
 
       <!-- 错误提示 -->
