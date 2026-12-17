@@ -41,6 +41,15 @@ const compile = (path, deps) => {
   return mod.exports.default;
 };
 
+// 求值 .ts 源码模块（共享 composable 等），依赖按与 compile 相同的规则解析。
+const evaluateTs = (path, deps) => {
+  const code = transformSync(read(path), { loader: 'ts', format: 'cjs' }).code;
+  const mod = { exports: {} };
+  const table = { vue, ...deps };
+  new Function('require', 'module', 'exports', code)((key) => table[key] ?? {}, mod, mod.exports);
+  return mod.exports;
+};
+
 test('Home renders the recommendation header and configured card panels', async () => {
   const settings = vue.reactive({
     recommendationCardOrder: [],
@@ -242,7 +251,7 @@ test('PersonalFmRecommendation reuses the FM hero when signed in and shows sign-
   };
   const compileCard = (signedIn) => {
     const { playlist, player, user } = makeStores(signedIn);
-    return compile('components/discovery/PersonalFmRecommendation.vue', {
+    const stores = {
       'vue-router': { useRouter: () => ({ push() {} }) },
       '@/utils/watchUserSession': { watchUserSession: () => {} },
       '@/utils/userSession': { captureUserSession: () => () => true },
@@ -261,6 +270,11 @@ test('PersonalFmRecommendation reuses the FM hero when signed in and shows sign-
       '@/stores/player': { usePlayerStore: () => player },
       '@/stores/setting': { useSettingStore: () => ({ sidebarCollapsed: false }) },
       '@/stores/user': { useUserStore: () => user },
+    };
+    return compile('components/discovery/PersonalFmRecommendation.vue', {
+      ...stores,
+      // 卡片的 FM 主视觉逻辑在共享 composable 里，用同一组 store 桩求值真实模块。
+      '@/composables/usePersonalFmHero': evaluateTs('composables/usePersonalFmHero.ts', stores),
       '@/components/ui/Button.vue': v(
         vue.defineComponent({
           setup:
