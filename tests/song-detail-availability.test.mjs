@@ -99,6 +99,33 @@ function fixture(t, query = {}, id = '123') {
     getSongRankingFilter: async () => ({ status: 1, data: { list: [] } }),
   };
   const pushes = [];
+  const commentCalls = [];
+  const commentResult = () => ({ status: 1, data: { list: [], count: 0 } });
+  const commentApi = {
+    getMusicComments: async (...args) => {
+      commentCalls.push(['legacy', ...args]);
+      return commentResult();
+    },
+    getMusicMainComments: async (...args) => {
+      commentCalls.push(['main', ...args]);
+      return commentResult();
+    },
+    getMusicTopLikedComments: async (...args) => {
+      commentCalls.push(['hot', ...args]);
+      return commentResult();
+    },
+    getMusicNewestComments: async (...args) => {
+      commentCalls.push(['new', ...args]);
+      return commentResult();
+    },
+    getPlaylistComments: async () => commentResult(),
+    getAlbumComments: async () => commentResult(),
+    getMusicClassifyComments: async () => commentResult(),
+    getMusicHotwordComments: async () => commentResult(),
+    getFavoriteCount: async () => ({ status: 1, data: { list: [] } }),
+    getCommentCount: async () => ({ status: 1, data: {} }),
+  };
+  const commentTab = vue.ref('all');
   const completeSongMetadata = createSongMetadataCompleter({
     fetch: (ids) => api.getSongMetadata(ids),
     now: Date.now,
@@ -112,13 +139,13 @@ function fixture(t, query = {}, id = '123') {
       useRoute: () => route,
       useRouter: () => ({ push: (value) => pushes.push(value) }),
     },
-    '@/api/comment': {},
+    '@/api/comment': commentApi,
     '@/api/music': api,
-    '@/utils/mappers': {},
+    '@/utils/mappers': { mapCommentItem: (item) => item },
     '@/utils/mappers/shared': shared,
     '@/utils/mappers/songMetadata': metadataMapping,
     '@/services/songMetadata': { completeSongMetadata },
-    '@/utils/commentVipCache': {},
+    '@/utils/commentVipCache': { enrichCommentsWithYoungVip: async (items) => items },
     '@/utils/song': songUtils,
     '@/utils/artistLinks': artistLinks,
     '@/utils/playback': {},
@@ -133,13 +160,15 @@ function fixture(t, query = {}, id = '123') {
     },
     '@/composables/useRouteTabs': {
       useRouteTabs: () => ({
-        state: { tab: vue.ref('detail'), commentTab: vue.ref('all') },
-        select() {},
+        state: { tab: vue.ref('detail'), commentTab },
+        select: async (patch) => {
+          if (typeof patch.commentTab === 'string') commentTab.value = patch.commentTab;
+        },
         isActive: vue.ref(true),
       }),
     },
     '@/stores/setting': { useSettingStore: () => ({}) },
-    '@/stores/toast': { useToastStore: () => ({}) },
+    '@/stores/toast': { useToastStore: () => ({ loadFailed() {} }) },
     '@/stores/playlist': {
       usePlaylistStore: () => ({ playbackQueueList: [], getCreatedPlaylists: () => [] }),
       isTransientPlaybackQueue: () => false,
@@ -150,7 +179,15 @@ function fixture(t, query = {}, id = '123') {
   for (const name of script.matchAll(/from ['"]([^'"]+\.vue)['"]/g)) dependencies[name[1]] = {};
   const component = evaluate(script, dependencies).default;
   const view = scope.run(() => component.setup({}, { expose() {} }));
-  return { view, api, pushes, unmount: () => unmounts.forEach((fn) => fn()) };
+  return {
+    view,
+    api,
+    pushes,
+    commentApi,
+    commentCalls,
+    commentTab,
+    unmount: () => unmounts.forEach((fn) => fn()),
+  };
 }
 
 async function renderView(view) {
@@ -317,6 +354,38 @@ test('album and playlist comment routes retain their existing header', async (t)
     const f = fixture(t, { type, title: '评论资源' });
     assert.ok((await renderView(f.view)).includes('data-song-header'));
   }
+});
+
+test('song comments default to the main list and switch between hot and newest orders', async (t) => {
+  const f = fixture(t);
+  assert.ok(descriptor.template.content.includes("['全部评论', '热度', '时间']"));
+  assert.ok(descriptor.template.content.includes("['分类评论', '热词评论']"));
+
+  await f.view.fetchComments(true);
+  const mainCall = f.commentCalls.find(([kind]) => kind === 'main');
+  assert.ok(mainCall);
+  assert.equal(mainCall[1], '123');
+  assert.equal(mainCall[4].hash, hash);
+
+  f.view.activeCommentOrderIndex.value = 1;
+  await new Promise((resolve) => setImmediate(resolve));
+  const hotCall = f.commentCalls.find(([kind]) => kind === 'hot');
+  assert.ok(hotCall);
+  assert.deepEqual(hotCall.slice(1, 4), ['123', hash, 1]);
+
+  f.view.activeCommentOrderIndex.value = 2;
+  await new Promise((resolve) => setImmediate(resolve));
+  const newCall = f.commentCalls.find(([kind]) => kind === 'new');
+  assert.ok(newCall);
+  assert.deepEqual(newCall.slice(1, 4), ['123', hash, 1]);
+
+  // 切回分类评论时顺序页签不再高亮，点回「全部评论」恢复默认顺序
+  f.commentTab.value = 'classify';
+  assert.equal(f.view.activeCommentOrderIndex.value, -1);
+  f.view.activeCommentOrderIndex.value = 0;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.commentTab.value, 'all');
+  assert.equal(f.view.activeCommentOrderIndex.value, 0);
 });
 
 // Selected fields from live /privilege/lite and /krm/audio responses, 2026-10-12.

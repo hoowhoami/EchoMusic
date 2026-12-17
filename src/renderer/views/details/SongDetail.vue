@@ -9,12 +9,16 @@ import { useElementSize } from '@vueuse/core';
 import { useRoute, useRouter } from 'vue-router';
 import {
   getMusicComments,
+  getMusicMainComments,
+  getMusicTopLikedComments,
+  getMusicNewestComments,
   getPlaylistComments,
   getAlbumComments,
   getMusicClassifyComments,
   getMusicHotwordComments,
   getFavoriteCount,
   getCommentCount,
+  type MusicCommentOrder,
 } from '@/api/comment';
 import { getSongPrivilegeLite, getSongRanking, getSongRankingFilter } from '@/api/music';
 import { mapCommentItem } from '@/utils/mappers';
@@ -50,7 +54,7 @@ import { useUserStore } from '@/stores/user';
 import { playSongInContext } from '@/utils/playback';
 import { isPlayableSong } from '@/utils/song';
 import { copyShareTarget, createSongShareTarget, isSongHashId } from '@/utils/share';
-import { iconChevronDown, iconList, iconPlay, iconShare } from '@/icons';
+import { iconChevronDown, iconClock, iconFlame, iconList, iconPlay, iconShare } from '@/icons';
 
 interface CommentPayload {
   hot?: Comment[];
@@ -115,6 +119,8 @@ const headerTitle = computed(() => resourceTitle.value || title.value);
 const hasSongContent = computed(() => Boolean(songTitle.value.trim()));
 
 const commentTabValues = ['all', 'classify', 'hotword'] as const;
+const commentOrderValues: MusicCommentOrder[] = ['all', 'hot', 'new'];
+const commentCategoryValues = ['classify', 'hotword'] as const;
 const {
   state: { tab: mainTab, commentTab: activeCommentTab },
   select: selectTabs,
@@ -129,10 +135,21 @@ const {
 const sliverHeaderRef = ref<{ currentHeight?: number } | null>(null);
 const { tabsTop, tabsMinHeight } = useStickyTabsLayout(sliverHeaderRef);
 
-const activeCommentTabIndex = computed({
-  get: () => commentTabValues.indexOf(activeCommentTab.value),
+const activeCommentOrder = ref<MusicCommentOrder>('all');
+const activeCommentOrderIndex = computed({
+  get: () =>
+    activeCommentTab.value === 'all' ? commentOrderValues.indexOf(activeCommentOrder.value) : -1,
   set: (value: number) => {
-    handleCommentTabChange(commentTabValues[value] ?? 'all');
+    const order = commentOrderValues[value];
+    if (order) void handleCommentOrderChange(order);
+  },
+});
+const activeCommentCategoryIndex = computed({
+  get: () =>
+    commentCategoryValues.indexOf(activeCommentTab.value as (typeof commentCategoryValues)[number]),
+  set: (value: number) => {
+    const tab = commentCategoryValues[value];
+    if (tab) void handleCommentTabChange(tab);
   },
 });
 
@@ -144,6 +161,9 @@ const hotComments = ref<Comment[]>([]);
 const comments = ref<Comment[]>([]);
 const page = ref(1);
 const hasMore = ref(true);
+let commentRequestGeneration = 0;
+let commentMetaRequested = false;
+let commentMetaGeneration = 0;
 
 const classifyList = ref<Array<{ id: number | string; name: string; count?: number }>>([]);
 const hotwordList = ref<Array<{ content: string; count?: number }>>([]);
@@ -830,6 +850,30 @@ const singerComments = computed(() => hotComments.value.filter((item) => item.is
 //   () => singerComments.value.length > 0 || popularComments.value.length > 0,
 // );
 
+const parseMusicCommentMeta = (data: unknown) => {
+  const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+  const payload = (record.data as Record<string, unknown>) || record;
+  const classifyCandidate = payload.classify_list ?? [];
+  const hotwordCandidate = payload.hot_word_list ?? [];
+  return {
+    classifyList: Array.isArray(classifyCandidate)
+      ? classifyCandidate.map((item) => ({
+          id: (item as Record<string, unknown>).id as string | number,
+          name: String(
+            (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label ?? '',
+          ),
+          count: Number((item as Record<string, unknown>).cnt ?? 0) || 0,
+        }))
+      : [],
+    hotwordList: Array.isArray(hotwordCandidate)
+      ? hotwordCandidate.map((item) => ({
+          content: String((item as Record<string, unknown>).content ?? ''),
+          count: Number((item as Record<string, unknown>).count ?? 0) || 0,
+        }))
+      : [],
+  };
+};
+
 const buildPayload = async (data: unknown): Promise<CommentPayload> => {
   const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
   const payload = (record.data as Record<string, unknown>) || record;
@@ -847,8 +891,7 @@ const buildPayload = async (data: unknown): Promise<CommentPayload> => {
     (payload.star_comment as Record<string, unknown> | undefined)?.list ??
     [];
   const starList = Array.isArray(starCandidate) ? starCandidate : [];
-  const classifyCandidate = payload.classify_list ?? [];
-  const hotwordCandidate = payload.hot_word_list ?? [];
+  const meta = parseMusicCommentMeta(data);
 
   const hotMapped = await enrichCommentsWithYoungVip(
     hotList.map(mapCommentItem).map((item) => ({ ...item, isHot: true })),
@@ -862,44 +905,85 @@ const buildPayload = async (data: unknown): Promise<CommentPayload> => {
     hot: [...starMapped, ...hotMapped],
     list: listMapped,
     total: Number(payload.count ?? payload.total ?? record.count ?? record.total ?? 0) || 0,
-    classifyList: Array.isArray(classifyCandidate)
-      ? classifyCandidate.map((item) => ({
-          id: (item as Record<string, unknown>).id as string | number,
-          name: String((item as Record<string, unknown>).name ?? ''),
-          count: Number((item as Record<string, unknown>).cnt ?? 0) || 0,
-        }))
-      : [],
-    hotwordList: Array.isArray(hotwordCandidate)
-      ? hotwordCandidate.map((item) => ({
-          content: String((item as Record<string, unknown>).content ?? ''),
-          count: Number((item as Record<string, unknown>).count ?? 0) || 0,
-        }))
-      : [],
+    classifyList: meta.classifyList,
+    hotwordList: meta.hotwordList,
   };
 };
 
+// 新版主列表与排行接口不再返回分类/热词元数据，旧接口仅用于补齐这两个入口
+const fetchMusicCommentMeta = async () => {
+  if (commentMetaRequested) return;
+  const mixSongId = getValidMixSongId();
+  if (!mixSongId) return;
+  commentMetaRequested = true;
+  const generation = commentMetaGeneration;
+  try {
+    const res = await getMusicComments(mixSongId, 1, 1, {
+      showClassify: true,
+      showHotwordList: true,
+    });
+    if (generation !== commentMetaGeneration) return;
+    if (
+      !res ||
+      typeof res !== 'object' ||
+      !('status' in res) ||
+      (res as { status?: number }).status !== 1
+    ) {
+      commentMetaRequested = false;
+      return;
+    }
+    const meta = parseMusicCommentMeta(res);
+    if (meta.classifyList.length > 0) classifyList.value = meta.classifyList;
+    if (meta.hotwordList.length > 0) hotwordList.value = meta.hotwordList;
+    if (!selectedClassify.value && classifyList.value.length > 0) {
+      selectedClassify.value = classifyList.value[0].id;
+    }
+    if (!selectedHotword.value && hotwordList.value.length > 0) {
+      selectedHotword.value = hotwordList.value[0].content;
+    }
+    if (activeCommentTab.value === 'classify' && classifyComments.value.length === 0) {
+      void fetchClassifyComments(true);
+    }
+    if (activeCommentTab.value === 'hotword' && hotwordComments.value.length === 0) {
+      void fetchHotwordComments(true);
+    }
+  } catch {
+    if (generation === commentMetaGeneration) commentMetaRequested = false;
+  }
+};
+
 const fetchMusicComments = async (reset = false) => {
-  if (isLoadingComments.value) return;
+  if (!reset && isLoadingComments.value) return;
   if (reset) {
+    commentRequestGeneration += 1;
     page.value = 1;
     comments.value = [];
     hotComments.value = [];
-    classifyList.value = [];
-    hotwordList.value = [];
     total.value = 0;
     hasMore.value = true;
   }
+  const requestGeneration = commentRequestGeneration;
+  const isCurrent = () => requestGeneration === commentRequestGeneration;
   const mixSongId = getValidMixSongId();
   if (!mixSongId) {
+    if (isCurrent()) isLoadingComments.value = false;
     hasMore.value = false;
     return;
   }
   isLoadingComments.value = true;
   try {
-    const res = await getMusicComments(mixSongId, page.value, 30, {
-      showClassify: reset,
-      showHotwordList: reset,
-    });
+    const hash = songHash.value;
+    const order = activeCommentOrder.value;
+    const res = await (order === 'hot'
+      ? getMusicTopLikedComments(mixSongId, hash, page.value, 30)
+      : order === 'new'
+        ? getMusicNewestComments(mixSongId, hash, page.value, 30)
+        : getMusicMainComments(mixSongId, page.value, 30, {
+            hash,
+            showClassify: reset,
+            showHotwordList: reset,
+          }));
+    if (!isCurrent()) return;
     if (
       res &&
       typeof res === 'object' &&
@@ -907,15 +991,19 @@ const fetchMusicComments = async (reset = false) => {
       (res as { status?: number }).status === 1
     ) {
       const payload = await buildPayload(res);
+      if (!isCurrent()) return;
       if (reset) {
         hotComments.value = payload.hot ?? [];
-        classifyList.value = payload.classifyList;
-        hotwordList.value = payload.hotwordList;
+        if (payload.classifyList.length > 0) classifyList.value = payload.classifyList;
+        if (payload.hotwordList.length > 0) hotwordList.value = payload.hotwordList;
         if (!selectedClassify.value && classifyList.value.length > 0) {
           selectedClassify.value = classifyList.value[0].id;
         }
         if (!selectedHotword.value && hotwordList.value.length > 0) {
           selectedHotword.value = hotwordList.value[0].content;
+        }
+        if (order === 'all' && classifyList.value.length === 0) {
+          void fetchMusicCommentMeta();
         }
       }
       comments.value = reset
@@ -931,9 +1019,10 @@ const fetchMusicComments = async (reset = false) => {
       if (hasMore.value) page.value += 1;
     }
   } catch {
+    if (!isCurrent()) return;
     toastStore.loadFailed('评论');
   } finally {
-    isLoadingComments.value = false;
+    if (isCurrent()) isLoadingComments.value = false;
   }
 };
 
@@ -1125,6 +1214,20 @@ const fetchComments = async (reset = false) => {
 
 const loadActiveCommentTab = () => {
   if (!isActive.value) return;
+  if (
+    activeCommentTab.value === 'classify' &&
+    classifyList.value.length === 0 &&
+    !commentMetaRequested
+  ) {
+    void fetchMusicCommentMeta();
+  }
+  if (
+    activeCommentTab.value === 'hotword' &&
+    hotwordList.value.length === 0 &&
+    !commentMetaRequested
+  ) {
+    void fetchMusicCommentMeta();
+  }
   if (activeCommentTab.value === 'classify' && classifyComments.value.length === 0) {
     void fetchClassifyComments(true);
   }
@@ -1139,6 +1242,17 @@ const handleCommentTabChange = async (value: string | number) => {
   window.scrollTo({ top: 0, behavior: 'smooth' });
   // 延迟检查，等待 DOM 更新完成。
   setTimeout(() => triggerLoadMore(), 100);
+};
+
+// 评论顺序：全部评论 / 热度 / 时间，三者并列，切换后重置分页重新加载
+const handleCommentOrderChange = async (order: MusicCommentOrder) => {
+  if (activeCommentTab.value === 'all' && activeCommentOrder.value === order) return;
+  const orderChanged = activeCommentOrder.value !== order;
+  if (orderChanged) activeCommentOrder.value = order;
+  if (activeCommentTab.value !== 'all') {
+    await selectTabs({ commentTab: 'all' });
+  }
+  if (orderChanged || comments.value.length === 0) void fetchComments(true);
 };
 
 const fetchHeaderStats = async () => {
@@ -1319,6 +1433,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   detailRequestGeneration++;
+  commentRequestGeneration++;
+  commentMetaGeneration++;
   commentLoadMoreObserver?.disconnect();
   commentLoadMoreObserver = null;
 });
@@ -1605,9 +1721,24 @@ watch(total, (value) => {
               <div class="comment-tabs-shell">
                 <div class="comment-sub-tabs">
                   <CustomTabBar
-                    v-model="activeCommentTabIndex"
-                    class="comment-sub-tabbar"
-                    :tabs="['全部评论', '分类评论', '热词评论']"
+                    v-model="activeCommentOrderIndex"
+                    class="comment-sub-tabbar comment-order-tabbar"
+                    :tabs="['全部评论', '热度', '时间']"
+                    ariaLabel="评论顺序"
+                  >
+                    <template #tab="{ label, index }">
+                      <span class="comment-order-tab-label">
+                        <Icon v-if="index === 1" :icon="iconFlame" width="13" height="13" />
+                        <Icon v-else-if="index === 2" :icon="iconClock" width="13" height="13" />
+                        {{ label }}
+                      </span>
+                    </template>
+                  </CustomTabBar>
+                  <CustomTabBar
+                    v-model="activeCommentCategoryIndex"
+                    class="comment-sub-tabbar comment-category-tabbar"
+                    :tabs="['分类评论', '热词评论']"
+                    ariaLabel="评论分类"
                   />
                 </div>
 
@@ -1886,11 +2017,34 @@ watch(total, (value) => {
 .comment-sub-tabs {
   margin: 8px 0 16px;
   width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .comment-sub-tabbar {
-  width: 100%;
+  width: auto;
   max-width: none;
+}
+
+.comment-order-tabbar {
+  width: min(310px, 100%);
+}
+
+.comment-category-tabbar {
+  width: 190px;
+}
+
+.comment-order-tab-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .comment-list-wrap {

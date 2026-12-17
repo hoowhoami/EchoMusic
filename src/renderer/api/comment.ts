@@ -50,6 +50,14 @@ export async function getBarrage(type: 'song' | 'video', hash: string, page = 1)
 }
 
 /**
+ * 歌曲评论池 code（与上游旧版歌曲评论模块默认值一致）
+ */
+export const MUSIC_COMMENT_POOL_CODE = 'fc4be23b4e972707f36b8a828a93ba8a';
+
+/** 歌曲评论顺序：全部评论（默认）/ 热度（点赞排行）/ 时间（最新） */
+export type MusicCommentOrder = 'all' | 'hot' | 'new';
+
+/**
  * 获取歌曲评论
  */
 export function getMusicComments(
@@ -71,6 +79,81 @@ export function getMusicComments(
       show_classify: showClassify ? 1 : 0,
       show_hotword_list: showHotwordList ? 1 : 0,
       sort,
+    },
+  });
+}
+
+/**
+ * 获取歌曲新版评论主列表（默认「全部评论」顺序）
+ */
+export function getMusicMainComments(
+  mixSongId: string | number,
+  page = 1,
+  pagesize = 30,
+  options?: {
+    hash?: string;
+    showClassify?: boolean;
+    showHotwordList?: boolean;
+    code?: string;
+  },
+) {
+  const {
+    hash,
+    showClassify = false,
+    showHotwordList = false,
+    code = MUSIC_COMMENT_POOL_CODE,
+  } = options ?? {};
+  return request.get('/comment/music/main', {
+    params: {
+      mixsongid: mixSongId,
+      code,
+      page,
+      pagesize,
+      ...(hash ? { hash } : {}),
+      show_classify: showClassify ? 1 : 0,
+      show_hotword_list: showHotwordList ? 1 : 0,
+    },
+  });
+}
+
+/**
+ * 获取歌曲评论点赞排行（按热度排序）
+ */
+export function getMusicTopLikedComments(
+  mixSongId: string | number,
+  hash: string,
+  page = 1,
+  pagesize = 30,
+  code = MUSIC_COMMENT_POOL_CODE,
+) {
+  return request.get('/comment/rank/topliked', {
+    params: {
+      mixsongid: mixSongId,
+      hash,
+      code,
+      page,
+      pagesize,
+    },
+  });
+}
+
+/**
+ * 获取歌曲最新评论（按时间倒序）
+ */
+export function getMusicNewestComments(
+  mixSongId: string | number,
+  hash: string,
+  page = 1,
+  pagesize = 30,
+  code = MUSIC_COMMENT_POOL_CODE,
+) {
+  return request.get('/comment/rank/newest', {
+    params: {
+      mixsongid: mixSongId,
+      hash,
+      code,
+      page,
+      pagesize,
     },
   });
 }

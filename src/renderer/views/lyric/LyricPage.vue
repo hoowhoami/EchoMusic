@@ -1250,6 +1250,7 @@ onUnmounted(() => {
       "
       resourceType="music"
       :mixSongId="commentTrack.mixSongId ? String(commentTrack.mixSongId) : String(commentTrack.id)"
+      :hash="commentTrack.hash || undefined"
       title="评论"
     />
 

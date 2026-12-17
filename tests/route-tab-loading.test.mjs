@@ -115,6 +115,10 @@ for (const tab of ['classify', 'hotword']) {
       isActive: ref(true),
       classifyComments: ref([]),
       hotwordComments: ref([]),
+      classifyList: ref([]),
+      hotwordList: ref([]),
+      commentMetaRequested: false,
+      fetchMusicCommentMeta: async () => {},
       fetchClassifyComments: () => {
         assert.equal(baseLoaded, true);
         calls++;

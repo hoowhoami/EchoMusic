@@ -71,6 +71,7 @@ function fixture(t, overrides = {}) {
     open: true,
     resourceId: 'a',
     mixSongId: 'mix-a',
+    hash: 'hash-a',
     resourceType: 'music',
     mounted: true,
     ...overrides,
@@ -80,6 +81,9 @@ function fixture(t, overrides = {}) {
   const api = Object.fromEntries(
     [
       'getMusicComments',
+      'getMusicMainComments',
+      'getMusicTopLikedComments',
+      'getMusicNewestComments',
       'getPlaylistComments',
       'getAlbumComments',
       'getMusicClassifyComments',
@@ -246,4 +250,37 @@ test('unmount invalidates outstanding responses', async (t) => {
   await flush();
   assert.equal(s.view.comments.value.length, 0);
   assert.equal(s.view.isLoadingComments.value, false);
+});
+
+test('drawer order tabs are parallel and switch between main, top-liked and newest lists', async (t) => {
+  assert.ok(descriptor.template.content.includes("['全部评论', '热度', '时间']"));
+  const s = fixture(t);
+  assert.equal(s.calls[0].method, 'getMusicMainComments');
+  assert.equal(s.calls[0].args[3].hash, 'hash-a');
+  s.calls[0].resolve(result('all-order'));
+  await flush();
+  assert.equal(s.view.commentOrderIndex.value, 0);
+
+  s.view.commentOrderIndex.value = 1;
+  assert.equal(s.calls.at(-1).method, 'getMusicTopLikedComments');
+  assert.deepEqual(s.calls.at(-1).args.slice(0, 2), ['mix-a', 'hash-a']);
+  s.calls.at(-1).resolve(result('hot-order'));
+  await flush();
+  assert.equal(s.view.comments.value[0].id, 'hot-order');
+
+  s.view.commentOrderIndex.value = 2;
+  assert.equal(s.calls.at(-1).method, 'getMusicNewestComments');
+  assert.deepEqual(s.calls.at(-1).args.slice(0, 2), ['mix-a', 'hash-a']);
+  s.calls.at(-1).resolve(result('newest-order'));
+  await flush();
+  assert.equal(s.view.comments.value[0].id, 'newest-order');
+
+  // 切换歌曲后恢复默认「全部评论」顺序
+  s.props.resourceId = 'b';
+  s.props.mixSongId = 'mix-b';
+  s.props.hash = 'hash-b';
+  await flush();
+  assert.equal(s.view.commentOrderIndex.value, 0);
+  assert.equal(s.calls.at(-1).method, 'getMusicMainComments');
+  assert.deepEqual(s.calls.at(-1).args.slice(0, 2), ['mix-b', 1]);
 });

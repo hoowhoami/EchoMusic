@@ -1,11 +1,14 @@
 import { ref, computed } from 'vue';
 import {
-  getMusicComments,
+  getMusicMainComments,
+  getMusicTopLikedComments,
+  getMusicNewestComments,
   getPlaylistComments,
   getAlbumComments,
   getMusicClassifyComments,
   getMusicHotwordComments,
   getFloorComments,
+  type MusicCommentOrder,
 } from '@/api/comment';
 import { mapCommentItem } from '@/utils/mappers';
 import { enrichCommentsWithYoungVip } from '@/utils/commentVipCache';
@@ -26,6 +29,8 @@ interface UseCommentsOptions {
   resourceId: string;
   resourceType: CommentResourceType;
   mixSongId?: string;
+  /** 歌曲 hash，热度/时间排行接口必填 */
+  hash?: string;
 }
 
 const mergeVipComments = (current: Comment[], enriched: Comment[]): Comment[] => {
@@ -48,9 +53,8 @@ type CommentListFetcher = (
   options: { showClassify: boolean; showHotwordList: boolean },
 ) => Promise<unknown>;
 
-// 三类评论接口的入参结构一致，仅资源类型不同；集中登记后由同一状态机分发。
-const COMMENT_LIST_FETCHERS: Record<CommentResourceType, CommentListFetcher> = {
-  music: getMusicComments,
+// 歌单/专辑的评论接口入参结构一致，仅资源类型不同；歌曲评论按顺序走不同接口。
+const COMMENT_LIST_FETCHERS: Record<Exclude<CommentResourceType, 'music'>, CommentListFetcher> = {
   playlist: getPlaylistComments,
   album: getAlbumComments,
 };
@@ -87,7 +91,9 @@ const buildPayload = (data: unknown): CommentPayload => {
     classifyList: Array.isArray(classifyCandidate)
       ? classifyCandidate.map((item) => ({
           id: (item as Record<string, unknown>).id as string | number,
-          name: String((item as Record<string, unknown>).name ?? ''),
+          name: String(
+            (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label ?? '',
+          ),
           count: Number((item as Record<string, unknown>).cnt ?? 0) || 0,
         }))
       : [],
@@ -110,7 +116,7 @@ const enrichPayload = async (payload: CommentPayload): Promise<CommentPayload> =
 
 export function useComments(options: UseCommentsOptions) {
   const toastStore = useToastStore();
-  let { resourceId, resourceType, mixSongId } = options;
+  let { resourceId, resourceType, mixSongId, hash } = options;
   let effectiveId = mixSongId || resourceId;
   const stopped = ref(false);
   let generation = 0;
@@ -125,6 +131,23 @@ export function useComments(options: UseCommentsOptions) {
   const comments = ref<Comment[]>([]);
   const page = ref(1);
   const hasMore = ref(true);
+  const commentOrder = ref<MusicCommentOrder>('all');
+
+  // 歌曲评论按当前顺序分发到对应接口
+  const fetchMusicCommentList = (
+    targetId: string,
+    targetPage: number,
+    pagesize: number,
+    options: { showClassify: boolean; showHotwordList: boolean },
+  ) => {
+    if (commentOrder.value === 'hot') {
+      return getMusicTopLikedComments(targetId, hash ?? '', targetPage, pagesize);
+    }
+    if (commentOrder.value === 'new') {
+      return getMusicNewestComments(targetId, hash ?? '', targetPage, pagesize);
+    }
+    return getMusicMainComments(targetId, targetPage, pagesize, { ...options, hash });
+  };
 
   // 分类评论
   const classifyList = ref<Array<{ id: number | string; name: string; count?: number }>>([]);
@@ -188,10 +211,15 @@ export function useComments(options: UseCommentsOptions) {
     try {
       // 歌曲评论优先使用 mixSongId（effectiveId），歌单/专辑使用 resourceId。
       const targetId = resourceType === 'music' ? effectiveId : resourceId;
-      const res = await COMMENT_LIST_FETCHERS[resourceType](targetId, page.value, 30, {
-        showClassify: reset,
-        showHotwordList: reset,
-      });
+      const res = await (resourceType === 'music'
+        ? fetchMusicCommentList(targetId, page.value, 30, {
+            showClassify: reset,
+            showHotwordList: reset,
+          })
+        : COMMENT_LIST_FETCHERS[resourceType](targetId, page.value, 30, {
+            showClassify: reset,
+            showHotwordList: reset,
+          }));
       if (!isCurrent()) return;
       if (
         res &&
@@ -203,9 +231,10 @@ export function useComments(options: UseCommentsOptions) {
         if (reset) {
           hotComments.value = payload.hot ?? [];
           // 分类与热词列表只由歌曲评论首屏返回，歌单/专辑评论不覆盖这些入口。
+          // 新版主列表与排行接口不返回这两类元数据，保留已有内容避免入口消失。
           if (resourceType === 'music') {
-            classifyList.value = payload.classifyList;
-            hotwordList.value = payload.hotwordList;
+            if (payload.classifyList.length > 0) classifyList.value = payload.classifyList;
+            if (payload.hotwordList.length > 0) hotwordList.value = payload.hotwordList;
             if (!selectedClassify.value && classifyList.value.length > 0) {
               selectedClassify.value = classifyList.value[0].id;
             }
@@ -239,6 +268,15 @@ export function useComments(options: UseCommentsOptions) {
     } finally {
       if (isCurrent()) isLoadingComments.value = false;
     }
+  };
+
+  /** 切换歌曲评论顺序：重置分页并重新加载 */
+  const setCommentOrder = (order: MusicCommentOrder) => {
+    if (resourceType !== 'music') return;
+    if (order !== 'all' && order !== 'hot' && order !== 'new') return;
+    if (commentOrder.value === order) return;
+    commentOrder.value = order;
+    void fetchComments(true);
   };
 
   const fetchClassifyComments = async (reset = false) => {
@@ -375,12 +413,17 @@ export function useComments(options: UseCommentsOptions) {
     const nextId = newOptions.resourceId ?? resourceId;
     const nextType = newOptions.resourceType ?? resourceType;
     const nextMixSongId = 'mixSongId' in newOptions ? newOptions.mixSongId : mixSongId;
-    if (nextId === resourceId && nextType === resourceType && nextMixSongId === mixSongId) return;
+    const nextHash = 'hash' in newOptions ? newOptions.hash : hash;
+    const resourceChanged =
+      nextId !== resourceId || nextType !== resourceType || nextMixSongId !== mixSongId;
+    if (!resourceChanged && nextHash === hash) return;
     invalidate();
     resourceId = nextId;
     resourceType = nextType;
     mixSongId = nextMixSongId;
+    hash = nextHash;
     effectiveId = mixSongId || resourceId;
+    if (resourceChanged) commentOrder.value = 'all';
     comments.value = [];
     hotComments.value = [];
     total.value = 0;
@@ -413,6 +456,8 @@ export function useComments(options: UseCommentsOptions) {
     hotComments,
     comments,
     hasMore,
+    commentOrder,
+    setCommentOrder,
     singerComments,
     showCommentsEnd,
     fetchComments,
