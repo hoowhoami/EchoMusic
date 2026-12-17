@@ -72,11 +72,11 @@ test('自定义 DoH 地址无效时不阻止启动：临时改用默认服务商
   });
   await s.api.initializeNetworkSettings();
   assert.equal(s.policyCalls.length, 1);
-  assert.equal(s.policyCalls[0].dohProvider, 'alidns', '实际生效的是默认服务商');
+  assert.equal(s.policyCalls[0].dohProvider, 'system', '实际生效的是默认服务商');
   assert.equal(s.policyCalls[0].dohCustomUrl, '');
   assert.deepEqual(s.api.getStartupDohFallback(), {
     provider: 'custom',
-    appliedProvider: 'alidns',
+    appliedProvider: 'system',
     error: DOH_INVALID_ERROR,
   });
   // 已保存的设置不被改写
@@ -84,7 +84,7 @@ test('自定义 DoH 地址无效时不阻止启动：临时改用默认服务商
   assert.equal(s.api.getNetworkSettings().dohProvider, 'custom');
   assert.equal(
     s.api.getEffectiveNetworkSettings().dohProvider,
-    'alidns',
+    'system',
     '实际生效的设置应记录为默认服务商，供启动检测的提示使用',
   );
 });
@@ -104,11 +104,11 @@ test('Chromium 拒绝 DoH 配置时回退到默认服务商', async () => {
   await s.api.initializeNetworkSettings();
   assert.deepEqual(
     s.policyCalls.map((settings) => settings.dohProvider),
-    ['cloudflare', 'alidns'],
+    ['cloudflare', 'system'],
   );
   assert.deepEqual(s.api.getStartupDohFallback(), {
     provider: 'cloudflare',
-    appliedProvider: 'alidns',
+    appliedProvider: 'system',
     error: 'not a valid DoH template',
   });
 });

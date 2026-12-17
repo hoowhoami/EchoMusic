@@ -20,7 +20,7 @@
 - 新增有声内容搜索功能，支持搜索有声内容
 - 新增断点播放功能，重启软件后可继续播放上次播放的歌曲
 - 新增动态歌词壁纸，可将歌词作为壁纸动态显示在桌面（支持 Windows、macOS 与 Linux X11）
-- 网络设置新增安全 DNS（DoH）：默认启用阿里云 DoH，可选内置 Cloudflare / Google / Quad9 / 阿里云 / DNSPod 或自定义 DoH 地址，也可关闭 DoH 完全使用系统 DNS；统一覆盖 Chromium、Node 与原生播放器的全部网络出口，仅支持加密 DNS、不回退明文 DNS
+- 网络设置新增安全 DNS（DoH）：默认跟随系统 DNS 设置，可选内置 Cloudflare / Google / Quad9 / 阿里云 / DNSPod 或自定义 DoH 地址，也可关闭 DoH 完全使用系统 DNS；统一覆盖 Chromium、Node 与原生播放器的全部网络出口，仅支持加密 DNS、不回退明文 DNS
 
 ### 优化
 

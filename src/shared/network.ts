@@ -92,7 +92,7 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
   proxyRules: '',
   proxyUsername: '',
   proxyBypassRules: '<local>',
-  dohProvider: 'alidns',
+  dohProvider: 'system',
   dohCustomUrl: '',
   userAgent: '',
   kugouUserAgent: '',
