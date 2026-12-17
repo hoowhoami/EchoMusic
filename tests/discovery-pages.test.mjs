@@ -226,6 +226,8 @@ test('PersonalFmRecommendation reuses the FM hero when signed in and shows sign-
       isPersonalFmSessionResetPending: () => false,
       resetPersonalFmPreview: async () => track,
       startPersonalFm: async () => true,
+      getQueueById: () => null,
+      activatePersonalFmTrack: () => [],
     });
     const player = vue.reactive({
       playbackRequestSeq: 0,
@@ -257,6 +259,7 @@ test('PersonalFmRecommendation reuses the FM hero when signed in and shows sign-
         usePlaylistStore: () => playlist,
       },
       '@/stores/player': { usePlayerStore: () => player },
+      '@/stores/setting': { useSettingStore: () => ({ sidebarCollapsed: false }) },
       '@/stores/user': { useUserStore: () => user },
       '@/components/ui/Button.vue': v(
         vue.defineComponent({
