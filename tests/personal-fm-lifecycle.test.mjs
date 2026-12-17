@@ -270,6 +270,16 @@ function pageFixture(t, loggedIn = true) {
     getPersonalFmPreviewTrack: () =>
       playlist.personalFmBuffer[0] ?? playlist.playbackQueues[0]?.songs[0] ?? null,
     getPersonalFmDisplayTracks: () => playlist.personalFmBuffer,
+    getQueueById: (queueId) =>
+      playlist.playbackQueues.find((queue) => queue.id === queueId) ?? null,
+    activatePersonalFmTrack: (track) => {
+      const queue =
+        playlist.playbackQueues.find((item) => item.id === constants.PERSONAL_FM_QUEUE_ID) ?? null;
+      if (queue && !queue.songs.some((item) => String(item.id) === String(track.id))) {
+        queue.songs = [...queue.songs, track];
+      }
+      return queue?.songs.slice() ?? [];
+    },
     resetPersonalFmPreview: (...args) => {
       calls.push(['reset', ...args]);
       return reset(...args);
@@ -284,6 +294,8 @@ function pageFixture(t, loggedIn = true) {
     currentSourceQueueId: constants.PERSONAL_FM_QUEUE_ID,
     currentTrackId: 'current',
     isPlaying: false,
+    lastError: null,
+    playbackIsLoading: false,
     playPersonalFmTrack: async (track) => {
       plays.push(['play', track]);
       player.playbackRequestSeq++;
@@ -528,6 +540,42 @@ test('round14: vinyl observer binds after a late element and ignores stopped cal
   f.stop();
   assert.deepEqual(f.observers[1].nodes, []);
 });
+test('round14: vinyl observer evaluates later discs against expanded sidebar width', async (t) => {
+  const f = pageFixture(t);
+  f.user.isLoggedIn = false;
+  f.mount();
+  const originalWindow = globalThis.window;
+  const testWindow = Object.assign({}, originalWindow ?? {}, { innerWidth: 880 });
+  globalThis.window = testWindow;
+  t.after(() => {
+    globalThis.window = originalWindow;
+  });
+  let renderedSidebarWidth = 80;
+  const sidebar = { getBoundingClientRect: () => ({ width: renderedSidebarWidth }) };
+  const layout = {
+    querySelector: (selector) => (selector === '.sidebar-wrapper' ? sidebar : null),
+  };
+  const element = vue.markRaw({
+    clientWidth: 752,
+    closest: (selector) => (selector === '.main-layout' ? layout : null),
+  });
+  f.view.personalFmVinylsRef.value = element;
+  await flush();
+  // 880px 收缩态能放下 3 张，但展开侧栏后会掉回 2 张，提前按展开宽度钳制。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 1);
+  testWindow.innerWidth = 800;
+  element.clientWidth = 672;
+  f.observers[f.observers.length - 1].fire();
+  // 更窄但侧栏保持收缩时仍保留第 1 张侧边唱片。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 1);
+  testWindow.innerWidth = 1022;
+  renderedSidebarWidth = 230;
+  element.clientWidth = 744;
+  f.observers[f.observers.length - 1].fire();
+  // 展开侧栏也放得下时才恢复 2 张侧边（共 3 张唱片）。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 2);
+  f.stop();
+});
 
 test('round14: FM page follows accepted next intent and rolls back on failure', async (t) => {
   const f = pageFixture(t);
@@ -564,6 +612,21 @@ test('round14: FM page follows accepted next intent and rolls back on failure', 
     f.view.personalFmDiscs.value.map((disc) => disc.track?.id),
     ['current', 'next', 'third', 'fourth'],
   );
+});
+
+test('round14: clicking a side track while session reset is pending plays the clicked track', async (t) => {
+  const f = pageFixture(t);
+  f.pending(true);
+  f.playlist.personalFmBuffer = [song('current'), song('b')];
+  await f.view.handleSelectPersonalFmTrack(song('b'));
+  const start = f.calls.find(([kind]) => kind === 'start');
+  assert.ok(start);
+  assert.equal(start[1].retainBuffer, true);
+  assert.equal(start[1].recreate, true);
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0][0], 'play');
+  assert.equal(f.plays[0][1].id, 'b');
+  assert.equal(f.view.personalFmLoading.value, false);
 });
 
 test('round14: cancelled FM start cannot activate a queue or reuse its flight', async (t) => {
