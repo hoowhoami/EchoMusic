@@ -1,4 +1,5 @@
 mod double_click;
 pub(crate) mod taskbar;
+mod touchpad;
 mod wallpaper;
 mod window_composition;

@@ -1,6 +1,7 @@
 import { ipcRegistry } from './registry';
 import { registerPluginResourceHandlers } from './pluginResources';
 import { registerPluginTcpHandlers } from './pluginTcp';
+import { registerPluginTouchpadHandlers } from './pluginTouchpad';
 import { BrowserWindow, type OpenDialogOptions, type WebContents } from 'electron';
 import { showOpenDialogSafely } from './dialogHost';
 import type {
@@ -69,6 +70,7 @@ import type {
 import {
   clearPluginFailureRecord,
   assertPluginTcpAccess,
+  assertPluginTouchpadAccess,
   clearPluginStartup,
   deletePluginData,
   deletePluginFile,
@@ -222,6 +224,7 @@ const showPluginOpenDialog = async (options: OpenDialogOptions): Promise<PluginD
 export const registerPluginHandlers = (context: IpcContext) => {
   registerPluginResourceHandlers();
   registerPluginTcpHandlers(assertPluginTcpAccess);
+  registerPluginTouchpadHandlers(assertPluginTouchpadAccess, onPluginAccessRevoked);
   const refreshPluginAppIcons = (options?: { force?: boolean }): PluginAppIconRefreshResult => {
     refreshAppIconConfig();
     // 按需：若解析出的图标配置与上次已应用的一致，则跳过昂贵的应用步骤

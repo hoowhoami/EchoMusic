@@ -6,6 +6,7 @@ import type {
 } from '../shared/pluginFiles';
 import type { ApiServerStatus } from '../shared/apiServer';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
+import type { TouchpadFrame, TouchpadStatus, TouchpadSubscriptionHandle } from '../shared/touchpad';
 import type {
   AppInfoResult,
   StartupNetworkStatus,
@@ -522,6 +523,13 @@ export interface IElectronAPI {
   };
   plugins?: {
     list: () => Promise<PluginListResult>;
+    touchpad: {
+      getStatus: (pluginId: string) => Promise<TouchpadStatus>;
+      subscribe: (
+        pluginId: string,
+        func: (frame: TouchpadFrame) => void,
+      ) => TouchpadSubscriptionHandle;
+    };
     backups: {
       create: (
         pluginId: string,

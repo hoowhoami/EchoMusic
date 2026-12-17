@@ -260,6 +260,12 @@ const validateManifestCapabilities = (manifest: EchoPluginManifest) => {
   if (capabilities.lyrics !== undefined && typeof capabilities.lyrics !== 'boolean') {
     return 'manifest.capabilities.lyrics 必须是布尔值';
   }
+  if (
+    capabilities.nativeTouchpad !== undefined &&
+    typeof capabilities.nativeTouchpad !== 'boolean'
+  ) {
+    return 'manifest.capabilities.nativeTouchpad 必须是布尔值';
+  }
   if (capabilities.process !== undefined && typeof capabilities.process !== 'boolean') {
     return 'manifest.capabilities.process 必须是布尔值';
   }

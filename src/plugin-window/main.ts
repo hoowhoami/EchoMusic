@@ -30,6 +30,8 @@ import {
 import { createPluginNetworkApi } from '../renderer/plugins/runtime/network';
 import { createPluginBackupsApi } from '../renderer/plugins/runtime/backups';
 import { createPluginWebServerApi } from '../renderer/plugins/runtime/runtimeServices';
+import { createPluginTouchpadApi } from '../renderer/plugins/runtime/touchpad';
+import type { PluginTouchpadApi } from '../shared/touchpad';
 
 const DEFAULT_PLUGIN_WINDOW_COVER_COLOR = DEFAULT_THEME_ACCENT;
 
@@ -111,6 +113,9 @@ interface EchoPluginWindowContext {
     terminate: (pid: number) => Promise<PluginProcessTerminateResult>;
   };
   net: ReturnType<typeof createPluginNetworkApi>;
+  input: {
+    touchpad: PluginTouchpadApi;
+  };
   webServer: ReturnType<typeof createPluginWebServerApi>;
   sqlite: ReturnType<typeof createPluginSqliteApi>;
   css: {
@@ -487,6 +492,18 @@ const buildContext = (
       Promise.resolve({ ok: false, error: '插件进程 API 不可用' }),
   },
   net: createPluginNetworkApi(descriptor, addDisposable),
+  input: {
+    touchpad: createPluginTouchpadApi(descriptor, {
+      addDisposable,
+      runCallback: (source, callback) => {
+        try {
+          callback();
+        } catch (error) {
+          reportFailure(error, source);
+        }
+      },
+    }),
+  },
   webServer: createPluginWebServerApi(
     descriptor,
     addDisposable,
