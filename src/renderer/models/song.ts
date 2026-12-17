@@ -33,6 +33,22 @@ export interface SongArtist {
   pic?: string;
 }
 
+/** 推荐流歌曲附带的推荐说明（发现页卡片 / 新歌速递等）。 */
+export interface SongRecommendationCurator {
+  id?: string | number;
+  name?: string;
+  avatarUrl?: string;
+}
+
+export interface SongRecommendation {
+  /** 一句话推荐（新歌速递 recommend_reason 等）。 */
+  headline?: string;
+  /** 推荐详情文案（发现页卡片 rec_info 等）。 */
+  detail?: string;
+  curator?: SongRecommendationCurator;
+  artworkUrl?: string;
+}
+
 export interface Song {
   id: string;
   songId?: string | number;
@@ -114,9 +130,13 @@ export interface Song {
   isOriginal?: boolean;
   recDesc?: string;
   similarDesc?: string;
+  /** 推荐流元数据（封面、推荐人、推荐理由），仅推荐来源歌曲携带。 */
+  recommendation?: SongRecommendation;
   /** 私人 FM 当前推荐标记（click_red / cancel_red 等操作建议回传）。 */
   curMark?: string;
   playCount?: number;
+  /** 听歌排行中的听歌次数（仅排行列表使用，不参与本地历史统计） */
+  listenCount?: number;
   lastPlayedAt?: number;
   historyKey?: string;
 }

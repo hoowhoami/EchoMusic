@@ -75,6 +75,20 @@ const updateLyricOffsetStep = (value: string) => {
 
     <div class="settings-item">
       <div class="space-y-1">
+        <h3 class="font-semibold">歌词吸附</h3>
+        <p class="text-sm text-text-secondary">
+          调整进度时，距下一句 2.5 秒内对齐下一句，否则回到当前句首，最多回退 10 秒
+        </p>
+      </div>
+      <Switch
+        :model-value="settingStore.lyricSnapToLyric"
+        aria-label="歌词吸附"
+        @update:model-value="settingStore.lyricSnapToLyric = Boolean($event)"
+      />
+    </div>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
         <h3 class="font-semibold">显示翻译</h3>
         <p class="text-sm text-text-secondary">有翻译时显示</p>
       </div>

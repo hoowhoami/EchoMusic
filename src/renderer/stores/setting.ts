@@ -3,6 +3,13 @@ import { emptyTitlebarLayout } from '../plugins/titlebar';
 import { emptyPlayerBarLayout } from '../layouts/playerBarActions';
 import { emptySidebarLayout } from '../layouts/sidebarLayout';
 import {
+  DEFAULT_DISCOVERY_CARD_KEYS,
+  DISCOVERY_CARD_DEFAULTS_VERSION,
+  moveDiscoveryCardKey,
+  resolveDiscoveryCardConfig,
+  toggleDiscoveryCardKey,
+} from '@/utils/discoveryCards';
+import {
   DEFAULT_WINDOW_BACKGROUND,
   normalizeWindowBackground,
   resolveWindowBackground,
@@ -48,6 +55,7 @@ import {
   parseDspPreset,
   type DspPresetBank,
 } from '../../shared/dspProviderSettings';
+import type { LyricPageBackgroundStyle } from '../../shared/lyricPageBackground';
 
 /** 本地快捷键中不随平台变化的部分 */
 const COMMON_DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
@@ -133,6 +141,10 @@ export const useSettingStore = defineStore('setting', {
     titlebarLayout: emptyTitlebarLayout(),
     playerBarLayout: emptyPlayerBarLayout(),
     sidebarLayout: emptySidebarLayout(),
+    // 首页「歌曲推荐」的卡片顺序（对齐 Next Recommendations 卡片配置）。
+    // 空数组表示尚未配置，读取时由 resolveRecommendationCardOrder 回填默认顺序。
+    recommendationCardOrder: [] as string[],
+    recommendationCardDefaultsVersion: 0,
     windowBackground: { ...DEFAULT_WINDOW_BACKGROUND },
     windowBackgroundActiveEnabled: false,
     windowBackgroundLive: false,
@@ -180,7 +192,7 @@ export const useSettingStore = defineStore('setting', {
     fadeCrossSecs: DEFAULT_FADE_CROSS_SECS,
     /** 节奏融合时是否把出曲变速对齐下一首 BPM。默认关，避免尾声听起来被催着走。 */
     automixMatchTempo: DEFAULT_AUTOMIX_MATCH_TEMPO,
-    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll',
+    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover',
     lyricsPageProvider: 'host:cover',
     /** 皮肤名 → 皮肤配置。由各皮肤的 defaults/validate 解释，宿主只负责隔离与持久化。 */
     lyricsPageSkinConfigs: {} as Record<string, Record<string, unknown>>,
@@ -196,10 +208,21 @@ export const useSettingStore = defineStore('setting', {
     lyricCollapseHideControls: false,
     lyricPageBackgroundBlur: false,
     lyricPageBackgroundRhythm: false,
+    /**
+     * 播放页背景样式：'' 表示尚未由新设置面板写入，按上面的旧开关推导
+     * （见 shared/lyricPageBackground 的 resolveLyricPageBackground）。
+     */
+    lyricPageBackgroundStyle: '' as '' | LyricPageBackgroundStyle,
+    lyricPageBackgroundFps: 60,
+    lyricPageBackgroundFreezeOnPause: false,
+    /** 律动样式是否随音乐低频脉动。 */
+    lyricPageBackgroundBassPulse: false,
     /** 歌词页外观模式：深色 / 浅色 / 跟随主程序。默认深色保持历史沉浸体验。 */
     lyricPageAppearanceMode: 'dark' as LyricPageAppearanceMode,
     lyricFilterEnabled: false,
     lyricFilterPattern: '',
+    // 进度条点击/拖动时吸附歌词句首（与 EchoMusicNext 的 lyrics/snapToLyric 对应），默认开启
+    lyricSnapToLyric: true,
     autoNext: false,
     mvAudioFallbackEnabled: false,
     autoNextDelaySeconds: 3,
@@ -342,6 +365,36 @@ export const useSettingStore = defineStore('setting', {
         : DEFAULT_TRACK_TRANSITION_MODE,
   },
   actions: {
+    /** 读取并规范化首页推荐卡片顺序；首次读取或迁移旧默认时回写设置。 */
+    resolveRecommendationCardOrder(): string[] {
+      const resolved = resolveDiscoveryCardConfig(
+        this.recommendationCardOrder,
+        this.recommendationCardDefaultsVersion,
+      );
+      if (resolved.changed) {
+        this.recommendationCardOrder = resolved.keys;
+        this.recommendationCardDefaultsVersion = resolved.version;
+      }
+      return resolved.keys;
+    },
+    /** 添加/移除推荐卡片；至少保留一项。 */
+    toggleRecommendationCard(key: string) {
+      const next = toggleDiscoveryCardKey(this.resolveRecommendationCardOrder(), key);
+      this.recommendationCardOrder = next;
+    },
+    /** 调整推荐卡片顺序（管理推荐弹窗拖动排序）。 */
+    moveRecommendationCard(from: number, to: number) {
+      this.recommendationCardOrder = moveDiscoveryCardKey(
+        this.resolveRecommendationCardOrder(),
+        from,
+        to,
+      );
+    },
+    /** 恢复默认推荐卡片顺序。 */
+    restoreRecommendationCardDefaults() {
+      this.recommendationCardOrder = [...DEFAULT_DISCOVERY_CARD_KEYS];
+      this.recommendationCardDefaultsVersion = DISCOVERY_CARD_DEFAULTS_VERSION;
+    },
     configureDspProvider(
       provider: Pick<DspProviderRecord, 'providerId' | 'path'>,
       mode: 'headphone' | 'speaker' = 'speaker',

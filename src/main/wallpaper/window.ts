@@ -1,10 +1,13 @@
 /**
- * 桌面壁纸窗口：每块被选中的显示器一个窗口，挂在 Explorer 的 WorkerW 上。
+ * 桌面壁纸窗口：每块被选中的显示器一个窗口，显示在桌面背景层。
+ * Windows 挂到 Explorer 的 WorkerW 上；macOS / Linux X11 交给 Electron 的
+ * desktop 窗口类型，由系统把它放到桌面图标层之下。
  * 内容复用主渲染进程（index.html + #/wallpaper），因此不用重新注入 store。
  */
 import { BrowserWindow, screen, type Display } from 'electron';
 import { join } from 'node:path';
 import { getNativeWallpaper, type NativeWallpaperMonitor } from '../native/platform';
+import { getWallpaperSupport } from './support';
 import { nativeWindowHandle } from '../native/handle';
 import type { WallpaperFramePolicy } from './policy';
 import { installWindowBackgroundThrottling } from '../windowBackgroundThrottling';
@@ -23,7 +26,7 @@ export interface WallpaperSurface {
   attached: boolean;
   /** 这个窗口在该显示器上应占的屏幕矩形（DIP，Electron 口径）。 */
   rect: { x: number; y: number; width: number; height: number };
-  /** 同一矩形的屏幕物理像素版本（原生 SetWindowPos 口径）。 */
+  /** 同一矩形的屏幕物理像素版本（仅 Windows 原生 SetWindowPos 使用）。 */
   nativeRect: { x: number; y: number; width: number; height: number };
   /** 这块屏的缩放系数，用于把渲染层上报的 CSS 像素换算成物理像素。 */
   scaleFactor: number;
@@ -46,16 +49,28 @@ const ATTACH_RESTACK_DELAYS_MS = [60, 400, 1200];
 const FOREGROUND_POLL_MS = 500;
 
 /**
- * 壁纸在该显示器上应占的矩形：左右按整屏算（工作区左右会被桌面浮窗挤掉几像素，
- * 用工作区会导致两边露边），底边跟随工作区底边——任务栏不自动隐藏时让开任务栏，
- * 自动隐藏后工作区就是整块屏，壁纸随之铺满。
+ * 壁纸在该显示器上应占的矩形。
+ * Windows 上左右按整屏算（工作区左右会被桌面浮窗挤掉几像素，用工作区会导致两边
+ * 露边），底边跟随工作区底边——任务栏不自动隐藏时让开任务栏，自动隐藏后工作区
+ * 就是整块屏，壁纸随之铺满。macOS / Linux 的桌面层横跨整块屏幕，菜单栏、Dock
+ * 与面板浮在壁纸之上，按整屏几何摆放。
  */
-const displayBounds = (display: Display) => ({
-  x: Math.round(display.bounds.x),
-  y: Math.round(display.bounds.y),
-  width: Math.max(1, Math.round(display.bounds.width)),
-  height: Math.max(1, Math.round(display.workArea.y + display.workArea.height - display.bounds.y)),
-});
+const displayBounds = (display: Display) => {
+  const bounds = {
+    x: Math.round(display.bounds.x),
+    y: Math.round(display.bounds.y),
+    width: Math.max(1, Math.round(display.bounds.width)),
+    height: Math.max(1, Math.round(display.bounds.height)),
+  };
+  if (process.platform !== 'win32') return bounds;
+  return {
+    ...bounds,
+    height: Math.max(
+      1,
+      Math.round(display.workArea.y + display.workArea.height - display.bounds.y),
+    ),
+  };
+};
 
 /** 显示器缩放系数；异常值（0/NaN）按 1 处理，否则原生侧会摆出 0 尺寸的窗口。 */
 const scaleOf = (display: Display): number =>
@@ -121,13 +136,21 @@ export const createWallpaperSurface = async (
   /** 窗口被系统销毁（桌面层重建）时回调，由主进程决定重建。 */
   onLost: () => void,
 ): Promise<WallpaperSurface | null> => {
-  const native = getNativeWallpaper();
-  if (!native) {
+  const support = getWallpaperSupport();
+  if (!support.supported) {
+    log.warn('[Wallpaper] 当前平台或桌面环境不支持壁纸层:', support.hint);
+    return null;
+  }
+  // Windows 需要把窗口挂进 WorkerW 并走原生摆放；macOS/Linux 由 Electron 的
+  // desktop 窗口类型负责层级，窗口自己按整屏矩形摆放。
+  const useNativeAttach = process.platform === 'win32';
+  const native = useNativeAttach ? getNativeWallpaper() : null;
+  if (useNativeAttach && !native) {
     log.warn('[Wallpaper] 原生模块不支持壁纸挂载，请重新构建 echo-platform-adaptor');
     return null;
   }
   const bounds = displayBounds(display);
-  const nativeRect = displayPhysicalBounds(display);
+  const nativeRect = useNativeAttach ? displayPhysicalBounds(display) : bounds;
   const candidate = new BrowserWindow({
     ...bounds,
     title: 'EchoMusic 桌面壁纸',
@@ -146,9 +169,16 @@ export const createWallpaperSurface = async (
     fullscreenable: false,
     skipTaskbar: true,
     hasShadow: false,
-    focusable: false,
-    // 桌面层窗口不参与任务切换，Windows 上按工具窗口处理最省事。
-    type: process.platform === 'win32' ? 'toolbar' : 'desktop',
+    focusable: process.platform !== 'linux',
+    // 桌面层窗口不参与任务切换：Windows 用工具窗口；macOS / Linux 用 Electron 的
+    // desktop 类型（macOS 把窗口放到桌面图标层之下，Linux X11 设置
+    // _NET_WM_WINDOW_TYPE_DESKTOP）。
+    type:
+      process.platform === 'win32'
+        ? 'toolbar'
+        : process.platform === 'darwin' || process.platform === 'linux'
+          ? 'desktop'
+          : undefined,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -204,49 +234,78 @@ export const createWallpaperSurface = async (
     return null;
   }
   try {
-    const handle = nativeWindowHandle(candidate);
-    native.wallpaperAttach(handle);
-    native.wallpaperResize(handle, nativeRect.x, nativeRect.y, nativeRect.width, nativeRect.height);
-    surface.attached = true;
-    log.info(
-      '[Wallpaper] 已挂载到显示器 ' +
-        surface.displayId +
-        '（屏幕 ' +
-        display.size.width +
-        'x' +
-        display.size.height +
-        '，窗口 ' +
-        bounds.width +
-        'x' +
-        bounds.height +
-        '）',
-    );
-    // 挂载完立刻复摆几次：Chromium 在窗口「重新显示」时会按屏幕坐标恢复自己那份
-    // bounds，插屏时系统报的矩形也可能滞后。三次覆盖「挂上→首帧→缩放稳定」这段窗口期。
-    for (const delay of ATTACH_RESTACK_DELAYS_MS) {
-      const timer = setTimeout(() => {
-        if (surface.win.isDestroyed()) return;
-        try {
-          resyncWallpaperSurface(surface);
-        } catch (error) {
-          log.warn('[Wallpaper] 挂载后复摆失败:', error);
-        }
-      }, delay);
-      surface.win.once('closed', () => clearTimeout(timer));
-    }
-    surface.monitor = new native.WallpaperMonitor(handle, FOREGROUND_POLL_MS, (state) => {
-      // 只认明确的 false：原生模块版本不一致时字段可能读成 undefined，
-      // 用 !state.alive 会把它当成窗口没了，进而每 5 秒重建一次。
-      if (state.alive === false) {
-        onLost();
-        return;
+    if (useNativeAttach) {
+      const addon = native;
+      if (!addon) throw new Error('原生壁纸模块不可用');
+      const handle = nativeWindowHandle(candidate);
+      addon.wallpaperAttach(handle);
+      addon.wallpaperResize(
+        handle,
+        nativeRect.x,
+        nativeRect.y,
+        nativeRect.width,
+        nativeRect.height,
+      );
+      surface.attached = true;
+      log.info(
+        '[Wallpaper] 已挂载到显示器 ' +
+          surface.displayId +
+          '（屏幕 ' +
+          display.size.width +
+          'x' +
+          display.size.height +
+          '，窗口 ' +
+          bounds.width +
+          'x' +
+          bounds.height +
+          '）',
+      );
+      // 挂载完立刻复摆几次：Chromium 在窗口「重新显示」时会按屏幕坐标恢复自己那份
+      // bounds，插屏时系统报的矩形也可能滞后。三次覆盖「挂上→首帧→缩放稳定」这段窗口期。
+      for (const delay of ATTACH_RESTACK_DELAYS_MS) {
+        const timer = setTimeout(() => {
+          if (surface.win.isDestroyed()) return;
+          try {
+            resyncWallpaperSurface(surface);
+          } catch (error) {
+            log.warn('[Wallpaper] 挂载后复摆失败:', error);
+          }
+        }, delay);
+        surface.win.once('closed', () => clearTimeout(timer));
       }
-      surface.foregroundMaximized = state.foregroundMaximized === true;
-      onMonitorState({
-        displayId: surface.displayId,
-        foregroundMaximized: surface.foregroundMaximized,
+      surface.monitor = new addon.WallpaperMonitor(handle, FOREGROUND_POLL_MS, (state) => {
+        // 只认明确的 false：原生模块版本不一致时字段可能读成 undefined，
+        // 用 !state.alive 会把它当成窗口没了，进而每 5 秒重建一次。
+        if (state.alive === false) {
+          onLost();
+          return;
+        }
+        surface.foregroundMaximized = state.foregroundMaximized === true;
+        onMonitorState({
+          displayId: surface.displayId,
+          foregroundMaximized: surface.foregroundMaximized,
+        });
       });
-    });
+    } else {
+      // macOS / Linux：没有 reparent，窗口按整屏矩形摆放，层级由 desktop 窗口类型决定。
+      candidate.setBounds(bounds);
+      // 桌面层不接受鼠标：点击落到桌面图标与系统壁纸所在的那一层。
+      candidate.setIgnoreMouseEvents(true);
+      if (process.platform === 'linux') {
+        // _NET_WM_STATE_STICKY + 全部工作区：切换虚拟桌面时壁纸跟着走。
+        candidate.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false });
+      }
+      surface.attached = true;
+      log.info(
+        '[Wallpaper] 已挂载到桌面层（显示器 ' +
+          surface.displayId +
+          '，窗口 ' +
+          bounds.width +
+          'x' +
+          bounds.height +
+          '）',
+      );
+    }
   } catch (error) {
     log.error('[Wallpaper] 挂载失败:', error);
     candidate.destroy();
@@ -262,6 +321,11 @@ export const createWallpaperSurface = async (
  */
 export const placeWallpaperSurface = (surface: WallpaperSurface): void => {
   if (!surface.attached || surface.win.isDestroyed()) return;
+  // macOS / Linux 的桌面窗口没有 reparent，Electron 的屏幕坐标就是窗口坐标。
+  if (process.platform !== 'win32') {
+    surface.win.setBounds(surface.rect);
+    return;
+  }
   const native = getNativeWallpaper();
   if (!native) return;
   // 隐藏期间一律不摆：原生摆放带 SWP_SHOWWINDOW，会把窗口在 Win32 层重新显示，
@@ -283,10 +347,10 @@ export const resizeWallpaperSurface = (surface: WallpaperSurface, display: Displ
   if (surface.win.isDestroyed()) return;
   const bounds = displayBounds(display);
   surface.rect = bounds;
-  surface.nativeRect = displayPhysicalBounds(display);
+  surface.nativeRect = process.platform === 'win32' ? displayPhysicalBounds(display) : bounds;
   surface.scaleFactor = scaleOf(display);
-  if (!surface.attached) {
-    // 还没挂到桌面层时它就是普通顶层窗口，交给 Electron 摆。
+  if (!surface.attached || process.platform !== 'win32') {
+    // 普通顶层窗口或 macOS/Linux 的桌面窗口：窗口坐标就是屏幕坐标，交给 Electron 摆。
     surface.win.setBounds(bounds);
     return;
   }
@@ -332,7 +396,7 @@ export const destroyWallpaperSurface = (surface: WallpaperSurface): void => {
     log.warn('[Wallpaper] 停止前台状态监控失败:', error);
   }
   surface.monitor = null;
-  const native = getNativeWallpaper();
+  const native = process.platform === 'win32' ? getNativeWallpaper() : null;
   if (native && surface.attached) {
     try {
       native.wallpaperDetach(nativeWindowHandle(surface.win));

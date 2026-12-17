@@ -194,6 +194,7 @@ const buildLyricPayload = (): MiniPlayerLyricPayload => {
   const playerStore = usePlayerStore();
   const lyricStore = useLyricStore();
   const desktopLyricStore = useDesktopLyricStore();
+  const settingStore = useSettingStore();
   return {
     trackId: playerStore.currentTrackId ? String(playerStore.currentTrackId) : null,
     lines: lyricStore.displayLines.map(normalizeLyricLinePayload),
@@ -206,6 +207,9 @@ const buildLyricPayload = (): MiniPlayerLyricPayload => {
     hasTranslation: lyricStore.hasTranslation,
     hasRomanization: lyricStore.hasRomanization,
     desktopLyricEnabled: desktopLyricStore.settings.enabled,
+    snapToLyric: Boolean(settingStore.lyricSnapToLyric),
+    filterEnabled: Boolean(settingStore.lyricFilterEnabled),
+    filterPattern: String(settingStore.lyricFilterPattern ?? ''),
     isLoading: lyricStore.isLoading,
     tips: lyricStore.tips,
   };
@@ -214,10 +218,14 @@ const buildLyricPayload = (): MiniPlayerLyricPayload => {
 const buildLyricStatePayload = () => {
   const lyricStore = useLyricStore();
   const desktopLyricStore = useDesktopLyricStore();
+  const settingStore = useSettingStore();
   return {
     currentIndex: lyricStore.currentIndex,
     timeOffset: lyricStore.currentTimeOffset,
     desktopLyricEnabled: desktopLyricStore.settings.enabled,
+    snapToLyric: Boolean(settingStore.lyricSnapToLyric),
+    filterEnabled: Boolean(settingStore.lyricFilterEnabled),
+    filterPattern: String(settingStore.lyricFilterPattern ?? ''),
   };
 };
 
@@ -427,6 +435,9 @@ export const initMiniPlayerSync = async () => {
       currentIndex: lyric.currentIndex,
       timeOffset: lyric.timeOffset,
       desktopLyricEnabled: lyric.desktopLyricEnabled,
+      snapToLyric: lyric.snapToLyric,
+      filterEnabled: lyric.filterEnabled,
+      filterPattern: lyric.filterPattern,
     });
     if (nextLinesKey === lastSyncedLyricLinesKey && nextStateKey === lastSyncedLyricStateKey) {
       return;
@@ -544,6 +555,9 @@ export const initMiniPlayerSync = async () => {
         currentTimeOffset,
         tips,
         () => desktopLyricStore.settings.enabled,
+        () => settingStore.lyricSnapToLyric,
+        () => settingStore.lyricFilterEnabled,
+        () => settingStore.lyricFilterPattern,
       ],
       syncLyricLinesSnapshot,
       { immediate: true },

@@ -126,6 +126,10 @@ export const createPlaybackManager = (
   onGaplessTrackEnded?: () => void,
   onPlaybackStopped?: () => void,
 ) => {
+  // 仅在确认真实起播的节点上报云端播放历史，避免切歌时快照先变更导致提前上传
+  const notifyCloudHistoryStarted = () => {
+    historyManager.observeCloudHistory?.();
+  };
   const completeEmbeddedMetadata = createEmbeddedMetadataCompleter({
     read: async (seq, includeCover) => {
       const metadata = await engine.getEmbeddedMetadata(seq, includeCover);
@@ -430,7 +434,9 @@ export const createPlaybackManager = (
       });
 
       try {
-        await engine.reloadSource(nextSource);
+        await engine.reloadSource(nextSource, {
+          startPosition: targetPosition > 0 ? targetPosition : undefined,
+        });
         if (!isCurrentRequest()) return false;
         engine.applyTrackLoudness(state.currentResolvedAudioLoudness);
         if (state.playbackIntent.shouldPlay) {
@@ -439,13 +445,13 @@ export const createPlaybackManager = (
         }
         // commit 失败已经 skip + 切下一首 FM，对调用方视为已处理，避免再走失败态/自动下一首。
         if (!(await recoverFailedFmCommit(requestSeq))) return true;
-        if (targetPosition > 0) engine.seek(targetPosition);
         completePlaybackIntent(state, requestSeq, { isPlaying: state.playbackIntent.shouldPlay });
         setEnginePlaybackStatus(
           state,
           state.playbackIntent.shouldPlay ? 'playing' : 'paused',
           trackId,
         );
+        if (state.playbackIntent.shouldPlay) notifyCloudHistoryStarted();
         return true;
       } catch (error) {
         if (!isCurrentRequest()) return false;
@@ -527,7 +533,9 @@ export const createPlaybackManager = (
         reason,
         sourceKind: normalizedFallback.sourceKind ?? 'catalog',
       });
-      await engine.reloadSource(primary);
+      await engine.reloadSource(primary, {
+        startPosition: targetPosition > 0 ? targetPosition : undefined,
+      });
       if (!isCurrentRequest()) return false;
       engine.applyTrackLoudness(normalizedFallback.loudness);
       if (state.playbackIntent.shouldPlay) {
@@ -535,13 +543,13 @@ export const createPlaybackManager = (
         if (!isCurrentRequest()) return false;
       }
       if (!(await recoverFailedFmCommit(requestSeq))) return true;
-      if (targetPosition > 0) engine.seek(targetPosition);
       completePlaybackIntent(state, requestSeq, { isPlaying: state.playbackIntent.shouldPlay });
       setEnginePlaybackStatus(
         state,
         state.playbackIntent.shouldPlay ? 'playing' : 'paused',
         trackId,
       );
+      if (state.playbackIntent.shouldPlay) notifyCloudHistoryStarted();
       return true;
     } catch (error) {
       if (!isCurrentRequest()) return false;
@@ -630,6 +638,7 @@ export const createPlaybackManager = (
           state.playbackIntent.shouldPlay ? 'playing' : 'paused',
           trackId,
         );
+        if (state.playbackIntent.shouldPlay) notifyCloudHistoryStarted();
         engine.updateMediaPlaybackState(buildMediaState(state));
         clearAutoNextTimer();
         state.autoNextAttempts = 0;
@@ -1157,6 +1166,7 @@ export const createPlaybackManager = (
     state.duration = prepared.resolved.url ? engine.duration || state.duration : state.duration;
     completePlaybackIntent(state, state.playbackRequestSeq, { isPlaying: true });
     setEnginePlaybackStatus(state, 'playing', prepared.targetTrackId);
+    notifyCloudHistoryStarted();
     state.awaitingTrackLoad = false;
     state.lastError = null;
     state.stallRecovering = false;
@@ -1619,7 +1629,6 @@ export const createPlaybackManager = (
     // 有记录线就接着上次的位置播：≥30 秒（RESUME_MIN_DURATION_SEC）的内容都会记，
     // 长内容记在桶线上，普通歌曲记在 single 上；不足 30 秒、或已经放到结尾的不记。
     const resumeEntry = resolveResumeEntry(state, {
-      playMode: state.playMode,
       albumId: track.albumId ?? null,
       ...resumeOwnership(track, state.currentSourceQueueId),
       // 认领优先用这次起播带的；没有就退回队列上记着的归属（重启恢复的队列没有起播认领）
@@ -1775,17 +1784,16 @@ export const createPlaybackManager = (
     }
 
     try {
-      await engine.setSource(state.currentPlaybackSource ?? resolved.url, { force: true });
-      if (requestSeq !== state.playbackRequestSeq) return;
-      // 0.5 秒只是「没必要为这点偏差再 seek 一次」的门槛；回倒的 3 秒是
+      // 恢复位置随加载一起下发原生：定位发生在首段 PCM 之前，使首次定位的网络等待
+      // 同样受启动预算约束，避免先解码 0 秒首帧后再发起独立 seek 等满 seek 超时。
+      // 0.5 秒只是「没必要为这点偏差再定位」的门槛；回倒的 3 秒是
       // RESUME_REWIND_SEC 在 resolveResumePosition 里已经算完的结果，这里不再减。
-      if (state.currentTime > 0.5) {
-        try {
-          await engine.seek(state.currentTime);
-        } catch (error) {
-          logger.warn('PlayerPlayback', 'Resume position seek failed', error);
-        }
-      }
+      const resumeStartPosition = state.currentTime > 0.5 ? state.currentTime : undefined;
+      await engine.setSource(state.currentPlaybackSource ?? resolved.url, {
+        force: true,
+        startPosition: resumeStartPosition,
+      });
+      if (requestSeq !== state.playbackRequestSeq) return;
       if (
         options?.fmCandidate &&
         options.fmCandidate.sessionEpoch !== playlistStore.personalFmSessionEpoch
@@ -1822,6 +1830,7 @@ export const createPlaybackManager = (
       } else {
         completePlaybackIntent(state, requestSeq, { isPlaying: true });
         setEnginePlaybackStatus(state, 'playing', resolvedId);
+        notifyCloudHistoryStarted();
       }
       logger.info('PlayerPlayback', 'Track playback committed', {
         trackId: resolvedId,
@@ -1956,6 +1965,7 @@ export const createPlaybackManager = (
       await engine.play({ timeoutMs: timeoutMs > 0 ? timeoutMs : undefined });
       if (!isCurrentResume()) return;
       setEnginePlaybackStatus(state, 'playing');
+      notifyCloudHistoryStarted();
     } catch (error) {
       if (!isCurrentResume()) return;
       setPlaybackIntentPlayback(state, false);

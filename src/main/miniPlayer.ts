@@ -813,6 +813,9 @@ export const registerMiniPlayerHandlers = () => {
           hasTranslation: false,
           hasRomanization: false,
           desktopLyricEnabled: false,
+          snapToLyric: true,
+          filterEnabled: false,
+          filterPattern: '',
           ...(previousLyric ?? {}),
           ...payload.lyric,
         };

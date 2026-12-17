@@ -51,6 +51,15 @@ new Function(
     { loader: 'ts', format: 'cjs' },
   ).code,
 )(vipModule, vipModule.exports);
+const listeningRankModule = { exports: {} };
+new Function(
+  'module',
+  'exports',
+  transformSync(
+    readFileSync(new URL('../src/renderer/utils/listeningRank.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  ).code,
+)(listeningRankModule, listeningRankModule.exports);
 const deferred = () => {
   let resolve;
   const promise = new Promise((done) => {
@@ -103,6 +112,7 @@ function fixture() {
     vue: { ...vue, onMounted() {}, onUnmounted() {} },
     '@/utils/userSession': sessionModule.exports,
     '@/utils/accountVip': vipModule.exports,
+    '@/utils/listeningRank': listeningRankModule.exports,
     '@/utils/userIdentity': userIdentity,
     '@/utils/watchUserSession': userSessionWatch,
     'vue-router': { useRouter: () => ({}) },

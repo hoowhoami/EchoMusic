@@ -1,12 +1,20 @@
 <script setup lang="ts">
 import Tooltip from '@/components/ui/Tooltip.vue';
-defineProps<{ name: string }>();
+withDefaults(
+  defineProps<{
+    name: string;
+    label?: string;
+    /** 附加悬浮说明（如来源冲突文案）；非空时悬停始终显示完整说明 */
+    description?: string;
+  }>(),
+  { label: '来源: ', description: '' },
+);
 </script>
 
 <template>
   <div class="plugin-source-info">
-    <span class="plugin-source-label" v-text="'来源: '" />
-    <Tooltip :content="name" mode="overflow"
+    <span class="plugin-source-label" v-text="label" />
+    <Tooltip :content="name" :description="description" mode="overflow"
       ><span
         class="plugin-source-name"
         v-text="name === '未记录来源' ? '未记录' : name === '未知来源' ? '未知' : name.trim()"

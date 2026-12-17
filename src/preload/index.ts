@@ -99,7 +99,10 @@ import type {
 import type {
   CloudPickFilesResult,
   CloudPickMode,
-  CloudReadUploadFileDataResult,
+  CloudUploadCheckFileResult,
+  CloudUploadFileSnapshot,
+  CloudUploadReadPartResult,
+  CloudUploadScanResult,
 } from '../shared/cloud';
 import type {
   PluginAssetSourceResult,
@@ -480,6 +483,8 @@ contextBridge.exposeInMainWorld('electron', {
       params?: Record<string, any>;
       data?: any;
       headers?: Record<string, string>;
+      /** 可选：传入后可通过 api.cancel(requestId) 中止本次在途请求 */
+      requestId?: string;
     }) => {
       const data = config?.data;
       // 二进制 body（如听歌识曲 PCM）经 JSON 序列化会被破坏，需保留原始引用。
@@ -498,6 +503,8 @@ contextBridge.exposeInMainWorld('electron', {
       }
       return invokeWithPlainPayload('api:request', config);
     },
+    cancel: (requestId: string) =>
+      ipcRenderer.invoke('api:cancel', requestId) as Promise<{ ok: boolean }>,
   },
   cloud: {
     pickUploadFiles: (mode: CloudPickMode, multi?: boolean) =>
@@ -506,12 +513,20 @@ contextBridge.exposeInMainWorld('electron', {
         mode,
         multi ?? true,
       ) as Promise<CloudPickFilesResult>,
-    readUploadFileData: (filePath: string) =>
+    scanUploadFiles: (paths: string[], folder: boolean, manual: boolean, jobId: string) =>
       ipcRenderer.invoke(
-        'cloud:read-upload-file-data',
-        filePath,
-      ) as Promise<CloudReadUploadFileDataResult>,
-    clearUploadFiles: () => ipcRenderer.invoke('cloud:clear-upload-files') as Promise<{ ok: true }>,
+        'cloud:scan-upload-files',
+        paths,
+        folder,
+        manual,
+        jobId,
+      ) as Promise<CloudUploadScanResult>,
+    cancelUploadScan: (jobId: string) =>
+      ipcRenderer.invoke('cloud:cancel-upload-scan', jobId) as Promise<{ ok: boolean }>,
+    readUploadPart: (request: CloudUploadFileSnapshot & { part: number }) =>
+      ipcRenderer.invoke('cloud:read-upload-part', request) as Promise<CloudUploadReadPartResult>,
+    checkUploadFile: (request: CloudUploadFileSnapshot) =>
+      ipcRenderer.invoke('cloud:check-upload-file', request) as Promise<CloudUploadCheckFileResult>,
   },
   tray: {
     syncPlayback: (payload: {
@@ -854,9 +869,10 @@ contextBridge.exposeInMainWorld('electron', {
     getEmbeddedMetadata: (request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest) =>
       invokeWithPlainPayload('player:get-embedded-metadata', request),
     beginSourceChange: () => ipcRenderer.invoke('player:begin-source-change'),
-    load: (url: string, requestId?: number) => ipcRenderer.invoke('player:load', url, requestId),
-    loadMkvTrack: (url: string, trackId: number, requestId?: number) =>
-      ipcRenderer.invoke('player:load-mkv-track', url, trackId, requestId),
+    load: (url: string, requestId?: number, startPosition?: number) =>
+      ipcRenderer.invoke('player:load', url, requestId, startPosition),
+    loadMkvTrack: (url: string, trackId: number, requestId?: number, startPosition?: number) =>
+      ipcRenderer.invoke('player:load-mkv-track', url, trackId, requestId, startPosition),
     switchSource: (url: string, trackId?: number | null) =>
       ipcRenderer.invoke('player:switch-source', url, trackId),
     beginNextSourcePreparation: () => ipcRenderer.invoke('player:begin-next-source-preparation'),

@@ -29,7 +29,10 @@ const stubs = {
   '@/stores/theme': 'export const useThemeStore = () => fixture.theme;',
   '@/composables/usePlayerControls': 'export const usePlayerControls = () => fixture.controls;',
   '@/plugins/coverFallback': 'export const coverFallbackRevision = { value: 0 };',
-  '@/utils/cover': 'export const resolveCoverDisplayUrl = () => "";',
+  '@/utils/cover':
+    'export const resolveCoverDisplayUrl = (url, size = 400) => String(url ?? "").replace("{size}", String(size));',
+  '@/utils/coverTrim':
+    'export const resolveTrimmedCoverUrl = (...args) => fixture.coverTrim(...args);',
 };
 const realComponents = new Set(['LyricPage.vue', 'LyricPageTitlebar.vue', 'OverlayHeader.vue']);
 const bundle = await build({
@@ -75,8 +78,11 @@ const bundle = await build({
           loader: 'js',
         }));
         builder.onLoad({ filter: /.*/, namespace: 'component' }, (args) => ({
-          contents: `import { h } from 'vue'; export default { name: ${JSON.stringify(basename(args.path))},
+          // 用 CommonJS 导出：esbuild 把动态 import 的模块包成 { default: exports }，
+          // Vue 的异步组件才能正确解包到组件本身。
+          contents: `const { h } = require('vue'); module.exports = { name: ${JSON.stringify(basename(args.path))},
           inheritAttrs: false, setup(_, { attrs, slots }) { return () => h(${JSON.stringify(basename(args.path))}, attrs, slots.default?.()); } };`,
+          loader: 'js',
         }));
         builder.onLoad({ filter: /.*/, namespace: 'sfc' }, (args) => {
           const { descriptor } = parse(readFileSync(args.path, 'utf8'), { filename: args.path });
@@ -152,6 +158,7 @@ function setupFixture(t) {
     oldDocument = globalThis.document;
   const cleanups = [];
   fixture.cleanups = cleanups;
+  fixture.coverTrim = async (url) => ({ url, objectUrl: false });
   globalThis.window = {
     electron: { platform: 'linux' },
     setTimeout,
@@ -283,7 +290,7 @@ test('registrations are namespaced, validated, and old disposers cannot remove r
     assert.throws(() => one.register(input));
   assert.throws(() => one.usePage(), /setup/);
   api.removeLyricsPagesByPlugin('test');
-  assert.equal(api.lyricsPages.value.length, 5); // 4 built-in skins + 1 plugin page
+  assert.equal(api.lyricsPages.value.length, 6); // 5 built-in skins + 1 plugin page
 });
 
 test('host and none modes replace native content, keep shared panels, and revoke stale actions', async (t) => {
@@ -540,4 +547,115 @@ test('page controls share reactive playback and validate seek, volume, queues, a
   assert.deepEqual(calls.at(-1), ['favorite']);
   scope.stop();
   assert.throws(() => page.panels.open('queue'), /关闭/);
+});
+
+test('full cover skin is built in and resolves from provider or view mode', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  const tree = mountPage();
+  await flush();
+  assert.ok(find(tree, 'FullCoverMode.vue'));
+  assert.equal(api.resolveLyricsPage('host:fullCover').title, '全屏封面');
+  assert.equal(api.resolveLyricSkinKey('host:fullCover', 'fullCover'), 'host:fullCover');
+  assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:fullCover');
+  assert.equal(api.resolveLyricSkinKey('host', 'portrait'), 'host:portrait');
+});
+
+test('full cover layout stays stable while a switched track is loading lyrics', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const tree = mountPage();
+  await flush();
+  assert.equal(
+    find(tree, 'img').props.src,
+    'https://imge.kugou.com/stdmusic/1200/20200525/20200525180206299226.jpg',
+    '全屏封面大图应把 CDN 路径里的尺寸段替换为 1200',
+  );
+  const props = () => {
+    const node = find(tree, 'FullCoverMode.vue');
+    return node.props['full-cover'] ?? node.props.fullCover;
+  };
+  assert.equal(props(), true);
+  // 切歌瞬间旧歌词被清空、新歌词还在加载：应保持全屏封面版式，不能先闪出 Apple Music 封面卡片
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  fixture.lyric.isLoading = true;
+  await flush();
+  assert.equal(props(), true);
+  // 歌词加载完成
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.lyric.isLoading = false;
+  await flush();
+  assert.equal(props(), true);
+  // 确认整首歌没有歌词时才回落 Apple Music 版式（与 next 判定一致）
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  await flush();
+  assert.equal(props(), false);
+});
+
+test('unmount during cover trim revokes late object URL instead of writing state', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const pending = [];
+  fixture.coverTrim = (url, options) => {
+    let resolve;
+    const promise = new Promise((res) => (resolve = res));
+    pending.push({ url, signal: options?.signal, resolve });
+    return promise;
+  };
+  const tree = node('root');
+  const app = renderer.createApp(api.Page);
+  app.component('Icon', { render: () => h('icon') });
+  app.mount(tree);
+  let unmounted = false;
+  const unmount = () => {
+    if (unmounted) return;
+    unmounted = true;
+    app.unmount();
+  };
+  fixture.cleanups.push(unmount);
+  await flush();
+  assert.ok(pending.length >= 1, '挂载后应发起封面裁边请求');
+  const last = pending.at(-1);
+  assert.equal(last.signal.aborted, false);
+  const revoked = [];
+  const originalRevoke = URL.revokeObjectURL;
+  URL.revokeObjectURL = (value) => revoked.push(value);
+  t.after(() => {
+    URL.revokeObjectURL = originalRevoke;
+  });
+  unmount();
+  assert.equal(last.signal.aborted, true, '卸载应中止进行中的裁边请求');
+  last.resolve({ url: 'blob:late-trim', objectUrl: true });
+  await flush();
+  assert.deepEqual(revoked, ['blob:late-trim']);
+  assert.ok(
+    !flatten(tree).some((el) => el.type === 'img' && el.props.src === 'blob:late-trim'),
+    '卸载后不得再把迟到的裁边结果写入展示地址',
+  );
 });

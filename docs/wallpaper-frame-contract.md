@@ -1,6 +1,10 @@
 # 壁纸帧率契约
 
-壁纸窗口的帧率不是固定值：每块屏各配一档（30–240 帧，上限由屏幕刷新率压住），这块屏的前台窗口最大化时整页冻结，其它遮挡（拖动窗口、普通窗口、贴靠半屏）不降帧。这些限制原先只作用在宿主自己的绘制循环（`src/renderer/utils/frameBudget.ts` 的 `scheduleDrawFrame`）上，插件自绘的画面走自己的循环，宿主碰不到。
+> 平台支持：Windows 把窗口挂进 Explorer 的 WorkerW；macOS 与 Linux X11 使用 Electron 的 `desktop` 窗口类型（桌面背景层）；Linux 原生 Wayland 会话没有桌面背景层，壁纸不可用。
+>
+> Linux 上桌面窗口的堆叠由窗口管理器决定：KDE、Xfce 等会把 `_NET_WM_WINDOW_TYPE_DESKTOP` 放到图标之下；GNOME/Mutter 固定桌面层顺序，壁纸可能盖住桌面图标（客户端无法改变，需依赖 Shell 扩展）。
+
+壁纸窗口的帧率不是固定值：每块屏各配一档（30–240 帧，上限由屏幕刷新率压住），这块屏的前台窗口最大化时整页冻结（这一项只在 Windows 判定；macOS / Linux 不监控前台窗口），其它遮挡（拖动窗口、普通窗口、贴靠半屏）不降帧。这些限制原先只作用在宿主自己的绘制循环（`src/renderer/utils/frameBudget.ts` 的 `scheduleDrawFrame`）上，插件自绘的画面走自己的循环，宿主碰不到。
 
 从 2.3.3 起宿主把这份设定公开成契约，由插件自己遵守。
 

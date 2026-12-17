@@ -22,6 +22,10 @@ import { updateThumbarPlayback } from './thumbar';
 import { setMainAppSetting } from './storage/settings';
 import { buildPlaybackClockSnapshot } from '../shared/playback';
 import { normalizeLyricTextConversionMode } from '../shared/opencc';
+import {
+  normalizeLyricPageBackgroundFps,
+  normalizeLyricPageBackgroundStyle,
+} from '../shared/lyricPageBackground';
 
 let snapshot: NowPlayingSnapshot = {
   playback: null,
@@ -229,6 +233,18 @@ const sanitizeLyric = (
         ? snapshot.lyric.hasRomanization
         : Boolean(payload.hasRomanization),
     mode,
+    snapToLyric:
+      payload.snapToLyric === undefined
+        ? Boolean(snapshot.lyric.snapToLyric)
+        : Boolean(payload.snapToLyric),
+    filterEnabled:
+      payload.filterEnabled === undefined
+        ? Boolean(snapshot.lyric.filterEnabled)
+        : Boolean(payload.filterEnabled),
+    filterPattern:
+      payload.filterPattern === undefined
+        ? String(snapshot.lyric.filterPattern ?? '')
+        : String(payload.filterPattern ?? ''),
     isLoading:
       payload.isLoading === undefined ? snapshot.lyric.isLoading : Boolean(payload.isLoading),
     tips: payload.tips === undefined ? snapshot.lyric.tips : String(payload.tips || ''),
@@ -379,6 +395,24 @@ export const syncNowPlayingSnapshot = (payload: NowPlayingSnapshotPatch) => {
             fontFamily: toOptionalString(payload.appearance.fontFamily),
             lyricsPageProvider: toOptionalString(payload.appearance.lyricsPageProvider),
             lyricViewMode: toOptionalString(payload.appearance.lyricViewMode),
+            lyricPageBackgroundStyle: normalizeLyricPageBackgroundStyle(
+              payload.appearance.lyricPageBackgroundStyle,
+            ),
+            lyricPageBackgroundFps:
+              typeof payload.appearance.lyricPageBackgroundFps === 'number'
+                ? normalizeLyricPageBackgroundFps(payload.appearance.lyricPageBackgroundFps)
+                : undefined,
+            ...(typeof payload.appearance.lyricPageBackgroundFreezeOnPause === 'boolean'
+              ? {
+                  lyricPageBackgroundFreezeOnPause:
+                    payload.appearance.lyricPageBackgroundFreezeOnPause,
+                }
+              : {}),
+            ...(typeof payload.appearance.lyricPageBackgroundBassPulse === 'boolean'
+              ? {
+                  lyricPageBackgroundBassPulse: payload.appearance.lyricPageBackgroundBassPulse,
+                }
+              : {}),
             // 没传就别占一个 false 键，否则主窗口快照会多出「用户没设置过」的字段。
             ...(typeof payload.appearance.portraitLyricCollapsed === 'boolean'
               ? { portraitLyricCollapsed: payload.appearance.portraitLyricCollapsed }

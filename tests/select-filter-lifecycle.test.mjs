@@ -151,3 +151,14 @@ test('virtual rows include the option gap without adding a trailing gap', (t) =>
   s.props.options = [];
   assert.equal(s.api.totalHeight.value, 0);
 });
+
+test('菜单宽度为内边距、勾选列与滚动条预留空间，长选项不被截断', async (t) => {
+  const s = fixture(t);
+  // 触发框比选项文字更宽时也要以文字所需宽度为准
+  s.api.triggerRef.value = { getBoundingClientRect: () => ({ width: 80 }) };
+  s.api.open.value = true;
+  await vue.nextTick();
+  s.flush();
+  // 测量文字宽度 40 + 预留 72 = 112，足以容纳内边距、勾选列与滚动条
+  assert.equal(s.api.menuWidth.value, 112);
+});

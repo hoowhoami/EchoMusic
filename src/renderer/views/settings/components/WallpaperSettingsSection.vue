@@ -20,10 +20,11 @@ import {
 import { sectionTitles } from '../constants';
 import SettingsSectionShell from './SettingsSectionShell.vue';
 
-// 动态壁纸：把播放页的歌词铺到桌面图标下面（Windows 专用）
-const isWindows = computed(() => window.electron?.platform === 'win32');
+// 动态壁纸：把播放页的歌词铺到桌面背景层（Windows / macOS / Linux X11）
 const enabled = ref(false);
 const busy = ref(false);
+const supported = ref(true);
+const supportHint = ref('');
 const message = ref('');
 const settings = ref<WallpaperSettings>({
   ...DEFAULT_WALLPAPER_SETTINGS,
@@ -42,10 +43,13 @@ const pauseOptions = [
   { label: '关闭壁纸', value: 'hide' },
 ];
 // 绘制帧率按屏各配一份：滑杆就摆在这一屏的开关左边，改的是哪块屏一目了然。
-// 轨道固定铺满 30–240，但真正能拖到多少卡在这块屏的刷新率上（拖不上去）。
+// 轨道上限按这块屏的实际刷新率收窄（最高 240 帧）：超出刷新率的部分本来就拖不上去，
+// 留在轨道右侧只会变成一段拖不动的空白。
 const maxRateOf = (display: WallpaperState['displays'][number]) => {
   const refresh = Number(display.refreshRate) || 0;
-  return refresh > 0 ? Math.min(refresh, WALLPAPER_MAX_FPS) : WALLPAPER_MAX_FPS;
+  return refresh > 0
+    ? Math.max(WALLPAPER_MIN_FPS, Math.min(refresh, WALLPAPER_MAX_FPS))
+    : WALLPAPER_MAX_FPS;
 };
 const rateOf = (display: WallpaperState['displays'][number]) =>
   Math.min(frameRateOf(settings.value, display.id), maxRateOf(display));
@@ -257,6 +261,8 @@ const pauseHint = computed(() =>
 const applyState = (state: WallpaperState) => {
   if (!alive) return;
   enabled.value = Boolean(state.enabled);
+  supported.value = state.supported !== false;
+  supportHint.value = state.supportHint ?? '';
   if (state.settings) settings.value = state.settings;
   displays.value = Array.isArray(state.displays) ? state.displays : [];
   activeRates.value = state.activeFrameRates ?? {};
@@ -270,7 +276,6 @@ const onState = (raw: unknown) => {
   applyState(raw as WallpaperState);
 };
 onMounted(async () => {
-  if (!isWindows.value) return;
   try {
     disposeState = window.electron.wallpaper.onStateChange(onState);
     const state = await window.electron.wallpaper.getState();
@@ -284,7 +289,7 @@ onUnmounted(() => {
   disposeState?.();
 });
 const setEnabled = async (value: boolean) => {
-  if (busy.value) return;
+  if (busy.value || !supported.value) return;
   busy.value = true;
   message.value = '';
   try {
@@ -347,13 +352,15 @@ const displayLabel = (display: WallpaperState['displays'][number]) =>
 </script>
 
 <template>
-  <SettingsSectionShell v-if="isWindows" id="wallpaper" :title="sectionTitles.wallpaper.label">
+  <SettingsSectionShell id="wallpaper" :title="sectionTitles.wallpaper.label">
     <template #icon>
       <Icon :icon="sectionTitles.wallpaper.icon" width="20" height="20" class="text-primary-text" />
     </template>
     <div class="settings-item">
       <div class="min-w-0 flex-1 space-y-1">
         <h3 class="font-semibold">启用动态歌词壁纸</h3>
+        <!-- 平台/会话不支持时直接说明原因，而不是把整个分区藏起来 -->
+        <p v-if="supportHint" class="text-sm text-text-secondary">{{ supportHint }}</p>
         <p
           v-if="message"
           id="wallpaper-status"
@@ -368,7 +375,7 @@ const displayLabel = (display: WallpaperState['displays'][number]) =>
         <Switch
           aria-label="启用动态歌词壁纸"
           :model-value="enabled"
-          :disabled="busy"
+          :disabled="busy || !supported"
           @update:model-value="setEnabled(Boolean($event))"
         />
       </div>
@@ -387,7 +394,7 @@ const displayLabel = (display: WallpaperState['displays'][number]) =>
           :aria-label="`${display.label} 绘制帧率`"
           :model-value="rateOf(display)"
           :min="WALLPAPER_MIN_FPS"
-          :max="WALLPAPER_MAX_FPS"
+          :max="maxRateOf(display)"
           :step="1"
           :format-value="formatFrameRate"
           :bubble="true"

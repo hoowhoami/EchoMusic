@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import {
+  isMarketplaceVersionGreater,
+  isSameMarketplacePublisher,
+  mergeMarketplaceOffers,
+} from '../src/main/plugins/marketplaceCatalog.ts';
+import { resolveMarketplacePluginForSource } from '../src/shared/pluginSource.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const compile = (source) =>
@@ -95,9 +101,134 @@ test('hydration forwards manual statistics refresh and preserves cached-only pri
         assert.equal(refresh, true);
         return new Map();
       },
+      // 空目录不会触达每源条目计算，只需合并入口返回原列表
+      mergeMarketplaceOffers: (offers) => offers,
+      isSameMarketplacePublisher: () => false,
+      applyGithubProxyUrl: (url) => url,
+      getEchoMusicCompatibility: () => ({ compatible: true }),
+      getEmptyMarketplaceStats: () => ({}),
+      getMarketplaceStatsKey: (sourceId, pluginId) => `${sourceId}:${pluginId}`,
+      isMarketplaceUpdateAvailable: () => false,
     },
   );
   await hydrate([], [], undefined, true, true);
+});
+
+test('hydration merges cross-source IDs and only marks updates from the installed publisher', async () => {
+  const hydrate = create(
+    slice('const hydrateMarketplacePlugins =', 'const refreshMarketplaceCatalog ='),
+    'hydrateMarketplacePlugins',
+    {
+      listPlugins: () => ({
+        plugins: [
+          {
+            id: 'demo',
+            version: '1.0.0',
+            installSource: {
+              kind: 'marketplace',
+              id: 'official',
+              name: '官方源',
+              url: 'https://github.com/hoowhoami/EchoMusicPlugins',
+              origin: 'https://github.com/author/demo',
+            },
+          },
+        ],
+      }),
+      fetchMarketplacePluginStats: async (plugins) =>
+        new Map(
+          plugins.map((plugin) => [
+            `${plugin.sourceId}:${plugin.id}`,
+            {
+              installCount: 0,
+              updateCount: 0,
+              failureCount: 0,
+              score: plugin.sourceId === 'mirror' ? 10 : 1,
+              lastInstalledAt: '',
+              lastUpdatedAt: '',
+            },
+          ]),
+        ),
+      mergeMarketplaceOffers,
+      isSameMarketplacePublisher,
+      isMarketplaceVersionGreater,
+      isMarketplaceUpdateAvailable: (compatibility, candidate, installed) =>
+        compatibility.compatible && isMarketplaceVersionGreater(candidate, installed),
+      applyGithubProxyUrl: (url) => url,
+      getEchoMusicCompatibility: () => ({ compatible: true }),
+      getEmptyMarketplaceStats: () => ({
+        installCount: 0,
+        updateCount: 0,
+        failureCount: 0,
+        score: 0,
+        lastInstalledAt: '',
+        lastUpdatedAt: '',
+      }),
+      getMarketplaceStatsKey: (sourceId, pluginId) => `${sourceId}:${pluginId}`,
+    },
+  );
+  const sources = [
+    {
+      id: 'mirror',
+      name: '镜像源',
+      url: 'https://github.com/mirror/catalog',
+      enabled: true,
+      official: false,
+    },
+    {
+      id: 'official',
+      name: '官方源',
+      url: 'https://github.com/hoowhoami/EchoMusicPlugins',
+      enabled: true,
+      official: true,
+    },
+  ];
+  const base = {
+    name: 'demo',
+    description: '',
+    author: 'author',
+    icon: '',
+    iconUrl: '',
+    tags: [],
+    homepage: '',
+    downloadUrl: '',
+    packagePath: '',
+    checksum: '',
+    manifest: { id: 'demo', name: 'demo', version: '2.0.0' },
+  };
+  const plugins = [
+    {
+      ...base,
+      id: 'demo',
+      version: '2.0.0',
+      repo: 'https://github.com/author/demo',
+      sourceId: 'mirror',
+      sourceName: '镜像源',
+      sourceUrl: 'https://github.com/mirror/catalog',
+    },
+    {
+      ...base,
+      id: 'demo',
+      version: '3.0.0',
+      repo: 'https://github.com/other/demo',
+      sourceId: 'official',
+      sourceName: '官方源',
+      sourceUrl: 'https://github.com/hoowhoami/EchoMusicPlugins',
+    },
+  ];
+  const rows = await hydrate(plugins, sources, undefined, false, true);
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  // 已安装来源为 author/demo：即使官方源优先级更高且有 3.0.0，主发布仍沿原来源
+  assert.equal(row.sourceId, 'mirror');
+  assert.equal(row.version, '2.0.0');
+  assert.equal(row.updateAvailable, true);
+  assert.equal(row.sourceConflict, true);
+  assert.deepEqual(row.catalogSourceIds, ['official', 'mirror']);
+  assert.equal(row.catalogOffers.length, 2);
+  const officialOffer = row.catalogOffers.find((offer) => offer.sourceId === 'official');
+  // 其它发布仓库的更高版本不视为可更新，但允许覆盖安装切换来源
+  assert.equal(officialOffer.updateAvailable, false);
+  assert.equal(officialOffer.replacementAvailable, true);
 });
 
 test('expired catalog auto-refreshes and simultaneous calls share the request', async () => {
@@ -232,6 +363,7 @@ function setupView() {
       actionCompleted() {},
     }),
     useSettingStore: () => ({}),
+    resolveMarketplacePluginForSource,
     window,
     document,
     navigator: { onLine: true },
@@ -264,6 +396,103 @@ test('page shows cached list before background response and rechecks when reopen
   assert.equal(t.calls.length, 3);
   t.pending.shift()({ ok: true, plugins: [{ id: 'new' }], sources: [], fetchedAt: now });
   await settle();
+});
+
+test('source filter picks that source offer and keeps aggregated conflict metadata', () => {
+  const t = setupView();
+  const makeEntry = (extra) => ({
+    id: 'demo',
+    name: 'Demo',
+    version: '1.0.0',
+    description: '',
+    author: 'author',
+    tags: [],
+    installed: false,
+    installedVersion: '',
+    updateAvailable: false,
+    replacementAvailable: false,
+    compatibility: { compatible: true },
+    stats: {},
+    ...extra,
+  });
+  const main = makeEntry({
+    sourceId: 'official',
+    sourceName: '官方源',
+    sourceUrl: 'https://github.com/official/catalog',
+    catalogSourceIds: ['official', 'mirror'],
+    catalogSourceNames: ['官方源', '镜像源'],
+    sourceConflict: true,
+    sourceConflictMessage: '冲突提示',
+    catalogOffers: [
+      makeEntry({
+        sourceId: 'official',
+        sourceName: '官方源',
+        sourceUrl: 'https://github.com/official/catalog',
+      }),
+      makeEntry({
+        sourceId: 'mirror',
+        sourceName: '镜像源',
+        sourceUrl: 'https://github.com/mirror/catalog',
+        version: '2.0.0',
+        installed: true,
+        installedVersion: '1.0.0',
+        updateAvailable: true,
+      }),
+    ],
+  });
+  t.view.marketplacePlugins.value = [main];
+  assert.equal(t.view.filteredMarketplacePlugins.value.length, 1);
+  assert.equal(t.view.filteredMarketplacePlugins.value[0].sourceId, 'official');
+
+  t.view.marketplaceSourceFilter.value = 'mirror';
+  const filtered = t.view.filteredMarketplacePlugins.value;
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].sourceId, 'mirror');
+  assert.equal(filtered[0].version, '2.0.0');
+  assert.equal(filtered[0].installed, true);
+  assert.deepEqual(filtered[0].catalogSourceIds, ['official', 'mirror']);
+  assert.deepEqual(filtered[0].catalogSourceNames, ['官方源', '镜像源']);
+  assert.equal(filtered[0].sourceConflict, true);
+  assert.equal(filtered[0].sourceConflictMessage, '冲突提示');
+
+  // 搜索可命中聚合的其它源名
+  t.view.marketplaceSearch.value = '镜像源';
+  assert.equal(t.view.filteredMarketplacePlugins.value.length, 1);
+
+  // 未发布该插件的源不显示该卡片
+  t.view.marketplaceSourceFilter.value = 'other';
+  assert.equal(t.view.filteredMarketplacePlugins.value.length, 0);
+});
+
+test('replacement install label stays actionable only when the publisher differs', () => {
+  const t = setupView();
+  const base = { compatibility: { compatible: true }, installed: true, updateAvailable: false };
+  assert.equal(
+    t.view.getMarketplaceInstallLabel({ ...base, replacementAvailable: true }),
+    '覆盖安装',
+  );
+  assert.equal(
+    t.view.getMarketplaceInstallLabel({ ...base, replacementAvailable: false }),
+    '已安装',
+  );
+  assert.match(
+    t.view.getMarketplaceInstallTitle({ ...base, replacementAvailable: true }),
+    /切换来源/,
+  );
+  assert.equal(t.view.canInstallMarketplacePlugin({ ...base, replacementAvailable: true }), true);
+  assert.equal(t.view.canInstallMarketplacePlugin({ ...base, replacementAvailable: false }), false);
+  assert.equal(
+    t.view.canInstallMarketplacePlugin({ ...base, installed: false, replacementAvailable: false }),
+    true,
+  );
+  assert.equal(
+    t.view.canInstallMarketplacePlugin({
+      ...base,
+      compatibility: { compatible: false },
+      replacementAvailable: true,
+    }),
+    false,
+  );
 });
 
 test('automatic checks only run on visible marketplace and clean up on unmount', async () => {

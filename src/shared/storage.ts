@@ -50,7 +50,8 @@ export type StoragePlaybackQueueType =
   | 'listen-together'
   | 'manual'
   | 'purchased'
-  | 'free-listen';
+  | 'free-listen'
+  | 'recommendation';
 
 export interface StoragePlaybackQueueMetaValueMap {
   [key: string]: string | number | boolean | null | undefined;

@@ -91,6 +91,7 @@ import {
   toDescriptor,
   validateManifest,
 } from './descriptor';
+import { isSameMarketplacePublisher, mergeMarketplaceOffers } from './marketplaceCatalog';
 import { ensurePluginRoot, getPluginRoot, isPathInside } from './path';
 import { createPluginFileApi } from './fs';
 import { createPluginProcessApi } from './process';
@@ -1759,6 +1760,10 @@ const hydrateMarketplacePlugins = async (
     .map((plugin) => {
       const installed = installedById.get(plugin.id);
       const compatibility = getEchoMusicCompatibility(plugin.manifest);
+      // 更新只沿原发布来源：已安装插件的市场来源仓库必须与当前条目一致
+      const samePublisher = installed
+        ? isSameMarketplacePublisher(installed.installSource, plugin.repo)
+        : false;
       return {
         ...plugin,
         iconUrl: applyGithubProxyUrl(plugin.iconUrl, githubProxyUrl),
@@ -1766,25 +1771,26 @@ const hydrateMarketplacePlugins = async (
         installedVersion: installed?.version ?? '',
         updateAvailable: installed
           ? // 目录版本不兼容（主程序版本或平台）时不视为可更新，由兼容性提示统一解释
+            samePublisher &&
             isMarketplaceUpdateAvailable(compatibility, plugin.version, installed.version)
           : false,
+        replacementAvailable: Boolean(installed) && !samePublisher,
         compatibility,
         stats: getEmptyMarketplaceStats(),
       };
     });
   const statsByKey = await fetchMarketplacePluginStats(hydrated, cachedOnly, refreshStats);
-  return hydrated
-    .map((plugin) => ({
-      ...plugin,
-      stats: statsByKey.get(getMarketplaceStatsKey(plugin.sourceId, plugin.id)) ?? plugin.stats,
-    }))
-    .sort(
-      (left, right) =>
-        right.stats.score - left.stats.score ||
-        right.stats.installCount +
-          right.stats.updateCount -
-          (left.stats.installCount + left.stats.updateCount),
-    );
+  const withStats = hydrated.map((plugin) => ({
+    ...plugin,
+    stats: statsByKey.get(getMarketplaceStatsKey(plugin.sourceId, plugin.id)) ?? plugin.stats,
+  }));
+  return mergeMarketplaceOffers(withStats, sources, installedById).sort(
+    (left, right) =>
+      right.stats.score - left.stats.score ||
+      right.stats.installCount +
+        right.stats.updateCount -
+        (left.stats.installCount + left.stats.updateCount),
+  );
 };
 
 const refreshMarketplaceCatalog = async (
@@ -1851,9 +1857,13 @@ export const addPluginMarketplaceSource = async (
     enabled: input.enabled !== false,
     addedAt: sources.find((source) => source.id === candidate.id)?.addedAt ?? now,
   };
-  const nextSources = [nextSource, ...sources.filter((source) => source.id !== nextSource.id)].sort(
-    (left, right) => Number(right.official) - Number(left.official),
-  );
+  const existingSource = sources.find((source) => source.id === nextSource.id);
+  // 官方源始终在最前，其余新源追加到末尾（决定多源合并的源优先级），已存在源保持原位置
+  const nextSources = existingSource
+    ? sources.map((source) => (source.id === nextSource.id ? nextSource : source))
+    : [...sources, nextSource].sort(
+        (left, right) => Number(right.official) - Number(left.official),
+      );
   saveMarketplaceSources(nextSources);
   getKvStorage().delete(PLUGIN_MARKETPLACE_CACHE_KEY);
   return { ok: true, source: nextSource, sources: nextSources };
@@ -2060,9 +2070,12 @@ export const installPluginFromMarketplace = async (
       githubProxyUrl: options.githubProxyUrl,
       refresh: false,
     });
-    const plugin = marketplace.plugins.find(
-      (item) => item.sourceId === sourceId && item.id === normalizedPluginId,
-    );
+    // 多源合并后每个 ID 只有一条主记录；按请求的源在聚合条目或每源发布条目中查找
+    const merged = marketplace.plugins.find((item) => item.id === normalizedPluginId);
+    const plugin =
+      merged &&
+      (merged.catalogOffers?.find((offer) => offer.sourceId === sourceId) ??
+        (merged.sourceId === sourceId ? merged : null));
     if (!plugin) {
       log.warn('[PluginMarketplace] install target not found', {
         sourceId,

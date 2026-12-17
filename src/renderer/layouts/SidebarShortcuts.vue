@@ -33,7 +33,13 @@ import {
   selectedShortcutResources,
   type SidebarShortcutResource,
 } from './sidebarShortcutResources';
-import { DEFAULT_SHORTCUT_KEYS, normalizeShortcutKeys, reorderShortcutKeys } from './sidebarLayout';
+import {
+  DEFAULT_SHORTCUT_KEYS,
+  SHORTCUT_DEFAULTS_VERSION,
+  normalizeShortcutKeys,
+  reorderShortcutKeys,
+  resolveShortcutKeys,
+} from './sidebarLayout';
 const props = defineProps<{ collapsed?: boolean }>();
 // 行式导航的图标尺寸与侧边栏菜单行保持一致
 const SHORTCUT_ICON_SIZE = 18;
@@ -103,7 +109,12 @@ const catalogue = computed(() => [
   ...artistCandidates.value,
   ...playlistCandidates.value,
 ]);
-const keys = computed(() => normalizeShortcutKeys(settings.sidebarLayout.shortcutKeys));
+const keys = computed(() =>
+  resolveShortcutKeys(
+    settings.sidebarLayout.shortcutKeys,
+    settings.sidebarLayout.shortcutDefaultsVersion,
+  ),
+);
 const visible = computed(() => resolveSidebarShortcutEntries(keys.value, catalogue.value));
 const canRemove = (entry: Entry) => visible.value.length > 1 && keys.value.includes(entry.key);
 const busy = ref<string | null>(null);
@@ -144,6 +155,7 @@ const save = (value: string[], added?: SidebarShortcutResource) => {
   settings.sidebarLayout = {
     ...settings.sidebarLayout,
     shortcutKeys: next,
+    shortcutDefaultsVersion: SHORTCUT_DEFAULTS_VERSION,
     shortcutResources: selectedShortcutResources(
       next,
       settings.sidebarLayout.shortcutResources ?? [],

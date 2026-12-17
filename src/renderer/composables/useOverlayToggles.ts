@@ -8,17 +8,30 @@ import { useDesktopLyricStore } from '@/desktopLyric/store';
  * 壁纸之上。任务栏歌词与壁纸窗口都由主进程掌管，渲染层只订阅主进程广播的
  * 状态，切换时走各自的 IPC，不在这里维护第二份真相。
  */
-const supported = window.electron?.platform === 'win32';
+const platform = window.electron?.platform;
+/** 任务栏歌词依赖 Windows 任务栏宿主。 */
+const taskbarSupported = platform === 'win32';
+/**
+ * 动态歌词壁纸在 Windows / macOS / Linux X11 可用；Wayland 原生会话没有桌面
+ * 背景层，主进程状态里的 supported 会再校正一次（例如 Windows 原生模块缺失）。
+ */
+const wallpaperSupported = ref(
+  platform === 'win32' ||
+    platform === 'darwin' ||
+    (platform === 'linux' && !window.electron?.isWayland),
+);
 const taskbarEnabled = ref(false);
 const wallpaperEnabled = ref(false);
-let started = false;
+let taskbarStarted = false;
+let wallpaperStarted = false;
 
 const applyTaskbar = (state: { enabled?: boolean } | null | undefined) => {
   taskbarEnabled.value = Boolean(state && state.enabled);
 };
 
-const applyWallpaper = (state: { enabled?: boolean } | null | undefined) => {
+const applyWallpaper = (state: { enabled?: boolean; supported?: boolean } | null | undefined) => {
   wallpaperEnabled.value = Boolean(state && state.enabled);
+  if (typeof state?.supported === 'boolean') wallpaperSupported.value = state.supported;
 };
 
 const toggleTaskbar = async () => {
@@ -50,14 +63,17 @@ const wallpaperHint = computed(() =>
 );
 
 export function useOverlayToggles() {
-  if (!started && supported) {
-    started = true;
-    const api = window.electron;
+  const api = window.electron;
+  if (!taskbarStarted && taskbarSupported) {
+    taskbarStarted = true;
     void api.taskbarLyric
       .getState()
       .then(applyTaskbar)
       .catch(() => {});
     api.taskbarLyric.onStateChange(applyTaskbar);
+  }
+  if (!wallpaperStarted && wallpaperSupported.value) {
+    wallpaperStarted = true;
     void api.wallpaper
       .getState()
       .then(applyWallpaper)
@@ -65,7 +81,8 @@ export function useOverlayToggles() {
     api.wallpaper.onStateChange(applyWallpaper);
   }
   return {
-    supported,
+    taskbarSupported,
+    wallpaperSupported: readonly(wallpaperSupported),
     taskbarEnabled: readonly(taskbarEnabled),
     wallpaperEnabled: readonly(wallpaperEnabled),
     desktopLyricEnabled,

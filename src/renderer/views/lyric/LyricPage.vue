@@ -29,6 +29,7 @@ import { useLyricBackground } from './composables/useLyricBackground';
 import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { coverFallbackRevision } from '@/plugins/coverFallback';
 import { resolveCoverDisplayUrl } from '@/utils/cover';
+import { resolveTrimmedCoverUrl } from '@/utils/coverTrim';
 import LyricPageTitlebar from './LyricPageTitlebar.vue';
 import PluginLyricsPageView from '@/plugins/PluginLyricsPageView';
 import {
@@ -51,14 +52,17 @@ import CommentDrawer from '@/components/music/CommentDrawer.vue';
 import CoverMode from './CoverMode.vue';
 import PortraitMode from './PortraitMode.vue';
 import LyricMode from './LyricMode.vue';
-import { loadAmllMode } from './loaders';
+import { loadAmllMode, loadFullCoverMode } from './loaders';
 // Apple Music（AMLL）皮肤为异步组件：仅当该皮肤被使用时才加载其依赖。
 const AmllMode = /* #__PURE__ */ defineAsyncComponent(loadAmllMode);
+// 全屏封面基于 Apple Music 样式独立改编，同样按需加载。
+const FullCoverMode = /* #__PURE__ */ defineAsyncComponent(loadFullCoverMode);
 import LyricPlayerControls from './LyricPlayerControls.vue';
 import LyricSettingsDrawer from './LyricSettingsDrawer.vue';
 import { openSettingsDialog } from '@/composables/useSettingsDialog';
 import LyricSourceDialog from './LyricSourceDialog.vue';
-import LyricFluidBackground from './LyricFluidBackground.vue';
+import LyricPageBackground from './LyricPageBackground.vue';
+import { resolveLyricPageBackground } from '../../../shared/lyricPageBackground';
 import {
   iconChevronLeft,
   iconChevronRight,
@@ -72,6 +76,9 @@ import {
 } from '@/icons';
 
 const isWallpaper = computed(() => props.presentation === 'wallpaper');
+// 壁纸的「仅歌词」要露出系统桌面壁纸，页面不能自带不透明底色；
+// 写真皮肤原本把底色写在行内样式里，会把桌面盖成纯黑。
+const isClearWallpaper = computed(() => isWallpaper.value && props.clearBackground === true);
 
 const barrageRef = ref<InstanceType<typeof BarrageLayer> | null>(null);
 
@@ -134,11 +141,39 @@ const viewMode = computed(() => {
   if (key === `${HOST_SKIN_PREFIX}portrait`) return 'portrait';
   if (key === `${HOST_SKIN_PREFIX}cover`) return 'cover';
   if (key === `${HOST_SKIN_PREFIX}amll`) return 'amll';
+  if (key === `${HOST_SKIN_PREFIX}fullCover`) return 'fullCover';
   return 'lyric';
 });
+
+// 背景设置：新字段未写入时按旧版「封面模糊 / 背景律动」开关推导。
+const backgroundSettings = computed(() =>
+  resolveLyricPageBackground({
+    style: settingStore.lyricPageBackgroundStyle,
+    fps: settingStore.lyricPageBackgroundFps,
+    freezeOnPause: settingStore.lyricPageBackgroundFreezeOnPause,
+    bassPulse: settingStore.lyricPageBackgroundBassPulse,
+    legacyBlur: settingStore.lyricPageBackgroundBlur,
+    legacyRhythm: settingStore.lyricPageBackgroundRhythm,
+  }),
+);
+const backgroundStyleKind = computed(() => backgroundSettings.value.style);
+/** 背景画布只接受非纯色样式（模板里由 hasCoverBackground 保证）。 */
+const backgroundEffectStyle = computed(
+  () => backgroundStyleKind.value as Exclude<typeof backgroundStyleKind.value, 'solid'>,
+);
+/** 模糊封面兜底层与动态背景都需要封面；纯色档不加载背景封面。 */
+const hasCoverBackground = computed(() => backgroundStyleKind.value !== 'solid');
+/** 毛玻璃窗口由系统背景接管，不再叠加播放页背景效果；壁纸「仅歌词」也不画背景。 */
+const backgroundEffectEnabled = computed(
+  () =>
+    !settingStore.effectiveWindowBackground.frosted &&
+    viewMode.value !== 'portrait' &&
+    !isClearWallpaper.value,
+);
+
 // 模糊背景封面 URL（用较小尺寸节省内存）
 const blurCoverUrl = computed(() => {
-  if (!settingStore.lyricPageBackgroundBlur || !displayCoverUrl.value) return '';
+  if (!hasCoverBackground.value || !displayCoverUrl.value) return '';
   const url = displayCoverUrl.value;
   // 替换尺寸参数为 400（模糊后不需要高分辨率）
   return url.replace(/\{size\}/g, '400').replace(/\/\d+(?=\/\d{8}\/)/, '/400');
@@ -168,16 +203,94 @@ watch(
   { immediate: true },
 );
 
-// 背景律动：流体背景，固定速度且不关联播放状态
-const isBlurBackgroundRhythmEnabled = computed(
-  () =>
-    !settingStore.effectiveWindowBackground.frosted &&
-    settingStore.lyricPageBackgroundBlur &&
-    settingStore.lyricPageBackgroundRhythm &&
-    Boolean(settledBlurCoverUrl.value) &&
-    viewMode.value !== 'portrait',
+// 背景律动/景观由背景画布统一渲染：就绪前由静态模糊封面兜底。
+const backgroundReady = ref(false);
+/** 画布确实在展示：此时隐藏其下的静态模糊封面，避免两套背景叠加。 */
+const isBackgroundVisible = computed(
+  () => backgroundReady.value && hasCoverBackground.value && backgroundEffectEnabled.value,
 );
-const fluidBackgroundReady = ref(false);
+
+// 切换背景样式时先收起背景层，等新画面就绪后再渐入。
+watch([backgroundStyleKind, backgroundEffectEnabled], () => {
+  backgroundReady.value = false;
+});
+
+// ===== 全屏封面（复刻 EchoMusicNext 的 fullCover 样式） =====
+// 窄屏、毛玻璃窗口、无封面或无歌词时不启用全屏封面，回落 Apple Music 版式（对齐 next 判定）。
+const FULL_COVER_MIN_WIDTH = 768;
+const readViewportWidth = () =>
+  typeof window === 'undefined' ? 0 : Number(window.innerWidth) || 0;
+const viewportWidth = ref(readViewportWidth());
+const handleViewportResize = () => {
+  viewportWidth.value = readViewportWidth();
+};
+const fullCoverConditionsMet = computed(
+  () =>
+    isBuiltinSkin.value &&
+    viewMode.value === 'fullCover' &&
+    viewportWidth.value > FULL_COVER_MIN_WIDTH &&
+    !settingStore.effectiveWindowBackground.frosted &&
+    Boolean(coverUrl.value) &&
+    // 切歌时旧歌词会被清空并进入加载状态：加载中也保持全屏封面版式，
+    // 否则会先闪一下 Apple Music 的封面卡片版式，等歌词回来再切回全屏封面。
+    (lyricStore.lines.length > 0 || lyricStore.isLoading === true),
+);
+// 整页封面大图：用大尺寸封面撑满左 60% 区域（next 解码上限 1600，这里取 1200 足够清晰）。
+// 酷狗等图片 CDN 的尺寸写在路径段里（如 .../stdmusic/400/20200525/...），
+// 与模糊兜底图一样把该路径段替换为 1200，否则拿到的仍是 400 原图放大。
+const fullCoverBackdropUrl = computed(() => {
+  void coverFallbackRevision.value;
+  if (!coverUrl.value) return '';
+  return resolveCoverDisplayUrl(coverUrl.value, 1200, { scope: 'lyric-background' })
+    .replace(/\{size\}/g, '1200')
+    .replace(/\/\d+(?=\/\d{8}\/)/, '/1200');
+});
+// 裁掉上下留白边后的展示地址（未裁切或裁切失败时回退原图地址）。
+const fullCoverDisplayUrl = ref('');
+const fullCoverImgLoaded = ref(false);
+const fullCoverImgFailed = ref(false);
+/** 背景大图加载失败时回落 Apple Music 版式（对齐 next 的 failed 回退）。 */
+const fullCoverLayout = computed(() => fullCoverConditionsMet.value && !fullCoverImgFailed.value);
+/** 全屏封面大图挂在页面级背景层；壁纸「仅歌词」会隐藏整块背景层。 */
+const fullCoverBackdropVisible = computed(() => fullCoverLayout.value && !isClearWallpaper.value);
+
+// 自动裁边需要先跨域解码图片再做画布像素检测：用序号作废过期任务并回收对象 URL。
+let fullCoverTrimSeq = 0;
+let fullCoverTrimAbort: AbortController | null = null;
+let fullCoverObjectUrl: string | null = null;
+// 作废正在进行的裁边任务（含卸载场景），避免迟到的 Promise 回写状态或泄漏对象 URL。
+const releaseFullCoverTrim = () => {
+  fullCoverTrimSeq++;
+  fullCoverTrimAbort?.abort();
+  fullCoverTrimAbort = null;
+  if (fullCoverObjectUrl) {
+    URL.revokeObjectURL(fullCoverObjectUrl);
+    fullCoverObjectUrl = null;
+  }
+};
+watch(
+  [fullCoverBackdropUrl, fullCoverConditionsMet, isClearWallpaper],
+  ([url, conditionsMet, clearWallpaper]) => {
+    releaseFullCoverTrim();
+    const seq = fullCoverTrimSeq;
+    fullCoverDisplayUrl.value = '';
+    fullCoverImgLoaded.value = false;
+    fullCoverImgFailed.value = false;
+    if (!url || !conditionsMet || clearWallpaper) return;
+    const controller = new AbortController();
+    fullCoverTrimAbort = controller;
+    void resolveTrimmedCoverUrl(url, { signal: controller.signal }).then((result) => {
+      if (seq !== fullCoverTrimSeq) {
+        if (result.objectUrl) URL.revokeObjectURL(result.url);
+        return;
+      }
+      fullCoverTrimAbort = null;
+      if (result.objectUrl) fullCoverObjectUrl = result.url;
+      fullCoverDisplayUrl.value = result.url;
+    });
+  },
+  { immediate: true },
+);
 
 // 歌词页分档配色：深色档保持历史值，浅色档为封面提亮浅调风格的配套中性色
 const LYRIC_PAGE_PALETTES = {
@@ -202,17 +315,30 @@ const lyricPalette = computed(() =>
   lyricIsDark.value ? LYRIC_PAGE_PALETTES.dark : LYRIC_PAGE_PALETTES.light,
 );
 
+/**
+ * 模糊/景观背景上的压暗层。
+ * 画布就绪后只加一层很轻的遮罩：mesh / soft 在渲染器里已经乘过 0.5，
+ * 再叠原来的半透明黑会双重压暗成近黑；flow 与五种景观由 shader 自行压暗。
+ * 画布未就绪（静态模糊封面兜底）时沿用原来的强遮罩保证文字可读。
+ */
+const blurOverlayStyle = computed(() => {
+  if (!hasCoverBackground.value || !isBackgroundVisible.value) return undefined;
+  return {
+    background: lyricIsDark.value ? 'rgba(0, 0, 0, 0.16)' : 'rgba(255, 255, 255, 0.42)',
+  };
+});
+
 // 背景样式
 const backgroundStyle = computed(() => {
   if (viewMode.value === 'portrait') {
-    // 写真模式：模糊背景启用时用底色承托，否则不设（让写真图片透出）
-    if (settingStore.lyricPageBackgroundBlur && settledBlurCoverUrl.value) {
+    // 写真模式：封面背景启用时用底色承托，否则不设（让写真图片透出）
+    if (hasCoverBackground.value && settledBlurCoverUrl.value) {
       return { backgroundColor: lyricPalette.value.blurBase };
     }
     return {};
   }
-  // 启用模糊背景时使用底色（图片叠加在上面）
-  if (settingStore.lyricPageBackgroundBlur && settledBlurCoverUrl.value) {
+  // 启用封面背景（模糊封面 / 动态背景）时使用底色（图片叠加在上面）
+  if (hasCoverBackground.value && settledBlurCoverUrl.value) {
     return { backgroundColor: lyricPalette.value.blurBase };
   }
   // 封面/歌词模式使用主题色
@@ -224,7 +350,6 @@ const backgroundStyle = computed(() => {
 
 // 壁纸的「仅歌词」要露出系统桌面壁纸，页面不能自带不透明底色；
 // 写真皮肤原本把底色写在行内样式里，会把桌面盖成纯黑。
-const isClearWallpaper = computed(() => isWallpaper.value && props.clearBackground === true);
 
 const pageStyle = computed(() => ({
   ...lyricPageColorVariables(
@@ -490,12 +615,15 @@ watch(
 onMounted(() => {
   ensureLyricsForCurrentTrack();
   window.addEventListener('keydown', handleKeydown, true);
+  window.addEventListener('resize', handleViewportResize);
   // 注册换肤面板打开回调，供插件通过 ctx.ui.lyricsPage.openSkins() 调用
   setSkinsOpenHandler(() => openSettings('skins'));
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown, true);
+  window.removeEventListener('resize', handleViewportResize);
+  releaseFullCoverTrim();
   closePanels();
   if (mouseActiveTimer) window.clearTimeout(mouseActiveTimer);
   if (blurCoverSettleTimer !== null) window.clearTimeout(blurCoverSettleTimer);
@@ -524,28 +652,46 @@ onUnmounted(() => {
       :style="backgroundStyle"
       aria-hidden="true"
     >
-      <!-- 模糊封面背景层 -->
-      <div
-        v-if="settingStore.lyricPageBackgroundBlur && settledBlurCoverUrl"
-        class="lyric-blur-bg"
-        :class="{ 'lyric-blur-bg--rhythm': isBlurBackgroundRhythmEnabled && fluidBackgroundReady }"
-      >
+      <!-- 模糊封面兜底 / 背景画布；画布就绪后隐藏静态封面，避免两套背景叠加 -->
+      <div v-if="hasCoverBackground" class="lyric-blur-bg">
         <img
-          v-if="!isBlurBackgroundRhythmEnabled || !fluidBackgroundReady"
+          v-if="settledBlurCoverUrl"
           :src="settledBlurCoverUrl"
           class="lyric-blur-bg-img"
           :class="{
-            'lyric-blur-bg-img--rhythm': isBlurBackgroundRhythmEnabled && fluidBackgroundReady,
             'is-loaded': blurImgLoaded,
+            'lyric-blur-bg-img--animated': isBackgroundVisible,
           }"
           @load="blurImgLoaded = true"
         />
-        <LyricFluidBackground
+        <LyricPageBackground
+          v-if="backgroundEffectEnabled"
+          :background-style="backgroundEffectStyle"
           :cover-url="settledBlurCoverUrl"
-          :enabled="isBlurBackgroundRhythmEnabled"
-          @ready="fluidBackgroundReady = $event"
+          :playing="playerStore.isPlaying"
+          :freeze-on-pause="backgroundSettings.freezeOnPause"
+          :fps="backgroundSettings.fps"
+          :bass-pulse="backgroundSettings.bassPulse"
+          @ready="backgroundReady = $event"
         />
-        <div class="lyric-blur-bg-overlay"></div>
+        <div class="lyric-blur-bg-overlay" :style="blurOverlayStyle"></div>
+      </div>
+      <!-- 全屏封面：左侧 60% 封面大图叠在背景样式之上，右缘渐隐 + 上下压暗
+           （复刻 next lyric-fluid.frag 的 full 分支） -->
+      <div v-if="fullCoverBackdropVisible" class="lyric-full-cover-bg">
+        <div class="lyric-full-cover-art">
+          <img
+            v-if="fullCoverDisplayUrl"
+            :key="fullCoverDisplayUrl"
+            :src="fullCoverDisplayUrl"
+            class="lyric-full-cover-img"
+            :class="{ 'is-loaded': fullCoverImgLoaded }"
+            alt=""
+            @load="fullCoverImgLoaded = true"
+            @error="fullCoverImgFailed = true"
+          />
+          <div class="lyric-full-cover-shade"></div>
+        </div>
       </div>
     </div>
 
@@ -771,6 +917,11 @@ onUnmounted(() => {
             :color-override="lyricColor"
           />
           <AmllMode v-else-if="viewMode === 'amll'" :color-override="lyricColor" />
+          <FullCoverMode
+            v-else-if="viewMode === 'fullCover'"
+            :color-override="lyricColor"
+            :full-cover="fullCoverLayout"
+          />
           <LyricMode v-else :color-override="lyricColor" />
         </div>
 
@@ -1018,14 +1169,14 @@ onUnmounted(() => {
     transform 0.8s ease;
 }
 
-/* 解码完成后渐入；律动模式由流体背景接管视觉，图片保持隐藏 */
-.lyric-blur-bg-img.is-loaded:not(.lyric-blur-bg-img--rhythm) {
+/* 解码完成后渐入 */
+.lyric-blur-bg-img.is-loaded {
   opacity: 1;
 }
 
-.lyric-blur-bg-img--rhythm {
+/* 动态背景接管后隐藏静态模糊封面（保留元素以维持加载状态） */
+.lyric-blur-bg-img--animated {
   opacity: 0;
-  transform: scale(1.45);
 }
 
 .lyric-blur-bg-overlay {
@@ -1033,6 +1184,80 @@ onUnmounted(() => {
   inset: 0;
   z-index: 3;
   background: var(--lyric-blur-overlay-bg);
+}
+
+/* ===== 全屏封面大图（复刻 next lyric-fluid.frag 的 full 分支） ===== */
+.lyric-full-cover-bg {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* 封面区域 = 屏幕左侧 60% 宽、全高；object-fit: cover 对齐 shader 的 crop 取景；
+   右缘在屏幕宽度 8%→60% 间淡出（1 - smoothstep(0.08, 0.60, uv.x)） */
+.lyric-full-cover-art {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 60%;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    #000 0%,
+    #000 13.33%,
+    rgb(0 0 0 / 84.4%) 35%,
+    rgb(0 0 0 / 50%) 56.67%,
+    rgb(0 0 0 / 15.6%) 78.33%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    #000 0%,
+    #000 13.33%,
+    rgb(0 0 0 / 84.4%) 35%,
+    rgb(0 0 0 / 50%) 56.67%,
+    rgb(0 0 0 / 15.6%) 78.33%,
+    transparent 100%
+  );
+}
+
+.lyric-full-cover-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0;
+  transition: opacity 0.4s ease;
+}
+
+.lyric-full-cover-img.is-loaded {
+  opacity: 1;
+}
+
+/* 顶部 0~18% 压暗至 26%，底部 69~100% 压暗至 56%（按 next 的 smoothstep 采样） */
+.lyric-full-cover-shade {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(
+      to bottom,
+      rgb(0 0 0 / 26%) 0%,
+      rgb(0 0 0 / 21.9%) 4.5%,
+      rgb(0 0 0 / 13%) 9%,
+      rgb(0 0 0 / 4.1%) 13.5%,
+      rgb(0 0 0 / 0%) 18%
+    ),
+    linear-gradient(
+      to bottom,
+      rgb(0 0 0 / 0%) 69%,
+      rgb(0 0 0 / 8.8%) 76.75%,
+      rgb(0 0 0 / 28%) 84.5%,
+      rgb(0 0 0 / 47.2%) 92.25%,
+      rgb(0 0 0 / 56%) 100%
+    );
 }
 
 .is-plugin-page {
@@ -1274,6 +1499,24 @@ onUnmounted(() => {
 }
 
 .lyric-page.is-clear-wallpaper :deep(.amll-player-area) {
+  flex: 0 1 clamp(360px, 62vw, 1080px);
+  max-width: clamp(360px, 62vw, 1080px);
+}
+
+/* 全屏封面在「仅歌词」里摘掉占位与歌曲信息，只保留居中歌词栏 */
+.lyric-page.is-clear-wallpaper :deep(.full-cover-mode) {
+  justify-content: center;
+  max-width: none;
+  padding: 0 clamp(16px, 2.5vw, 48px);
+}
+
+.lyric-page.is-clear-wallpaper :deep(.full-cover-spacer),
+.lyric-page.is-clear-wallpaper :deep(.full-cover-heading),
+.lyric-page.is-clear-wallpaper :deep(.full-cover-side) {
+  display: none;
+}
+
+.lyric-page.is-clear-wallpaper :deep(.full-cover-lyric-area) {
   flex: 0 1 clamp(360px, 62vw, 1080px);
   max-width: clamp(360px, 62vw, 1080px);
 }

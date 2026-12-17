@@ -11,7 +11,9 @@ export interface WindowDisplay {
   bounds: WindowRect;
 }
 export const MAIN_WINDOW_DEFAULT_SIZE = { width: 1150, height: 750 };
-export const MAIN_WINDOW_MIN_SIZE = { width: 1100, height: 650 };
+// 最小宽度需兼容竖屏、窄屏分屏与小尺寸窗口，
+// 不能硬编码成大于常见竖屏可用宽度的值。
+export const MAIN_WINDOW_MIN_SIZE = { width: 600, height: 650 };
 
 const finite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 0x7fffffff;
@@ -112,11 +114,31 @@ export function resolveMainWindowPlacement(
     width,
     height,
   };
-  // Application-specific safety: do not let Electron's minimum enlarge the
-  // validated restoration rectangle beyond a small/high-DPI work area.
+  // 最小宽度随窗口所在显示器的可用宽度动态收紧，避免竖屏/小屏被固定下限撑出屏幕。
+  const boundsArea = boundsAreaWidth(bounds, usable) ?? area.width;
   return {
     bounds,
-    minWidth: Math.min(MAIN_WINDOW_MIN_SIZE.width, bounds.width),
-    minHeight: Math.min(MAIN_WINDOW_MIN_SIZE.height, bounds.height),
+    minWidth: Math.max(1, Math.min(MAIN_WINDOW_MIN_SIZE.width, bounds.width, boundsArea)),
+    minHeight: Math.max(1, Math.min(MAIN_WINDOW_MIN_SIZE.height, bounds.height)),
   };
 }
+
+/** 窗口恢复位置覆盖面积最大的显示器可用宽度；无交集时返回 null。 */
+const boundsAreaWidth = (bounds: WindowRect, displays: WindowDisplay[]): number | null => {
+  let bestWidth: number | null = null;
+  let bestOverlap = 0;
+  for (const display of displays) {
+    const area = displayWorkArea(display);
+    const overlapWidth =
+      Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x);
+    const overlapHeight =
+      Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y);
+    if (overlapWidth <= 0 || overlapHeight <= 0) continue;
+    const overlap = overlapWidth * overlapHeight;
+    if (overlap > bestOverlap) {
+      bestOverlap = overlap;
+      bestWidth = area.width;
+    }
+  }
+  return bestWidth;
+};

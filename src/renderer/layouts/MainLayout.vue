@@ -76,7 +76,8 @@ const {
   reducedMotion: prefersReducedMotion,
   name: () => pageTransitionState.name,
 });
-const SIDEBAR_AUTO_COLLAPSE_WIDTH = 700;
+// 窗口最小宽度已下放到 800 DIP：窄窗口（竖屏/分屏）下提前自动收起侧边栏，给主内容留出空间。
+const SIDEBAR_AUTO_COLLAPSE_WIDTH = 900;
 const isNarrowViewport = ref(false);
 const narrowViewportExpanded = ref(false);
 

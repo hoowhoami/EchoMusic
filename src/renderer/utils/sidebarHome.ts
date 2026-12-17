@@ -1,6 +1,6 @@
 import { useSettingStore } from '@/stores/setting';
 import { waitForSqlitePersistHydration } from '@/stores/sqlitePersist';
-import { normalizeShortcutKeys } from '@/layouts/sidebarLayout';
+import { resolveShortcutKeys } from '@/layouts/sidebarLayout';
 import { builtinSidebarShortcuts, resolveSidebarHomeEntry } from '@/layouts/sidebarShortcutEntries';
 import { resourceShortcutKey } from '@/layouts/sidebarShortcutResources';
 
@@ -8,7 +8,10 @@ import { resourceShortcutKey } from '@/layouts/sidebarShortcutResources';
 export async function getSidebarHomeEntry() {
   const settings = useSettingStore();
   await waitForSqlitePersistHydration();
-  const first = normalizeShortcutKeys(settings.sidebarLayout.shortcutKeys)[0];
+  const first = resolveShortcutKeys(
+    settings.sidebarLayout.shortcutKeys,
+    settings.sidebarLayout.shortcutDefaultsVersion,
+  )[0];
   const isBuiltin = builtinSidebarShortcuts.some((entry) => entry.key === first);
   const isResource = (settings.sidebarLayout.shortcutResources ?? []).some(
     (resource) => resourceShortcutKey(resource) === first,

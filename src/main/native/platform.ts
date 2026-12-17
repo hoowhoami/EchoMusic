@@ -174,6 +174,10 @@ export interface NativeWallpaper {
 }
 
 let wallpaper: NativeWallpaper | null | undefined;
+/**
+ * Windows 专用的桌面层挂载能力。macOS / Linux 不需要原生挂载：桌面层级
+ * 由 Electron 的 `type: 'desktop'` 窗口类型负责（见 wallpaper/window.ts）。
+ */
 export function getNativeWallpaper(): NativeWallpaper | null {
   if (wallpaper !== undefined) return wallpaper;
   wallpaper = null;

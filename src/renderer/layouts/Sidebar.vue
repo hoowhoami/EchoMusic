@@ -46,6 +46,9 @@ import {
   iconChevronDown,
   iconArrowsSort,
   iconHeadphones,
+  iconList,
+  iconVinyl,
+  iconUsers,
 } from '@/icons';
 import type { PlaylistMeta } from '@/models/playlist';
 import { usePlaylistStore } from '@/stores/playlist';
@@ -115,6 +118,9 @@ const iconMap = {
   heart: iconHeart,
   'shopping-bag': iconShoppingBag,
   headphones: iconHeadphones,
+  list: iconList,
+  vinyl: iconVinyl,
+  users: iconUsers,
 } as const;
 
 type BuiltinSidebarIcon = keyof typeof iconMap;
@@ -158,7 +164,7 @@ const builtinSidebarSections = [
       {
         id: 'home',
         key: 'home',
-        title: '为您推荐',
+        title: '歌曲推荐',
         path: '/main/home',
         builtinIcon: 'sparkles',
         order: 10,
@@ -166,10 +172,18 @@ const builtinSidebarSections = [
       {
         id: 'explore',
         key: 'explore',
-        title: '探索发现',
+        title: '推荐歌单',
         path: '/main/explore',
         builtinIcon: 'compass',
         order: 20,
+      },
+      {
+        id: 'playlist-categories',
+        key: 'playlist-categories',
+        title: '分类歌单',
+        path: '/main/playlist-categories',
+        builtinIcon: 'list',
+        order: 25,
       },
       {
         id: 'free-listen',
@@ -178,6 +192,22 @@ const builtinSidebarSections = [
         path: '/main/free-listen',
         builtinIcon: 'headphones',
         order: 30,
+      },
+      {
+        id: 'new-song',
+        key: 'new-song',
+        title: '新歌速递',
+        path: '/main/new-song',
+        builtinIcon: 'vinyl',
+        order: 35,
+      },
+      {
+        id: 'artist-recommendations',
+        key: 'artist-recommendations',
+        title: '歌手推荐',
+        path: '/main/artist-recommendations',
+        builtinIcon: 'users',
+        order: 40,
       },
     ],
   },
@@ -340,7 +370,17 @@ const rawMenuGroups = computed<SidebarSection[]>(() => {
     sections.set(section.id, {
       ...section,
       items: section.items.filter(
-        (item) => !['home', 'explore', 'free-listen', 'personal-fm', 'purchased'].includes(item.id),
+        (item) =>
+          ![
+            'home',
+            'explore',
+            'playlist-categories',
+            'free-listen',
+            'new-song',
+            'personal-fm',
+            'artist-recommendations',
+            'purchased',
+          ].includes(item.id),
       ),
     });
   }

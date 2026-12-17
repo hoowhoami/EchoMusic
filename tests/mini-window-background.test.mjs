@@ -144,6 +144,7 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
     '../windowBackgroundThrottling': throttling,
     './windowBackgroundThrottling': throttling,
     'node:os': { release: () => '25.0.0' },
+    '../../shared/system': { AUTO_START_ARG: '--autostart' },
     path: { join },
     electron: {
       ipcMain: new EventEmitter(),

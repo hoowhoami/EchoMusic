@@ -16,6 +16,10 @@ interface Props {
   sortOrder?: SortOrder;
   paddingClass?: string;
   albumLabel?: string;
+  /** 末列表头文案（时长 / 听歌次数等） */
+  trailingLabel?: string;
+  /** 末列是否可排序（听歌排行按次数展示时不可排序） */
+  trailingSortable?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -26,6 +30,8 @@ const props = withDefaults(defineProps<Props>(), {
   sortOrder: null,
   paddingClass: '',
   albumLabel: '专辑',
+  trailingLabel: '时长',
+  trailingSortable: true,
 });
 
 const emit = defineEmits<{
@@ -144,24 +150,29 @@ const gridTemplate = computed(() =>
 
       <div
         :class="[
-          'pl-2 cursor-pointer hover:text-text-main transition-colors flex items-center justify-start gap-1 whitespace-nowrap',
-          { 'is-active': sortField === 'duration' },
+          'pl-2 transition-colors flex items-center justify-start gap-1 whitespace-nowrap',
+          props.trailingSortable
+            ? 'cursor-pointer hover:text-text-main'
+            : 'cursor-default text-text-secondary',
+          { 'is-active': props.trailingSortable && sortField === 'duration' },
         ]"
-        @click="handleSort('duration')"
+        @click="props.trailingSortable && handleSort('duration')"
       >
-        <span>时长</span>
-        <Icon
-          v-if="sortField === 'duration'"
-          class="sort-icon"
-          :icon="
-            sortOrder === 'asc'
-              ? iconSortUp
-              : sortOrder === 'desc'
-                ? iconSortDown
-                : iconChevronUpDown
-          "
-        />
-        <Icon v-else class="sort-icon" :icon="iconChevronUpDown" />
+        <span>{{ props.trailingLabel }}</span>
+        <template v-if="props.trailingSortable">
+          <Icon
+            v-if="sortField === 'duration'"
+            class="sort-icon"
+            :icon="
+              sortOrder === 'asc'
+                ? iconSortUp
+                : sortOrder === 'desc'
+                  ? iconSortDown
+                  : iconChevronUpDown
+            "
+          />
+          <Icon v-else class="sort-icon" :icon="iconChevronUpDown" />
+        </template>
       </div>
     </div>
   </div>

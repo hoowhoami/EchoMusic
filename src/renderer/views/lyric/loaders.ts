@@ -11,8 +11,15 @@ function retryableImport<T>(load: () => Promise<T>) {
 
 export const loadLyricPage = retryableImport(() => import('./LyricPage.vue'));
 export const loadAmllMode = retryableImport(() => import('./AmllMode.vue'));
+export const loadFullCoverMode = retryableImport(() => import('./FullCoverMode.vue'));
 
 export async function preloadLyricPage(provider: string, viewMode: string) {
   const amll = provider === 'host:amll' || (provider === 'host' && viewMode === 'amll');
-  await Promise.all([loadLyricPage(), ...(amll ? [loadAmllMode()] : [])]);
+  const fullCover =
+    provider === 'host:fullCover' || (provider === 'host' && viewMode === 'fullCover');
+  await Promise.all([
+    loadLyricPage(),
+    ...(amll ? [loadAmllMode()] : []),
+    ...(fullCover ? [loadFullCoverMode()] : []),
+  ]);
 }

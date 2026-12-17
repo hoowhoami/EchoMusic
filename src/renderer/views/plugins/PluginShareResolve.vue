@@ -11,6 +11,7 @@ import { useSettingStore } from '@/stores/setting';
 import { useToastStore } from '@/stores/toast';
 import { isPluginIdShareable } from '@/utils/share';
 import type { PluginMarketplacePlugin, PluginMarketplaceSource } from '../../../shared/plugins';
+import { resolveMarketplacePluginForSource } from '../../../shared/pluginSource';
 
 type ResolveState = 'loading' | 'need-source' | 'ready' | 'installed' | 'failed';
 type FailureReason = 'invalid' | 'not-found' | 'source-failed' | 'load-failed' | 'install-failed';
@@ -126,22 +127,26 @@ const findSource = (shared: SharedPluginTarget) =>
     return false;
   }) ?? null;
 
-const findPlugin = (shared: SharedPluginTarget) =>
-  marketplacePlugins.value.find((plugin) => {
-    if (plugin.id !== shared.pluginId) return false;
-    if (shared.sourceId && plugin.sourceId === shared.sourceId) return true;
-    if (
-      shared.sourceUrl &&
-      normalizeUrlText(plugin.sourceUrl) === normalizeUrlText(shared.sourceUrl)
-    ) {
-      return true;
-    }
-    return !shared.sourceId && !shared.sourceUrl;
-  }) ??
-  (!shared.sourceId && !shared.sourceUrl
-    ? marketplacePlugins.value.find((plugin) => plugin.id === shared.pluginId)
-    : null) ??
-  null;
+const findPlugin = (shared: SharedPluginTarget) => {
+  // 多源合并后同一 ID 只有一条主记录，按分享来源在聚合条目或每源发布条目中解析
+  const plugin = marketplacePlugins.value.find((item) => item.id === shared.pluginId);
+  if (!plugin) return null;
+  if (
+    shared.sourceId &&
+    (plugin.sourceId === shared.sourceId || plugin.catalogSourceIds?.includes(shared.sourceId))
+  ) {
+    return resolveMarketplacePluginForSource(plugin, shared.sourceId) ?? plugin;
+  }
+  if (shared.sourceUrl) {
+    const sourceUrl = normalizeUrlText(shared.sourceUrl);
+    if (normalizeUrlText(plugin.sourceUrl) === sourceUrl) return plugin;
+    const offer = plugin.catalogOffers?.find(
+      (item) => normalizeUrlText(item.sourceUrl) === sourceUrl,
+    );
+    if (offer) return resolveMarketplacePluginForSource(plugin, offer.sourceId);
+  }
+  return !shared.sourceId && !shared.sourceUrl ? plugin : null;
+};
 
 const shouldRefreshResolvedPlugin = (
   shared: SharedPluginTarget,
