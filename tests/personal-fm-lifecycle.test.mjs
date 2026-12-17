@@ -540,6 +540,42 @@ test('round14: vinyl observer binds after a late element and ignores stopped cal
   f.stop();
   assert.deepEqual(f.observers[1].nodes, []);
 });
+test('round14: vinyl observer evaluates later discs against expanded sidebar width', async (t) => {
+  const f = pageFixture(t);
+  f.user.isLoggedIn = false;
+  f.mount();
+  const originalWindow = globalThis.window;
+  const testWindow = Object.assign({}, originalWindow ?? {}, { innerWidth: 880 });
+  globalThis.window = testWindow;
+  t.after(() => {
+    globalThis.window = originalWindow;
+  });
+  let renderedSidebarWidth = 80;
+  const sidebar = { getBoundingClientRect: () => ({ width: renderedSidebarWidth }) };
+  const layout = {
+    querySelector: (selector) => (selector === '.sidebar-wrapper' ? sidebar : null),
+  };
+  const element = vue.markRaw({
+    clientWidth: 752,
+    closest: (selector) => (selector === '.main-layout' ? layout : null),
+  });
+  f.view.personalFmVinylsRef.value = element;
+  await flush();
+  // 880px 收缩态能放下 3 张，但展开侧栏后会掉回 2 张，提前按展开宽度钳制。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 1);
+  testWindow.innerWidth = 800;
+  element.clientWidth = 672;
+  f.observers[f.observers.length - 1].fire();
+  // 更窄但侧栏保持收缩时仍保留第 1 张侧边唱片。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 1);
+  testWindow.innerWidth = 1022;
+  renderedSidebarWidth = 230;
+  element.clientWidth = 744;
+  f.observers[f.observers.length - 1].fire();
+  // 展开侧栏也放得下时才恢复 2 张侧边（共 3 张唱片）。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 2);
+  f.stop();
+});
 
 test('round14: FM page follows accepted next intent and rolls back on failure', async (t) => {
   const f = pageFixture(t);

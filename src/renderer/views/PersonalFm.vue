@@ -13,6 +13,7 @@ import {
   usePlaylistStore,
 } from '@/stores/playlist';
 import { usePlayerStore } from '@/stores/player';
+import { useSettingStore } from '@/stores/setting';
 import { useUserStore } from '@/stores/user';
 import { useThemeStore } from '@/stores/theme';
 import { createThemedIconCoverUrl } from '@/utils/cover';
@@ -29,6 +30,7 @@ import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 
 const playlistStore = usePlaylistStore();
 const playerStore = usePlayerStore();
+const settingStore = useSettingStore();
 const userStore = useUserStore();
 const themeStore = useThemeStore();
 const personalFmLoading = ref(false);
@@ -331,6 +333,19 @@ const PERSONAL_FM_DISC_MOTION_MS = 480;
 const REEL_DESTROY_LEFT_PX = -128;
 const REEL_LEAVE_OUT_PX = 180;
 
+const PERSONAL_FM_SIDEBAR_EXPANDED_WIDTH = 230;
+const resolvePersonalFmSideCount = (width: number) =>
+  Math.max(
+    0,
+    Math.min(
+      3,
+      Math.floor(
+        (width - PERSONAL_FM_DISC_START - PERSONAL_FM_DISC_WIDTH) /
+          (PERSONAL_FM_DISC_WIDTH + PERSONAL_FM_DISC_GAP),
+      ),
+    ),
+  );
+
 const updatePersonalFmVisibleSideCount = () => {
   const element = personalFmVinylsRef.value;
   if (!element) {
@@ -338,11 +353,33 @@ const updatePersonalFmVisibleSideCount = () => {
     return;
   }
   const width = Number(element.clientWidth) || 0;
-  const count = Math.floor(
-    (width - PERSONAL_FM_DISC_START - PERSONAL_FM_DISC_WIDTH) /
-      (PERSONAL_FM_DISC_WIDTH + PERSONAL_FM_DISC_GAP),
-  );
-  personalFmVisibleSideCount.value = Math.max(0, Math.min(3, count));
+  let count = resolvePersonalFmSideCount(width);
+  // 窗口窄于侧边栏自动收起阈值时，侧边栏会自动收起临时让出 150px。
+  // 用户偏好是展开侧栏时（settingStore.sidebarCollapsed=false），对第 2 张及以上的侧边位
+  // 按“侧边栏展开后的稳定宽度”评估，避免拖宽经过 900px 自动展开时第 3 张先进入又立刻退出；
+  // 第 1 张侧边位仍按当前实际宽度，保留窄屏可用性，3 张的要求在侧栏展开也放得下时才满足。
+  if (
+    count > 1 &&
+    !settingStore.sidebarCollapsed &&
+    typeof window !== 'undefined' &&
+    typeof element.closest === 'function'
+  ) {
+    const layoutRoot = element.closest('.main-layout');
+    const sidebar =
+      layoutRoot && typeof layoutRoot.querySelector === 'function'
+        ? layoutRoot.querySelector('.sidebar-wrapper')
+        : null;
+    const renderedSidebarWidth =
+      sidebar && typeof sidebar.getBoundingClientRect === 'function'
+        ? sidebar.getBoundingClientRect().width
+        : Number.NaN;
+    if (Number.isFinite(renderedSidebarWidth) && renderedSidebarWidth > 0) {
+      const horizontalChrome = window.innerWidth - renderedSidebarWidth - width;
+      const stableWidth = window.innerWidth - PERSONAL_FM_SIDEBAR_EXPANDED_WIDTH - horizontalChrome;
+      count = Math.min(count, Math.max(1, resolvePersonalFmSideCount(stableWidth)));
+    }
+  }
+  personalFmVisibleSideCount.value = count;
 };
 
 const prefersPersonalFmReducedMotion = () =>
@@ -1195,9 +1232,9 @@ onActivated(() => {
   gap: var(--radio-disc-gap);
   transform: translateY(-50%);
   z-index: 1;
-  /* 水平裁剪：侧边唱片向右滚出时滑出边界即消失，不盖住下方内容。 */
-  overflow-x: clip;
-  overflow-y: visible;
+  /* 离场唱片以 absolute 回到旧位置后再做位移动画：不能在随内容收缩的行容器上裁剪，
+     否则宽度收缩时末尾唱片旧位置落在新行宽之外，第一帧就被裁掉、看不到向右滑出动画。
+     向左滚入海报的销毁动画由海报 z-index 遮挡，不需要这里裁切。 */
 }
 
 .radio-disc {
@@ -1312,6 +1349,7 @@ onActivated(() => {
 .fm-disc-leave-active {
   position: absolute;
   z-index: 0 !important;
+  pointer-events: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
