@@ -62,6 +62,29 @@ test('静态兜底剔除标准与增强 LRC 行首时间戳，保留普通纯文
   ]);
 });
 
+test('静态兜底清除相邻元信息与行尾残缺时间标签，保留括号正文', () => {
+  const raw = [
+    '[ar:A][ti:B]',
+    '[ar:A] [ti:B] [offset:0]',
+    '[00:12.34]',
+    '[00:12.34',
+    '[1200,300',
+    '[00:12.34][ar:A][ti:B]',
+    '歌词<00:12.34',
+    '正文<0,300,0',
+    '[Chorus]',
+    '[Verse 1] 歌词正文',
+    '保留 <3 和 [2026] 等普通文本',
+  ].join('\n');
+  assert.deepEqual(extractStaticLyricLines(raw), [
+    '歌词',
+    '正文',
+    '[Chorus]',
+    '[Verse 1] 歌词正文',
+    '保留 <3 和 [2026] 等普通文本',
+  ]);
+});
+
 test('只剩元信息标签时静态兜底为空，不会渲染原始标记', () => {
   const raw = '[sign:]\n[qq:]\n[total:0]\n[ti:某首歌]\n';
   assert.deepEqual(extractStaticLyricLines(raw), []);

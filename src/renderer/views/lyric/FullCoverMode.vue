@@ -447,7 +447,7 @@ const playerAreaStyle = computed(() => ({
     <section v-if="!fullCover" class="full-cover-side">
       <div class="full-cover-cover-wrapper" data-lyric-cover>
         <DynamicAlbumCover
-          :enabled="settings.dynamicAlbumCover"
+          :enabled="false"
           :url="currentTrack?.coverUrl"
           :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
           :album-id="currentTrack?.albumId"

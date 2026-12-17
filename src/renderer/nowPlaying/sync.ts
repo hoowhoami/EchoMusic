@@ -211,9 +211,10 @@ export const initNowPlayingSync = async () => {
       includeLines && ownsLines ? displayLines.value.map(normalizeLinePayload) : [];
     // 纯文本歌词（没有可播放的时间轴行）在歌词页靠静态兜底显示，而镜像窗口不解析原始文本，
     // 只能靠这份行数组还原，否则壁纸里就是空白。与 lines 一样只在行变化的那次随快照走，
-    // 进度快照不带该字段时主进程沿用上一条。
+    // 进度快照不带该字段时主进程沿用上一条。按原始时间轴判断，避免 OpenCC 异步转换时
+    // displayLines 暂时为空而把带时间轴歌词当成静态文本。
     const activeStaticLines =
-      includeLines && ownsLines && activeLines.length === 0
+      includeLines && ownsLines && lyricStore.lines.length === 0
         ? extractStaticLyricLines(rawLyric.value)
         : [];
     return {

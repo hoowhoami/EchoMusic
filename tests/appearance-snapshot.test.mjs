@@ -119,3 +119,14 @@ test('纯文本歌词的静态兜底行过白名单，缺省时沿用上一条',
   });
   assert.deepEqual(cleared.lyric.staticLines, []);
 });
+
+test('曲目标识变化或清空时不继承上一首的静态歌词', () => {
+  for (const trackId of ['HASH-B', null, '']) {
+    api.syncNowPlayingSnapshot({
+      lyric: { trackId: 'HASH-A', lines: [], staticLines: ['上一首的歌词'] },
+    });
+    const next = api.syncNowPlayingSnapshot({ lyric: { trackId, lines: [] } });
+    assert.equal(next.lyric.trackId, trackId || null);
+    assert.deepEqual(next.lyric.staticLines, []);
+  }
+});

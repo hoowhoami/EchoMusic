@@ -136,12 +136,12 @@ export const getLyricLinesIdentity = (lines: unknown): number => {
   return id;
 };
 
-/** LRC/KRC 元信息行：`[ti:...]`、`[sign:]`、`[qq:]`、`[total:0]` 等，整行不是歌词正文。 */
-const LRC_METADATA_LINE = /^\[[a-zA-Z#][a-zA-Z0-9_-]*:[^\]]*\]$/;
-/** 行首时间戳：标准 LRC `[mm:ss.xx]` 与 KRC/QRC 行级 `[start,duration]`。 */
-const STATIC_LINE_LEADING_STAMP = /^(?:\[\d+:\d+(?:\.\d+)?\]|\[\d+,\d+\])\s*/;
-/** 行内逐字时间标签：KRC `<start,duration,flag>` 与增强 LRC `<mm:ss.xx>`。 */
-const STATIC_LINE_WORD_TAG = /<\d+,\d+,\d+>|<\d+:\d+(?:\.\d+)?>/g;
+/** LRC/KRC 元信息行：允许多个 `[ti:...]`、`[sign:]` 等标签相邻，整行不是歌词正文。 */
+const LRC_METADATA_LINE = /^(?:\[[a-zA-Z#][a-zA-Z0-9_-]*:[^\]]*\]\s*)+$/;
+/** 行首时间戳：标准 LRC 与 KRC/QRC 行级标签，也清除行尾缺少闭括号的时间标签。 */
+const STATIC_LINE_LEADING_STAMP = /^(?:\[\d+:\d+(?:\.\d+)?|\[\d+,\d+)(?:\]|$)\s*/;
+/** 行内逐字时间标签：KRC 与增强 LRC，也清除行尾缺少闭括号的时间标签。 */
+const STATIC_LINE_WORD_TAG = /<(?:\d+,\d+,\d+|\d+:\d+(?:\.\d+)?)(?:>|$)/g;
 
 /**
  * 把未解析成时间轴歌词的原始歌词文本整理成静态展示行（内嵌纯文本歌词等兜底场景）。

@@ -172,7 +172,7 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_AMLL_DEFAULTS });
       <div class="setting-row">
         <div class="setting-text">
           <span class="setting-label">动态专辑封面</span
-          ><span class="setting-hint">封面随播放律动呼吸</span>
+          ><span class="setting-hint">播放视频封面，无动态资源时使用静态封面</span>
         </div>
         <Switch
           :model-value="settings.dynamicAlbumCover"
