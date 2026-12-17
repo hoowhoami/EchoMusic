@@ -1,5 +1,7 @@
 import { computed, watch, onBeforeUnmount, type Ref } from 'vue';
-import { sendComment, type CommentSendResource } from '@/api/comment';
+import { sendComment, uploadCommentImage, type CommentSendResource } from '@/api/comment';
+import type { CommentImageUpload } from '@/models/comment';
+import type { CommentImageDraft } from '@/utils/commentImages';
 import {
   BARRAGE_MAX_LENGTH,
   COMMENT_MAX_LENGTH,
@@ -16,10 +18,12 @@ export function useCommentSubmission(options: {
   content: Ref<string>;
   sending: Ref<boolean>;
   sent: (text: string) => void;
+  /** 普通评论可选的待发送图片草稿（弹幕不启用） */
+  images?: Ref<CommentImageDraft[]>;
 }) {
   const user = useUserStore();
   const toast = useToastStore();
-  const { content, sending } = options;
+  const { content, sending, images } = options;
   const key = computed(() =>
     JSON.stringify([
       options.resource().type,
@@ -45,6 +49,7 @@ export function useCommentSubmission(options: {
       generation++;
       content.value = '';
       sending.value = false;
+      if (images) images.value = [];
     },
     { flush: 'sync' },
   );
@@ -53,7 +58,18 @@ export function useCommentSubmission(options: {
     generation++;
   });
   async function submit() {
-    if (disposed || overLimit.value || sending.value || !content.value.trim() || !available.value)
+    const resource = { ...options.resource() };
+    const barrage = isBarrageComment(resource.type);
+    const draft = content.value;
+    const text = content.value.trim();
+    const draftImages = !barrage && images ? [...images.value] : [];
+    if (
+      disposed ||
+      overLimit.value ||
+      sending.value ||
+      (!text && draftImages.length === 0) ||
+      !available.value
+    )
       return;
     if (!user.isLoggedIn) {
       toast.show('请先登录后再发送', 'warning');
@@ -67,14 +83,41 @@ export function useCommentSubmission(options: {
       requestGeneration === generation &&
       startedKey === key.value &&
       isSessionCurrent();
-    const draft = content.value;
-    const text = content.value.trim();
     sending.value = true;
     try {
-      await sendComment({ ...options.resource() }, text);
+      const uploadedImages: CommentImageUpload[] = [];
+      for (const image of draftImages) {
+        if (image.remote?.url) {
+          uploadedImages.push({ ...image.remote });
+          continue;
+        }
+        const url = await uploadCommentImage({
+          imgFile: image.dataUrl,
+          width: image.width,
+          height: image.height,
+        });
+        if (!isCurrent()) return;
+        image.remote = {
+          url,
+          width: image.width,
+          height: image.height,
+          mark: 1,
+          scalable: true,
+        };
+        uploadedImages.push(image.remote);
+      }
+      if (!isCurrent()) return;
+      await sendComment(resource, text, uploadedImages);
       if (!isCurrent()) return;
       toast.show('已提交，展示结果以平台审核为准', 'success');
       if (content.value === draft) content.value = '';
+      if (images && draftImages.length > 0) {
+        const currentImages = images.value;
+        const unchanged =
+          currentImages.length === draftImages.length &&
+          currentImages.every((image, index) => image === draftImages[index]);
+        if (unchanged) images.value = [];
+      }
       options.sent(text);
     } catch (error) {
       if (isCurrent())

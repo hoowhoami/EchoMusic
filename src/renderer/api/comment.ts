@@ -1,6 +1,6 @@
 import request from '@/utils/request';
 import { assertCommentLength, isBarrageComment } from '@/utils/commentLimits';
-import type { Comment } from '@/models/comment';
+import type { Comment, CommentImageUpload } from '@/models/comment';
 
 export type CommentSendType = 'music' | 'album' | 'playlist' | 'song-barrage' | 'video-barrage';
 
@@ -18,8 +18,35 @@ export function assertCommentSuccess(response: any) {
   }
 }
 
-export async function sendComment(resource: CommentSendResource, content: string) {
+/** 清洗待发送的图片条目，限制最多 9 张 */
+const normalizeCommentImageUploads = (images?: CommentImageUpload[]) =>
+  (Array.isArray(images) ? images.slice(0, 9) : [])
+    .map((image): CommentImageUpload | null => {
+      if (!image || typeof image !== 'object') return null;
+      const url = typeof image.url === 'string' ? image.url.trim() : '';
+      if (!url || !/^https?:\/\//i.test(url)) return null;
+      const width = Number(image.width);
+      const height = Number(image.height);
+      return {
+        url,
+        ...(Number.isFinite(width) && width > 0 ? { width: Math.round(width) } : {}),
+        ...(Number.isFinite(height) && height > 0 ? { height: Math.round(height) } : {}),
+        mark: 1,
+        scalable: true,
+      };
+    })
+    .filter((image): image is CommentImageUpload => Boolean(image));
+
+export async function sendComment(
+  resource: CommentSendResource,
+  content: string,
+  images?: CommentImageUpload[],
+) {
   const barrage = isBarrageComment(resource.type);
+  const imageList = barrage ? [] : normalizeCommentImageUploads(images);
+  if (!barrage && !String(content ?? '').trim() && imageList.length === 0) {
+    throw new Error('评论内容和图片不能同时为空');
+  }
   assertCommentLength(content, barrage);
   const path = barrage ? resource.type.replace('-', '/') : `comment/${resource.type}`;
   let response;
@@ -32,6 +59,7 @@ export async function sendComment(resource: CommentSendResource, content: string
         : resource.type === 'music'
           ? { mixsongid: resource.id }
           : { id: resource.id }),
+      ...(imageList.length > 0 ? { images: imageList } : {}),
     });
   } catch (error) {
     const body = (error as { response?: { body?: { msg?: string; message?: string } } })?.response
@@ -41,6 +69,27 @@ export async function sendComment(resource: CommentSendResource, content: string
   }
   assertCommentSuccess(response);
   return response;
+}
+
+/** 上传评论图片，返回可写入评论 images 字段的图片地址 */
+export async function uploadCommentImage(payload: {
+  imgFile: string;
+  width?: number;
+  height?: number;
+}): Promise<string> {
+  let response: any;
+  try {
+    response = await request.post('/comment/image/upload', payload);
+  } catch (error) {
+    const body = (error as { response?: { body?: { msg?: string; message?: string } } })?.response
+      ?.body;
+    if (body?.msg || body?.message) throw new Error(String(body.msg || body.message));
+    throw error;
+  }
+  assertCommentSuccess(response);
+  const url = String(response?.data?.url ?? '').trim();
+  if (!url) throw new Error(String(response?.msg || response?.message || '图片上传失败'));
+  return url;
 }
 
 export async function getBarrage(type: 'song' | 'video', hash: string, page = 1) {

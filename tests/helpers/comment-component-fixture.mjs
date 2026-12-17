@@ -96,6 +96,10 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     sendComment: async (...args) => {
       calls.push(['send', ...args]);
     },
+    uploadCommentImage: async (...args) => {
+      calls.push(['upload', ...args]);
+      return 'https://cmtimgbssdl.kugou.com/uploaded.jpg';
+    },
     sendFloorComment: async (...args) => {
       calls.push(['reply', ...args]);
     },
@@ -127,6 +131,12 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     '@/utils/composerKeyboard': keyboard,
 
     '@/utils/commentRelations': relations,
+    '@/utils/commentImages': {
+      COMMENT_IMAGE_MAX_COUNT: 9,
+      prepareCommentImage: async () => {
+        throw new Error('unexpected image prepare');
+      },
+    },
     '@/utils/mappers': { mapCommentItem: (value) => value },
     '@/utils/commentVipCache': { enrichCommentsWithYoungVip: (rows) => vip(rows) },
     '@/stores/user': { useUserStore: () => user },

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue';
 import { iconMessageCircle, iconThumbsUp, iconChevronUp, iconTrash } from '@/icons';
-import type { Comment } from '@/models/comment';
+import type { Comment, CommentImage } from '@/models/comment';
 import type { CommentResourceType } from '@/composables/useComments';
 import FloorReplyComposer from './FloorReplyComposer.vue';
+import CommentImageGrid from './CommentImageGrid.vue';
+import CommentImagePreview from './CommentImagePreview.vue';
 import Button from '@/components/ui/Button.vue';
 import Skeleton from '@/components/ui/Skeleton.vue';
 import Popconfirm from '@/components/ui/Popconfirm.vue';
@@ -105,6 +107,14 @@ const userStore = useUserStore();
 const replyBusy = ref(false);
 const replyRoot = ref<Comment | null>(null);
 const replyTarget = ref<Comment | null>(null);
+const imagePreviewOpen = ref(false);
+const imagePreviewImages = ref<CommentImage[]>([]);
+const imagePreviewStartIndex = ref(0);
+const openImagePreview = (images: CommentImage[], index: number) => {
+  imagePreviewImages.value = images;
+  imagePreviewStartIndex.value = index;
+  imagePreviewOpen.value = true;
+};
 const deletingCommentIds = reactive<Set<string | number>>(new Set());
 const DELETE_REFRESH_DELAY_MS = 450;
 function startReply(root: Comment, target = root) {
@@ -239,6 +249,8 @@ const invalidate = () => {
   replyRoot.value = null;
   replyTarget.value = null;
   replyBusy.value = false;
+  imagePreviewOpen.value = false;
+  imagePreviewImages.value = [];
   refreshTimers.forEach((timer) => window.clearTimeout(timer));
   refreshTimers.clear();
 };
@@ -553,6 +565,12 @@ const handleDeleteComment = async (comment: Comment) => {
             </template>
           </div>
 
+          <CommentImageGrid
+            v-if="comment.images?.length"
+            :images="comment.images"
+            @preview="(index) => openImagePreview(comment.images ?? [], index)"
+          />
+
           <blockquote v-if="quote" class="comment-floor-quote">
             <span class="comment-floor-quote-author">{{ quote.userName }}：</span
             >{{ quote.content }}
@@ -689,6 +707,12 @@ const handleDeleteComment = async (comment: Comment) => {
                   <span class="comment-floor-quote-author">{{ quote.userName }}：</span
                   >{{ quote.content }}
                 </blockquote>
+                <CommentImageGrid
+                  v-if="reply.images?.length"
+                  :images="reply.images"
+                  compact
+                  @preview="(index) => openImagePreview(reply.images ?? [], index)"
+                />
                 <div class="comment-floor-reply-footer">
                   <span class="comment-floor-reply-time">
                     {{ reply.time
@@ -783,6 +807,11 @@ const handleDeleteComment = async (comment: Comment) => {
         </div>
       </div>
     </div>
+    <CommentImagePreview
+      v-model:open="imagePreviewOpen"
+      :images="imagePreviewImages"
+      :start-index="imagePreviewStartIndex"
+    />
   </div>
 </template>
 
