@@ -31,6 +31,23 @@ ctx.events.on('favoritechange', (snapshot) => {
 
 旧版本已持久化的插件队列曲目没有 `pluginSource`，重新入队后才会接入插件收藏。
 
+插件可以通过 `ctx.lyrics.registerCandidateProvider(id, { source, list, load })` 向「选择歌词」添加多个版本。需声明 `lyrics` capability，仅主窗口运行时生效。默认只提供候选，不改变智能推荐。打开列表时 `list({ hash, track, duration, request })` 返回带稳定 `id`（`[A-Za-z0-9_.-]`，最长 128）和显示标题 `title` 的数组，可选 `wordTimed` / `scrollable` 布尔提示，最多 64 项且不得携带正文；任一项不合法时整份作废。选中时 `load({ hash, track, candidateId, request })` 返回歌词文本或 `{ content }`。版本列在宿主候选之后，从不被隐式选中，预览时才读取。用户应用后，宿主按曲目、插件、提供方和版本 ID 记住选择；之后播放该曲目时会重新 `list` 确认版本仍在再 `load`，版本不可用时提示并保留选择，不会回退到其它歌词，点击「恢复智能推荐」即可解除。`request.signal` 在超时（单次回调 2.5 秒）、切歌、关闭弹窗或插件停用时中止。
+
+例如在线播放时，插件可在用户授权的本地目录中匹配「歌手 - 歌名.lrc」和同名逐字歌词，预览时才读文件，文件访问另需 `localFiles` 能力。注册时显式设置 `automatic: true` 才会让首个版本按 `order` 与 `registerResolver` 一起参与自动匹配。原有 `registerResolver` 仍用于直接返回单份歌词。
+
+```js
+ctx.lyrics.registerCandidateProvider('local', {
+  source: '本地歌词',
+  order: 5,
+  list: async ({ track, request }) => {
+    const files = await findLyricFiles(`${track.artist} - ${track.title}`, request.signal);
+    return files.map((file) => ({ id: file.ext, title: file.name, wordTimed: file.ext === 'krc' }));
+  },
+  load: ({ track, candidateId, request }) =>
+    readLyricFile(`${track.artist} - ${track.title}.${candidateId}`, request.signal),
+});
+```
+
 插件还可以提供完整播放页歌词界面。在「设置 → 歌词设置 → 播放页 → 歌词页界面」或歌词页设置中选择；注册不会自动替换当前选择。插件可保留原生歌词页标题栏（并非主窗口搜索导航栏），或自行绘制整个歌词页。切歌、音量、收藏、播放模式、队列以及歌词、音质、音效、评论、添加歌单等操作仍复用宿主能力。插件不可用或渲染失败时切回封面皮肤；设置中的选择会一并重置，需要重新选中该皮肤才会重试。可运行示例见 [歌词页替换示例](../examples/lyrics-page-plugin/README.md)。
 
 ## 安装与安全

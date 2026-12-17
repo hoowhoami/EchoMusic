@@ -3,7 +3,20 @@ import { getLyric, searchLyric } from '@/api/music';
 import logger from '@/utils/logger';
 import { DEFAULT_ACCENT, getNormalizedAccent } from '@/utils/color';
 import type { Song } from '@/models/song';
-import { resolvePluginLyric } from '@/plugins/lyrics';
+import {
+  getPluginLyricOfferKey,
+  hasPluginLyricCandidateProviders,
+  listPluginLyricCandidates,
+  loadPluginLyricCandidate,
+  loadPluginLyricSelection,
+  onPluginLyricCandidateProvidersChanged,
+  resolvePluginLyric,
+  type PluginLyricOffer,
+  type PluginLyricOfferRef,
+  type PluginLyricResolveContext,
+} from '@/plugins/lyrics';
+
+export type { PluginLyricOffer };
 import { convertLyricLinesForDisplay } from '@/services/opencc';
 import { useThemeStore } from './theme';
 import { LYRIC_PAGE_INK, resolveLyricPageIsDark, useSettingStore } from './setting';
@@ -128,6 +141,12 @@ export type ManualLyricSelection = Pick<
   | 'nickname'
   | 'adjust'
 >;
+
+/** 用户在「选择歌词」中应用的插件歌词版本，按曲目、插件、提供方和版本 ID 记住。 */
+export type PluginLyricSelection = PluginLyricOfferRef & {
+  title?: string;
+  source?: string;
+};
 
 export type ParsedLyricPreview = {
   lines: LyricLine[];
@@ -1050,6 +1069,30 @@ const shouldPreferPluginLyric = (track?: Song): boolean => {
   return Boolean(source && source !== 'cloud');
 };
 
+export const PLUGIN_LYRIC_SELECTION_UNAVAILABLE_TIPS =
+  '已选插件歌词暂不可用，请重新选择或使用智能推荐';
+
+// 插件候选歌词的预览缓存：仅在「选择歌词」打开期间有效，关闭时整体清空。
+// 键同时包含歌曲 hash，避免不同歌曲下同名版本 ID 互相串用。
+const pluginOfferDetailMap = new Map<string, CandidateLyricDetail>();
+const inflightPluginOfferMap = new Map<string, Promise<CandidateLyricDetail | null>>();
+const inflightPluginOfferTokens = new Map<string, object>();
+const pluginOfferCacheKey = (hash: string, offer: PluginLyricOfferRef) =>
+  `${hash}|${getPluginLyricOfferKey(offer)}`;
+
+const toPluginLyricSelection = (
+  offer: PluginLyricOfferRef & { title?: string; source?: string },
+): PluginLyricSelection => ({
+  pluginId: offer.pluginId,
+  providerId: offer.providerId,
+  candidateId: offer.candidateId,
+  ...(offer.title ? { title: offer.title } : {}),
+  ...(offer.source ? { source: offer.source } : {}),
+});
+
+const isAbortLike = (error: unknown) =>
+  Boolean(error && typeof error === 'object' && Reflect.get(error, 'name') === 'AbortError');
+
 export const useLyricStore = defineStore('lyric', {
   state: () => ({
     lines: [] as LyricLine[],
@@ -1087,6 +1130,10 @@ export const useLyricStore = defineStore('lyric', {
     currentCandidateKey: '',
     manualLyricMap: {} as Record<string, ManualLyricSelection>,
     embeddedLyricSelectionMap: {} as Record<string, boolean>,
+    // 用户应用的插件歌词版本（按歌曲 hash 记住，恢复智能推荐即解除）
+    pluginLyricSelectionMap: {} as Record<string, PluginLyricSelection>,
+    // 插件候选预览缓存写入计数：缓存本体在模块级(非响应式)
+    pluginOfferCacheRevision: 0,
     // 每首歌的歌词时间偏移（毫秒），key 为歌曲 hash/id
     timeOffsetMap: {} as Record<string, number>,
     // 所有歌曲共用的时间校准；与单曲微调叠加，切歌和重置单曲时保留。
@@ -1306,8 +1353,124 @@ export const useLyricStore = defineStore('lyric', {
       const normalizedHash = hash.trim();
       if (!normalizedHash || !this.useEmbeddedLyric(normalizedHash, content)) return false;
       delete this.manualLyricMap[normalizedHash];
+      delete this.pluginLyricSelectionMap[normalizedHash];
       setPersistedLyricMapEntry(this.embeddedLyricSelectionMap, normalizedHash, true);
       return true;
+    },
+    // 插件回调使用的曲目上下文；与自动匹配传给解析器的结构一致
+    buildPluginLyricContext(
+      hash: string,
+      options?: { track?: Song; duration?: number; force?: boolean; preserveCurrent?: boolean },
+    ): PluginLyricResolveContext {
+      return {
+        hash: String(hash ?? '').trim(),
+        track: options?.track,
+        duration: Math.max(0, Number(options?.duration) || 0),
+        force: Boolean(options?.force),
+        preserveCurrent: options?.preserveCurrent ?? true,
+      };
+    },
+    // 打开「选择歌词」时向插件提供方请求版本列表；signal 中止后结果丢弃
+    async listPluginLyricOffers(
+      context: PluginLyricResolveContext,
+      signal?: AbortSignal,
+    ): Promise<PluginLyricOffer[]> {
+      return listPluginLyricCandidates(context, signal);
+    },
+    hasPluginLyricProviders(): boolean {
+      return hasPluginLyricCandidateProviders();
+    },
+    // 提供方注册或注销时回调，供「选择歌词」重新拉取版本列表
+    subscribePluginLyricProviders(listener: () => void): () => void {
+      return onPluginLyricCandidateProvidersChanged(listener);
+    },
+    pluginLyricOfferKey(offer: PluginLyricOfferRef): string {
+      return getPluginLyricOfferKey(offer);
+    },
+    getPluginOfferPreview(hash: string, offer: PluginLyricOfferRef): ParsedLyricPreview | null {
+      return pluginOfferDetailMap.get(pluginOfferCacheKey(hash, offer))?.parsed ?? null;
+    },
+    // 关闭「选择歌词」时释放插件候选预览，下次打开会重新读取
+    clearPluginOfferCache() {
+      pluginOfferDetailMap.clear();
+      inflightPluginOfferMap.clear();
+      inflightPluginOfferTokens.clear();
+      this.pluginOfferCacheRevision += 1;
+    },
+    async resolvePluginOfferDetail(
+      context: PluginLyricResolveContext,
+      offer: PluginLyricOfferRef & { title?: string },
+      signal?: AbortSignal,
+    ): Promise<CandidateLyricDetail | null> {
+      const key = pluginOfferCacheKey(context.hash, offer);
+      const cached = pluginOfferDetailMap.get(key);
+      if (cached) return cached;
+      // 应用与预览竞争时复用同一次读取，避免插件把同一份文件读两遍
+      const pending = inflightPluginOfferMap.get(key);
+      if (pending) return pending;
+
+      // 用令牌标识本次读取：关闭弹窗清空缓存后，迟到的结果不会再写回
+      const token = {};
+      const request = (async () => {
+        try {
+          const result = await loadPluginLyricCandidate(context, offer, signal);
+          if (!result) return null;
+          const detail = { decodeContent: result.decodeContent };
+          const resolved = { detail, parsed: parseLyricDetailPayload(detail) };
+          if (inflightPluginOfferTokens.get(key) === token) {
+            pluginOfferDetailMap.set(key, resolved);
+            this.pluginOfferCacheRevision += 1;
+          }
+          return resolved;
+        } catch (error) {
+          if (isAbortLike(error)) return null;
+          throw error;
+        } finally {
+          if (inflightPluginOfferTokens.get(key) === token) {
+            inflightPluginOfferTokens.delete(key);
+            inflightPluginOfferMap.delete(key);
+          }
+        }
+      })();
+      inflightPluginOfferTokens.set(key, token);
+      inflightPluginOfferMap.set(key, request);
+      return request;
+    },
+    async previewPluginLyricOffer(
+      context: PluginLyricResolveContext,
+      offer: PluginLyricOfferRef & { title?: string },
+      signal?: AbortSignal,
+    ): Promise<ParsedLyricPreview | null> {
+      return (await this.resolvePluginOfferDetail(context, offer, signal))?.parsed ?? null;
+    },
+    async applyPluginLyricOffer(
+      context: PluginLyricResolveContext,
+      offer: PluginLyricOfferRef & { title?: string; source?: string },
+      signal?: AbortSignal,
+    ): Promise<boolean> {
+      const normalizedHash = context.hash;
+      if (!normalizedHash) return false;
+
+      const serial = ++this.requestSerial;
+      const request = { hash: normalizedHash, serial };
+      inflightManualRequest = request;
+      try {
+        const resolved = await this.resolvePluginOfferDetail(context, offer, signal);
+        if (!resolved || serial !== this.requestSerial) return false;
+
+        this.parseLyricContent(resolved.detail, normalizedHash, { detailResolved: true });
+        this.currentCandidateKey = getPluginLyricOfferKey(offer);
+        delete this.manualLyricMap[normalizedHash];
+        delete this.embeddedLyricSelectionMap[normalizedHash];
+        setPersistedLyricMapEntry(
+          this.pluginLyricSelectionMap,
+          normalizedHash,
+          toPluginLyricSelection(offer),
+        );
+        return true;
+      } finally {
+        if (inflightManualRequest === request) inflightManualRequest = null;
+      }
     },
     parseLyricContent(
       payload: LyricDetailResponse,
@@ -1502,6 +1665,7 @@ export const useLyricStore = defineStore('lyric', {
           currentCandidateKey: this.currentCandidateKey,
         });
         delete this.embeddedLyricSelectionMap[normalizedHash];
+        delete this.pluginLyricSelectionMap[normalizedHash];
         if (options?.remember) {
           setPersistedLyricMapEntry(
             this.manualLyricMap,
@@ -1519,6 +1683,7 @@ export const useLyricStore = defineStore('lyric', {
       if (!normalizedHash) return;
       delete this.manualLyricMap[normalizedHash];
       delete this.embeddedLyricSelectionMap[normalizedHash];
+      delete this.pluginLyricSelectionMap[normalizedHash];
       this.currentCandidateKey = '';
       await this.fetchLyrics(normalizedHash, {
         ...options,
@@ -1572,9 +1737,13 @@ export const useLyricStore = defineStore('lyric', {
       )
         return;
       const manualCandidate = this.manualLyricMap[normalizedHash];
+      const pluginSelection = isUsableCandidate(manualCandidate)
+        ? undefined
+        : this.pluginLyricSelectionMap[normalizedHash];
       if (
         this.embeddedLyricSelectionMap[normalizedHash] &&
         !isUsableCandidate(manualCandidate) &&
+        !pluginSelection &&
         this.useEmbeddedLyric(normalizedHash, options?.track?.embeddedMetadata?.lyric)
       )
         return;
@@ -1589,10 +1758,12 @@ export const useLyricStore = defineStore('lyric', {
         return;
       }
 
-      const cacheKey = getLyricResultCacheKey(
-        normalizedHash,
-        isUsableCandidate(manualCandidate) ? manualCandidate : null,
-      );
+      const cacheKey = pluginSelection
+        ? `${normalizedHash}:${getPluginLyricOfferKey(pluginSelection)}`
+        : getLyricResultCacheKey(
+            normalizedHash,
+            isUsableCandidate(manualCandidate) ? manualCandidate : null,
+          );
       if (
         inflightLyricRequest?.key === cacheKey &&
         inflightLyricRequest.serial === this.requestSerial &&
@@ -1639,6 +1810,36 @@ export const useLyricStore = defineStore('lyric', {
       }
 
       try {
+        // 用户记住的插件版本只向对应提供方读取，不回退到在线或其它插件，
+        // 也不写结果缓存——插件歌词（如本地文件）可能随时更新。
+        if (pluginSelection) {
+          const pluginLyric = await loadPluginLyricSelection(
+            this.buildPluginLyricContext(normalizedHash, {
+              track: options?.track,
+              duration: options?.duration,
+              force: options?.force,
+              preserveCurrent: options?.preserveCurrent,
+            }),
+            pluginSelection,
+          );
+          if (!ownsRequest()) return;
+          if (!pluginLyric) {
+            if (shouldPreserveCurrentLyrics) {
+              this.isLoading = false;
+              this.loadedHash = normalizedHash;
+              this.tips = PLUGIN_LYRIC_SELECTION_UNAVAILABLE_TIPS;
+              return;
+            }
+            this.clear(normalizedHash, PLUGIN_LYRIC_SELECTION_UNAVAILABLE_TIPS);
+            return;
+          }
+          this.parseLyricContent({ decodeContent: pluginLyric.decodeContent }, normalizedHash, {
+            detailResolved: true,
+          });
+          this.currentCandidateKey = getPluginLyricOfferKey(pluginSelection);
+          return;
+        }
+
         const cached = !options?.force ? lyricResultCache.get(cacheKey) : null;
         if (cached) {
           this.parseLyricContent(cached.detail, normalizedHash, { detailResolved: true });
@@ -1662,7 +1863,8 @@ export const useLyricStore = defineStore('lyric', {
           if (!pluginLyric) return false;
 
           const detail = { decodeContent: pluginLyric.decodeContent };
-          const pluginCandidateKey = `plugin:${pluginLyric.pluginId}:${pluginLyric.resolverId}`;
+          const pluginCandidateKey =
+            pluginLyric.candidateKey ?? `plugin:${pluginLyric.pluginId}:${pluginLyric.resolverId}`;
           this.parseLyricContent(detail, normalizedHash, { detailResolved: true });
           this.currentCandidateKey = pluginCandidateKey;
           rememberLyricResult(cacheKey, {
@@ -1757,6 +1959,7 @@ export const useLyricStore = defineStore('lyric', {
       'globalTimeOffsetMs',
       'manualLyricMap',
       'embeddedLyricSelectionMap',
+      'pluginLyricSelectionMap',
     ],
   },
 });

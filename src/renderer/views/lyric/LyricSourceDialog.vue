@@ -12,6 +12,7 @@ import {
   type LyricLine,
   type ParsedLyricPreview,
   type LyricSearchCandidate,
+  type PluginLyricOffer,
 } from '@/stores/lyric';
 import { usePlayerStore } from '@/stores/player';
 import { useToastStore } from '@/stores/toast';
@@ -55,9 +56,19 @@ watch(
   { flush: 'sync' },
 );
 const canSearch = computed(() => Boolean(searchTitle.value.trim() || searchArtist.value.trim()));
-type SourceCandidate = LyricSearchCandidate & { embeddedContent?: string };
+type SourceCandidate = LyricSearchCandidate & {
+  embeddedContent?: string;
+  pluginOffer?: PluginLyricOffer;
+};
 const candidateKey = (candidate: SourceCandidate) =>
-  candidate.embeddedContent !== undefined ? 'embedded' : getLyricCandidateKey(candidate);
+  candidate.pluginOffer
+    ? candidate.pluginOffer.key
+    : candidate.embeddedContent !== undefined
+      ? 'embedded'
+      : getLyricCandidateKey(candidate);
+const isPluginCandidate = (candidate: SourceCandidate) => Boolean(candidate.pluginOffer);
+const isOnlineCandidate = (candidate: SourceCandidate) =>
+  candidate.embeddedContent === undefined && !candidate.pluginOffer;
 const embeddedPreview = computed(() =>
   open.value && props.embeddedLyric ? lyricStore.previewEmbeddedLyric(props.embeddedLyric) : null,
 );
@@ -78,10 +89,48 @@ let loadSerial = 0;
 const selectedKey = ref('');
 let hasManualCandidateSelection = false;
 const selectCandidate = (candidate: SourceCandidate) => {
+  // 应用期间锁定选择，避免中止正在被应用复用的插件读取
+  if (isApplying.value) return;
   hasUserInteraction = true;
   hasManualCandidateSelection = true;
   selectedKey.value = candidateKey(candidate);
 };
+
+// 插件提供的多版本歌词：打开弹窗时 list，选中时才 load；关闭弹窗即中止并释放
+const pluginOffers = ref<PluginLyricOffer[]>([]);
+const pluginListing = ref(false);
+let pluginListController: AbortController | null = null;
+let pluginPreviewController: AbortController | null = null;
+let pluginListSerial = 0;
+const pluginCandidateOf = (offer: PluginLyricOffer): SourceCandidate => ({
+  pluginOffer: offer,
+  song: offer.title,
+});
+// 插件版本始终排在宿主候选之后，且从不作为隐式默认选择。
+// 同一版本复用原候选对象，避免重新拉取列表时打断正在进行的预览。
+const withPluginOffers = (list: SourceCandidate[]) => {
+  const base = list.filter((candidate) => !candidate.pluginOffer);
+  const present = new Set(base.map(candidateKey));
+  const previous = new Map(
+    candidates.value
+      .filter((candidate) => candidate.pluginOffer)
+      .map((candidate) => [candidateKey(candidate), candidate]),
+  );
+  return [
+    ...base,
+    ...pluginOffers.value
+      .filter((offer) => !present.has(offer.key))
+      .map((offer) => {
+        const existing = previous.get(offer.key);
+        return existing &&
+          existing.pluginOffer?.title === offer.title &&
+          existing.pluginOffer.source === offer.source
+          ? existing
+          : pluginCandidateOf(offer);
+      }),
+  ];
+};
+const searchBusy = computed(() => isLoading.value || pluginListing.value);
 const previewSerial = ref(0);
 const previewLoading = ref(false);
 const isLoading = ref(false);
@@ -104,7 +153,11 @@ const currentCandidateKey = computed(() => lyricStore.currentCandidateKey);
 const manualCandidateKey = computed(() => {
   if (lyricStore.embeddedLyricSelectionMap?.[normalizedHash.value]) return 'embedded';
   const candidate = normalizedHash.value ? lyricStore.manualLyricMap[normalizedHash.value] : null;
-  return candidate ? candidateKey(candidate) : '';
+  if (candidate) return candidateKey(candidate);
+  const plugin = normalizedHash.value
+    ? lyricStore.pluginLyricSelectionMap?.[normalizedHash.value]
+    : null;
+  return plugin ? (lyricStore.pluginLyricOfferKey?.(plugin) ?? '') : '';
 });
 const canRestoreAuto = computed(() => Boolean(manualCandidateKey.value));
 
@@ -120,17 +173,33 @@ const hasLargeDurationDiff = (candidate: SourceCandidate) => {
   return Math.abs(candidate.duration - durationMs.value) > 5000;
 };
 
-const isScrollableCandidate = (candidate: SourceCandidate) =>
-  candidate.embeddedContent !== undefined
+const isScrollableCandidate = (candidate: SourceCandidate) => {
+  if (candidate.pluginOffer) {
+    // 插件声明值仅作初始提示，读取后以实际解析结果为准
+    const preview = candidatePreview(candidate);
+    return preview ? preview.lines.length > 0 : candidate.pluginOffer.scrollable;
+  }
+  return candidate.embeddedContent !== undefined
     ? Boolean(embeddedPreview.value?.lines.length)
     : candidate.contenttype !== 2;
+};
 const candidatePreview = (candidate: SourceCandidate): ParsedLyricPreview | null => {
   // 候选缓存已移出深度响应式(见 store 注释),读 revision 建立更新依赖,
   // 预览异步写入后本列表的"翻译/音译"等标签才能刷新
   void lyricStore.candidateCacheRevision;
+  if (candidate.pluginOffer) {
+    void lyricStore.pluginOfferCacheRevision;
+    return lyricStore.getPluginOfferPreview(normalizedHash.value, candidate.pluginOffer);
+  }
   return candidate.embeddedContent !== undefined
     ? embeddedPreview.value
     : lyricStore.getCandidatePreview(candidateKey(candidate));
+};
+// 读取后按真实逐字时间判断，未读取前沿用插件声明
+const isWordTimedPluginCandidate = (candidate: SourceCandidate) => {
+  const preview = candidatePreview(candidate);
+  if (!preview) return Boolean(candidate.pluginOffer?.wordTimed);
+  return preview.lines.some((line) => !line.charactersEstimated && line.characters.length > 1);
 };
 
 const recommendationLevel = (candidate: SourceCandidate) => {
@@ -150,6 +219,15 @@ const starClass = (candidate: SourceCandidate, index: number) => {
 };
 
 const typeLabels = (candidate: SourceCandidate) => {
+  if (candidate.pluginOffer) {
+    const labels = [candidate.pluginOffer.source];
+    const preview = candidatePreview(candidate);
+    if (isWordTimedPluginCandidate(candidate)) labels.push('逐字');
+    if (!isScrollableCandidate(candidate)) labels.push('无法滚动');
+    if (preview?.hasTranslation) labels.push('翻译');
+    if (preview?.hasRomanization) labels.push('音译');
+    return labels;
+  }
   if (candidate.embeddedContent !== undefined)
     return ['内嵌歌词', isScrollableCandidate(candidate) ? '带时间轴' : '纯文本'];
   const labels: string[] = [];
@@ -164,6 +242,7 @@ const typeLabels = (candidate: SourceCandidate) => {
 };
 
 const sourceLabel = (candidate: SourceCandidate) => {
+  if (candidate.pluginOffer) return candidate.pluginOffer.source;
   if (candidate.product_from === '官方推荐歌词') return '官方推荐';
   if (candidate.product_from === 'ugc') return '用户上传';
   return candidate.product_from || '未知来源';
@@ -180,7 +259,7 @@ const pickInitialCandidate = () => {
     // The lyric id identifies the version; keep credentials in detail/cache keys.
     const online = candidates.value.find(
       (candidate) =>
-        candidate.embeddedContent === undefined &&
+        isOnlineCandidate(candidate) &&
         candidate.id != null &&
         String(candidate.id) !== '' &&
         key.startsWith(`${candidate.id}:`),
@@ -199,10 +278,71 @@ const pickInitialCandidate = () => {
       return;
     }
   }
+  // 插件提供的版本只在用户点选或正在使用时被选中，从不作为隐式默认
   const fallback =
-    candidates.value.find((candidate) => candidate.embeddedContent === undefined) ??
+    candidates.value.find((candidate) => isOnlineCandidate(candidate)) ??
     (!isLoading.value ? embeddedCandidate.value : null);
   selectedKey.value = fallback ? candidateKey(fallback) : '';
+};
+
+const currentPluginContext = () => {
+  const track = playerStore.currentTrackSnapshot;
+  return lyricStore.buildPluginLyricContext(normalizedHash.value, {
+    track: track && String(track.hash || track.id) === normalizedHash.value ? track : undefined,
+    duration: durationMs.value,
+  });
+};
+
+const abortPluginPreview = () => {
+  pluginPreviewController?.abort();
+  pluginPreviewController = null;
+};
+
+const abortPluginListing = () => {
+  ++pluginListSerial;
+  pluginListController?.abort();
+  pluginListController = null;
+  pluginListing.value = false;
+};
+
+const clearPluginOffers = () => {
+  abortPluginListing();
+  abortPluginPreview();
+  pluginOffers.value = [];
+  lyricStore.clearPluginOfferCache?.();
+};
+
+// 向插件提供方请求版本列表，完成后追加到宿主候选之后。
+// 重新拉取不会中止当前预览：只有选择真的变化时 loadPreview 才会中止旧读取。
+const loadPluginOffers = async (force = false) => {
+  abortPluginListing();
+  if (!open.value || !normalizedHash.value || !lyricStore.hasPluginLyricProviders?.()) {
+    pluginOffers.value = [];
+    candidates.value = candidates.value.filter((candidate) => !isPluginCandidate(candidate));
+    if (!selectedCandidate.value) pickInitialCandidate();
+    return;
+  }
+  const serial = pluginListSerial;
+  const controller = new AbortController();
+  pluginListController = controller;
+  pluginListing.value = true;
+  try {
+    const offers = await lyricStore.listPluginLyricOffers(
+      { ...currentPluginContext(), force },
+      controller.signal,
+    );
+    if (serial !== pluginListSerial || controller.signal.aborted) return;
+    pluginOffers.value = offers;
+    candidates.value = withPluginOffers(candidates.value);
+    if (!selectedCandidate.value || !hasManualCandidateSelection) pickInitialCandidate();
+  } catch {
+    // 单个提供方的异常已在注册表内上报，这里只兜底丢弃结果
+  } finally {
+    if (serial === pluginListSerial) {
+      pluginListing.value = false;
+      pluginListController = null;
+    }
+  }
 };
 
 const loadCandidates = async (mode: 'auto' | 'keywords' = 'auto', force = false) => {
@@ -217,7 +357,7 @@ const loadCandidates = async (mode: 'auto' | 'keywords' = 'auto', force = false)
   hasManualCandidateSelection = false;
   isLoading.value = true;
   searchError.value = '';
-  candidates.value = embeddedCandidate.value ? [embeddedCandidate.value] : [];
+  candidates.value = withPluginOffers(embeddedCandidate.value ? [embeddedCandidate.value] : []);
   autoCandidateKey.value = '';
   pickInitialCandidate();
   void loadPreview();
@@ -248,6 +388,7 @@ const loadCandidates = async (mode: 'auto' | 'keywords' = 'auto', force = false)
         ? [remembered, ...result]
         : [...result];
     if (embeddedCandidate.value) candidates.value.unshift(embeddedCandidate.value);
+    candidates.value = withPluginOffers(candidates.value);
     autoCandidateKey.value = mode === 'auto' ? lyricStore.autoCandidateKey : '';
     pickInitialCandidate();
   } catch {
@@ -268,11 +409,14 @@ const resetSearch = (force = true) => {
   searchArtist.value = resolveMaskedMetadata(props.artist, props.embeddedArtist) ?? '';
   updatingSearchDefaults = false;
   void loadCandidates('auto', force);
+  void loadPluginOffers(force);
 };
 
 const loadPreview = async () => {
   const candidate = selectedCandidate.value;
   const serial = ++previewSerial.value;
+  // 切换选择会中止上一份插件读取；应用期间复用同一读取，不中止
+  if (!isApplying.value) abortPluginPreview();
   previewLoading.value = false;
   previewLines.value = [];
   previewStaticLines.value = [];
@@ -286,10 +430,24 @@ const loadPreview = async () => {
 
   previewLoading.value = true;
   try {
-    const preview =
-      candidate.embeddedContent !== undefined
-        ? embeddedPreview.value
-        : await lyricStore.previewCandidate(candidate);
+    let preview: ParsedLyricPreview | null;
+    if (candidate.pluginOffer) {
+      const controller = new AbortController();
+      pluginPreviewController = controller;
+      preview = await lyricStore.previewPluginLyricOffer(
+        currentPluginContext(),
+        candidate.pluginOffer,
+        controller.signal,
+      );
+      if (serial === previewSerial.value && !preview && !controller.signal.aborted) {
+        toastStore.warning('插件歌词暂不可用，请重新选择或重新匹配');
+      }
+    } else {
+      preview =
+        candidate.embeddedContent !== undefined
+          ? embeddedPreview.value
+          : await lyricStore.previewCandidate(candidate);
+    }
     if (serial !== previewSerial.value) return;
     previewLines.value = preview?.lines ?? [];
     previewStaticLines.value =
@@ -336,8 +494,14 @@ const applySelected = async () => {
   const serial = loadSerial;
   isApplying.value = true;
   try {
-    const ok =
-      candidate.embeddedContent !== undefined
+    const ok = candidate.pluginOffer
+      ? // 与正在进行的预览共享同一次读取（store 内按版本合并在途请求）
+        await lyricStore.applyPluginLyricOffer(
+          currentPluginContext(),
+          candidate.pluginOffer,
+          pluginPreviewController?.signal,
+        )
+      : candidate.embeddedContent !== undefined
         ? lyricStore.applyEmbeddedLyric(normalizedHash.value, candidate.embeddedContent)
         : await lyricStore.applyCandidate(normalizedHash.value, candidate, { remember: true });
     if (serial !== loadSerial) return;
@@ -384,6 +548,8 @@ watch(
   ([isOpen, hash]) => {
     ++loadSerial;
     hasManualCandidateSelection = false;
+    // 关闭或切歌时中止插件 list/load 并释放候选预览
+    clearPluginOffers();
     candidates.value = [];
     selectedKey.value = '';
     void loadPreview();
@@ -422,9 +588,22 @@ watch(
   },
 );
 
+// 插件启停或重新注册提供方时，重新拉取版本列表；正在预览的其它版本不受影响
+let providerRefreshQueued = false;
+const disposeProviderListener = lyricStore.subscribePluginLyricProviders?.(() => {
+  if (!open.value || providerRefreshQueued) return;
+  providerRefreshQueued = true;
+  queueMicrotask(() => {
+    providerRefreshQueued = false;
+    if (open.value && !isApplying.value) void loadPluginOffers(false);
+  });
+});
+
 onBeforeUnmount(() => {
   ++loadSerial;
   ++previewSerial.value;
+  disposeProviderListener?.();
+  clearPluginOffers();
 });
 
 watch([currentCandidateKey, manualCandidateKey], () => {
@@ -444,7 +623,7 @@ watch(selectedCandidate, () => {
     noScroll
     contentClass="lyric-source-dialog"
   >
-    <div class="source-dialog" :aria-busy="isLoading">
+    <div class="source-dialog" :aria-busy="searchBusy">
       <form class="source-search" @submit.prevent="loadCandidates('keywords')">
         <div class="search-field">
           <label :for="`${fieldId}-title`">歌名</label>
@@ -475,7 +654,7 @@ watch(selectedCandidate, () => {
         {{ searchError }}
       </p>
       <div
-        v-if="isLoading && candidates.length === 0"
+        v-if="searchBusy && candidates.length === 0"
         class="source-loading"
         role="status"
         aria-label="正在搜索歌词"
@@ -494,7 +673,7 @@ watch(selectedCandidate, () => {
         <section class="candidate-section" aria-label="歌词版本">
           <div class="source-section-head">
             <h4>歌词版本</h4>
-            <span>{{ candidates.length }} 个{{ isLoading ? ' · 搜索中' : '' }}</span>
+            <span>{{ candidates.length }} 个{{ searchBusy ? ' · 搜索中' : '' }}</span>
           </div>
           <div class="candidate-list">
             <button
@@ -512,12 +691,17 @@ watch(selectedCandidate, () => {
                 <div class="candidate-main">
                   <span class="candidate-title">
                     {{ candidate.song || title || '未知歌曲' }}
-                    <template v-if="candidate.singer || artist">
+                    <template v-if="!isPluginCandidate(candidate) && (candidate.singer || artist)">
                       - {{ candidate.singer || artist }}
                     </template>
                   </span>
                 </div>
-                <div class="candidate-meta">
+                <div
+                  v-if="
+                    !isPluginCandidate(candidate) || autoCandidateKey === candidateKey(candidate)
+                  "
+                  class="candidate-meta"
+                >
                   <span
                     v-if="autoCandidateKey === candidateKey(candidate)"
                     class="status-pill recommended-pill"
@@ -526,7 +710,7 @@ watch(selectedCandidate, () => {
                     智能推荐
                   </span>
                   <span
-                    v-if="candidate.embeddedContent === undefined"
+                    v-if="isOnlineCandidate(candidate)"
                     v-tooltip="`推荐 ${recommendationLevel(candidate)} 星`"
                     class="star-rating"
                   >
@@ -542,9 +726,10 @@ watch(selectedCandidate, () => {
                 </div>
                 <div class="candidate-tags">
                   <span
-                    v-for="label in typeLabels(candidate)"
-                    :key="label"
+                    v-for="(label, index) in typeLabels(candidate)"
+                    :key="`${index}-${label}`"
                     :class="{
+                      plugin: isPluginCandidate(candidate) && index === 0,
                       official: label === '官方推荐',
                       roman: label === '音译',
                       translation: label === '翻译',
@@ -641,7 +826,7 @@ watch(selectedCandidate, () => {
           <Button
             type="button"
             variant="secondary"
-            :disabled="isLoading || isApplying"
+            :disabled="searchBusy || isApplying"
             @click="resetSearch()"
           >
             重新匹配
@@ -953,6 +1138,16 @@ watch(selectedCandidate, () => {
 .candidate-tags .unscrollable {
   color: var(--color-text-main);
   background: color-mix(in srgb, var(--color-text-main) 7%, transparent);
+}
+
+/* 插件来源名称：限制宽度，过长时省略 */
+.candidate-tags .plugin {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .candidate-tags .warn {
