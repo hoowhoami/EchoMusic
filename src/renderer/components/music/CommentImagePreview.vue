@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Button from '@/components/ui/Button.vue';
+import ContextMenuPanel from './ContextMenuPanel.vue';
+import { useCommentImageMenu } from '@/composables/useCommentImageMenu';
 import type { CommentImage } from '@/models/comment';
 
 const props = withDefaults(
@@ -15,8 +17,11 @@ const props = withDefaults(
 const emit = defineEmits<{ 'update:open': [value: boolean] }>();
 
 const currentIndex = ref(0);
+const stageRef = ref<HTMLElement | null>(null);
 const hasMultiple = computed(() => props.images.length > 1);
 const current = computed(() => props.images[currentIndex.value] ?? null);
+const { menuOpen, menuX, menuY, openMenu, closeMenu, copyImage, copyImageAddress } =
+  useCommentImageMenu(() => current.value);
 const dialogTitle = computed(() =>
   hasMultiple.value ? `图片评论（${currentIndex.value + 1}/${props.images.length}）` : '图片评论',
 );
@@ -38,7 +43,13 @@ const go = (delta: number) => {
 };
 
 const handleKeydown = (event: KeyboardEvent) => {
-  if (!props.open || !hasMultiple.value) return;
+  if (!props.open) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'c') {
+    event.preventDefault();
+    void copyImage();
+    return;
+  }
+  if (!hasMultiple.value) return;
   if (event.key === 'ArrowLeft') {
     event.preventDefault();
     go(-1);
@@ -47,6 +58,26 @@ const handleKeydown = (event: KeyboardEvent) => {
     go(1);
   }
 };
+
+const handleImageKeydown = (event: KeyboardEvent) => {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'c') {
+    event.preventDefault();
+    event.stopPropagation();
+    void copyImage();
+  }
+};
+
+// 打开大图后让图片区域获得焦点，Ctrl/Cmd+C 可直接复制当前图片
+watch(
+  () => props.open,
+  (open) => {
+    if (!open) return;
+    void nextTick(() => {
+      if (props.open) stageRef.value?.focus({ preventScroll: true });
+    });
+  },
+  { flush: 'post' },
+);
 
 watch(
   () => props.open,
@@ -69,6 +100,8 @@ onBeforeUnmount(() => {
     :title="dialogTitle"
     show-close
     no-scroll
+    :close-on-escape="!menuOpen"
+    :close-on-interact-outside="!menuOpen"
     content-class="comment-image-preview-dialog"
     body-class="comment-image-preview-body"
     :content-style="{
@@ -78,8 +111,15 @@ onBeforeUnmount(() => {
     }"
     @update:open="emit('update:open', $event)"
   >
-    <div class="comment-image-preview">
-      <div class="comment-image-stage">
+    <div class="comment-image-preview" @keydown="handleImageKeydown">
+      <div
+        ref="stageRef"
+        class="comment-image-stage"
+        tabindex="0"
+        title="右键或 Ctrl+C 复制图片"
+        aria-label="评论图片，按 Ctrl+C 复制当前图片"
+        @contextmenu="openMenu"
+      >
         <img
           v-if="current"
           :src="current.url"
@@ -94,6 +134,14 @@ onBeforeUnmount(() => {
       </div>
     </div>
   </Dialog>
+  <ContextMenuPanel :open="menuOpen" :x="menuX" :y="menuY" :z-index="9990" @close="closeMenu">
+    <button type="button" class="song-context-item" role="menuitem" @click="copyImage">
+      复制图片
+    </button>
+    <button type="button" class="song-context-item" role="menuitem" @click="copyImageAddress">
+      复制图片地址
+    </button>
+  </ContextMenuPanel>
 </template>
 
 <style scoped>
@@ -116,6 +164,11 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-item);
   background: var(--control-muted-bg);
   overflow: hidden;
+}
+
+.comment-image-stage:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-primary) 65%, transparent);
+  outline-offset: 2px;
 }
 
 .comment-image-stage img {

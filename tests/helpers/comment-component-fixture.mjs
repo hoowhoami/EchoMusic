@@ -131,6 +131,10 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     '@/utils/composerKeyboard': keyboard,
 
     '@/utils/commentRelations': relations,
+    '@/composables/useCommentImageMenu': {
+      copyCommentImage: async () => true,
+      copyCommentTextAndImage: async () => true,
+    },
     '@/utils/commentImages': {
       COMMENT_IMAGE_MAX_COUNT: 9,
       prepareCommentImage: async () => {
@@ -143,10 +147,14 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     '@/stores/toast': {
       useToastStore: () =>
         Object.fromEntries(
-          ['show', 'loadFailed', 'actionCompleted', 'warning'].map((name) => [
-            name,
-            (...args) => notices.push([name, ...args]),
-          ]),
+          [
+            'show',
+            'loadFailed',
+            'actionCompleted',
+            'actionSucceeded',
+            'actionFailed',
+            'warning',
+          ].map((name) => [name, (...args) => notices.push([name, ...args])]),
         ),
     },
     '@/stores/setting': {

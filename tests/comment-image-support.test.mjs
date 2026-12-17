@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildSync } from 'esbuild';
-import { fixture, flush } from './helpers/comment-component-fixture.mjs';
+import { buildSync, transformSync } from 'esbuild';
+import { fixture, flush, row } from './helpers/comment-component-fixture.mjs';
 
 const require = createRequire(import.meta.url);
 process.env.ECHO_KUGOU_API_DIR = fileURLToPath(new URL('../server', import.meta.url));
@@ -363,6 +363,123 @@ test('CommentComposer uploads selected images before sending and clears them on 
   assert.equal(f.emitted.length, 1);
 });
 
+test('image copy falls back to renderer fetch when the main bridge rejects', async (t) => {
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  const originalBitmap = globalThis.createImageBitmap;
+  const notices = [];
+  let copiedDataUrl = '';
+  const toast = {
+    actionSucceeded: (message) => notices.push(['ok', message]),
+    actionFailed: (message) => notices.push(['fail', message]),
+    success: (message) => notices.push(['success', message]),
+  };
+  const module = { exports: {} };
+  const code = transformSync(
+    readFileSync(
+      new URL('../src/renderer/composables/useCommentImageMenu.ts', import.meta.url),
+      'utf8',
+    ),
+    { loader: 'ts', format: 'cjs' },
+  ).code;
+  new Function('require', 'module', 'exports', code)(
+    (name) => {
+      if (name === 'vue') return require('vue');
+      if (name === '@/stores/toast') return { useToastStore: () => toast };
+      throw new Error(`unexpected dependency: ${name}`);
+    },
+    module,
+    module.exports,
+  );
+  globalThis.window = {
+    electron: {
+      share: {
+        copyImageUrlToClipboard: async () => false,
+        copyImageToClipboard: async (dataUrl) => {
+          copiedDataUrl = dataUrl;
+          return true;
+        },
+      },
+    },
+  };
+  globalThis.fetch = async () => ({
+    ok: true,
+    blob: async () => ({ size: 4, type: 'image/jpeg' }),
+  });
+  globalThis.createImageBitmap = async () => ({
+    width: 10,
+    height: 20,
+    close() {},
+  });
+  globalThis.document = {
+    createElement: () => ({
+      getContext: () => ({ drawImage() {} }),
+      toDataURL: () => 'data:image/png;base64,AAAA',
+    }),
+  };
+  t.after(() => {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+    globalThis.createImageBitmap = originalBitmap;
+  });
+
+  const menu = module.exports.useCommentImageMenu(() => ({
+    url: 'https://cmtimgbssdl.cloud.kugou.com/a.jpg',
+  }));
+  await menu.copyImage();
+  assert.equal(copiedDataUrl, 'data:image/png;base64,AAAA');
+  assert.deepEqual(notices, [['ok', '复制图片']]);
+});
+
+test('comment text menu copies selection only or offers mixed text and image when nothing selected', async (t) => {
+  const f = fixture(t, 'CommentList', {
+    comments: [row(1)],
+    resourceId: 'A',
+    fallbackMixSongId: 'mix-A',
+  });
+  const comment = {
+    ...row(1),
+    content: '完整评论文字',
+    images: [{ url: 'https://cmtimgbssdl.kugou.com/a.jpg' }],
+  };
+  const element = { contains: () => true };
+  const event = { preventDefault() {}, clientX: 12, clientY: 24, currentTarget: element };
+
+  globalThis.window.getSelection = () => ({ isCollapsed: true, rangeCount: 0 });
+  f.view.openTextMenu(event, comment);
+  assert.equal(f.view.textMenuOpen.value, true);
+  assert.equal(f.view.textMenuText.value, '完整评论文字');
+  assert.equal(f.view.textMenuImage.value?.url, 'https://cmtimgbssdl.kugou.com/a.jpg');
+  await f.view.copyTextAndImageFromMenu();
+  assert.deepEqual(f.notices.at(-1), ['actionSucceeded', '复制文字和图片']);
+
+  globalThis.window.getSelection = () => ({
+    isCollapsed: false,
+    rangeCount: 1,
+    toString: () => ' 完整评论 ',
+    getRangeAt: () => ({ commonAncestorContainer: {} }),
+  });
+  f.view.openTextMenu(event, comment);
+  assert.equal(f.view.textMenuText.value, '完整评论');
+  assert.equal(f.view.textMenuImage.value, null);
+  assert.equal(f.view.textMenuOpen.value, true);
+
+  let copiedText = '';
+  globalThis.window.electron = {
+    share: {
+      copy: async (text) => {
+        copiedText = text;
+        return true;
+      },
+    },
+  };
+  await f.view.copyTextFromMenu();
+  assert.equal(copiedText, '完整评论');
+  assert.deepEqual(f.notices.at(-1), ['actionSucceeded', '复制文字']);
+});
+
 test('CommentList template wires image grid and preview dialog', () => {
   const { parse } = require('@vue/compiler-sfc');
   const descriptor = parse(
@@ -374,6 +491,11 @@ test('CommentList template wires image grid and preview dialog', () => {
   const template = descriptor.template.content;
   assert.match(template, /<CommentImageGrid[\s\S]*?@preview="\(index\) => openImagePreview/);
   assert.match(template, /<CommentImagePreview[\s\S]*?v-model:open="imagePreviewOpen"/);
+  assert.match(template, /@contextmenu="openTextMenu\(\$event, comment\)"/);
+  assert.match(template, /@contextmenu="openTextMenu\(\$event, reply\)"/);
+  assert.match(template, /复制文字/);
+  assert.match(template, /复制文字和图片/);
+  assert.match(template, /v-if="textMenuImage && textMenuText"/);
   const grid = parse(
     readFileSync(
       new URL('../src/renderer/components/music/CommentImageGrid.vue', import.meta.url),
@@ -381,6 +503,19 @@ test('CommentList template wires image grid and preview dialog', () => {
     ),
   ).descriptor;
   assert.match(grid.template.content, /<img[\s\S]*?:src="image\.url"/);
+  assert.match(grid.template.content, /@contextmenu="openContextMenu\(\$event, index\)"/);
+  assert.match(grid.template.content, /复制图片/);
+  assert.match(grid.template.content, /复制图片地址/);
+  const preview = parse(
+    readFileSync(
+      new URL('../src/renderer/components/music/CommentImagePreview.vue', import.meta.url),
+      'utf8',
+    ),
+  ).descriptor;
+  assert.match(preview.template.content, /@contextmenu="openMenu"/);
+  assert.match(preview.template.content, /@keydown="handleImageKeydown"/);
+  assert.match(preview.template.content, /tabindex="0"/);
+  assert.match(preview.template.content, /复制图片/);
 });
 
 test('CommentComposer keeps images and draft when image upload fails', async (t) => {

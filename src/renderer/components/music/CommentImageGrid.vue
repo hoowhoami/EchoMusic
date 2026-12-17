@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { ref } from 'vue';
 import type { CommentImage } from '@/models/comment';
+import ContextMenuPanel from './ContextMenuPanel.vue';
+import { useCommentImageMenu } from '@/composables/useCommentImageMenu';
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     images: CommentImage[];
     compact?: boolean;
@@ -9,6 +12,15 @@ withDefaults(
   { compact: false },
 );
 const emit = defineEmits<{ preview: [index: number] }>();
+
+const activeIndex = ref(0);
+const { menuOpen, menuX, menuY, openMenu, closeMenu, copyImage, copyImageAddress } =
+  useCommentImageMenu(() => props.images[activeIndex.value] ?? null);
+
+const openContextMenu = (event: MouseEvent, index: number) => {
+  activeIndex.value = index;
+  openMenu(event);
+};
 </script>
 
 <template>
@@ -23,6 +35,7 @@ const emit = defineEmits<{ preview: [index: number] }>();
       class="comment-image-button"
       :aria-label="image.label || '查看图片'"
       @click="emit('preview', index)"
+      @contextmenu="openContextMenu($event, index)"
     >
       <img
         :src="image.url"
@@ -33,6 +46,14 @@ const emit = defineEmits<{ preview: [index: number] }>();
       />
     </button>
   </div>
+  <ContextMenuPanel :open="menuOpen" :x="menuX" :y="menuY" :z-index="9990" @close="closeMenu">
+    <button type="button" class="song-context-item" role="menuitem" @click="copyImage">
+      复制图片
+    </button>
+    <button type="button" class="song-context-item" role="menuitem" @click="copyImageAddress">
+      复制图片地址
+    </button>
+  </ContextMenuPanel>
 </template>
 
 <style scoped>

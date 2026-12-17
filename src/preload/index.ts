@@ -406,6 +406,10 @@ contextBridge.exposeInMainWorld('electron', {
     readClipboard: () => ipcRenderer.invoke('share:read-clipboard') as Promise<string>,
     copyImageToClipboard: (dataUrl: string) =>
       ipcRenderer.invoke('share:copy-image-to-clipboard', dataUrl) as Promise<boolean>,
+    copyImageUrlToClipboard: (url: string) =>
+      ipcRenderer.invoke('share:copy-image-url-to-clipboard', url) as Promise<boolean>,
+    copyCommentContentToClipboard: (payload: { text: string; imageUrl: string }) =>
+      ipcRenderer.invoke('share:copy-comment-content-to-clipboard', payload) as Promise<boolean>,
     captureRectToClipboard: (rect: ShareCaptureRect) =>
       invokeWithPlainPayload<boolean>('share:capture-rect-to-clipboard', rect),
     onOpen: (func: (target: ShareTarget) => void) => {
