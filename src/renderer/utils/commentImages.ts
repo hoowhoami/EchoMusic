@@ -78,10 +78,7 @@ const encodeImage = (
   const formats =
     sourceMime === 'image/jpeg'
       ? [{ ext: 'jpg', mime: 'image/jpeg' } as const]
-      : [
-          { ext: 'png', mime: 'image/png' } as const,
-          { ext: 'webp', mime: 'image/webp' } as const,
-        ];
+      : [{ ext: 'png', mime: 'image/png' } as const, { ext: 'webp', mime: 'image/webp' } as const];
   for (const { ext, mime } of formats) {
     for (const quality of ext === 'png' ? [undefined] : [0.9, 0.75, 0.6, 0.45]) {
       const dataUrl = canvas.toDataURL(mime, quality);
