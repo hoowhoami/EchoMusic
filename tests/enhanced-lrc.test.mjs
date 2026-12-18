@@ -7,6 +7,7 @@ import { transformSync } from 'esbuild';
 import * as pinia from 'pinia';
 import * as offset from '../src/shared/lyricOffset.ts';
 import * as opencc from '../src/shared/opencc.ts';
+import * as lyricCopy from '../src/renderer/utils/lyricCopy.ts';
 import { hasWordByWordTiming } from '../src/shared/lyrics.ts';
 
 function compile(file, mocks, window = {}) {
@@ -36,6 +37,7 @@ const { useLyricStore } = compile(
     '@/utils/color': { DEFAULT_ACCENT: '#0071e3' },
     '@/plugins/lyrics': {},
     '@/services/opencc': { convertLyricLinesForDisplay: async (lines) => lines },
+    '@/utils/lyricCopy': lyricCopy,
     './theme': {},
 
     './setting': {

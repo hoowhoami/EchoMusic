@@ -61,6 +61,7 @@ import LyricPlayerControls from './LyricPlayerControls.vue';
 import LyricSettingsDrawer from './LyricSettingsDrawer.vue';
 import { openSettingsDialog } from '@/composables/useSettingsDialog';
 import LyricSourceDialog from './LyricSourceDialog.vue';
+import LyricCopyDialog from './LyricCopyDialog.vue';
 import LyricPageBackground from './LyricPageBackground.vue';
 import { resolveLyricPageBackground } from '../../../shared/lyricPageBackground';
 import {
@@ -525,12 +526,7 @@ const handleOffsetReset = () => {
   lyricStore.updateCurrentIndex(playerStore.currentTime);
 };
 
-const handleCopyLyrics = async () => {
-  const text = lyricStore.copyableText.trim();
-  if (!text) return;
-  await navigator.clipboard.writeText(text);
-  toastStore.success('歌词已复制');
-};
+const isCopyDialogOpen = ref(false);
 
 // 确保歌词加载
 const currentTrackLyricHash = computed(() =>
@@ -816,7 +812,7 @@ onUnmounted(() => {
           size="icon"
           class="action-icon lyric-page-tool-btn"
           aria-label="复制歌词"
-          @click="handleCopyLyrics"
+          @click="isCopyDialogOpen = true"
         >
           <Icon :icon="iconCopy" width="14" height="14" />
         </Button>
@@ -1064,7 +1060,7 @@ onUnmounted(() => {
             size="icon"
             class="action-icon lyric-page-tool-btn"
             aria-label="复制歌词"
-            @click="handleCopyLyrics"
+            @click="isCopyDialogOpen = true"
           >
             <Icon :icon="iconCopy" width="14" height="14" />
           </Button>
@@ -1100,6 +1096,8 @@ onUnmounted(() => {
       :embedded-lyric="currentTrack?.embeddedMetadata?.lyric"
       :album-audio-id="currentTrack?.albumAudioId ?? currentTrack?.mixSongId"
     />
+
+    <LyricCopyDialog v-model:open="isCopyDialogOpen" />
 
     <!-- 播放队列抽屉 -->
     <PlayerQueueDrawer v-model:open="isQueueDrawerOpen" />

@@ -15,6 +15,7 @@ import * as nowPlaying from '../src/shared/nowPlaying.ts';
 import * as desktopLyric from '../src/shared/desktopLyric.ts';
 import * as miniPlayer from '../src/shared/miniPlayer.ts';
 import * as lruMap from '../src/renderer/utils/lruMap.ts';
+import * as lyricCopy from '../src/renderer/utils/lyricCopy.ts';
 import * as accentPalette from '../src/shared/accentPalette.ts';
 
 function compile(file, dependencies, window = {}) {
@@ -205,6 +206,7 @@ function store(service) {
     '@/utils/color': { DEFAULT_ACCENT: '#0071e3' },
     '@/plugins/lyrics': {},
     '@/services/opencc': service,
+    '@/utils/lyricCopy': lyricCopy,
     './theme': {},
 
     './setting': {

@@ -10,6 +10,7 @@ import * as pinia from 'pinia';
 import * as offset from '../src/shared/lyricOffset.ts';
 import * as persistence from '../src/shared/storePersistence.ts';
 import * as opencc from '../src/shared/opencc.ts';
+import * as lyricCopy from '../src/renderer/utils/lyricCopy.ts';
 import { createEmbeddedMetadataCompleter } from '../src/renderer/stores/player/embeddedMetadata.ts';
 
 const require = createRequire(import.meta.url);
@@ -58,6 +59,7 @@ function storeFixture(api = {}, resolvePluginLyric = async () => null) {
     '@/utils/color': { DEFAULT_ACCENT: '#b00000', getNormalizedAccent: (x) => x },
     '@/plugins/lyrics': { resolvePluginLyric },
     '@/services/opencc': { convertLyricLinesForDisplay: async (lines) => lines },
+    '@/utils/lyricCopy': lyricCopy,
     './theme': { useThemeStore: () => ({}) },
 
     './setting': {
