@@ -8,7 +8,31 @@ export const COMMENT_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 export const COMMENT_IMAGE_MAX_SOURCE_BYTES = 15 * 1024 * 1024;
 const COMMENT_IMAGE_MAX_DIMENSION = 2048;
 
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const JPEG = { ext: 'jpg', mime: 'image/jpeg' } as const;
+const PNG = { ext: 'png', mime: 'image/png' } as const;
+const WEBP = { ext: 'webp', mime: 'image/webp' } as const;
+
+const IMAGE_FORMATS = {
+  'image/jpeg': [JPEG],
+  'image/png': [PNG, WEBP],
+  'image/webp': [WEBP, PNG],
+} as const;
+
+const detectImageMime = async (file: File): Promise<keyof typeof IMAGE_FORMATS> => {
+  // 与主题图片导入一样，只读取文件头，不信任扩展名或 File.type。
+  const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  if (header[0] === 255 && header[1] === 216 && header[2] === 255) return 'image/jpeg';
+  if ([137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => header[i] === byte)) {
+    return 'image/png';
+  }
+  if (
+    String.fromCharCode(...header.slice(0, 4)) === 'RIFF' &&
+    String.fromCharCode(...header.slice(8, 12)) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  throw new Error('仅支持 JPG、PNG、WebP 图片');
+};
 
 export interface CommentImageDraft {
   id: string;
@@ -26,7 +50,7 @@ export interface CommentImageDraft {
 
 let imageSequence = 0;
 
-const decodeImageSource = async (file: File): Promise<ImageBitmap | HTMLImageElement> => {
+const decodeImageSource = async (file: Blob): Promise<ImageBitmap | HTMLImageElement> => {
   if (typeof createImageBitmap === 'function') {
     try {
       return await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -61,7 +85,7 @@ const encodeImage = (
   source: ImageBitmap | HTMLImageElement,
   width: number,
   height: number,
-  sourceMime: string,
+  sourceMime: keyof typeof IMAGE_FORMATS,
 ) => {
   const scale = Math.min(1, COMMENT_IMAGE_MAX_DIMENSION / Math.max(width, height));
   const targetWidth = Math.max(1, Math.round(width * scale));
@@ -75,11 +99,7 @@ const encodeImage = (
   // 只复制解码后的像素，不传递原文件中的 EXIF、XMP 等元数据。
   // PNG 和 WebP 可能含透明像素，不能统一铺白再转 JPEG。
   context.drawImage(source, 0, 0, targetWidth, targetHeight);
-  const formats =
-    sourceMime === 'image/jpeg'
-      ? [{ ext: 'jpg', mime: 'image/jpeg' } as const]
-      : [{ ext: 'png', mime: 'image/png' } as const, { ext: 'webp', mime: 'image/webp' } as const];
-  for (const { ext, mime } of formats) {
+  for (const { ext, mime } of IMAGE_FORMATS[sourceMime]) {
     for (const quality of ext === 'png' ? [undefined] : [0.9, 0.75, 0.6, 0.45]) {
       const dataUrl = canvas.toDataURL(mime, quality);
       const bytes = dataUrlBytes(dataUrl, mime);
@@ -93,15 +113,15 @@ const encodeImage = (
 
 /** 读取、校验并压缩本地图片为评论上传草稿 */
 export async function prepareCommentImage(file: File): Promise<CommentImageDraft> {
-  const mime = file.type === 'image/jpg' ? 'image/jpeg' : file.type;
-  if (!ALLOWED_MIME_TYPES.has(mime)) {
-    throw new Error('仅支持 JPG、PNG、WebP 图片');
-  }
   if (!file.size) throw new Error('图片文件为空');
   if (file.size > COMMENT_IMAGE_MAX_SOURCE_BYTES) {
     throw new Error('图片不能超过 15MB');
   }
-  const source = await decodeImageSource(file);
+  const mime = await detectImageMime(file);
+  // 纠正用于解码的 MIME，不改变源文件；待上传内容仍只使用重新编码后的像素。
+  const source = await decodeImageSource(
+    file.type === mime ? file : file.slice(0, file.size, mime),
+  );
   const width = Number(source.width);
   const height = Number(source.height);
   if (!width || !height) {
