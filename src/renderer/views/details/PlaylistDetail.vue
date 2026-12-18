@@ -858,8 +858,8 @@ const handlePlayAll = async () => {
   if (!played || !isCurrentQueue()) return;
   // 后台等待全部加载完，静默更新播放队列
   if (loader && !loader.failed) {
-    // 加载器里存的是首次拉取的完整快照，不会随本地增删更新；
-    // 合并当前本地改动，避免用旧歌单覆盖刚修改后的播放队列。
+    // 加载器里的歌曲列表不会随本地增删更新，合并当前本地改动后再与队列比较，
+    // 避免旧歌单覆盖刚修改后的播放队列。
     const allSongs = mergePlaylistLocalChanges(orderPlaylistSongs(await loader.waitForAll()));
     if (!isCurrentQueue() || !loader.fullyLoaded || loader.failed) return;
     const sortedAllSongs = sortSongs(allSongs, requestSortField, requestSortOrder, {
