@@ -29,15 +29,19 @@ test('defaults to direct connection and keeps timeouts independent', () => {
 });
 
 test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
-  assert.equal(DEFAULT_NETWORK_SETTINGS.dohProvider, 'alidns');
+  assert.equal(DEFAULT_NETWORK_SETTINGS.dohProvider, 'system');
   assert.equal(DEFAULT_NETWORK_SETTINGS.dohCustomUrl, '');
+  assert.deepEqual(resolveNetworkDohUrls(DEFAULT_NETWORK_SETTINGS), []);
+  assert.equal(resolveNetworkDohUrl(DEFAULT_NETWORK_SETTINGS), null);
+  const alidns = normalizeNetworkSettings({ dohProvider: 'alidns' });
+  assert.equal(alidns.dohProvider, 'alidns');
   // 内置地址刻意把 IP 字面量排在域名前：首个地址不依赖系统 DNS 做引导解析。
-  assert.deepEqual(resolveNetworkDohUrls(DEFAULT_NETWORK_SETTINGS), [
+  assert.deepEqual(resolveNetworkDohUrls(alidns), [
     'https://223.5.5.5/dns-query',
     'https://dns.alidns.com/dns-query',
     'https://223.6.6.6/dns-query',
   ]);
-  assert.equal(resolveNetworkDohUrl(DEFAULT_NETWORK_SETTINGS), 'https://223.5.5.5/dns-query');
+  assert.equal(resolveNetworkDohUrl(alidns), 'https://223.5.5.5/dns-query');
   assert.equal(
     normalizeDohUrl('https://dns.example.com/dns-query'),
     'https://dns.example.com/dns-query',
@@ -73,7 +77,7 @@ test('安全 DNS 仅接受 HTTPS DoH 地址并解析内置服务商', () => {
     dohCustomUrl: 'http://x',
   });
   assert.ok(getNetworkSettingsValidationError(invalidCustom)?.includes('HTTPS'));
-  assert.equal(normalizeNetworkSettings({ dohProvider: 'unknown' }).dohProvider, 'alidns');
+  assert.equal(normalizeNetworkSettings({ dohProvider: 'unknown' }).dohProvider, 'system');
 });
 
 test('preserves all Electron proxy modes and mode-specific fields', () => {

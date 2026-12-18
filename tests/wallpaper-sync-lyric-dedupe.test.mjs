@@ -22,6 +22,7 @@ const createStores = () => ({
     lyricSyncWarning: false,
     globalTimeOffsetMs: 0,
     timeOffsetMap: {},
+    rawLyric: '',
   },
   player: { applyNowPlayingMirror() {} },
   setting: {},
@@ -121,8 +122,12 @@ test('同一 revision 的重复快照不换行数组，标量照常镜像', () =
   const dispose = connectWallpaperSync();
   assert.equal(api.count(), 1);
 
+  // 壁纸不会自己拉歌词；若仍有早期残留的 rawLyric，歌词变化时必须清掉，
+  // 否则无歌词时静态兜底会把上一首的原始歌词显示出来。
+  stores.lyric.rawLyric = '[ti:残留歌词]';
   api.emit(lyricSnapshot(7, 20));
   const firstLines = stores.lyric.displayLines;
+  assert.equal(stores.lyric.rawLyric, '');
   assert.equal(firstLines.length, 20);
   assert.equal(stores.lyric.lines, firstLines);
 
@@ -168,6 +173,32 @@ test('换了曲目但 revision 未变也要换行数组', () => {
   api.emit(lyricSnapshot(9, 30, { trackId: 'TRACK-B' }));
   assert.notEqual(stores.lyric.displayLines, firstLines);
   assert.equal(stores.lyric.loadedHash, 'TRACK-B');
+  dispose();
+});
+
+test('纯文本歌词的静态兜底随行数组一起镜像，切歌即清空', () => {
+  const stores = createStores();
+  const api = createApi();
+  const { connectWallpaperSync } = loadSync(stores, api);
+  const dispose = connectWallpaperSync();
+
+  // 没有带时间轴的行：静态兜底只能靠快照下发的行还原，否则壁纸里是空白
+  api.emit(lyricSnapshot(4, 0, { staticLines: ['第一句', '第二句'] }));
+  assert.equal(stores.lyric.displayLines.length, 0);
+  assert.equal(stores.lyric.rawLyric, '第一句\n第二句');
+
+  // 同 revision 的进度快照不重建行数组，静态兜底同样保持不变
+  api.emit(lyricSnapshot(4, 0, { staticLines: ['第一句', '第二句'], tips: '使用内嵌文本歌词' }));
+  assert.equal(stores.lyric.rawLyric, '第一句\n第二句');
+
+  // 切到没有歌词的新曲目：随新行数组一起清掉，不残留上一首的文本
+  api.emit(lyricSnapshot(5, 0, { trackId: 'TRACK-B', staticLines: [] }));
+  assert.equal(stores.lyric.rawLyric, '');
+  assert.equal(stores.lyric.loadedHash, 'TRACK-B');
+
+  // 有带时间轴的行时不接受静态兜底
+  api.emit(lyricSnapshot(6, 3, { staticLines: ['不该出现的旧文本'] }));
+  assert.equal(stores.lyric.rawLyric, '');
   dispose();
 });
 

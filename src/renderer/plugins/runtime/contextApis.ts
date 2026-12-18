@@ -48,7 +48,12 @@ import {
   togglePluginFavoriteForSong,
   type PluginFavoriteProviderDefinition,
 } from '../favorites';
-import { registerPluginLyricResolver, type PluginLyricResolverContribution } from '../lyrics';
+import {
+  registerPluginLyricCandidateProvider,
+  registerPluginLyricResolver,
+  type PluginLyricCandidateProviderContribution,
+  type PluginLyricResolverContribution,
+} from '../lyrics';
 import { registerPluginLyricEffect, type PluginLyricEffectContribution } from '../lyricEffects';
 import {
   createTaskOwner,
@@ -470,6 +475,23 @@ export const createLyricsApi = (descriptor: EchoPluginDescriptor, deps: RuntimeA
     }
     return deps.addDisposable(
       registerPluginLyricResolver(descriptor.id, contribution, (source, error) => {
+        void deps.reportPluginRuntimeError(descriptor.id, error, source);
+      }),
+    );
+  },
+  /**
+   * 向「选择歌词」提供多个歌词版本：list 返回版本列表，load 按版本 ID 读取歌词。
+   * 默认只作为候选；显式设置 automatic: true 时首个版本才参与自动匹配。
+   */
+  registerCandidateProvider: (
+    id: string,
+    contribution: PluginLyricCandidateProviderContribution,
+  ) => {
+    if (descriptor.manifest.capabilities?.lyrics !== true) {
+      throw new Error('插件未声明歌词解析能力');
+    }
+    return deps.addDisposable(
+      registerPluginLyricCandidateProvider(descriptor.id, id, contribution, (source, error) => {
         void deps.reportPluginRuntimeError(descriptor.id, error, source);
       }),
     );

@@ -185,6 +185,10 @@ const sanitizeLyric = (
   payload: Partial<NowPlayingLyricPayload> | undefined,
 ): NowPlayingLyricPayload => {
   if (!isPlainRecord(payload)) return snapshot.lyric;
+  const trackId =
+    payload.trackId === undefined
+      ? snapshot.lyric.trackId
+      : String(payload.trackId || '').trim() || null;
   const lines =
     payload.lines === undefined
       ? snapshot.lyric.lines
@@ -193,17 +197,25 @@ const sanitizeLyric = (
             .map(sanitizeLyricLine)
             .filter((line): line is LyricLinePayload => Boolean(line))
         : [];
+  // 静态兜底行与 lines 同进同退：渲染端只在行数组变化的那次快照里带它，
+  // 同曲目未携带时沿用上一条；曲目标识变化时清空，避免上一首的纯文本串到新歌。
+  const staticLines =
+    payload.staticLines === undefined
+      ? trackId === snapshot.lyric.trackId
+        ? (snapshot.lyric.staticLines ?? [])
+        : []
+      : Array.isArray(payload.staticLines)
+        ? payload.staticLines.map((line) => String(line ?? '')).filter((line) => line.trim() !== '')
+        : [];
   const mode = ['translation', 'romanization', 'both', 'none'].includes(String(payload.mode))
     ? (String(payload.mode) as NowPlayingLyricPayload['mode'])
     : snapshot.lyric.mode;
 
   return {
-    trackId:
-      payload.trackId === undefined
-        ? snapshot.lyric.trackId
-        : String(payload.trackId || '').trim() || null,
+    trackId,
     revision: Math.max(0, Math.round(toFiniteNumber(payload.revision, snapshot.lyric.revision))),
     lines,
+    staticLines,
     currentIndex: Math.round(toFiniteNumber(payload.currentIndex, snapshot.lyric.currentIndex)),
     timeOffset: Math.round(toFiniteNumber(payload.timeOffset, snapshot.lyric.timeOffset)),
     trackTimeOffset: Math.round(

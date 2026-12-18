@@ -26,6 +26,9 @@ function fixture() {
   const api = Object.fromEntries(
     [
       'getMusicComments',
+      'getMusicMainComments',
+      'getMusicTopLikedComments',
+      'getMusicNewestComments',
       'getPlaylistComments',
       'getAlbumComments',
       'getMusicClassifyComments',
@@ -141,4 +144,56 @@ test('floor reset while loading permits a new thread and ignores old completion'
   s.calls[1].resolve(result('new'));
   await fresh;
   assert.equal(s.floor.floorReplies.value[0].id, 'new');
+});
+
+test('music comment order switches between main, top-liked and newest endpoints and drops stale responses', async () => {
+  const s = fixture();
+  s.comments.updateResource({ hash: 'hash-a' });
+  const first = s.comments.fetchComments(true);
+  assert.equal(s.calls.at(-1).method, 'getMusicMainComments');
+  assert.equal(s.calls.at(-1).args[3].hash, 'hash-a');
+  s.calls.at(-1).resolve(result('all-order'));
+  await first;
+  assert.equal(s.comments.comments.value[0].id, 'all-order');
+
+  // 切到热度后尚未返回时立刻切到时间，旧的响应不能覆盖新结果
+  s.comments.setCommentOrder('hot');
+  const hotCall = s.calls.at(-1);
+  assert.equal(hotCall.method, 'getMusicTopLikedComments');
+  assert.deepEqual(hotCall.args.slice(0, 2), ['mix-a', 'hash-a']);
+  s.comments.setCommentOrder('new');
+  const newCall = s.calls.at(-1);
+  assert.equal(newCall.method, 'getMusicNewestComments');
+  assert.deepEqual(newCall.args.slice(0, 2), ['mix-a', 'hash-a']);
+  assert.equal(s.comments.commentOrder.value, 'new');
+  hotCall.resolve(result('stale-hot'));
+  await flush();
+  assert.equal(s.comments.comments.value.length, 0);
+  assert.equal(s.comments.isLoadingComments.value, true);
+  newCall.resolve(result('newest-order'));
+  await flush();
+  assert.equal(s.comments.comments.value[0].id, 'newest-order');
+  assert.equal(s.comments.isLoadingComments.value, false);
+
+  // 切回全部评论仍走新版主列表；切换资源后恢复默认顺序
+  s.comments.setCommentOrder('all');
+  assert.equal(s.calls.at(-1).method, 'getMusicMainComments');
+  s.calls.at(-1).resolve(result('back-all'));
+  await flush();
+  s.comments.setCommentOrder('hot');
+  assert.equal(s.comments.commentOrder.value, 'hot');
+  const pendingHot = s.calls.at(-1);
+  s.comments.updateResource({ resourceId: 'b', mixSongId: 'mix-b' });
+  assert.equal(s.comments.commentOrder.value, 'all');
+  pendingHot.resolve(result('stale-song'));
+  await flush();
+  assert.equal(s.comments.comments.value.length, 0);
+});
+
+test('non-music comments ignore music order switching', async () => {
+  const s = fixture();
+  s.comments.updateResource({ resourceType: 'playlist', mixSongId: undefined });
+  s.comments.setCommentOrder('hot');
+  assert.equal(s.comments.commentOrder.value, 'all');
+  assert.equal(s.calls.length, 0);
 });

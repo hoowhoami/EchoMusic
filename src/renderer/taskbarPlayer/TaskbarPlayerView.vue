@@ -24,6 +24,7 @@ import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
 import SliderRoot from '@/components/ui/SliderRoot.vue';
 import TaskbarLyricLine from './TaskbarLyricLine.vue';
 import type { NowPlayingCommand } from '../../shared/nowPlaying';
+import type { LyricLinePayload } from '../../shared/lyrics';
 import { useTaskbarSeek } from './useTaskbarSeek';
 import { useTaskbarLyrics } from './useTaskbarLyrics';
 import { useSnappedSeek } from '@/composables/useSnappedSeek';
@@ -69,17 +70,54 @@ const title = computed(() => playback.value?.title || 'EchoMusic');
 const primary = computed(
   () => error.value || line.value?.text || (playback.value ? title.value : ''),
 );
-const secondary = computed(() => {
-  if (error.value) return '';
+const secondaryContent = computed(() => {
+  if (error.value) return { text: '', kind: 'metadata' } as const;
   if (line.value) {
-    if (settings.value.showTranslation && line.value.translated) return line.value.translated;
-    if (lyric.value?.wantRomanization && line.value.romanized) return line.value.romanized;
-    return nextLine.value?.text || playback.value?.artist || '';
+    if (settings.value.showTranslation && line.value.translated)
+      return { text: line.value.translated, kind: 'translation' } as const;
+    if (lyric.value?.wantRomanization && line.value.romanized)
+      return { text: line.value.romanized, kind: 'translation' } as const;
+    if (nextLine.value?.text) return { text: nextLine.value.text, kind: 'next' } as const;
   }
-  return playback.value?.artist || '双击打开主窗口';
+  return {
+    text: playback.value?.artist || (line.value ? '' : '双击打开主窗口'),
+    kind: 'metadata',
+  } as const;
 });
-// 换行动画的触发键：主行或副行任一文本变化都算一次换行，两行作为整块一起滚动。
-const linesKey = computed(() => `${primary.value}\u0000${secondary.value}`);
+const secondary = computed(() => secondaryContent.value.text);
+const twoLinesVisible = ref(window.innerHeight > 36);
+// 下一句升为主行时沿用同一个节点；时间与索引区分重复句，曲目标识隔离切歌。
+const lyricRowKey = (value: LyricLinePayload) =>
+  `${lyric.value?.trackId ?? playback.value?.trackId ?? ''}\u0000${lyric.value?.lines.indexOf(value) ?? -1}\u0000${value.time}\u0000${value.text}`;
+const lyricRows = computed(() => {
+  const attached = secondaryContent.value.kind === 'translation';
+  const rows = [
+    {
+      key:
+        line.value && !error.value
+          ? lyricRowKey(line.value)
+          : `primary\u0000${playback.value?.trackId ?? ''}\u0000${primary.value}`,
+      text: primary.value,
+      line: line.value,
+      translation: attached ? secondary.value : '',
+      preview: false,
+    },
+  ];
+  // 翻译属于当前句，只有它与主行组成整块；下一句和歌手信息独立留在歌词轨道中。
+  if (!attached && secondary.value && twoLinesVisible.value) {
+    const upcoming = secondaryContent.value.kind === 'next' ? nextLine.value : null;
+    rows.push({
+      key: upcoming
+        ? lyricRowKey(upcoming)
+        : `metadata\u0000${playback.value?.trackId ?? ''}\u0000${secondary.value}`,
+      text: secondary.value,
+      line: upcoming,
+      translation: '',
+      preview: true,
+    });
+  }
+  return rows;
+});
 const seek = useTaskbarSeek(
   () => playback.value,
   (value) => window.electron?.nowPlaying.command({ type: 'seek', value }),
@@ -238,6 +276,7 @@ const contentLeft = computed(() => {
 });
 const syncViewportWidth = () => {
   viewportWidth.value = window.innerWidth;
+  twoLinesVisible.value = window.innerHeight > 36;
 };
 let hoverLeaveTimer: ReturnType<typeof setTimeout> | undefined;
 const setHovered = (value: boolean) => {
@@ -294,16 +333,13 @@ const startBoxSync = () => {
 let alive = true;
 let receivedState = false;
 let disposeState: (() => void) | undefined;
-/**
- * 换行动画进行中：期间不收窄窗口宽度，见 resolveContentWidth。
- *
- * 由过渡的 before-enter / after-enter 驱动，不用定时器。切行过于频繁时前一次
- * enter 会被打断，Vue 触发的是 enter-cancelled 而非 after-enter——这里**有意不**
- * 处理 enter-cancelled：打断后紧接着的新过渡会再次 before-enter、并最终以
- * after-enter 收尾，rolling 不会卡住；若在 enter-cancelled 就复位，反而会在
- * 连续切行的中途误放行、重现被裁。
- */
+/** 换行动画期间不收窄；记录所有进入与离开的节点，避免连续切行提前解冻。 */
 let rolling = false;
+const rollingElements = new Set<Element>();
+const beginRoll = (element: Element) => {
+  rollingElements.add(element);
+  rolling = true;
+};
 /**
  * 收起动画进行中：期间同样不收窄窗口。
  *
@@ -348,18 +384,20 @@ const reportWidth = async () => {
   startBoxSync();
 };
 /**
- * 换行动画结束：这时旧行已经滑出，才可以把宽度收到新行的尺寸。
- *
- * 依赖进入与离开用的是同一段 0.5s 过渡（`.taskbar-lines-*-active`）：after-enter
- * 与新行的 enter 同时开始，与旧行的 leave 才会同时收尾。若将来单独改掉其中一方
- * 的时长，after-enter 可能早于旧行完全滑出，会重新出现「尾巴被裁一小截」。
+ * 所有进入与离开都结束才收窄；移位沿用相同的 0.5s 时长。
+ * 最后一句可能只有旧主行离开、下一句复用移位，没有新节点进入，故离开也要收尾。
+ * 被打断的过渡同样释放记录，其他仍在过渡的节点会继续保护宽度。
  */
-const finishRoll = () => {
-  rolling = false;
+const finishRoll = (element: Element) => {
+  rollingElements.delete(element);
+  rolling = rollingElements.size > 0;
   void reportWidth();
 };
 // settings 由 normalizeTaskbarLyricSettings 整体替换，其余源为标量 ref，无需 deep 遍历
-watch([expanded, maxWidth, primaryWidth, secondaryWidth, settings, pinned], reportWidth);
+watch(
+  [expanded, maxWidth, primaryWidth, secondaryWidth, settings, pinned, twoLinesVisible],
+  reportWidth,
+);
 // 空窗与宽度走两条通道：宽度靠 rAF 逐帧贴（窗口藏起来后 rAF 会停），
 // 空窗标记必须一翻转就送到主进程，否则藏下去就再也没机会叫醒它。
 watch(
@@ -381,8 +419,8 @@ watch(lyricsActive, (active) => {
     void reportWidth();
   }, LYRIC_COLLAPSE_MS);
 });
-watch(secondary, (value) => {
-  if (!value) secondaryWidth.value = 0;
+watch([secondary, twoLinesVisible], ([value, visible]) => {
+  if (!value || !visible) secondaryWidth.value = 0;
 });
 const focusOut = (event: FocusEvent) => {
   if (!root.value?.contains(event.relatedTarget as Node | null)) focused.value = false;
@@ -499,35 +537,49 @@ onUnmounted(() => {
             :class="{ collapsed: !lyricsActive }"
             :aria-hidden="expanded || !lyricsActive"
           >
-            <!-- 两个钩子用来在换行动画期间冻结/解冻窗口宽度，规则见 lyricWidth.ts：
-                 新文本一测量完就会把窗口收窄，而旧行还要再向上滑出 0.5s，
-                 这段时间被裁掉的就是旧行的尾巴。 -->
-            <Transition
+            <!-- 所有行共用歌词区裁切：下一句复用移位，翻译随所属主行整块切出。
+                 过渡完成前保护旧行宽度，避免旧行尚未滑出就被窗口收窄裁掉。 -->
+            <TransitionGroup
+              tag="div"
+              class="lines"
               name="taskbar-lines"
-              @before-enter="rolling = true"
+              @before-enter="beginRoll"
+              @before-leave="beginRoll"
               @after-enter="finishRoll"
+              @after-leave="finishRoll"
+              @enter-cancelled="finishRoll"
+              @leave-cancelled="finishRoll"
             >
-              <div :key="linesKey" class="lines">
+              <div
+                v-for="row in lyricRows"
+                :key="row.key"
+                class="lyric-row"
+                :class="{
+                  preview: row.preview,
+                  attached: row.translation,
+                  single: lyricRows.length === 1 && !row.translation,
+                }"
+              >
                 <TaskbarLyricLine
-                  class="primary"
-                  :text="primary"
-                  :line="line"
+                  :class="row.preview ? 'secondary' : 'primary'"
+                  :text="row.text"
+                  :line="row.preview ? null : row.line"
                   :time-ms="timeMs"
-                  :end-time-ms="lineEndTimeMs"
-                  :word-by-word="settings.wordByWord"
+                  :end-time-ms="row.preview ? undefined : lineEndTimeMs"
+                  :word-by-word="!row.preview && settings.wordByWord"
                   :anchor="lyricAnchor"
-                  @width="primaryWidth = $event"
+                  @width="row.preview ? (secondaryWidth = $event) : (primaryWidth = $event)"
                 />
                 <TaskbarLyricLine
-                  v-if="secondary"
+                  v-if="row.translation"
                   class="secondary"
-                  :text="secondary"
+                  :text="row.translation"
                   :time-ms="timeMs"
                   :anchor="lyricAnchor"
                   @width="secondaryWidth = $event"
                 />
               </div>
-            </Transition>
+            </TransitionGroup>
           </div>
           <!-- 暂停态按「暂停时显示」决定要不要这一行（悬停展开时由 song-info 顶替）。 -->
           <div v-if="nowVisible && !expanded" class="now">
@@ -714,17 +766,30 @@ body,
   visibility: hidden;
   pointer-events: none;
 }
-/* 换行动画作用在整块歌词上，而不是每一行各自动画。
-   两行放进同一个满高容器里滚动，裁切也只在这一层做——若每行各自在
-   自己的 overflow 盒子里滑动，中途每行都是「上半空、下半新字」，
-   看上去就是每行各动各的、切换时割裂。 */
+/* 轨道只在 .copy 裁切，不在上下两行各设纵向裁切盒。
+   下一句保留节点，由 TransitionGroup 从下半区移到上半区；翻译组仍占满整条轨道。 */
 .lines {
+  position: relative;
   width: 100%;
   height: 100%;
+}
+.lyric-row {
+  position: absolute;
+  top: 0;
+  width: 100%;
+  height: 50%;
   display: flex;
   flex-direction: column;
   justify-content: space-evenly;
 }
+.lyric-row.preview {
+  top: 50%;
+}
+.lyric-row.attached,
+.lyric-row.single {
+  height: 100%;
+}
+.taskbar-lines-move,
 .taskbar-lines-enter-active,
 .taskbar-lines-leave-active {
   transition:
@@ -732,8 +797,6 @@ body,
     opacity 0.5s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .taskbar-lines-leave-active {
-  position: absolute;
-  inset: 0;
   pointer-events: none;
 }
 .taskbar-lines-enter-from {
@@ -921,6 +984,9 @@ button:focus-visible {
   .secondary {
     display: none;
   }
+  .lyric-row {
+    height: 100%;
+  }
   .primary {
     font-size: min(var(--font-size), max(11px, calc(100vh - 16px)));
   }
@@ -936,6 +1002,7 @@ button:focus-visible {
   .song-info,
   .controls,
   .controls button,
+  .taskbar-lines-move,
   .taskbar-lines-enter-active,
   .taskbar-lines-leave-active {
     transition: none;

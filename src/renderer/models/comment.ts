@@ -8,6 +8,24 @@ export interface CommentBadgeChip {
   kind: string;
 }
 
+/** 评论附带图片 */
+export interface CommentImage {
+  url: string;
+  width?: number;
+  height?: number;
+  label?: string;
+  mark?: number;
+}
+
+/** 发送评论时提交的图片条目 */
+export interface CommentImageUpload {
+  url: string;
+  width?: number;
+  height?: number;
+  mark?: number;
+  scalable?: boolean;
+}
+
 export interface Comment {
   id: string | number;
   userName: string;
@@ -30,6 +48,8 @@ export interface Comment {
   badges?: CommentBadgeChip[];
   /** 达人 / 演唱者角标 URL（vinfo9.pic），叠在头像右下角 */
   talentIcon?: string;
+  /** 评论图片（图片评论或带图评论） */
+  images?: CommentImage[];
   raw?: Record<string, unknown>;
   specialId?: string;
   specialChildId?: string;

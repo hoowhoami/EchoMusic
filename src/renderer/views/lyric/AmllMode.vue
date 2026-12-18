@@ -26,6 +26,8 @@ import { buildAmllLyricLines } from './amll/convertLyrics';
 import { buildAmllHostStyle } from './amll/hostStyle';
 import { afterPaint } from '@/utils/afterPaint';
 import LyricScroller from './LyricScroller.vue';
+import './coverInteraction.css';
+import { useCoverInteraction } from './composables/useCoverInteraction';
 
 const props = defineProps<{
   /** 动态壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
@@ -40,6 +42,15 @@ const { settings } = useLyricSkin<LyricSkinConfigAmll>(
   HOST_SKIN_KEYS.amll,
   LYRIC_SKIN_AMLL_DEFAULTS,
 );
+
+const {
+  coverSurfaceRef,
+  handleCoverPointerEnter,
+  handleCoverPointerMove,
+  handleCoverPointerDown,
+  handleCoverPointerUp,
+  resetCoverPressure,
+} = useCoverInteraction();
 
 // 与 LyricScroller 共用的全局歌词过滤配置
 const lyricFilterConfig = computed(() => ({
@@ -413,17 +424,28 @@ const playerAreaStyle = computed(() => ({
   <div class="amll-mode">
     <!-- 左侧：封面 + 歌曲信息（复刻 Apple Music 歌词页结构） -->
     <section class="amll-side">
-      <div class="amll-cover-wrapper" data-lyric-cover>
-        <DynamicAlbumCover
-          :enabled="settings.dynamicAlbumCover"
-          :url="currentTrack?.coverUrl"
-          :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
-          :album-id="currentTrack?.albumId"
-          :active="playerStore.isPlaying"
-          :size="800"
-          :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
-          class="amll-cover-img"
-        />
+      <div
+        class="amll-cover-wrapper"
+        data-lyric-cover
+        @pointerenter="handleCoverPointerEnter"
+        @pointermove="handleCoverPointerMove"
+        @pointerdown="handleCoverPointerDown"
+        @pointerup="handleCoverPointerUp"
+        @pointerleave="resetCoverPressure"
+        @pointercancel="resetCoverPressure"
+      >
+        <div ref="coverSurfaceRef" class="amll-cover-surface lyric-cover-surface">
+          <DynamicAlbumCover
+            :enabled="settings.dynamicAlbumCover"
+            :url="currentTrack?.coverUrl"
+            :album-audio-id="currentTrack?.albumAudioId || currentTrack?.mixSongId"
+            :album-id="currentTrack?.albumId"
+            :active="playerStore.isPlaying"
+            :size="800"
+            :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
+            class="amll-cover-img"
+          />
+        </div>
       </div>
       <div class="amll-song-info">
         <h1 class="amll-song-title">{{ currentTrack?.name || '未在播放' }}</h1>
@@ -472,8 +494,6 @@ const playerAreaStyle = computed(() => ({
   width: clamp(220px, 80%, 380px);
   aspect-ratio: 1;
   border-radius: var(--radius-media);
-  overflow: hidden;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
 }
 
 .amll-cover-img {

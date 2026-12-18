@@ -21,7 +21,11 @@ import type {
   NowPlayingSnapshotPatch,
 } from '../../shared/nowPlaying';
 import { isNowPlayingCommand } from '../../shared/nowPlaying';
-import { getLyricLinesIdentity, normalizeLyricLinePayload } from '../../shared/lyrics';
+import {
+  extractStaticLyricLines,
+  getLyricLinesIdentity,
+  normalizeLyricLinePayload,
+} from '../../shared/lyrics';
 import type { ShortcutCommand } from '../../shared/shortcuts';
 import { portraitLyricCollapsed } from '@/views/lyric/portraitCollapseState';
 import { normalizeGlobalLyricOffsetMs } from '../../shared/lyricOffset';
@@ -174,6 +178,7 @@ export const initNowPlayingSync = async () => {
     displayRevision,
     currentIndex,
     loadedHash,
+    rawLyric,
     currentTimeOffset,
     wantTranslation,
     wantRomanization,
@@ -197,15 +202,25 @@ export const initNowPlayingSync = async () => {
 
   const buildLyricPayload = (includeLines: boolean) => {
     const playback = buildPlaybackPayload();
-    const trackId = playback?.lyricHash || playback?.trackId || null;
+    // 歌词快照的 trackId 必须与 lines 属于同一首：切歌瞬间播放状态可能先于歌词更新，
+    // 直接取播放状态的曲目标识会把上一首的行数组挂到新 trackId 下，镜像窗口据此
+    // 重建歌词、甚至在标题已换新歌时短暂显示旧歌词。优先沿用歌词 store 正在持有的曲目。
+    const trackId = loadedHash.value || playback?.lyricHash || playback?.trackId || null;
+    const ownsLines = Boolean(trackId) && loadedHash.value === trackId;
     const activeLines =
-      includeLines && trackId && loadedHash.value === trackId
-        ? displayLines.value.map(normalizeLinePayload)
+      includeLines && ownsLines ? displayLines.value.map(normalizeLinePayload) : [];
+    // 纯文本歌词（没有可播放的时间轴行）在歌词页靠静态兜底显示，而镜像窗口不解析原始文本，
+    // 只能靠这份行数组还原，否则壁纸里就是空白。与 lines 一样只在行变化的那次随快照走，
+    // 进度快照不带该字段时主进程沿用上一条。按原始时间轴判断，避免 OpenCC 异步转换时
+    // displayLines 暂时为空而把带时间轴歌词当成静态文本。
+    const activeStaticLines =
+      includeLines && ownsLines && lyricStore.lines.length === 0
+        ? extractStaticLyricLines(rawLyric.value)
         : [];
     return {
       trackId,
       revision: lyricRevision,
-      ...(includeLines ? { lines: activeLines } : {}),
+      ...(includeLines ? { lines: activeLines, staticLines: activeStaticLines } : {}),
       currentIndex: currentIndex.value,
       timeOffset: currentTimeOffset.value,
       // 偏移的两份来源各送各的：镜像窗口只需要事实，不需要替主窗口做减法。
@@ -250,6 +265,9 @@ export const initNowPlayingSync = async () => {
       displayLines.value.length,
       displayRevision.value,
       loadedHash.value,
+      // 静态兜底行取自 rawLyric：文本变了就要抬 revision，否则镜像窗口收不到新行。
+      // 只取长度做签名：正文变化必然同时带来行引用变化，这里兜住的是极端情况。
+      rawLyric.value.length,
       nextLyricBody.wantTranslation,
       nextLyricBody.wantRomanization,
       nextLyricBody.textConversionMode,
@@ -382,6 +400,7 @@ export const initNowPlayingSync = async () => {
         displayLines,
         displayRevision,
         loadedHash,
+        rawLyric,
         wantTranslation,
         wantRomanization,
         hasTranslation,

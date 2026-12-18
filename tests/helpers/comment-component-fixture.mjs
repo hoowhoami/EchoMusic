@@ -96,6 +96,10 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     sendComment: async (...args) => {
       calls.push(['send', ...args]);
     },
+    uploadCommentImage: async (...args) => {
+      calls.push(['upload', ...args]);
+      return 'https://cmtimgbssdl.kugou.com/uploaded.jpg';
+    },
     sendFloorComment: async (...args) => {
       calls.push(['reply', ...args]);
     },
@@ -127,16 +131,30 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     '@/utils/composerKeyboard': keyboard,
 
     '@/utils/commentRelations': relations,
+    '@/composables/useCommentImageMenu': {
+      copyCommentImage: async () => true,
+      copyCommentTextAndImage: async () => true,
+    },
+    '@/utils/commentImages': {
+      COMMENT_IMAGE_MAX_COUNT: 9,
+      prepareCommentImage: async () => {
+        throw new Error('unexpected image prepare');
+      },
+    },
     '@/utils/mappers': { mapCommentItem: (value) => value },
     '@/utils/commentVipCache': { enrichCommentsWithYoungVip: (rows) => vip(rows) },
     '@/stores/user': { useUserStore: () => user },
     '@/stores/toast': {
       useToastStore: () =>
         Object.fromEntries(
-          ['show', 'loadFailed', 'actionCompleted', 'warning'].map((name) => [
-            name,
-            (...args) => notices.push([name, ...args]),
-          ]),
+          [
+            'show',
+            'loadFailed',
+            'actionCompleted',
+            'actionSucceeded',
+            'actionFailed',
+            'warning',
+          ].map((name) => [name, (...args) => notices.push([name, ...args])]),
         ),
     },
     '@/stores/setting': {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onScopeDispose, ref, watch } from 'vue';
+import { computed, onScopeDispose, ref, watch } from 'vue';
 import type { ComponentPublicInstance } from 'vue';
 import { useVModel } from '@vueuse/core';
 import Drawer from '@/components/ui/Drawer.vue';
@@ -7,13 +7,18 @@ import DrawerHeader from '@/components/ui/DrawerHeader.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import CommentComposer from '@/components/music/CommentComposer.vue';
 import CommentList from '@/components/music/CommentList.vue';
+import CustomTabBar from '@/components/ui/CustomTabBar.vue';
 import { useComments, type CommentResourceType } from '@/composables/useComments';
+import type { MusicCommentOrder } from '@/api/comment';
+import { iconClock, iconFlame } from '@/icons';
 
 interface Props {
   open?: boolean;
   resourceId: string;
   resourceType?: CommentResourceType;
   mixSongId?: string;
+  /** 歌曲 hash，用于热度/时间排行接口 */
+  hash?: string;
   title?: string;
 }
 
@@ -35,10 +40,14 @@ const setScrollRef = (target: Element | ComponentPublicInstance | null) => {
   scrollRef.value = target instanceof HTMLElement ? target : null;
 };
 
+const commentOrderValues: MusicCommentOrder[] = ['all', 'hot', 'new'];
+
 const {
   isLoadingComments,
   comments,
   hasMore,
+  commentOrder,
+  setCommentOrder,
   singerComments,
   showCommentsEnd,
   fetchComments,
@@ -50,6 +59,15 @@ const {
   resourceId: props.resourceId,
   resourceType: props.resourceType,
   mixSongId: props.mixSongId,
+  hash: props.hash,
+});
+
+const commentOrderIndex = computed({
+  get: () => commentOrderValues.indexOf(commentOrder.value),
+  set: (value: number) => {
+    const order = commentOrderValues[value];
+    if (order) setCommentOrder(order);
+  },
 });
 
 const handleScroll = () => {
@@ -62,7 +80,8 @@ const handleScroll = () => {
   }
 };
 
-const resourceKey = () => `${props.resourceType}:${props.resourceId}:${props.mixSongId ?? ''}`;
+const resourceKey = () =>
+  `${props.resourceType}:${props.resourceId}:${props.mixSongId ?? ''}:${props.hash ?? ''}`;
 
 // A lazy-mounted drawer may already be open. Handle visibility and resource
 // together so the initial load runs and simultaneous prop changes fetch once.
@@ -73,6 +92,7 @@ watch(
       resourceId: props.resourceId,
       resourceType: props.resourceType,
       mixSongId: props.mixSongId,
+      hash: props.hash,
     });
     if (!isOpen) {
       stop();
@@ -115,6 +135,23 @@ onScopeDispose(stop);
       @scroll="handleScroll"
     >
       <div class="comment-drawer-body">
+        <CustomTabBar
+          v-if="resourceType === 'music'"
+          v-model="commentOrderIndex"
+          class="comment-drawer-order-tabs"
+          size="sm"
+          :tabs="['全部评论', '热度', '时间']"
+          ariaLabel="评论顺序"
+        >
+          <template #tab="{ label, index }">
+            <span class="comment-drawer-order-label">
+              <Icon v-if="index === 1" :icon="iconFlame" width="12" height="12" />
+              <Icon v-else-if="index === 2" :icon="iconClock" width="12" height="12" />
+              {{ label }}
+            </span>
+          </template>
+        </CustomTabBar>
+
         <div v-if="singerComments.length" class="comment-drawer-section">歌手说</div>
         <CommentList
           :resource-id="resourceId"
@@ -221,6 +258,22 @@ onScopeDispose(stop);
 
 .comment-drawer-body {
   padding: 12px 16px 24px;
+}
+
+.comment-drawer-order-tabs {
+  width: 100%;
+  margin-bottom: 4px;
+}
+
+.comment-drawer-order-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 抽屉内评论文字缩小 */

@@ -1,6 +1,7 @@
 import { useLyricStore } from '@/stores/lyric';
 import { usePlayerStore } from '@/stores/player';
 import { logger } from '@/utils/logger';
+import { isWallpaperSurface } from '@/utils/windowSurface';
 
 /**
  * 刷新当前播放状态
@@ -8,6 +9,11 @@ import { logger } from '@/utils/logger';
  */
 export const refreshCurrentPlaybackState = () => {
   try {
+    // 壁纸窗口是只读镜像：歌词、播放状态都来自主窗口快照，插件刷新时不能在壁纸里
+    // 再拉一次歌词——否则会在壁纸进程留下一份独立解析的 rawLyric，切到无歌词歌曲时
+    // 歌词为空、静态兜底却拿旧的 rawLyric 当歌词显示出来。
+    if (isWallpaperSurface()) return;
+
     const playerStore = usePlayerStore();
     const lyricStore = useLyricStore();
 

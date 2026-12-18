@@ -98,6 +98,12 @@ export interface NowPlayingLyricPayload {
   trackId: string | null;
   revision: number;
   lines: LyricLinePayload[];
+  /**
+   * 纯文本歌词（无时间轴，例如内嵌文本歌词）的静态兜底行，与 lines 同属 trackId。
+   * 壁纸等镜像窗口不自己解析原始文本（那会把上一首的残留当成当前歌词），
+   * 只能靠这里下发的行还原静态兜底；有带时间轴的歌词时恒为空数组。
+   */
+  staticLines?: string[];
   currentIndex: number;
   timeOffset: number;
   /**
@@ -178,6 +184,7 @@ export const DEFAULT_NOW_PLAYING_LYRIC: NowPlayingLyricPayload = {
   trackId: null,
   revision: 0,
   lines: [],
+  staticLines: [],
   currentIndex: -1,
   timeOffset: 0,
   trackTimeOffset: 0,

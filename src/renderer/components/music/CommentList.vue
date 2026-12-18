@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue';
 import { iconMessageCircle, iconThumbsUp, iconChevronUp, iconTrash } from '@/icons';
-import type { Comment } from '@/models/comment';
+import type { Comment, CommentImage } from '@/models/comment';
 import type { CommentResourceType } from '@/composables/useComments';
 import FloorReplyComposer from './FloorReplyComposer.vue';
+import CommentImageGrid from './CommentImageGrid.vue';
+import CommentImagePreview from './CommentImagePreview.vue';
+import ContextMenuPanel from './ContextMenuPanel.vue';
+import { copyCommentImage, copyCommentTextAndImage } from '@/composables/useCommentImageMenu';
 import Button from '@/components/ui/Button.vue';
 import Skeleton from '@/components/ui/Skeleton.vue';
 import Popconfirm from '@/components/ui/Popconfirm.vue';
@@ -105,6 +109,94 @@ const userStore = useUserStore();
 const replyBusy = ref(false);
 const replyRoot = ref<Comment | null>(null);
 const replyTarget = ref<Comment | null>(null);
+const imagePreviewOpen = ref(false);
+const imagePreviewImages = ref<CommentImage[]>([]);
+const imagePreviewStartIndex = ref(0);
+const textMenuOpen = ref(false);
+const textMenuX = ref(0);
+const textMenuY = ref(0);
+const textMenuText = ref('');
+const textMenuImage = ref<CommentImage | null>(null);
+
+const selectedTextWithin = (element: HTMLElement) => {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return '';
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return '';
+  const range = selection.getRangeAt(0);
+  if (!element.contains(range.commonAncestorContainer)) return '';
+  return selection.toString().trim();
+};
+
+const openTextMenu = (event: MouseEvent, comment: Comment) => {
+  const element = event.currentTarget as HTMLElement | null;
+  if (!element || typeof element.contains !== 'function') return;
+  event.preventDefault();
+  const selected = selectedTextWithin(element);
+  const text = selected || String(comment.content ?? '').trim();
+  // 有选区时只提供复制选中文字；无选区且评论带图时额外提供复制图片
+  const image = selected ? null : (comment.images?.[0] ?? null);
+  if (!text && !image) return;
+  textMenuText.value = text;
+  textMenuImage.value = image;
+  textMenuX.value = event.clientX;
+  textMenuY.value = event.clientY;
+  textMenuOpen.value = true;
+};
+const closeTextMenu = () => {
+  textMenuOpen.value = false;
+};
+
+const copyTextToClipboard = async (text: string) => {
+  const copy = window.electron?.share?.copy;
+  if (copy) {
+    try {
+      return await copy(text);
+    } catch {
+      // 继续尝试 Web Clipboard
+    }
+  }
+  try {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return false;
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const copyTextFromMenu = async () => {
+  const text = textMenuText.value;
+  closeTextMenu();
+  if (!text) return;
+  if (await copyTextToClipboard(text)) toastStore.actionSucceeded('复制文字');
+  else toastStore.actionFailed('复制文字');
+};
+
+const copyTextAndImageFromMenu = async () => {
+  const text = textMenuText.value;
+  const image = textMenuImage.value;
+  closeTextMenu();
+  if (!text || !image?.url) return;
+  if (await copyCommentTextAndImage(text, image.url)) {
+    toastStore.actionSucceeded('复制文字和图片');
+  } else {
+    toastStore.actionFailed('复制文字和图片');
+  }
+};
+
+const copyImageFromTextMenu = async () => {
+  const image = textMenuImage.value;
+  closeTextMenu();
+  if (!image?.url) return;
+  if (await copyCommentImage(image.url)) toastStore.actionSucceeded('复制图片');
+  else toastStore.actionFailed('复制图片');
+};
+
+const openImagePreview = (images: CommentImage[], index: number) => {
+  imagePreviewImages.value = images;
+  imagePreviewStartIndex.value = index;
+  imagePreviewOpen.value = true;
+};
 const deletingCommentIds = reactive<Set<string | number>>(new Set());
 const DELETE_REFRESH_DELAY_MS = 450;
 function startReply(root: Comment, target = root) {
@@ -239,6 +331,11 @@ const invalidate = () => {
   replyRoot.value = null;
   replyTarget.value = null;
   replyBusy.value = false;
+  imagePreviewOpen.value = false;
+  imagePreviewImages.value = [];
+  textMenuOpen.value = false;
+  textMenuText.value = '';
+  textMenuImage.value = null;
   refreshTimers.forEach((timer) => window.clearTimeout(timer));
   refreshTimers.clear();
 };
@@ -530,7 +627,7 @@ const handleDeleteComment = async (comment: Comment) => {
           </div>
 
           <div v-if="quote" class="comment-time">回复 {{ quote.userName }}</div>
-          <div class="comment-content">
+          <div class="comment-content" @contextmenu="openTextMenu($event, comment)">
             <template v-if="needsTruncate(body) && !isContentExpanded(comment.id)">
               {{ body.slice(0, 120) }}...<button
                 type="button"
@@ -552,6 +649,12 @@ const handleDeleteComment = async (comment: Comment) => {
               </button>
             </template>
           </div>
+
+          <CommentImageGrid
+            v-if="comment.images?.length"
+            :images="comment.images"
+            @preview="(index) => openImagePreview(comment.images ?? [], index)"
+          />
 
           <blockquote v-if="quote" class="comment-floor-quote">
             <span class="comment-floor-quote-author">{{ quote.userName }}：</span
@@ -663,7 +766,7 @@ const handleDeleteComment = async (comment: Comment) => {
                   >
                   <span v-if="quote" class="comment-floor-reply-to">回复 {{ quote.userName }}</span>
                 </div>
-                <div class="comment-floor-reply-content">
+                <div class="comment-floor-reply-content" @contextmenu="openTextMenu($event, reply)">
                   <template v-if="needsTruncate(body) && !isContentExpanded(reply.id)"
                     >{{ body.slice(0, 120) }}...<button
                       type="button"
@@ -689,6 +792,12 @@ const handleDeleteComment = async (comment: Comment) => {
                   <span class="comment-floor-quote-author">{{ quote.userName }}：</span
                   >{{ quote.content }}
                 </blockquote>
+                <CommentImageGrid
+                  v-if="reply.images?.length"
+                  :images="reply.images"
+                  compact
+                  @preview="(index) => openImagePreview(reply.images ?? [], index)"
+                />
                 <div class="comment-floor-reply-footer">
                   <span class="comment-floor-reply-time">
                     {{ reply.time
@@ -783,6 +892,46 @@ const handleDeleteComment = async (comment: Comment) => {
         </div>
       </div>
     </div>
+    <CommentImagePreview
+      v-model:open="imagePreviewOpen"
+      :images="imagePreviewImages"
+      :start-index="imagePreviewStartIndex"
+    />
+    <ContextMenuPanel
+      :open="textMenuOpen"
+      :x="textMenuX"
+      :y="textMenuY"
+      :z-index="9990"
+      @close="closeTextMenu"
+    >
+      <button
+        v-if="textMenuText"
+        type="button"
+        class="song-context-item"
+        role="menuitem"
+        @click="copyTextFromMenu"
+      >
+        复制文字
+      </button>
+      <button
+        v-if="textMenuImage && textMenuText"
+        type="button"
+        class="song-context-item"
+        role="menuitem"
+        @click="copyTextAndImageFromMenu"
+      >
+        复制文字和图片
+      </button>
+      <button
+        v-if="textMenuImage && !textMenuText"
+        type="button"
+        class="song-context-item"
+        role="menuitem"
+        @click="copyImageFromTextMenu"
+      >
+        复制图片
+      </button>
+    </ContextMenuPanel>
   </div>
 </template>
 

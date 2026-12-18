@@ -1,4 +1,4 @@
-import { clipboard, nativeImage, screen, BrowserWindow, type NativeImage } from 'electron';
+import { clipboard, nativeImage, net, screen, BrowserWindow, type NativeImage } from 'electron';
 import type { ShareCaptureRect } from '../../shared/share';
 import { ipcRegistry } from './registry';
 
@@ -47,9 +47,113 @@ const createImageMatcher = (expected: NativeImage) => {
 const CLIPBOARD_WRITE_ATTEMPTS = 4;
 const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
 const MAX_IMAGE_DATA_URL_LENGTH = 32 * 1024 * 1024;
+const MAX_REMOTE_IMAGE_BYTES = 32 * 1024 * 1024;
+const REMOTE_IMAGE_TIMEOUT_MS = 15000;
 const MAX_IMAGE_SIDE = 8192;
 const MAX_IMAGE_PIXELS = 16 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** 评论图片只允许从酷狗图片域名抓取，避免复制接口被当作任意网络请求通道。 */
+const isAllowedImageHost = (hostname: string) => {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'kugou.com' ||
+    host.endsWith('.kugou.com') ||
+    host === 'kgimg.com' ||
+    host.endsWith('.kgimg.com')
+  );
+};
+
+const escapeClipboardHtml = (value: string) =>
+  value.replace(/[&<>"']/g, (character) => {
+    switch (character) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      default:
+        return '&#39;';
+    }
+  });
+
+/** 抓取并解码远程评论图片；失败返回 null，不向渲染层抛异常。 */
+const loadRemoteCommentImage = async (imageUrl: unknown): Promise<NativeImage | null> => {
+  if (typeof imageUrl !== 'string' || imageUrl.length > 4096) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(imageUrl);
+  } catch {
+    return null;
+  }
+  if (
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+    !isAllowedImageHost(parsed.hostname)
+  ) {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REMOTE_IMAGE_TIMEOUT_MS);
+  try {
+    const response = await net.fetch(parsed.toString(), {
+      signal: controller.signal,
+      redirect: 'follow',
+    });
+    if (!response.ok) return null;
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+      return null;
+    }
+    const contentLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > MAX_REMOTE_IMAGE_BYTES) return null;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length === 0 || bytes.length > MAX_REMOTE_IMAGE_BYTES) return null;
+    const image = nativeImage.createFromBuffer(bytes);
+    if (image.isEmpty()) return null;
+    const size = image.getSize();
+    if (
+      size.width <= 0 ||
+      size.height <= 0 ||
+      size.width > MAX_IMAGE_SIDE ||
+      size.height > MAX_IMAGE_SIDE ||
+      size.width * size.height > MAX_IMAGE_PIXELS
+    ) {
+      return null;
+    }
+    return image;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
+ * 混合内容包含大段 HTML（内嵌图片 dataURL），复用图片写入的重试与回读策略：
+ * 仅当纯文本与 HTML 都能回读一致时才认为写入成功。
+ */
+const writeClipboardMixedVerified = async (text: string, html: string) => {
+  for (let attempt = 0; attempt < CLIPBOARD_WRITE_ATTEMPTS; attempt += 1) {
+    try {
+      clipboard.write({ text, html });
+    } catch {
+      // 与图片复制一致：写入失败继续重试
+    }
+    try {
+      if (clipboard.readText() === text && clipboard.readHTML().includes('<img')) return true;
+    } catch {
+      // 剪贴板被占用时读取可能抛错，按本次未确认处理
+    }
+    if (attempt < CLIPBOARD_WRITE_ATTEMPTS - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
+    }
+  }
+  return false;
+};
 
 /**
  * Windows 上剪贴板被其它进程短暂占用时，clipboard.writeImage 会静默失败且不抛错。
@@ -148,6 +252,47 @@ export const registerShareHandlers = (getMainWindow: () => BrowserWindow | null)
         // 解码或图像读取失败时不写入剪贴板，也不向调用方抛出异常。
         return false;
       }
+    },
+  );
+  ipcRegistry.registerHandler(
+    'share:copy-image-url-to-clipboard',
+    async (event, imageUrl: unknown): Promise<boolean> => {
+      const mainWindow = getMainWindow();
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        return false;
+      }
+      const image = await loadRemoteCommentImage(imageUrl);
+      if (!image) return false;
+      return await writeClipboardImageVerified(image);
+    },
+  );
+  ipcRegistry.registerHandler(
+    'share:copy-comment-content-to-clipboard',
+    async (event, payload: unknown): Promise<boolean> => {
+      const mainWindow = getMainWindow();
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        return false;
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+      const record = payload as { text?: unknown; imageUrl?: unknown };
+      const text = typeof record.text === 'string' ? record.text.trim() : '';
+      if (!text || text.length > 1000) return false;
+      const image = await loadRemoteCommentImage(record.imageUrl);
+      if (!image) return false;
+      const dataUrl = image.toDataURL();
+      if (!dataUrl.startsWith(PNG_DATA_URL_PREFIX) || dataUrl.length > MAX_IMAGE_DATA_URL_LENGTH) {
+        return false;
+      }
+      const html = `<div style="white-space:pre-wrap">${escapeClipboardHtml(text).replace(/\n/g, '<br>')}</div><div><img src="${dataUrl}" alt="评论图片" /></div>`;
+      return await writeClipboardMixedVerified(text, html);
     },
   );
   ipcRegistry.registerHandler(

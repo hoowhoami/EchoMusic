@@ -1,6 +1,6 @@
 # 插件系统
 
-EchoMusic 支持在线插件源和本地插件。插件可以注册页面、侧边栏入口、设置面板、播放器按钮、歌曲菜单、快捷键和后台任务，也可以接入音源、自定义曲目收藏、歌词、实时频谱、独立浮窗、本地文件、SQLite、网络请求、TCP 设备服务、本地 HTTP / WebSocket 服务与备份恢复。
+EchoMusic 支持在线插件源和本地插件。插件可以注册页面、侧边栏入口、设置面板、播放器按钮、歌曲菜单、快捷键和后台任务，也可以接入音源、自定义曲目收藏、歌词、实时频谱、触控板原始输入、独立浮窗、本地文件、SQLite、网络请求、TCP 设备服务、本地 HTTP / WebSocket 服务与备份恢复。
 
 声明 `favorites` 与 `audioSource` 能力的插件可通过 `ctx.player.favorites.registerProvider()` 让自定义曲目接入宿主红心：收藏数据仍由插件存储，宿主负责播放栏、歌词页、Mini、任务栏与 nowPlaying 快照的状态同步和操作反馈。
 
@@ -31,6 +31,23 @@ ctx.events.on('favoritechange', (snapshot) => {
 
 旧版本已持久化的插件队列曲目没有 `pluginSource`，重新入队后才会接入插件收藏。
 
+插件可以通过 `ctx.lyrics.registerCandidateProvider(id, { source, list, load })` 向「选择歌词」添加多个版本。需声明 `lyrics` capability，仅主窗口运行时生效。默认只提供候选，不改变智能推荐。打开列表时 `list({ hash, track, duration, request })` 返回带稳定 `id`（`[A-Za-z0-9_.-]`，最长 128）和显示标题 `title` 的数组，可选 `wordTimed` / `scrollable` 布尔提示，最多 64 项且不得携带正文；任一项不合法时整份作废。选中时 `load({ hash, track, candidateId, request })` 返回歌词文本或 `{ content }`。版本列在宿主候选之后，从不被隐式选中，预览时才读取。用户应用后，宿主按曲目、插件、提供方和版本 ID 记住选择；之后播放该曲目时会重新 `list` 确认版本仍在再 `load`，版本不可用时提示并保留选择，不会回退到其它歌词，点击「恢复智能推荐」即可解除。`request.signal` 在超时（单次回调 2.5 秒）、切歌或宿主改用其它歌词、关闭弹窗、切换预览版本、插件停用或重新注册同 id 提供方时中止，弹窗预览、恢复已选版本与自动匹配三条路径一致。回调上下文中的 `preserveCurrent` 表示宿主是否在读取期间保留当前显示的歌词，仅供参考。
+
+例如在线播放时，插件可在用户授权的本地目录中匹配「歌手 - 歌名.lrc」和同名逐字歌词，预览时才读文件，文件访问另需 `localFiles` 能力。注册时显式设置 `automatic: true` 才会让首个版本按 `order` 与 `registerResolver` 一起参与自动匹配：参与自动匹配的提供方会同时开始 `list` + `load`，两步合计 2.5 秒预算，宿主按 `order` 取第一份有效歌词，其余在途读取随即中止，不会逐家串行拖慢在线兜底。原有 `registerResolver` 仍用于直接返回单份歌词。
+
+```js
+ctx.lyrics.registerCandidateProvider('local', {
+  source: '本地歌词',
+  order: 5,
+  list: async ({ track, request }) => {
+    const files = await findLyricFiles(`${track.artist} - ${track.title}`, request.signal);
+    return files.map((file) => ({ id: file.ext, title: file.name, wordTimed: file.ext === 'krc' }));
+  },
+  load: ({ track, candidateId, request }) =>
+    readLyricFile(`${track.artist} - ${track.title}.${candidateId}`, request.signal),
+});
+```
+
 插件还可以提供完整播放页歌词界面。在「设置 → 歌词设置 → 播放页 → 歌词页界面」或歌词页设置中选择；注册不会自动替换当前选择。插件可保留原生歌词页标题栏（并非主窗口搜索导航栏），或自行绘制整个歌词页。切歌、音量、收藏、播放模式、队列以及歌词、音质、音效、评论、添加歌单等操作仍复用宿主能力。插件不可用或渲染失败时切回封面皮肤；设置中的选择会一并重置，需要重新选中该皮肤才会重试。可运行示例见 [歌词页替换示例](../examples/lyrics-page-plugin/README.md)。
 
 ## 安装与安全
@@ -44,6 +61,18 @@ ctx.events.on('favoritechange', (snapshot) => {
 - TCP 支持连接生命周期及单次 read/write/end 的 `AbortSignal`（进行中取消会中止整条连接）、排空发送队列后保留读取能力的 `end()`，以及连接选项 `keepAlive` / `keepAliveInitialDelayMs`。keepalive 默认关闭；end 沿用写入超时。接口定义见 `src/shared/pluginTcp.ts`，用法见下方 TCP 网络 API 文档。
 - 宿主在内存中维护插件清单、启用状态和安全模式，业务 API 的权限检查不会扫描插件目录。启动和刷新插件列表时异步读取清单；安装、更新、卸载及备份恢复/回滚会自动失效并重建对应记录。直接编辑清单或替换插件目录后，需要刷新插件列表或重启应用；失效期间不允许用旧记录继续申请能力。
 - 声明 `backups` 能力的插件可以通过 `ctx.backups` 创建、检查和恢复备份，也可以用 `registerProvider()` 将插件提供的存储位置接入主程序“备份与恢复”界面；创建与恢复均需用户在宿主确认框中授权，备份内容本身不加密。
+- 声明 `nativeTouchpad` 能力的插件可以通过 `ctx.input.touchpad` 读取 Windows 精确式触控板的原始触点（主窗口与插件浮窗均可用）。未声明时 `getStatus()` / `subscribe()` 直接抛错，主进程订阅时还会再核对安全模式、启用状态、兼容性和能力声明。数据来自 Raw Input，绕过 Chromium 触控板滚动的轴向锁定，能拿到斜向与细微位移；只读不拦截，系统手势与页面滚动照常。只在订阅所属窗口处于焦点时推送，失焦、窗口隐藏或插件停用时补发一帧空触点结束手势；最后一个订阅退出即停止读取设备。帧结构见 `src/shared/touchpad.ts`：坐标归一化到 0..1，附带触点 ID、接触位、防误触位与触控板物理尺寸（毫米，描述符提供时）。抬手以最后一帧中 `tip: false` 的触点标记，设备之后通常直接停报、不发空帧，手势结束应按「没有 `tip` 为真的触点」判断。非 Windows 平台、未接精确式触控板或原生模块缺失时订阅经 `onError` 回报原因，插件应回退到 wheel / pointer 事件。
+
+```js
+const stop = ctx.input.touchpad.subscribe(
+  (frame) => {
+    const fingers = frame.contacts.filter((contact) => contact.tip && contact.confident);
+    if (fingers.length === 2) panBy(centroidDelta(fingers, frame));
+    else endGesture();
+  },
+  { onError: (reason) => useWheelFallback(reason) },
+);
+```
 - IPC 通道 `system:get-boot-info` 有意对所有渲染层（含插件窗口）开放，无发送方限制；返回系统运行秒数、开机时刻以及开机自启识别字段（`autoStartArgSupported`、`autoStarted`），不含机器名、用户名、路径等本机信息。字段语义见 [系统启动信息契约](system-boot-info.md)。
 
 ## 壁纸帧率契约

@@ -1,4 +1,5 @@
 import { legacySurfaceVariables } from '@/plugins/runtime/theme';
+import { isWallpaperSurface } from '@/utils/windowSurface';
 import { DEFAULT_THEME_ACCENT } from '../../shared/themePalette';
 import { defineStore } from 'pinia';
 import {
@@ -434,7 +435,11 @@ export const useThemeStore = defineStore('appearance', {
       body.classList.toggle('accent-gradient-disabled', !enabled);
       body.classList.toggle('cover-atmosphere-enabled', atmos.source === 'cover');
       // 同步模式来源；发送解析后的深浅色会反过来锁定 matchMedia，破坏跟随系统。
-      window.electron?.ipcRenderer?.send('update-theme', this.nativeThemeSource);
+      // 壁纸是只读镜像窗口，主题偏好可能滞后于主窗口；它若回发 update-theme 会把
+      // 主进程的 nativeTheme 拽回旧模式，与主窗口互相覆盖导致整窗深浅色持续闪烁。
+      if (!isWallpaperSurface()) {
+        window.electron?.ipcRenderer?.send('update-theme', this.nativeThemeSource);
+      }
     },
     async refreshFromCover(coverUrl: CoverColorSource) {
       return this.refreshCoverColor(coverUrl);

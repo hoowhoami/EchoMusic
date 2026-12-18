@@ -232,6 +232,30 @@ test('adaptive mode releases a native dark override and continues following OS c
     window.electron.ipcRenderer.send = oldSend;
   }
 });
+test('wallpaper mirror window never publishes update-theme to the main process', () => {
+  const oldSend = window.electron.ipcRenderer.send;
+  const oldLocation = window.location;
+  const messages = [];
+  window.electron.ipcRenderer.send = (channel, source) => {
+    if (channel === 'update-theme') messages.push(source);
+  };
+  try {
+    window.location = { hash: '#/wallpaper' };
+    const s = store();
+    s.updateGeneralPreferences({ mode: 'dark' });
+    s.applyCurrent();
+    assert.deepEqual(messages, [], '壁纸窗口不能回发主题来源，避免与主窗口互相覆盖造成闪烁');
+
+    window.location = { hash: '#/main/home' };
+    s.applyCurrent();
+    assert.equal(messages.at(-1), 'dark', '主窗口仍应正常同步主题来源');
+  } finally {
+    window.electron.ipcRenderer.send = oldSend;
+    if (oldLocation === undefined) delete window.location;
+    else window.location = oldLocation;
+  }
+});
+
 test('explicit display preferences and theme defaults resolve native mode sources independently of system color', () => {
   const s = store();
   const light = register('light-variant', { defaultMode: 'light' });

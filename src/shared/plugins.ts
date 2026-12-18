@@ -907,6 +907,8 @@ export interface EchoPluginManifest {
     lyricEffects?: boolean;
     lyrics?: boolean;
     lyricsPage?: boolean;
+    /** Windows 精确式触控板原始触点（绕过系统轴向锁定，仅 EchoMusic 在前台时推送） */
+    nativeTouchpad?: boolean;
     theme?: boolean;
     process?: boolean;
     sqlite?: boolean;

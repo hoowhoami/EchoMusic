@@ -14,8 +14,10 @@ const props = withDefaults(
     scrollLockEl?: HTMLElement | null;
     /** 量不到菜单宽度时的兜底宽度。 */
     fallbackWidth?: number;
+    /** 覆盖菜单层级；评论图片等需要显示在抽屉/弹窗之上的场景使用更高层级。 */
+    zIndex?: number;
   }>(),
-  { scrollLockEl: null, fallbackWidth: 180 },
+  { scrollLockEl: null, fallbackWidth: 180, zIndex: 1200 },
 );
 
 const emit = defineEmits<{ (event: 'close'): void }>();
@@ -25,7 +27,11 @@ const MENU_BOTTOM_PADDING = 96;
 
 const menuRef = ref<HTMLElement | null>(null);
 const position = ref({ x: props.x, y: props.y });
-const menuStyle = computed(() => ({ left: `${position.value.x}px`, top: `${position.value.y}px` }));
+const menuStyle = computed(() => ({
+  left: `${position.value.x}px`,
+  top: `${position.value.y}px`,
+  zIndex: props.zIndex,
+}));
 
 const place = () => {
   const menu = menuRef.value;
@@ -156,6 +162,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   z-index: 1200;
+  /*
+   * 模态弹窗会把 document.body 的 pointer-events 设为 none（Reka 的 body 指针锁）。
+   * 菜单 Portal 到 body 后需要重新接管指针事件，否则图片预览里的右键菜单无法点击。
+   */
+  pointer-events: auto;
   overflow-y: auto;
   overscroll-behavior: contain;
   outline: none;

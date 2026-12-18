@@ -977,6 +977,84 @@ for (const kind of ['Album', 'Artist', 'Playlist']) {
   });
 }
 
+test('playlist: replaying after removing songs keeps the edited list instead of the completed loader snapshot', async (t) => {
+  const f = fixture(t, 'Playlist');
+  const first = row(1),
+    second = row(2),
+    third = row(3);
+  f.api.getPlaylistDetail = async () => ({ status: 1, data: [{ id: 'A', name: 'A', count: 3 }] });
+  f.api.getPlaylistTracks = async () => ({ status: 1, data: { info: [first, second, third] } });
+  await f.run();
+  await bounded(f.loader().waitForAll());
+  await bounded(f.view.handlePlayAll());
+  assert.equal(f.queueUpdates.length, 0);
+
+  f.view.applyRemovedPlaylistSongs([second]);
+  assert.deepEqual(
+    f.view.songs.value.map((song) => song.id),
+    ['1', '3'],
+  );
+
+  await bounded(f.view.handlePlayAll());
+  assert.equal(f.queueUpdates.length, 0);
+  assert.deepEqual(
+    f.queues.get('queue:playlist:A').songs.map((song) => song.id),
+    ['1', '3'],
+  );
+});
+
+test('playlist: songs removed while the playlist is still loading shrink the completed queue', async (t) => {
+  const f = fixture(t, 'Playlist');
+  const rest = deferred();
+  f.api.getPlaylistDetail = async () => ({
+    status: 1,
+    data: [{ id: 'A', name: 'A', count: 201 }],
+  });
+  f.api.getPlaylistTracks = async (_id, p) => (p === 1 ? page(range(200)) : rest.promise);
+  const loading = f.run();
+  await flush();
+  const playing = f.view.handlePlayAll();
+  await flush();
+
+  f.view.applyRemovedPlaylistSongs([f.view.songs.value[1], f.view.songs.value[2]]);
+  rest.resolve(page([200]));
+  await loading;
+  await bounded(playing);
+
+  assert.equal(f.queueUpdates.length, 1);
+  const ids = f.queues.get('queue:playlist:A').songs.map((song) => song.id);
+  assert.equal(ids.length, 199);
+  assert.ok(!ids.includes('1'));
+  assert.ok(!ids.includes('2'));
+  assert.ok(ids.includes('200'));
+});
+
+test('playlist: replacing a song while the playlist is still loading updates an equal-length queue', async (t) => {
+  const f = fixture(t, 'Playlist');
+  const rest = deferred();
+  f.api.getPlaylistDetail = async () => ({
+    status: 1,
+    data: [{ id: 'A', name: 'A', count: 200 }],
+  });
+  f.api.getPlaylistTracks = async (_id, p) => (p === 1 ? page(range(200)) : rest.promise);
+  const loading = f.run();
+  await flush();
+  const playing = f.view.handlePlayAll();
+  await flush();
+
+  f.view.applyRemovedPlaylistSongs([f.view.songs.value[1]]);
+  f.view.applyAddedPlaylistSongs([row(999)]);
+  rest.resolve(page([]));
+  await loading;
+  await bounded(playing);
+
+  assert.equal(f.queueUpdates.length, 1);
+  const ids = f.queues.get('queue:playlist:A').songs.map((song) => song.id);
+  assert.equal(ids.length, 200);
+  assert.equal(ids[0], '999');
+  assert.ok(!ids.includes('1'));
+});
+
 for (const kind of ['Album', 'Artist', 'Playlist']) {
   test(`${kind}: a failed later page retains the initial partial list without marking it complete`, async (t) => {
     const f = fixture(t, kind),

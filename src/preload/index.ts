@@ -66,6 +66,12 @@ import type { LogSettings } from '../shared/logging';
 import type { NetworkSettingsState, NetworkSettingsUpdateRequest } from '../shared/network';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
 import type {
+  TouchpadFrame,
+  TouchpadStatus,
+  TouchpadSubscribeResult,
+  TouchpadSubscriptionHandle,
+} from '../shared/touchpad';
+import type {
   PluginBackupCreateResult,
   PluginBackupInspectResult,
   PluginBackupRestoreResult,
@@ -330,6 +336,53 @@ const invokeWithPlainPayload = <T = unknown>(channel: string, ...args: unknown[]
   ipcRenderer.invoke(channel, ...args.map(toPlainIpcPayload)) as Promise<T>;
 
 let audioSpectrumSubscriptionSeq = 0;
+let touchpadSubscriptionSeq = 0;
+
+/** 插件原生触控板订阅：帧按订阅 id 分发，订阅失败时自动移除监听。 */
+const subscribeTouchpad = (
+  pluginId: string,
+  func: (frame: TouchpadFrame) => void,
+): TouchpadSubscriptionHandle => {
+  const subscriptionId = `touchpad-${Date.now()}-${++touchpadSubscriptionSeq}`;
+  let disposed = false;
+  const listener = (
+    _event: Electron.IpcRendererEvent,
+    frameSubscriptionId: string,
+    frame: TouchpadFrame,
+  ) => {
+    if (!disposed && frameSubscriptionId === subscriptionId) func(frame);
+  };
+  ipcRenderer.on('plugins:touchpad:frame', listener);
+  const ready = invokeWithPlainPayload<TouchpadSubscribeResult>('plugins:touchpad:subscribe', {
+    pluginId,
+    subscriptionId,
+  })
+    .catch((error: unknown) => ({
+      ok: false as const,
+      error: error instanceof Error ? error.message : String(error),
+    }))
+    .then((result) => {
+      if (!result.ok) ipcRenderer.removeListener('plugins:touchpad:frame', listener);
+      return result;
+    });
+  return {
+    ready,
+    setPaused: (paused: boolean) => {
+      if (disposed) return;
+      void invokeWithPlainPayload('plugins:touchpad:set-paused', { subscriptionId, paused }).catch(
+        () => {},
+      );
+    },
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      ipcRenderer.removeListener('plugins:touchpad:frame', listener);
+      void invokeWithPlainPayload('plugins:touchpad:unsubscribe', { subscriptionId }).catch(
+        () => {},
+      );
+    },
+  };
+};
 
 const sendWithPlainPayload = (channel: string, ...args: unknown[]) => {
   ipcRenderer.send(channel, ...args.map(toPlainIpcPayload));
@@ -406,6 +459,10 @@ contextBridge.exposeInMainWorld('electron', {
     readClipboard: () => ipcRenderer.invoke('share:read-clipboard') as Promise<string>,
     copyImageToClipboard: (dataUrl: string) =>
       ipcRenderer.invoke('share:copy-image-to-clipboard', dataUrl) as Promise<boolean>,
+    copyImageUrlToClipboard: (url: string) =>
+      ipcRenderer.invoke('share:copy-image-url-to-clipboard', url) as Promise<boolean>,
+    copyCommentContentToClipboard: (payload: { text: string; imageUrl: string }) =>
+      ipcRenderer.invoke('share:copy-comment-content-to-clipboard', payload) as Promise<boolean>,
     captureRectToClipboard: (rect: ShareCaptureRect) =>
       invokeWithPlainPayload<boolean>('share:capture-rect-to-clipboard', rect),
     onOpen: (func: (target: ShareTarget) => void) => {
@@ -1265,6 +1322,11 @@ contextBridge.exposeInMainWorld('electron', {
     resources: pluginResourcesNative,
     manageGrants: managePluginGrants,
     list: () => ipcRenderer.invoke('plugins:list') as Promise<PluginListResult>,
+    touchpad: {
+      getStatus: (pluginId: string) =>
+        ipcRenderer.invoke('plugins:touchpad:status', pluginId) as Promise<TouchpadStatus>,
+      subscribe: subscribeTouchpad,
+    },
     backups: {
       create: (
         pluginId: string,

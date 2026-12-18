@@ -12,7 +12,7 @@ import { useLyricStore, type LyricLine } from '@/stores/lyric';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingStore } from '@/stores/setting';
 import { LYRIC_FONT_WEIGHTS } from './skins/config';
-import { hasWordByWordTiming } from '../../../shared/lyrics';
+import { extractStaticLyricLines, hasWordByWordTiming } from '../../../shared/lyrics';
 import { useLyricScroll } from './composables/useLyricScroll';
 import { useYrcAnimation } from './composables/useYrcAnimation';
 import { createStableLyricIndex } from '@/composables/useStableLyricIndex';
@@ -106,20 +106,7 @@ type CharRefEl = Element | ComponentPublicInstance | null;
 const toHtmlEl = (el: CharRefEl): HTMLElement | null => (el instanceof HTMLElement ? el : null);
 
 const hasLyrics = computed(() => lyricStore.displayLines.length > 0);
-const staticLyricLines = computed(() =>
-  lyricStore.rawLyric
-    .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/^\[\d+:\d+(?:\.\d+)?\]/, '')
-        .replace(/^\[\d+,\d+\]/, '')
-        .trim(),
-    )
-    .filter((line) => {
-      if (!line) return false;
-      return !/^\[(?:id|ar|ti|al|by|offset|hash|language|kana):/i.test(line);
-    }),
-);
+const staticLyricLines = computed(() => extractStaticLyricLines(lyricStore.rawLyric));
 const hasStaticLyrics = computed(
   () => !hasLyrics.value && !lyricStore.isLoading && staticLyricLines.value.length > 0,
 );

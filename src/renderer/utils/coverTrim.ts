@@ -109,6 +109,11 @@ export interface TrimmedCoverResult {
   url: string;
   /** url 是本次新建的对象 URL（需要会释放）；为 false 时表示直接沿用原地址。 */
   objectUrl: boolean;
+  /**
+   * 实际裁掉的上下留白比例（相对原图高度，0~1）。
+   * 动态封面视频需要按相同比例裁切，才能与裁切后的静态封面保持一致的缩放大小。
+   */
+  trim?: { top: number; bottom: number };
 }
 
 const COVER_TRIM_TIMEOUT_MS = 5000;
@@ -203,7 +208,11 @@ export async function resolveTrimmedCoverUrl(
     canvas.width = canvas.height = 0;
     output.width = output.height = 0;
     if (!blob || options.signal?.aborted) return { url: sourceUrl, objectUrl: false };
-    return { url: URL.createObjectURL(blob), objectUrl: true };
+    return {
+      url: URL.createObjectURL(blob),
+      objectUrl: true,
+      trim: { top: trim.top / height, bottom: trim.bottom / height },
+    };
   } catch {
     return { url: sourceUrl, objectUrl: false };
   }

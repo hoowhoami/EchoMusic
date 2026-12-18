@@ -405,7 +405,10 @@ export const registerMainWindowPreferenceHandlers = () => {
     },
   );
 
-  ipcRegistry.registerListener('update-theme', (_event, theme: ThemeMode) => {
+  ipcRegistry.registerListener('update-theme', (event, theme: ThemeMode) => {
+    // 只有主窗口拥有应用主题的权威状态；壁纸等只读镜像窗口发送的主题来源可能滞后，
+    // 接受它们会让 nativeTheme 在两种模式间来回切换，造成全窗口深浅色持续闪烁。
+    if (!canUseMainWindow(win) || event.sender !== win.webContents) return;
     currentTheme = normalizeThemeMode(theme);
     setMainAppSetting('theme', theme);
     syncMainWindowBackground();

@@ -61,6 +61,9 @@ export function connectWallpaperSync(): () => void {
       const lines = lyricLinesFromPayload(lyric.lines ?? []);
       lyricStore.lines = lines;
       lyricStore.displayLines = lines;
+      // 纯文本歌词在歌词页靠 rawLyric 走静态兜底；壁纸不自己解析文本，只还原快照带来的行。
+      // 有带时间轴的行时保持为空，避免残留的原始文本被当成当前歌词（上一首的文本就靠这一步清掉）。
+      lyricStore.rawLyric = lines.length > 0 ? '' : (lyric.staticLines ?? []).join('\n');
       lastLineRevision = lyric.revision;
       lastLineTrackId = trackId;
     }

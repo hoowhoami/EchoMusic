@@ -755,6 +755,20 @@ export const assertPluginTcpAccess = (pluginId: string) => {
   if (plugin.manifest.capabilities?.tcp !== true) throw new PluginTcpError('插件未声明 TCP 能力');
 };
 
+/** 原生触控板输入门禁：未通过时抛出带原因的 Error，由 IPC 层转换成 { ok: false }。 */
+export const assertPluginTouchpadAccess = (pluginId: string) => {
+  if (getPluginSafeMode()) throw new Error('插件安全模式已开启');
+  const plugin = findPlugin(pluginId);
+  if (!plugin) throw new Error('插件不存在');
+  if (plugin.invalid) throw new Error(plugin.error || '插件无效');
+  const compatibilityError = getPluginCompatibilityError(plugin);
+  if (compatibilityError) throw new Error(compatibilityError);
+  if (!plugin.enabled) throw new Error('插件未启用');
+  if (plugin.manifest.capabilities?.nativeTouchpad !== true) {
+    throw new Error('插件未声明原生触控板能力');
+  }
+};
+
 export const requestPluginNetworkForPlugin = (
   pluginId: string,
   options: PluginNetworkRequestOptions,

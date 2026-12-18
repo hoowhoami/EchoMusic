@@ -178,10 +178,16 @@ function setupFixture(t) {
     effectiveWindowBackground: {},
     lyricOffsetStep: 0.5,
     lyricPageAppearanceMode: 'dark',
+    lyricsPageSkinConfigs: {},
+    setWindowBackgroundSuspended(value) {
+      fixture.suspensionCalls.push(value);
+    },
   });
+  fixture.suspensionCalls = [];
   fixture.lyric = reactive({
     lines: [],
     displayLines: [],
+    rawLyric: '',
     sourceDialogOpen: false,
     currentTimeOffset: 0,
     loadedHash: '',
@@ -600,11 +606,178 @@ test('full cover layout stays stable while a switched track is loading lyrics', 
   fixture.lyric.isLoading = false;
   await flush();
   assert.equal(props(), true);
-  // 确认整首歌没有歌词时才回落 Apple Music 版式（与 next 判定一致）
+  // 无时间轴纯文本歌词走静态兜底显示，同样算有歌词，应保持全屏封面版式
   fixture.lyric.lines = [];
   fixture.lyric.displayLines = [];
+  fixture.lyric.rawLyric = 'nothing';
   await flush();
-  assert.equal(props(), false);
+  assert.equal(props(), true);
+  // 没有歌词（加载完成但无任何歌词）时也保持全屏封面版式，不再回落 Apple Music 双栏样式
+  fixture.lyric.rawLyric = '';
+  await flush();
+  assert.equal(props(), true);
+});
+
+test('切歌等待新封面期间保留旧封面，避免壁纸消失重建', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'a',
+    name: 'Song A',
+    hash: 'hash-a',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const pending = [];
+  fixture.coverTrim = (url, options) => {
+    let resolve;
+    const promise = new Promise((res) => (resolve = res));
+    pending.push({ url, signal: options?.signal, resolve });
+    return promise;
+  };
+  const tree = mountPage();
+  await flush();
+  const fullA = 'https://imge.kugou.com/stdmusic/1200/20200525/20200525180206299226.jpg';
+  const fullB = 'https://imge.kugou.com/stdmusic/1200/20200525/20200525180206299299.jpg';
+  const imgSrcs = () =>
+    flatten(tree)
+      .filter((el) => el.type === 'img')
+      .map((el) => el.props.src);
+  pending[0].resolve({ url: fullA, objectUrl: false });
+  await flush();
+  assert.ok(imgSrcs().includes(fullA), '首张全屏封面应显示');
+  // 首张封面加载完成并完成淡入，成为底图
+  const firstIncoming = flatten(tree).find((el) => el.type === 'img' && el.props.src === fullA);
+  firstIncoming.props.onLoad?.();
+  await new Promise((resolve) => setTimeout(resolve, 480));
+  await flush();
+  assert.ok(imgSrcs().includes(fullA), '首张封面应成为底图');
+
+  // 切歌：新歌进入歌词加载中，新封面裁边还没返回，旧封面必须继续留在画面上
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299299.jpg',
+  };
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  fixture.lyric.isLoading = true;
+  await flush();
+  assert.ok(pending.length >= 2, '切歌后应发起新封面裁边');
+  assert.ok(imgSrcs().includes(fullA), '新封面未就绪前旧封面不能消失');
+
+  // 裁边完成、新图尚未加载完成：旧封面仍在底层，新封面作为 incoming 层叠上去
+  pending.at(-1).resolve({ url: fullB, objectUrl: false });
+  await flush();
+  assert.ok(imgSrcs().includes(fullA), '新封面淡入期间旧封面不能消失');
+  assert.ok(imgSrcs().includes(fullB), '新封面应挂载到 incoming 层');
+
+  // 新图加载完成并走完淡入：底图换成新封面，旧图移除
+  const incoming = flatten(tree).find((el) => el.type === 'img' && el.props.src === fullB);
+  incoming.props.onLoad?.();
+  await new Promise((resolve) => setTimeout(resolve, 480));
+  await flush();
+  assert.ok(!imgSrcs().includes(fullA), '淡入完成后应移除旧封面');
+  assert.ok(imgSrcs().includes(fullB), '新封面应成为底图');
+});
+
+test('full cover layout is unaffected by frosted or transparent window effects', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.settings.effectiveWindowBackground = { enabled: true, frosted: true, transparency: 100 };
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const tree = mountPage();
+  await flush();
+  const props = () => {
+    const node = find(tree, 'FullCoverMode.vue');
+    return node.props['full-cover'] ?? node.props.fullCover;
+  };
+  assert.equal(props(), true, '毛玻璃开启时仍应保持全屏封面版式');
+  fixture.settings.effectiveWindowBackground = { enabled: true, frosted: false, transparency: 60 };
+  await flush();
+  assert.equal(props(), true, '透明效果开启时仍应保持全屏封面版式');
+});
+
+test('全屏封面默认临时关闭窗口透明与毛玻璃，可在皮肤配置中关闭', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  mountPage();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '默认应临时关闭窗口透明与毛玻璃');
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:fullCover': { temporarilyDisableWindowEffects: false },
+  };
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '关闭开关后应恢复窗口透明与毛玻璃');
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:fullCover': { temporarilyDisableWindowEffects: true },
+  };
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true);
+  // 切到其他皮肤时恢复用户原有的窗口背景效果
+  fixture.settings.lyricsPageProvider = 'host:cover';
+  fixture.settings.lyricViewMode = 'cover';
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false);
+});
+
+test('回落 Apple Music 双栏版式时不挂起窗口透明与毛玻璃', async (t) => {
+  const { listeners } = setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  mountPage();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '整页封面版式生效时应挂起窗口效果');
+
+  // 窗口收窄 → 回落双栏版式，窗口效果照常生效（设置项文案只说「进入全屏封面时」）
+  globalThis.window.innerWidth = 600;
+  listeners.get('resize')();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '窄屏回落双栏版式时不应挂起窗口效果');
+
+  // 恢复宽度、换到没有封面的歌曲 → 同样回落，不再挂起
+  globalThis.window.innerWidth = 1280;
+  listeners.get('resize')();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '重新满足条件后应恢复挂起');
+  fixture.controls.currentTrack.value = { id: 'c', name: 'Song C', hash: 'hash-c' };
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '无封面回落时不应挂起窗口效果');
 });
 
 test('unmount during cover trim revokes late object URL instead of writing state', async (t) => {

@@ -27,6 +27,7 @@ const makeImage = (width, height, seed) => {
       toPngCalls += 1;
       return Buffer.alloc(Math.max(1, width * height), seed);
     },
+    toDataURL: () => 'data:image/png;base64,AAAA',
     pngCalls: () => toPngCalls,
     isEmpty: () => width <= 0 || height <= 0,
     crop: ({ width: cropWidth, height: cropHeight }) => makeImage(cropWidth, cropHeight, seed),
@@ -34,7 +35,7 @@ const makeImage = (width, height, seed) => {
   return image;
 };
 
-const loadShare = ({ captureImage, clipboard, nativeImage }) => {
+const loadShare = ({ captureImage, clipboard, nativeImage, net }) => {
   const handlers = new Map();
   const registry = {
     ipcRegistry: {
@@ -44,6 +45,7 @@ const loadShare = ({ captureImage, clipboard, nativeImage }) => {
   const electron = {
     clipboard,
     nativeImage,
+    net,
     screen: { getDisplayMatching: () => ({ scaleFactor: 1 }) },
     BrowserWindow: {
       fromWebContents: () => ({ getBounds: () => ({ x: 0, y: 0, width: 100, height: 100 }) }),
@@ -71,7 +73,18 @@ const loadShare = ({ captureImage, clipboard, nativeImage }) => {
   const capture = (rect) => handlers.get('share:capture-rect-to-clipboard')({ sender }, rect);
   const copyImageToClipboard = (dataUrl, event = { sender }) =>
     handlers.get('share:copy-image-to-clipboard')(event, dataUrl);
-  return { capture, copyImageToClipboard, handlers, sender };
+  const copyImageUrlToClipboard = (url, event = { sender }) =>
+    handlers.get('share:copy-image-url-to-clipboard')(event, url);
+  const copyCommentContentToClipboard = (payload, event = { sender }) =>
+    handlers.get('share:copy-comment-content-to-clipboard')(event, payload);
+  return {
+    capture,
+    copyImageToClipboard,
+    copyImageUrlToClipboard,
+    copyCommentContentToClipboard,
+    handlers,
+    sender,
+  };
 };
 
 const captureRect = { x: 0, y: 0, width: 40, height: 30 };
@@ -386,4 +399,112 @@ test('PNG 解码失败、空图或解码尺寸与头部不一致时不写入剪�
     assert.equal(decodes, 1, label);
     assert.equal(writes, 0, label);
   }
+});
+
+test('评论图片地址只允许酷狗图片域名并写入校验通过', async () => {
+  const clipboard = { current: null, writes: 0 };
+  clipboard.writeImage = (image) => {
+    clipboard.writes += 1;
+    clipboard.current = image;
+  };
+  clipboard.readImage = () => clipboard.current;
+  const fetched = [];
+  const net = {
+    fetch: async (url) => {
+      fetched.push(url);
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          get: (name) =>
+            name === 'content-type' ? 'image/jpeg' : name === 'content-length' ? '4' : null,
+        },
+        arrayBuffer: async () => Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      };
+    },
+  };
+  const { copyImageUrlToClipboard } = loadShare({
+    clipboard,
+    nativeImage: { createFromBuffer: () => makeImage(12, 8, 0x33) },
+    net,
+  });
+
+  assert.equal(await copyImageUrlToClipboard('https://cmtimgbssdl.cloud.kugou.com/abc.jpg'), true);
+  assert.equal(fetched.length, 1);
+  assert.equal(clipboard.writes, 1);
+  assert.equal(clipboard.current.width, 12);
+  assert.equal(clipboard.current.height, 8);
+});
+
+test('评论图片地址拒绝非酷狗域名、非图片响应和非主窗口调用', async () => {
+  let fetchCount = 0;
+  const net = {
+    fetch: async () => {
+      fetchCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html' },
+        arrayBuffer: async () => new ArrayBuffer(4),
+      };
+    },
+  };
+  const { copyImageUrlToClipboard } = loadShare({
+    clipboard: { writeImage: () => assert.fail('must not write') },
+    nativeImage: { createFromBuffer: () => assert.fail('must not decode') },
+    net,
+  });
+
+  assert.equal(await copyImageUrlToClipboard('https://example.com/a.jpg'), false);
+  assert.equal(fetchCount, 0);
+  assert.equal(await copyImageUrlToClipboard('ftp://cmtimgbssdl.kugou.com/a.jpg'), false);
+  assert.equal(fetchCount, 0);
+  assert.equal(
+    await copyImageUrlToClipboard('https://cmtimgbssdl.cloud.kugou.com/a.jpg', {
+      sender: { id: 2 },
+    }),
+    false,
+  );
+  assert.equal(fetchCount, 0);
+  assert.equal(await copyImageUrlToClipboard('https://cmtimgbssdl.cloud.kugou.com/a.jpg'), false);
+  assert.equal(fetchCount, 1);
+});
+
+test('评论文字和图片混合复制写入 text 与内嵌图片 HTML 并回读校验', async () => {
+  const clipboard = {
+    text: '',
+    html: '',
+    write: ({ text, html }) => {
+      clipboard.text = text;
+      clipboard.html = html;
+    },
+    readText: () => clipboard.text,
+    readHTML: () => clipboard.html,
+  };
+  const net = {
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: {
+        get: (name) =>
+          name === 'content-type' ? 'image/jpeg' : name === 'content-length' ? '4' : null,
+      },
+      arrayBuffer: async () => Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer,
+    }),
+  };
+  const { copyCommentContentToClipboard } = loadShare({
+    clipboard,
+    nativeImage: { createFromBuffer: () => makeImage(12, 8, 0x44) },
+    net,
+  });
+  assert.equal(
+    await copyCommentContentToClipboard({
+      text: '  <好听>\n👍  ',
+      imageUrl: 'https://cmtimgbssdl.cloud.kugou.com/a.jpg',
+    }),
+    true,
+  );
+  assert.equal(clipboard.text, '<好听>\n👍');
+  assert.match(clipboard.html, /&lt;好听&gt;<br>👍/);
+  assert.match(clipboard.html, /<img src="data:image\/png;base64,AAAA"/);
 });

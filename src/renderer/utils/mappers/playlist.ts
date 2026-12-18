@@ -2,7 +2,7 @@ import type { PlaylistMeta } from '@/models/playlist';
 import type { AlbumMeta } from '@/models/album';
 import type { ArtistMeta } from '@/models/artist';
 import type { RankMeta } from '@/models/rank';
-import type { Comment } from '@/models/comment';
+import type { Comment, CommentImage } from '@/models/comment';
 import type { Song } from '@/models/song';
 import {
   EMPTY_RECORD,
@@ -753,6 +753,29 @@ export const mapRankMeta = (json: unknown): RankMeta => {
   };
 };
 
+/** 解析评论 images 数组：过滤无效项，保留源站原始协议（部分图源仅支持 HTTP） */
+const parseCommentImages = (value: unknown): CommentImage[] => {
+  if (!Array.isArray(value)) return [];
+  const images: CommentImage[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const url = readString(item.url, '').trim();
+    if (!/^https?:\/\//i.test(url)) continue;
+    const width = parseIntSafe(item.width);
+    const height = parseIntSafe(item.height);
+    const label = readString(item.label, '').trim();
+    const mark = parseOptionalInt(item.mark);
+    images.push({
+      url,
+      ...(width > 0 ? { width } : {}),
+      ...(height > 0 ? { height } : {}),
+      ...(label ? { label } : {}),
+      ...(mark !== undefined ? { mark } : {}),
+    });
+  }
+  return images;
+};
+
 export const mapCommentItem = (item: unknown): Comment => {
   const record = toRecord(item);
   const likeRecord = getRecord(record, 'like');
@@ -831,6 +854,7 @@ export const mapCommentItem = (item: unknown): Comment => {
   );
   const badges = commentChipsFromRaw(record);
   const talentIcon = commentTalentIconFromRaw(record);
+  const images = parseCommentImages(record.images);
 
   return {
     id,
@@ -856,6 +880,7 @@ export const mapCommentItem = (item: unknown): Comment => {
     ipLocation: ipLocation || undefined,
     badges: badges.length > 0 ? badges : undefined,
     talentIcon: talentIcon || undefined,
+    images: images.length > 0 ? images : undefined,
     raw: record,
     specialId: specialId || undefined,
     special_id: specialId || undefined,

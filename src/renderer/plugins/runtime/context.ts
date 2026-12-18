@@ -53,6 +53,8 @@ import { createPluginResourceApi } from './resources';
 import { createPluginBackupsApi, type PluginBackupsApi } from './backups';
 import { createPluginGraphicsApi, type PluginGraphicsApi } from './graphics';
 import { createServerInterceptApi, type PluginServerInterceptApi } from './serverIntercept';
+import { createPluginTouchpadApi } from './touchpad';
+import type { PluginTouchpadApi } from '../../../shared/touchpad';
 
 type PluginCallbackRunner = <T>(
   pluginId: string,
@@ -107,6 +109,9 @@ export interface EchoPluginContext {
   graphics: PluginGraphicsApi;
   appearance: ReturnType<typeof createAppearanceApi>;
   fonts: ReturnType<typeof createFontsApi>;
+  input: {
+    touchpad: PluginTouchpadApi;
+  };
   cover: PluginCoverApi;
   scroll: ReturnType<typeof createScrollApi>;
   appIcons: {
@@ -282,6 +287,13 @@ export const createPluginContext = (
     }),
     appearance: createAppearanceApi(descriptor.id, apiDeps),
     fonts: createFontsApi(),
+    input: {
+      touchpad: createPluginTouchpadApi(descriptor, {
+        addDisposable,
+        runCallback: (source, callback) =>
+          runPluginCallback(descriptor.id, source, callback, undefined),
+      }),
+    },
     cover: createCoverApi(() => themeStore.sourceColor),
     scroll: createScrollApi(descriptor.id, addDisposable, runPluginCallback),
     appIcons: {

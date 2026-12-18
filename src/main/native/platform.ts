@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import log from '../logger';
 import type { NativeTaskbarLayout } from '../../shared/taskbar';
+import type { TouchpadFrame } from '../../shared/touchpad';
 
 export interface NativePlatform {
   getWindowCompositionDiagnostics?(handle: string): {
@@ -206,4 +207,35 @@ export function isExclusiveFullscreenActive(): boolean {
     log.warn('[NativePlatform] 读取全屏状态失败:', error);
     return false;
   }
+}
+
+export interface NativeTouchpadMonitor {
+  stop(): void;
+}
+
+export interface NativeTouchpad {
+  /** 本机是否接有精确式触控板。 */
+  hasPrecisionTouchpad(): boolean;
+  /** 同一进程同一时刻只能有一个实例；回调在主线程上执行。 */
+  TouchpadMonitor: new (callback: (frame: TouchpadFrame) => void) => NativeTouchpadMonitor;
+}
+
+let touchpad: NativeTouchpad | null | undefined;
+/** Windows 精确式触控板原始输入（Raw Input），旧版原生模块缺失时返回 null。 */
+export function getNativeTouchpad(): NativeTouchpad | null {
+  if (touchpad !== undefined) return touchpad;
+  touchpad = null;
+  if (process.platform !== 'win32') return null;
+  try {
+    const candidate = loadAddon();
+    if (
+      typeof candidate.TouchpadMonitor !== 'function' ||
+      typeof candidate.hasPrecisionTouchpad !== 'function'
+    )
+      throw new Error('Rebuild echo-platform-adaptor for touchpad raw input');
+    touchpad = candidate as NativeTouchpad;
+  } catch (error) {
+    log.warn('[NativePlatform] Touchpad raw input unavailable:', error);
+  }
+  return touchpad ?? null;
 }

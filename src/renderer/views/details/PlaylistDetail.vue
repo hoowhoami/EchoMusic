@@ -858,13 +858,20 @@ const handlePlayAll = async () => {
   if (!played || !isCurrentQueue()) return;
   // 后台等待全部加载完，静默更新播放队列
   if (loader && !loader.failed) {
-    const allSongs = orderPlaylistSongs(await loader.waitForAll());
+    // 加载器里的歌曲列表不会随本地增删更新，合并当前本地改动后再与队列比较，
+    // 避免旧歌单覆盖刚修改后的播放队列。
+    const allSongs = mergePlaylistLocalChanges(orderPlaylistSongs(await loader.waitForAll()));
     if (!isCurrentQueue() || !loader.fullyLoaded || loader.failed) return;
     const sortedAllSongs = sortSongs(allSongs, requestSortField, requestSortOrder, {
       indexSource: allSongs,
     });
     const displayedAllSongs = filterSongsByQuery(sortedAllSongs, requestQuery);
-    if (displayedAllSongs.length > queueSongs.length) {
+    const queuedSongIds = queueSongs.map((song) => String(song.id));
+    const nextSongIds = displayedAllSongs.map((song) => String(song.id));
+    const queueContentChanged =
+      nextSongIds.length !== queuedSongIds.length ||
+      nextSongIds.some((id, index) => id !== queuedSongIds[index]);
+    if (queueContentChanged) {
       playlistStore.setPlaybackQueueWithOptions(
         Array.from(displayedAllSongs) as Song[],
         playlistFilteredInvalidCount.value,

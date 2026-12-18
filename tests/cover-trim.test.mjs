@@ -200,3 +200,64 @@ test('toBlob 完成前被 abort 时不创建对象 URL 并回退原图', async (
     URL.revokeObjectURL = originalRevokeObjectURL;
   }
 });
+
+test('裁切成功时返回上下裁切比例供动态封面复用相同缩放', async () => {
+  const width = 64;
+  const height = 100;
+  const imageData = makeImage(width, height, (x, y) => {
+    if (y < 20 || y >= 80) return [0, 0, 0];
+    return [(x * 7 + y * 13) % 256, (x * 3 + y * 29) % 256, (x * 11 + y * 17) % 256];
+  });
+  const originalImage = globalThis.Image;
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const originalCreateObjectURL = URL.createObjectURL;
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+  class FakeImage {
+    naturalWidth = width;
+    naturalHeight = height;
+    crossOrigin = '';
+    decoding = '';
+    onload = null;
+    onerror = null;
+    set src(value) {
+      this._src = value;
+      queueMicrotask(() => this.onload?.());
+    }
+    get src() {
+      return this._src;
+    }
+  }
+  globalThis.Image = FakeImage;
+  globalThis.window = {
+    setTimeout: (...args) => setTimeout(...args),
+    clearTimeout: (...args) => clearTimeout(...args),
+  };
+  globalThis.document = {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage() {},
+        getImageData: () => ({ data: imageData }),
+      }),
+      toBlob: (callback) => callback({ size: 1 }),
+    }),
+  };
+  URL.createObjectURL = () => 'blob:trimmed-ratio';
+  URL.revokeObjectURL = () => {};
+  try {
+    const result = await resolveTrimmedCoverUrl('https://example.com/cover.jpg');
+    assert.deepEqual(result, {
+      url: 'blob:trimmed-ratio',
+      objectUrl: true,
+      trim: { top: 0.2, bottom: 0.2 },
+    });
+  } finally {
+    globalThis.Image = originalImage;
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  }
+});

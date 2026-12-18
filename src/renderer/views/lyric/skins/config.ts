@@ -86,7 +86,7 @@ export interface LyricSkinConfigAmllBase extends Record<string, unknown> {
 
 /** 内嵌 Apple Music 风格歌词（AMLL）的皮肤配置。 */
 export interface LyricSkinConfigAmll extends LyricSkinConfigAmllBase {
-  /** 是否启用动态专辑封面（封面随播放律动呼吸）。 */
+  /** 是否启用视频专辑封面；没有动态资源时回退静态封面。 */
   dynamicAlbumCover: boolean;
 }
 
@@ -108,12 +108,22 @@ export const LYRIC_SKIN_AMLL_DEFAULTS: LyricSkinConfigAmll = {
 
 /**
  * 全屏封面皮肤配置：基于 Apple Music 样式独立成皮肤（左侧封面由背景层绘制），
- * 沿用同一套 AMLL 歌词参数，但不含左侧封面卡片的「动态专辑封面」开关。
+ * 沿用同一套 AMLL 歌词参数，动态专辑封面开关仅控制全屏背景，回落双栏时使用静态封面。
  */
-export type LyricSkinConfigFullCover = LyricSkinConfigAmllBase;
+export type LyricSkinConfigFullCover = LyricSkinConfigAmllBase & {
+  /** 是否启用动态专辑封面（视频封面）；没有动态资源时回退裁切后的静态封面。 */
+  dynamicAlbumCover: boolean;
+  /**
+   * 全屏封面版式实际生效期间临时关闭窗口透明与毛玻璃效果，退出该版式（切皮肤、窄屏或
+   * 无封面回落）后恢复。只影响该版式显示期间的窗口外观，不改写用户的窗口背景设置；默认开启。
+   */
+  temporarilyDisableWindowEffects: boolean;
+};
 
 export const LYRIC_SKIN_FULL_COVER_DEFAULTS: LyricSkinConfigFullCover = {
   ...LYRIC_SKIN_AMLL_BASE_DEFAULTS,
+  dynamicAlbumCover: true,
+  temporarilyDisableWindowEffects: true,
 };
 
 export const AMLL_TEXT_COLOR_FALLBACK = '#ffffff';

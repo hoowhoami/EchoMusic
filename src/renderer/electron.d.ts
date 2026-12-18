@@ -6,6 +6,7 @@ import type {
 } from '../shared/pluginFiles';
 import type { ApiServerStatus } from '../shared/apiServer';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
+import type { TouchpadFrame, TouchpadStatus, TouchpadSubscriptionHandle } from '../shared/touchpad';
 import type {
   AppInfoResult,
   StartupNetworkStatus,
@@ -303,6 +304,11 @@ export interface IElectronAPI {
     copy: (text: string) => Promise<boolean>;
     readClipboard: () => Promise<string>;
     copyImageToClipboard: (dataUrl: string) => Promise<boolean>;
+    copyImageUrlToClipboard: (url: string) => Promise<boolean>;
+    copyCommentContentToClipboard: (payload: {
+      text: string;
+      imageUrl: string;
+    }) => Promise<boolean>;
     captureRectToClipboard: (rect: ShareCaptureRect) => Promise<boolean>;
     onOpen: (func: (target: ShareTarget) => void) => () => void;
   };
@@ -517,6 +523,13 @@ export interface IElectronAPI {
   };
   plugins?: {
     list: () => Promise<PluginListResult>;
+    touchpad: {
+      getStatus: (pluginId: string) => Promise<TouchpadStatus>;
+      subscribe: (
+        pluginId: string,
+        func: (frame: TouchpadFrame) => void,
+      ) => TouchpadSubscriptionHandle;
+    };
     backups: {
       create: (
         pluginId: string,
@@ -814,9 +827,7 @@ export interface IElectronAPI {
       payload: StorageHistoryRemoveEntriesPayload,
     ) => Promise<StorageResetResult>;
     clearHistory: (payload?: StorageHistoryAccountPayload) => Promise<StorageResetResult>;
-    adoptHistoryLegacy: (
-      payload: StorageHistoryAccountPayload,
-    ) => Promise<StorageResetResult>;
+    adoptHistoryLegacy: (payload: StorageHistoryAccountPayload) => Promise<StorageResetResult>;
     getKv: <T = unknown>(key: string) => Promise<T | null>;
     setKv: (key: string, value: unknown) => Promise<StorageResetResult>;
     deleteKv: (key: string) => Promise<StorageResetResult>;

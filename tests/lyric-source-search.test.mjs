@@ -10,6 +10,8 @@ import * as pinia from 'pinia';
 import * as offset from '../src/shared/lyricOffset.ts';
 import * as persistence from '../src/shared/storePersistence.ts';
 import * as opencc from '../src/shared/opencc.ts';
+import * as lyrics from '../src/shared/lyrics.ts';
+import * as lyricCopy from '../src/renderer/utils/lyricCopy.ts';
 import { createEmbeddedMetadataCompleter } from '../src/renderer/stores/player/embeddedMetadata.ts';
 
 const require = createRequire(import.meta.url);
@@ -39,6 +41,19 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 const flush = () => new Promise((done) => setImmediate(done));
+const offerKey = (o) => `plugin-list/${o.pluginId}/${o.providerId}/${o.candidateId}`;
+const offer = (candidateId, extra = {}) => {
+  const ref = { pluginId: 'local', providerId: 'files', candidateId };
+  return {
+    ...ref,
+    key: offerKey(ref),
+    title: `Artist - Song.${candidateId}`,
+    source: 'Local files',
+    wordTimed: false,
+    scrollable: true,
+    ...extra,
+  };
+};
 const candidate = (id) => ({
   id,
   accesskey: `access-${id}`,
@@ -46,7 +61,7 @@ const candidate = (id) => ({
   singer: '真实歌手',
   score: 80,
 });
-function storeFixture(api = {}, resolvePluginLyric = async () => null) {
+function storeFixture(api = {}, resolvePluginLyric = async () => null, plugin = {}) {
   const lyric = compile(read('stores/lyric.ts'), {
     pinia,
     '@/api/music': {
@@ -56,8 +71,9 @@ function storeFixture(api = {}, resolvePluginLyric = async () => null) {
     },
     '@/utils/logger': { warn() {}, error() {} },
     '@/utils/color': { DEFAULT_ACCENT: '#b00000', getNormalizedAccent: (x) => x },
-    '@/plugins/lyrics': { resolvePluginLyric },
+    '@/plugins/lyrics': { resolvePluginLyric, getPluginLyricOfferKey: offerKey, ...plugin },
     '@/services/opencc': { convertLyricLinesForDisplay: async (lines) => lines },
+    '@/utils/lyricCopy': lyricCopy,
     './theme': { useThemeStore: () => ({}) },
 
     './setting': {
@@ -229,6 +245,7 @@ function dialogFixture(t, overrides = {}, propOverrides = {}) {
     '@/stores/lyric': {
       useLyricStore: () => store,
       getLyricCandidateKey: (c) => `${c.id}:${c.accesskey}`,
+      isPluginLyricOfferKey: (key) => Boolean(key?.startsWith('plugin-list/')),
     },
     '@/stores/player': { usePlayerStore: () => ({ currentTime: 0 }) },
     '@/stores/toast': {
@@ -240,6 +257,7 @@ function dialogFixture(t, overrides = {}, propOverrides = {}) {
     },
     '@/icons': {},
     '../../../shared/embeddedMetadata': embeddedTags,
+    '../../../shared/lyrics': lyrics,
   });
   const props = vue.reactive({
     open: true,
@@ -1662,4 +1680,320 @@ test('a currently used embedded lyric remains selected when online results arriv
   );
   await flush();
   assert.equal(f.view.selectedKey.value, 'embedded');
+});
+
+// —— 插件多版本歌词（复刻 EchoMusicNext 的 registerCandidateProvider） ——
+
+test('应用插件版本后按曲目记住，切歌重进仍只向该提供方读取，恢复智能推荐即解除', async () => {
+  const loads = [];
+  let available = true;
+  const { store } = storeFixture(
+    { searchLyric: async () => ({ candidates: [candidate('auto')] }) },
+    async () => null,
+    {
+      loadPluginLyricCandidate: async (_context, ref) => {
+        loads.push(ref.candidateId);
+        return { decodeContent: `[00:01.00]${ref.candidateId} 预览` };
+      },
+      loadPluginLyricSelection: async (context, ref) => {
+        loads.push(`restore:${ref.candidateId}`);
+        return available ? { decodeContent: `[00:01.00]${ref.candidateId} 恢复` } : null;
+      },
+    },
+  );
+  const context = store.buildPluginLyricContext('online-hash', { duration: 45000 });
+  const yrc = offer('yrc');
+  assert.equal((await store.previewPluginLyricOffer(context, yrc)).lines[0].text, 'yrc 预览');
+  // 预览已缓存，应用不再重复读取
+  assert.equal(await store.applyPluginLyricOffer(context, yrc), true);
+  assert.deepEqual(loads, ['yrc']);
+  assert.equal(store.currentCandidateKey, yrc.key);
+  assert.deepEqual(store.pluginLyricSelectionMap['online-hash'], {
+    pluginId: 'local',
+    providerId: 'files',
+    candidateId: 'yrc',
+    title: 'Artist - Song.yrc',
+    source: 'Local files',
+  });
+
+  store.clear('other-song');
+  await store.fetchLyrics('online-hash', { duration: 45000 });
+  assert.equal(store.lines[0].text, 'yrc 恢复');
+  assert.equal(store.currentCandidateKey, yrc.key);
+  assert.deepEqual(loads, ['yrc', 'restore:yrc']);
+
+  // 版本不可用时保留选择并提示，不回退到在线歌词
+  available = false;
+  store.clear('other-song');
+  await store.fetchLyrics('online-hash', { duration: 45000 });
+  assert.equal(store.lines.length, 0);
+  assert.match(store.tips, /已选插件歌词暂不可用/);
+  assert.ok(store.pluginLyricSelectionMap['online-hash']);
+
+  await store.restoreAutoLyric('online-hash', { duration: 45000 });
+  assert.equal(store.pluginLyricSelectionMap['online-hash'], undefined);
+  assert.equal(store.lines[0].text, '测试歌词');
+});
+
+test('选用在线或内嵌版本会替换已记住的插件版本', async () => {
+  const { store } = storeFixture({}, async () => null, {
+    loadPluginLyricCandidate: async () => ({ decodeContent: '[00:01.00]插件' }),
+  });
+  const context = store.buildPluginLyricContext('song', {});
+  await store.applyPluginLyricOffer(context, offer('lrc'));
+  assert.ok(store.pluginLyricSelectionMap.song);
+  await store.applyCandidate('song', candidate('online'), { remember: true });
+  assert.equal(store.pluginLyricSelectionMap.song, undefined);
+  await store.applyPluginLyricOffer(context, offer('lrc'));
+  store.applyEmbeddedLyric('song', '[00:01.00]内嵌');
+  assert.equal(store.pluginLyricSelectionMap.song, undefined);
+});
+
+function pluginDialogFixture(t, offers, overrides = {}) {
+  const calls = { list: 0, preview: [], apply: [], signals: [] };
+  let providerListener = null;
+  const f = dialogFixture(t, {
+    pluginLyricSelectionMap: {},
+    pluginOfferCacheRevision: 0,
+    hasPluginLyricProviders: () => true,
+    buildPluginLyricContext: (hash, options) => ({ hash, ...options }),
+    listPluginLyricOffers: async (_context, signal) => {
+      calls.list += 1;
+      calls.signals.push(signal);
+      return typeof offers === 'function' ? offers() : offers;
+    },
+    previewPluginLyricOffer: async (_context, item, signal) => {
+      calls.preview.push(item.candidateId);
+      calls.signals.push(signal);
+      return { lines: [], rawLyric: `${item.candidateId} 预览`, hasTranslation: false };
+    },
+    applyPluginLyricOffer: async (_context, item) => {
+      calls.apply.push(item.candidateId);
+      return true;
+    },
+    getPluginOfferPreview: () => null,
+    clearPluginOfferCache() {},
+    subscribePluginLyricProviders: (listener) => {
+      providerListener = listener;
+      return () => {
+        providerListener = null;
+      };
+    },
+    pluginLyricOfferKey: offerKey,
+    ...overrides,
+  });
+  return { ...f, calls, notifyProviders: () => providerListener?.() };
+}
+
+test('弹窗把插件版本追加在宿主候选之后，默认不选中也不预读', async (t) => {
+  const f = pluginDialogFixture(t, [offer('lrc'), offer('yrc', { wordTimed: true })]);
+  await flush();
+  await flush();
+  const keys = f.view.candidates.value.map(f.view.candidateKey);
+  assert.deepEqual(keys, ['auto:access-auto', offer('lrc').key, offer('yrc').key]);
+  assert.equal(f.view.selectedKey.value, 'auto:access-auto');
+  assert.deepEqual(f.calls.preview, []);
+  const yrc = f.view.candidates.value[2];
+  assert.deepEqual(f.view.typeLabels(yrc), ['Local files', '逐字']);
+  assert.equal(f.view.sourceLabel(yrc), 'Local files');
+});
+
+test('点选插件版本时才读取预览，应用后按插件通道保存', async (t) => {
+  const f = pluginDialogFixture(t, [offer('lrc')]);
+  await flush();
+  await flush();
+  f.view.selectCandidate(f.view.candidates.value[1]);
+  await flush();
+  assert.deepEqual(f.calls.preview, ['lrc']);
+  assert.deepEqual(f.view.previewStaticLines.value, ['lrc 预览']);
+  await f.view.applySelected();
+  assert.deepEqual(f.calls.apply, ['lrc']);
+  assert.equal(f.props.open, false);
+  assert.ok(f.notices.includes('歌词版本已应用'));
+});
+
+test('正在使用的插件版本在重开弹窗时被选中，恢复智能推荐可用', async (t) => {
+  const f = pluginDialogFixture(t, [offer('lrc'), offer('yrc')], {
+    currentCandidateKey: offer('yrc').key,
+    pluginLyricSelectionMap: {
+      cloud: { pluginId: 'local', providerId: 'files', candidateId: 'yrc' },
+    },
+  });
+  await flush();
+  await flush();
+  assert.equal(f.view.selectedKey.value, offer('yrc').key);
+  assert.equal(f.view.canRestoreAuto.value, true);
+});
+
+test('关闭弹窗会中止插件 list 请求，迟到的版本列表不会写回', async (t) => {
+  const pending = deferred();
+  const f = pluginDialogFixture(t, () => pending.promise);
+  await flush();
+  assert.equal(f.view.pluginListing.value, true);
+  assert.equal(f.view.searchBusy.value, true);
+  const signal = f.calls.signals[0];
+  f.props.open = false;
+  await flush();
+  assert.equal(signal.aborted, true);
+  pending.resolve([offer('stale')]);
+  await flush();
+  assert.equal(f.view.candidates.value.length, 0);
+  assert.equal(f.view.pluginListing.value, false);
+});
+
+test('切换到其它候选会中止进行中的插件预览读取', async (t) => {
+  const f = pluginDialogFixture(t, [offer('lrc')], {
+    previewPluginLyricOffer: (_context, _item, signal) => {
+      f.calls.signals.push(signal);
+      return new Promise(() => undefined);
+    },
+  });
+  await flush();
+  await flush();
+  f.view.selectCandidate(f.view.candidates.value[1]);
+  await flush();
+  const signal = f.calls.signals.at(-1);
+  assert.equal(signal.aborted, false);
+  f.view.selectCandidate(f.view.candidates.value[0]);
+  await flush();
+  assert.equal(signal.aborted, true);
+});
+
+test('提供方变化时重新拉取版本列表，并保留仍存在的当前选择', async (t) => {
+  let offers = [offer('lrc'), offer('yrc')];
+  const f = pluginDialogFixture(t, () => offers);
+  await flush();
+  await flush();
+  f.view.selectCandidate(f.view.candidates.value[2]);
+  await flush();
+  offers = [offer('yrc')];
+  f.notifyProviders();
+  await flush();
+  await flush();
+  assert.equal(f.calls.list, 2);
+  assert.deepEqual(f.view.candidates.value.map(f.view.candidateKey), [
+    'auto:access-auto',
+    offer('yrc').key,
+  ]);
+  assert.equal(f.view.selectedKey.value, offer('yrc').key);
+  // 同一版本复用原候选对象，不重复读取
+  assert.deepEqual(f.calls.preview, ['yrc']);
+});
+
+test('恢复已选插件版本与自动匹配都把请求 signal 传给插件层，切歌或新请求会中止它', async () => {
+  const signals = [];
+  const contexts = [];
+  const { store } = storeFixture(
+    { searchLyric: async () => ({ candidates: [] }) },
+    (context, signal) => {
+      contexts.push(context);
+      signals.push(signal);
+      return new Promise(() => undefined);
+    },
+    {
+      loadPluginLyricCandidate: async () => ({ decodeContent: '[00:01.00]插件' }),
+      loadPluginLyricSelection: (context, _ref, signal) => {
+        contexts.push(context);
+        signals.push(signal);
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const error = new Error('canceled');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        });
+      },
+    },
+  );
+  await store.applyPluginLyricOffer(store.buildPluginLyricContext('remembered', {}), offer('lrc'));
+
+  // 恢复已选版本：切歌（clear）中止插件读取
+  store.clear('other-song');
+  const restoring = store.fetchLyrics('remembered', { duration: 45000 });
+  await flush();
+  assert.equal(signals[0].aborted, false);
+  store.clear('next-song');
+  assert.equal(signals[0].aborted, true);
+  await restoring;
+  assert.equal(store.loadedHash, 'next-song');
+
+  // 自动匹配：新的获取请求取代旧请求时中止旧的插件读取
+  void store.fetchLyrics('auto-a', { force: true, track: { source: 'local' } });
+  await flush();
+  assert.equal(signals[1].aborted, false);
+  void store.fetchLyrics('auto-b', { force: true, track: { source: 'local' } });
+  await flush();
+  assert.equal(signals[1].aborted, true);
+  assert.equal(signals[2].aborted, false);
+
+  // 两条路径的 preserveCurrent 默认值一致
+  assert.deepEqual(
+    contexts.map((context) => context.preserveCurrent),
+    [false, false, false],
+  );
+  store.clear('');
+});
+
+test('buildPluginLyricContext 的 preserveCurrent 默认为 false，显式传入才保留', () => {
+  const { store } = storeFixture();
+  assert.equal(store.buildPluginLyricContext('song', {}).preserveCurrent, false);
+  assert.equal(
+    store.buildPluginLyricContext('song', { preserveCurrent: true }).preserveCurrent,
+    true,
+  );
+});
+
+test('刷新版本列表时复用原候选并更新逐字/滚动提示', async (t) => {
+  let offers = [offer('lrc', { wordTimed: false, scrollable: true })];
+  const f = pluginDialogFixture(t, () => offers);
+  await flush();
+  await flush();
+  const before = f.view.candidates.value[1];
+  assert.deepEqual(f.view.typeLabels(before), ['Local files']);
+  offers = [offer('lrc', { wordTimed: true, scrollable: false, title: '新标题.lrc' })];
+  f.notifyProviders();
+  await flush();
+  await flush();
+  const after = f.view.candidates.value[1];
+  assert.equal(after, before);
+  assert.equal(after.song, '新标题.lrc');
+  assert.deepEqual(f.view.typeLabels(after), ['Local files', '逐字', '无法滚动']);
+});
+
+test('已记住插件版本时，版本列表返回前不会先选中在线版本并预览', async (t) => {
+  const pending = deferred();
+  const previews = [];
+  const f = pluginDialogFixture(t, () => pending.promise, {
+    currentCandidateKey: offer('yrc').key,
+    pluginLyricSelectionMap: {
+      cloud: { pluginId: 'local', providerId: 'files', candidateId: 'yrc' },
+    },
+    previewCandidate: async (item) => {
+      previews.push(item.id);
+      return { lines: [], rawLyric: '在线预览', hasTranslation: false, hasRomanization: false };
+    },
+  });
+  await flush();
+  await flush();
+  assert.equal(f.view.pluginListing.value, true);
+  assert.equal(f.view.selectedKey.value, '');
+  assert.deepEqual(previews, []);
+  pending.resolve([offer('lrc'), offer('yrc')]);
+  await flush();
+  await flush();
+  assert.equal(f.view.selectedKey.value, offer('yrc').key);
+  assert.deepEqual(previews, []);
+  assert.deepEqual(f.calls.preview, ['yrc']);
+});
+
+test('已记住的插件版本不在列表中时，列表返回后回退到在线版本', async (t) => {
+  const f = pluginDialogFixture(t, [offer('lrc')], {
+    pluginLyricSelectionMap: {
+      cloud: { pluginId: 'local', providerId: 'files', candidateId: 'gone' },
+    },
+  });
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(f.view.selectedKey.value, 'auto:access-auto');
 });

@@ -33,12 +33,17 @@ const dohProviderOptions = [
   { label: '关闭（使用系统 DNS）', value: 'off' },
   { label: '跟随系统（自动尝试 DoH）', value: 'system' },
   ...Object.entries(NETWORK_DOH_PROVIDERS).map(([value, provider]) => ({
-    label:
-      value === DEFAULT_NETWORK_SETTINGS.dohProvider ? `${provider.label}（默认）` : provider.label,
+    label: provider.label,
     value,
   })),
   { label: '自定义 DoH', value: 'custom' },
-];
+].map((option) => ({
+  ...option,
+  label:
+    option.value === DEFAULT_NETWORK_SETTINGS.dohProvider
+      ? `${option.label}（默认）`
+      : option.label,
+}));
 const proxyModeDraft = ref<NetworkProxyMode>(settingStore.proxyMode);
 const proxyPacScriptDraft = ref(settingStore.proxyPacScript);
 const proxyRulesDraft = ref(settingStore.proxyRules);

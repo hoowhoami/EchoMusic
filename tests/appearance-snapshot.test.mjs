@@ -97,3 +97,36 @@ test('playback background appearance passes whitelist sanitization for wallpaper
   assert.equal('lyricPageBackgroundFreezeOnPause' in sanitized.appearance, false);
   assert.equal('lyricPageBackgroundBassPulse' in sanitized.appearance, false);
 });
+
+test('纯文本歌词的静态兜底行过白名单，缺省时沿用上一条', () => {
+  const withStatic = api.syncNowPlayingSnapshot({
+    lyric: {
+      trackId: 'HASH-A',
+      revision: 1,
+      lines: [],
+      staticLines: ['第一句', '', '   ', 42],
+    },
+  });
+  assert.deepEqual(withStatic.lyric.staticLines, ['第一句', '42']);
+
+  // 进度快照不带该字段：沿用上一条，否则壁纸里的纯文本歌词会被抹成空白
+  const progress = api.syncNowPlayingSnapshot({ lyric: { trackId: 'HASH-A', revision: 2 } });
+  assert.deepEqual(progress.lyric.staticLines, ['第一句', '42']);
+
+  // 非数组按空处理，上一首的文本不能残留到新曲目
+  const cleared = api.syncNowPlayingSnapshot({
+    lyric: { trackId: 'HASH-B', revision: 3, staticLines: '第一句' },
+  });
+  assert.deepEqual(cleared.lyric.staticLines, []);
+});
+
+test('曲目标识变化或清空时不继承上一首的静态歌词', () => {
+  for (const trackId of ['HASH-B', null, '']) {
+    api.syncNowPlayingSnapshot({
+      lyric: { trackId: 'HASH-A', lines: [], staticLines: ['上一首的歌词'] },
+    });
+    const next = api.syncNowPlayingSnapshot({ lyric: { trackId, lines: [] } });
+    assert.equal(next.lyric.trackId, trackId || null);
+    assert.deepEqual(next.lyric.staticLines, []);
+  }
+});

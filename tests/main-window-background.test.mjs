@@ -320,6 +320,10 @@ async function setup({
     setBehavior(value, options = { hideDockInBackground, hideMenuBarInBackground }) {
       listeners.get('update-close-behavior')({}, value, options);
     },
+    nativeTheme: mocks.electron.nativeTheme,
+    setTheme(value, sender = win.webContents) {
+      listeners.get('update-theme')({ sender }, value);
+    },
   };
 }
 
@@ -851,4 +855,19 @@ test('unpackaged Windows dev run persists auto-launch preference without registe
   e.setAutoLaunch(false);
   assert.equal(e.saved.autoLaunch, false);
   assert.deepEqual(e.loginItemCalls, []);
+});
+
+test('update-theme 只接受主窗口的主题来源，镜像窗口的回发被忽略', async () => {
+  const e = await setup();
+  assert.equal(e.nativeTheme.themeSource, 'system');
+
+  e.setTheme('dark');
+  assert.equal(e.nativeTheme.themeSource, 'dark');
+  assert.equal(e.saved.theme, 'dark');
+
+  // 壁纸等只读镜像窗口的主题判定可能滞后，接受它会把 nativeTheme 改回旧模式，
+  // 主窗口随即再广播一次，表现为全窗口深浅色持续来回切换。
+  e.setTheme('light', { description: 'wallpaper-window' });
+  assert.equal(e.nativeTheme.themeSource, 'dark', '非主窗口不得改写主题来源');
+  assert.equal(e.saved.theme, 'dark');
 });
