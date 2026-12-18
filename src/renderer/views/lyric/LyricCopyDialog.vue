@@ -212,7 +212,7 @@ watch(
           :class="{ selected: allSelected || someSelected }"
           :aria-checked="allSelected ? 'true' : someSelected ? 'mixed' : 'false'"
           :disabled="rows.length === 0"
-          aria-label="全选歌词"
+          :aria-label="`全选歌词，已选 ${selectedCount}/${rows.length}`"
           @click="toggleSelectAll"
         >
           <span class="copy-check" aria-hidden="true">
@@ -407,10 +407,6 @@ watch(
   justify-content: center;
   border: 0;
   border-radius: var(--radius-control);
-  font-family:
-    system-ui,
-    -apple-system,
-    sans-serif;
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;

@@ -16,7 +16,7 @@ import {
   type PluginLyricOfferRef,
   type PluginLyricResolveContext,
 } from '@/plugins/lyrics';
-import { formatLyricCopyText, getSecondaryText } from '@/utils/lyricCopy';
+import { formatLyricCopyText, getSecondaryText, type LyricCopyMode } from '@/utils/lyricCopy';
 
 export type { PluginLyricOffer };
 export { isPluginLyricOfferKey };
@@ -105,7 +105,8 @@ export const lyricLinesFromPayload = (lines: readonly LyricLinePayload[]): Lyric
     })),
   }));
 
-export type LyricsMode = 'none' | 'translation' | 'romanization' | 'both';
+// 与歌词复制共用同一模式定义，避免新增显示模式时两处枚举漂移。
+export type LyricsMode = LyricCopyMode;
 
 export type LyricSearchCandidate = {
   id?: string | number;
