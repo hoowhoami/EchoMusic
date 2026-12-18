@@ -36,7 +36,12 @@ const taggedPng =
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAG3RFWHRDb21tZW50AGVjaG8tc3ludGhldGljLW1ldGGTcrRy' +
   'AAAAEUlEQVR4nGP4z8DAwMDwvwIACncCd0rGODMAAAAASUVORK5CYII=';
 
-function stubCanvas(t, { width, height, encode, paint }) {
+// 2×1 的无损 WebP，与 PNG 透明度一致；XMP 只含测试标记。
+const taggedWebp =
+  'UklGRkwAAABXRUJQVlA4WAoAAAAUAAAAAQAAAAAAVlA4TBEAAAAvAQAAEA8QMf+DF4wKRPQ/AABYTVAgEwAAAGVjaG8tc3ludGhldGljLW1ldGEA';
+const freshWebp = 'UklGRh4AAABXRUJQVlA4TBEAAAAvAQAAEA8QMf+DF4wKRPQ/AAA=';
+
+function stubCanvas(t, { width, height, encode, paint, expectedMime }) {
   let closed = 0;
   class Bitmap {
     constructor() {
@@ -74,7 +79,8 @@ function stubCanvas(t, { width, height, encode, paint }) {
     }
   });
   globalThis.ImageBitmap = Bitmap;
-  globalThis.createImageBitmap = async (_file, options) => {
+  globalThis.createImageBitmap = async (file, options) => {
+    if (expectedMime) assert.equal(file.type, expectedMime);
     assert.deepEqual(options, { imageOrientation: 'from-image' });
     return bitmap;
   };
@@ -122,7 +128,7 @@ test('comment JPEG uploads only newly encoded pixels, at the oriented dimensions
   assert.equal(closed(), 1);
 });
 
-test('comment PNG preserves alpha by encoding without a background or metadata', async (t) => {
+test('PNG with a wrong or missing file type keeps transparency without metadata', async (t) => {
   const original = Buffer.from(taggedPng, 'base64');
   const text = original.indexOf(Buffer.from('tEXt')) - 4;
   assert.ok(text >= 8 && original.includes(Buffer.from(marker)));
@@ -131,20 +137,69 @@ test('comment PNG preserves alpha by encoding without a background or metadata',
   const closed = stubCanvas(t, {
     width: 2,
     height: 1,
+    expectedMime: 'image/png',
     encode(mime) {
       assert.equal(mime, 'image/png');
       return `data:${mime};base64,${freshPng.toString('base64')}`;
     },
   });
-  const file = new File([original], 'fixture.png', { type: 'image/png' });
-  const draft = await prepareCommentImage(file);
+  for (const type of ['image/jpeg', '', 'application/octet-stream']) {
+    const file = new File([original], 'fixture.jpg', { type });
+    const draft = await prepareCommentImage(file);
+    assert.equal(draft.previewUrl, draft.dataUrl);
+    assert.equal(draft.ext, 'png');
+    const upload = Buffer.from(draft.dataUrl.split(',')[1], 'base64');
+    assert.deepEqual(upload, freshPng);
+    assert.equal(upload[25], 6); // PNG RGBA 色彩类型。
+    assert.ok(!upload.includes(Buffer.from(marker)));
+  }
+  assert.equal(closed(), 3);
+});
+
+test('transparent WebP prefers WebP and drops the source metadata', async (t) => {
+  const original = Buffer.from(taggedWebp, 'base64');
+  assert.ok(original.includes(Buffer.from(marker)));
+  const closed = stubCanvas(t, {
+    width: 2,
+    height: 1,
+    expectedMime: 'image/webp',
+    encode(mime) {
+      assert.equal(mime, 'image/webp');
+      return `data:${mime};base64,${freshWebp}`;
+    },
+  });
+  const draft = await prepareCommentImage(new File([original], 'fixture.jpg', { type: '' }));
   assert.equal(draft.previewUrl, draft.dataUrl);
-  assert.equal(draft.ext, 'png');
+  assert.equal(draft.ext, 'webp');
   const upload = Buffer.from(draft.dataUrl.split(',')[1], 'base64');
-  assert.deepEqual(upload, freshPng);
-  assert.equal(upload[25], 6); // PNG RGBA 色彩类型。
+  assert.deepEqual(upload, Buffer.from(freshWebp, 'base64'));
   assert.ok(!upload.includes(Buffer.from(marker)));
   assert.equal(closed(), 1);
+});
+
+test('WebP falls back to transparent PNG if the requested encoder is unavailable', async (t) => {
+  const formats = [];
+  stubCanvas(t, {
+    width: 2,
+    height: 1,
+    expectedMime: 'image/webp',
+    encode(mime) {
+      formats.push(mime);
+      // Chromium can return PNG when a requested encoder is unavailable.
+      return 'data:image/png;base64,AAAA';
+    },
+  });
+  const file = new File([Buffer.from(taggedWebp, 'base64')], 'fixture.webp');
+  const draft = await prepareCommentImage(file);
+  assert.deepEqual(formats, ['image/webp', 'image/webp', 'image/webp', 'image/webp', 'image/png']);
+  assert.equal(draft.ext, 'png');
+});
+
+test('rejects arbitrary bytes even when labeled as a supported type', async () => {
+  await assert.rejects(
+    prepareCommentImage(new File(['not an image'], 'fake.png', { type: 'image/png' })),
+    /仅支持 JPG、PNG、WebP 图片/,
+  );
 });
 
 test('oversized encoded PNG uses WebP and the decoded pixels stay within 2048', async (t) => {
