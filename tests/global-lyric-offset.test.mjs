@@ -15,6 +15,7 @@ import * as nowPlaying from '../src/shared/nowPlaying.ts';
 import * as miniPlayer from '../src/shared/miniPlayer.ts';
 import * as accentPalette from '../src/shared/accentPalette.ts';
 import * as lruMap from '../src/renderer/utils/lruMap.ts';
+import * as lyricCopy from '../src/renderer/utils/lyricCopy.ts';
 import { parse, compileScript } from '@vue/compiler-sfc';
 
 function compile(file, mocks, window = {}, source) {
@@ -42,6 +43,7 @@ const { useLyricStore } = compile('../src/renderer/stores/lyric.ts', {
   '@/utils/color': { DEFAULT_ACCENT: '#0071e3' },
   '@/plugins/lyrics': {},
   '@/services/opencc': { convertLyricLinesForDisplay: async (lines) => lines },
+  '@/utils/lyricCopy': lyricCopy,
   './theme': {},
 
   './setting': {

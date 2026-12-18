@@ -16,6 +16,7 @@ import {
   type PluginLyricOfferRef,
   type PluginLyricResolveContext,
 } from '@/plugins/lyrics';
+import { formatLyricCopyText, getSecondaryText } from '@/utils/lyricCopy';
 
 export type { PluginLyricOffer };
 export { isPluginLyricOfferKey };
@@ -642,18 +643,6 @@ const buildRubyUnits = (
   return units.length > 0 ? units : undefined;
 };
 
-const getSecondaryText = (line: LyricLine, mode: LyricsMode): string => {
-  const romanized = line.romanized?.trim() ?? '';
-  const translated = line.translated?.trim() ?? '';
-  if (mode === 'both') {
-    const parts = [translated, romanized].filter(Boolean);
-    return parts.join(' / ');
-  }
-  if (mode === 'romanization') return romanized || translated;
-  if (mode === 'translation') return translated || romanized;
-  return '';
-};
-
 // const getPreferredSecondaryMode = (
 //   hasRomanization: boolean,
 //   hasTranslation: boolean,
@@ -1219,22 +1208,7 @@ export const useLyricStore = defineStore('lyric', {
       return weights[clamp(state.fontWeightIndex, 0, 8)] ?? 900;
     },
     copyableText(): string {
-      const mode = this.lyricsMode;
-      return this.displayLines
-        .map((line: LyricLine) => {
-          const primary = line.text.trim();
-          if (mode === 'none') return primary;
-          if (mode === 'both') {
-            const translated = line.translated?.trim() ?? '';
-            const romanized = line.romanized?.trim() ?? '';
-            const parts = [primary, translated, romanized].filter(Boolean);
-            return parts.join('\n');
-          }
-          const secondary = getSecondaryText(line, mode);
-          return secondary ? `${primary}\n${secondary}` : primary;
-        })
-        .filter(Boolean)
-        .join('\n');
+      return formatLyricCopyText(this.displayLines, this.lyricsMode);
     },
   },
   actions: {
