@@ -3,7 +3,8 @@ defineOptions({ name: 'share-resolve-page' });
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { getAlbumDetail, getAlbumSongs } from '@/api/album';
+import { getAlbumAudios, getAlbumDetail, getAlbumSongs } from '@/api/album';
+import { parseAlbumAudiosResponse } from '@/utils/albumAudios';
 import { getArtistDetail } from '@/api/artist';
 import {
   getListenTogetherRoomDetail,
@@ -86,6 +87,31 @@ const getFirstPayloadRecord = (payload: unknown) => {
   if (!isRecord(payload) || hasFailedStatus(payload)) return null;
   const first = extractFirstObject(payload);
   return first && isRecord(first) ? first : null;
+};
+
+/** 专辑歌曲查询优先走新版聚合接口，不可用时回退旧歌曲接口。 */
+const readAlbumSongs = async (albumId: string) => {
+  try {
+    const parsed = parseAlbumAudiosResponse(await getAlbumAudios(albumId, 1, 50));
+    if (parsed) return parsed.songs;
+  } catch (error) {
+    logger.debug('ShareResolve', 'New album audios lookup failed, falling back:', error);
+  }
+  return extractList(await getAlbumSongs(albumId, 1, 50));
+};
+
+/** 专辑详情查询优先走新版聚合接口，不可用时回退旧详情接口。 */
+const readAlbumRaw = async (id: string) => {
+  try {
+    const parsed = parseAlbumAudiosResponse(await getAlbumAudios(id, 1, 1));
+    if (parsed) {
+      const meta = mapAlbumDetailMeta(parsed.albumRaw);
+      if (meta.name || meta.id) return parsed.albumRaw;
+    }
+  } catch (error) {
+    logger.debug('ShareResolve', 'New album detail lookup failed, falling back:', error);
+  }
+  return getFirstPayloadRecord(await getAlbumDetail(id));
 };
 
 const readRecord = (record: Record<string, unknown>, key: string) =>
@@ -339,7 +365,7 @@ const enrichRemovedSongRecord = async (
   if (!albumId || existingAlbumAudioId) return enriched;
 
   try {
-    const songs = extractList(await getAlbumSongs(albumId, 1, 50));
+    const songs = await readAlbumSongs(albumId);
     const targetTitle = normalizeSongTitle(title);
     let matched: Record<string, unknown> | null = null;
     let matchedDurationDelta = Number.POSITIVE_INFINITY;
@@ -434,7 +460,7 @@ const resolveArtist = async (id: string) => {
 };
 
 const resolveAlbum = async (id: string) => {
-  const raw = getFirstPayloadRecord(await getAlbumDetail(id));
+  const raw = await readAlbumRaw(id);
   if (!raw) return false;
   const meta = mapAlbumDetailMeta(raw);
   if (!meta.name && !meta.id) return false;

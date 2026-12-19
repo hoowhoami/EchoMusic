@@ -30,6 +30,10 @@ const load = (path, deps = {}) => {
 };
 const object = load('../src/shared/object.ts');
 const extractors = load('../src/renderer/utils/extractors.ts', { '../../shared/object': object });
+const albumAudios = load('../src/renderer/utils/albumAudios.ts', {
+  '../../shared/object': object,
+});
+const albumDynamicCover = load('../src/renderer/utils/albumDynamicCover.ts');
 const session = load('../src/renderer/utils/userSession.ts');
 const log = { error() {}, debug() {}, info() {}, warn() {} };
 const loaders = load('../src/renderer/utils/PagedSongLoader.ts', { '@/utils/logger': log });
@@ -210,6 +214,7 @@ function fixture(t, kind) {
     unfavoriteAlbum: async () => ({ status: 1 }),
     followArtist: async () => ({ status: 1 }),
     unfollowArtist: async () => ({ status: 1 }),
+    getAlbumAudios: async () => ({ status: 0 }),
     getAlbumDetail: async () => detail(),
     getArtistDetail: async () => detail(),
     getPlaylistDetail: async () => ({ status: 1, data: [{ id: 'A', name: 'A', count: 1 }] }),
@@ -286,6 +291,8 @@ function fixture(t, kind) {
       takeResumeHintRequest: () => null,
     },
     '@/utils/extractors': extractors,
+    '@/utils/albumAudios': albumAudios,
+    '@/utils/albumDynamicCover': albumDynamicCover,
 
     '@/utils/watchUserSession': userSessionWatch,
 
@@ -483,6 +490,49 @@ for (const kind of ['Album', 'Artist', 'Playlist']) {
     assert.deepEqual(f.notices, []);
   });
 }
+
+test('album detail uses new aggregated audios api and skips legacy endpoints', async (t) => {
+  const f = fixture(t, 'Album');
+  f.api.getAlbumAudios = async () => ({
+    status: 1,
+    data: {
+      album_info: {
+        id: 'A',
+        album_id: 'A',
+        album_name: 'A',
+        song_count: 1,
+      },
+      song_data: { total: 1, song_list: [row(1)] },
+    },
+  });
+  await f.run();
+  await bounded(f.loader().waitForAll());
+  assert.equal(f.view.album.value.id, 'A');
+  assert.deepEqual(
+    f.view.songs.value.map((song) => song.id),
+    ['1'],
+  );
+  assert.equal(f.loader().fullyLoaded, true);
+  assert.equal(
+    f.reads.some(([name]) => name === 'getAlbumDetail' || name === 'getAlbumSongs'),
+    false,
+  );
+});
+
+test('album detail falls back to legacy endpoints when new audios api is unsupported', async (t) => {
+  const f = fixture(t, 'Album');
+  await f.run();
+  await bounded(f.loader().waitForAll());
+  assert.equal(f.view.album.value.id, 'A');
+  assert.equal(
+    f.reads.some(([name]) => name === 'getAlbumDetail'),
+    true,
+  );
+  assert.equal(
+    f.reads.some(([name]) => name === 'getAlbumSongs'),
+    true,
+  );
+});
 
 test('artist song pagination continues when the first page arrives before metadata', async (t) => {
   const f = fixture(t, 'Artist'),

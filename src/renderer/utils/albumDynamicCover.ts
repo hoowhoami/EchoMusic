@@ -19,6 +19,41 @@ const record = (value: unknown): Record<string, unknown> =>
     ? (value as Record<string, unknown>)
     : {};
 
+const normalizeDynamicCoverUrls = (value: unknown): string[] => {
+  const cover = record(value);
+  const candidates = [
+    cover.h264_url,
+    ...(Array.isArray(cover.h264_backup_url) ? cover.h264_backup_url : []),
+  ];
+  return [
+    ...new Set(
+      candidates.flatMap((item) => {
+        if (typeof item !== 'string' || !item.trim()) return [];
+        try {
+          const url = new URL(item.trim());
+          return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password
+            ? [url.href]
+            : [];
+        } catch {
+          return [];
+        }
+      }),
+    ),
+  ];
+};
+
+/** 解析新版聚合接口 album_info.dycover（结构与旧接口条目的 dycover 一致）。 */
+export function mapAlbumInfoDynamicCover(
+  albumInfo: unknown,
+  albumId = '',
+): AlbumDynamicCover | null {
+  const info = record(albumInfo);
+  const urls = normalizeDynamicCoverUrls(info.dycover);
+  if (!urls.length) return null;
+  const resolvedAlbumId = normalizeAlbumCoverId(albumId) || normalizeAlbumCoverId(info.album_id);
+  return { albumId: resolvedAlbumId, urls };
+}
+
 export function mapAlbumDynamicCover(payload: unknown, albumId = ''): AlbumDynamicCover | null {
   const body = record(payload);
   if (Number(body.status) !== 1) throw new Error('Dynamic album cover request failed');
@@ -31,26 +66,7 @@ export function mapAlbumDynamicCover(payload: unknown, albumId = ''): AlbumDynam
       ? entries[0]
       : undefined;
   if (!entry) return null;
-  const cover = record(entry.dycover);
-  const candidates = [
-    cover.h264_url,
-    ...(Array.isArray(cover.h264_backup_url) ? cover.h264_backup_url : []),
-  ];
-  const urls = [
-    ...new Set(
-      candidates.flatMap((value) => {
-        if (typeof value !== 'string' || !value.trim()) return [];
-        try {
-          const url = new URL(value.trim());
-          return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password
-            ? [url.href]
-            : [];
-        } catch {
-          return [];
-        }
-      }),
-    ),
-  ];
+  const urls = normalizeDynamicCoverUrls(entry.dycover);
   return urls.length ? { albumId: normalizeAlbumCoverId(record(entry.base).album_id), urls } : null;
 }
 

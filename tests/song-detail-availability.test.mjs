@@ -67,6 +67,9 @@ const shared = evaluate(read('src/renderer/utils/mappers/shared.ts'), {
 const extractors = evaluate(read('src/renderer/utils/extractors.ts'), {
   '../../shared/object': evaluate(read('src/shared/object.ts')),
 });
+const albumAudios = evaluate(read('src/renderer/utils/albumAudios.ts'), {
+  '../../shared/object': evaluate(read('src/shared/object.ts')),
+});
 const metadataMapping = evaluate(read('src/renderer/utils/mappers/songMetadata.ts'), {
   './shared': shared,
 });
@@ -549,6 +552,7 @@ test('share resolution carries album_audio_id but never treats album_id zero as 
       useRouter: () => ({ replace: (route) => replacements.push(route) }),
     },
     '@/api/album': {},
+    '@/utils/albumAudios': albumAudios,
     '@/api/artist': {},
     '@/api/listenTogether': {},
     '@/api/playlist': {},
@@ -621,11 +625,13 @@ test('a removed song share enriches identity from lyrics and album songs', async
       useRouter: () => ({ replace: (route) => replacements.push(route) }),
     },
     '@/api/album': {
+      getAlbumAudios: async () => ({ status: 0 }),
       getAlbumSongs: async (id) => {
         albumCalls.push(id);
         return { status: 1, data: { total: 1, songs: [albumSong] } };
       },
     },
+    '@/utils/albumAudios': albumAudios,
     '@/api/artist': {},
     '@/api/listenTogether': {},
     '@/api/playlist': {},

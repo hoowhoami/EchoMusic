@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   createAlbumDynamicCoverLoader,
   mapAlbumDynamicCover,
+  mapAlbumInfoDynamicCover,
   normalizeAlbumCoverId,
 } from '../src/renderer/utils/albumDynamicCover.ts';
 
@@ -34,6 +35,24 @@ test('maps the real dycover shape, preserves signed URLs and prefers H.264 with 
     mapAlbumDynamicCover({ status: 1, data: [...response().data, ...response(1).data] }),
     null,
   );
+});
+
+test('maps album_info.dycover from the new aggregated album response', () => {
+  const info = {
+    album_id: 979601,
+    dycover: {
+      h264_url: primary,
+      h264_backup_url: [backup, primary],
+      h265_url: 'https://example.com/hevc.mp4',
+    },
+  };
+  assert.deepEqual(mapAlbumInfoDynamicCover(info, '979601'), {
+    albumId: '979601',
+    urls: [primary, backup],
+  });
+  assert.deepEqual(mapAlbumInfoDynamicCover(info), { albumId: '979601', urls: [primary, backup] });
+  assert.equal(mapAlbumInfoDynamicCover({ album_id: 979601 }), null);
+  assert.equal(mapAlbumInfoDynamicCover({ album_id: 979601, dycover: { h264_url: 'bad' } }), null);
 });
 
 test('malformed/unplayable URLs and unsupported-only resources fall back to static artwork', () => {

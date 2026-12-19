@@ -1,5 +1,5 @@
 import type { PlaylistMeta } from '@/models/playlist';
-import type { AlbumMeta } from '@/models/album';
+import type { AlbumMeta, AlbumTag } from '@/models/album';
 import type { ArtistMeta } from '@/models/artist';
 import type { RankMeta } from '@/models/rank';
 import type { Comment, CommentImage } from '@/models/comment';
@@ -354,9 +354,52 @@ export const mapAlbumMeta = (json: unknown): AlbumMeta => {
   };
 };
 
+const mapAlbumTags = (value: unknown): AlbumTag[] => {
+  const list = getArray(value);
+  if (!list) return [];
+  const tags: AlbumTag[] = [];
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const desc = readString(item.desc, '').trim();
+    if (!desc) continue;
+    const tag: AlbumTag = { desc };
+    const type = parseOptionalInt(item.type);
+    if (type !== undefined) tag.type = type;
+    const ipId = parseOptionalInt(pickValue(item.ip_id, item.ipId));
+    if (ipId !== undefined) tag.ipId = ipId;
+    const pid = parseOptionalInt(item.pid);
+    if (pid !== undefined) tag.pid = pid;
+    const isThemePublish = parseOptionalInt(pickValue(item.is_theme_publish, item.isThemePublish));
+    if (isThemePublish !== undefined) tag.isThemePublish = isThemePublish;
+    // 保持接口返回顺序，不做排序或重排
+    tags.push(tag);
+  }
+  return tags;
+};
+
+const parseOptionalNumber = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+};
+
 export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
-  const record = toRecord(json);
-  const extra = getRecord(record, 'extra') ?? EMPTY_RECORD;
+  const rawRecord = toRecord(json);
+  const nestedAlbum = getRecord(rawRecord, 'album_info');
+  const record =
+    nestedAlbum && (nestedAlbum.album_id !== undefined || nestedAlbum.album_name !== undefined)
+      ? nestedAlbum
+      : rawRecord;
+  const songData =
+    getRecord(rawRecord, 'song_data') ?? getRecord(record, 'song_data') ?? EMPTY_RECORD;
+  const totalFromSongData = parseIntSafe(pickValue(songData.total, 0));
+  const extra = getRecord(record, 'extra') ?? getRecord(rawRecord, 'extra') ?? EMPTY_RECORD;
+  const totalDurationMs = parseOptionalNumber(
+    pickValue(record.album_audios_timelength, record.audios_timelength),
+  );
+  const publishCompany = readString(
+    pickValue(record.publish_company, record.company, record.publisher, ''),
+  ).trim();
   return {
     id: parseIntSafe(pickValue(record.album_id, record.albumid, record.id, extra.album_id, 0)),
     albumid: parseIntSafe(pickValue(record.album_id, record.albumid, record.id, extra.album_id, 0)),
@@ -387,6 +430,16 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
       ),
     ),
     intro: readString(pickValue(record.intro, record.album_intro, extra.intro, '')),
+    shortIntroV2:
+      readString(pickValue(record.short_intro_v2, record.shortIntroV2, ''), '').trim() || undefined,
+    styleTag: readString(pickValue(record.style_tag, record.styleTag, ''), '').trim() || undefined,
+    tags: mapAlbumTags(pickValue(record.album_tags, record.tags)),
+    grade: parseOptionalNumber(pickValue(record.grade, record.score)),
+    gradeCount: parseOptionalInt(pickValue(record.grade_count, record.gradeCount)),
+    publishCompany: publishCompany || undefined,
+    totalDuration:
+      totalDurationMs !== undefined && totalDurationMs > 0 ? totalDurationMs / 1000 : undefined,
+    category: readString(pickValue(record.category, ''), ''),
     singerName: readString(
       pickValue(
         record.author_name,
@@ -432,6 +485,7 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
         record.total_count,
         extra.song_count,
         extra.count,
+        totalFromSongData > 0 ? totalFromSongData : undefined,
         0,
       ),
     ),
@@ -441,7 +495,7 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
     heat: parseIntSafe(pickValue(record.heat, record.collect_count, record.collectcount, 0)),
     language: readString(record.language, ''),
     type: readString(record.type, ''),
-    company: readString(record.company, ''),
+    company: publishCompany || readString(record.company, ''),
     imgurl:
       formatPic(
         pickValue(
@@ -515,6 +569,7 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
         record.total_count,
         extra.song_count,
         extra.count,
+        totalFromSongData > 0 ? totalFromSongData : undefined,
         0,
       ),
     ),

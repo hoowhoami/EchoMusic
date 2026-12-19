@@ -1,6 +1,9 @@
 import request from '@/utils/request';
 
-/** 专辑动态封面（短视频），缺少专辑 ID 时仍可按专辑音乐 ID 查询。 */
+/**
+ * 专辑动态封面（短视频，旧接口）。
+ * 新版 /album/audios 的 album_info.dycover 已包含相同数据，仅在缺少专辑 ID 或新版不可用时回退。
+ */
 export function getAlbumDynamicCover(albumAudioId: string, albumId?: string) {
   return request.get('/album/dycover', {
     params: {
@@ -13,7 +16,17 @@ export function getAlbumDynamicCover(albumAudioId: string, albumId?: string) {
 }
 
 /**
- * 获取专辑详情
+ * 获取专辑详情与歌曲列表（新版聚合接口）
+ * 一次返回 album_info（含 album_tags、short_intro_v2、style_tag 等新字段）与 song_data
+ */
+export function getAlbumAudios(id: string | number, page = 1, pagesize = 30) {
+  return request.get('/album/audios', {
+    params: { album_id: id, page, pagesize },
+  });
+}
+
+/**
+ * 获取专辑详情（旧接口，仅新版聚合接口无法提供数据时回退使用）
  */
 export function getAlbumDetail(id: string | number) {
   return request.get('/album/detail', {
@@ -22,7 +35,7 @@ export function getAlbumDetail(id: string | number) {
 }
 
 /**
- * 获取专辑歌曲
+ * 获取专辑歌曲（旧接口，仅新版聚合接口无法提供数据时回退使用）
  */
 export function getAlbumSongs(id: string | number, page = 1, pagesize = 30) {
   return request.get('/album/songs', {

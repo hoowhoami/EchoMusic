@@ -573,7 +573,15 @@ export const mapAlbumSong = (json: unknown): Song => {
       ),
     ),
     fileId: parseOptionalInt(
-      pickValue(record.fileid, record.file_id, record.Audioid, record.audio_id, audioInfo.audio_id),
+      pickValue(
+        record.fileid,
+        record.file_id,
+        record.Audioid,
+        record.audio_id,
+        base.audio_id,
+        base.Audioid,
+        audioInfo.audio_id,
+      ),
     ),
     privilege: parseOptionalInt(pickValue(record.privilege, copyright.privilege, undefined)),
     relateGoods: buildRelateGoods(record, audioInfo),
