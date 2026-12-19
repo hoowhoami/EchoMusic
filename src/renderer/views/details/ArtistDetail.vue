@@ -7,6 +7,12 @@ import { ref, shallowRef, onMounted, onActivated, onUnmounted, computed, watch }
 import { useRoute, useRouter } from 'vue-router';
 import { useRouteId } from '@/composables/useRouteId';
 import {
+  getArtistInfo,
+  getArtistAuthor,
+  getArtistMemory,
+  getArtistMemoryListened,
+  getArtistSongHotword,
+  getArtistHotwordSongs,
   getArtistDetail,
   getArtistSongsV2,
   getArtistAlbums,
@@ -32,11 +38,30 @@ import Badge from '@/components/ui/Badge.vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Select from '@/components/ui/Select.vue';
 import BatchActionDrawer from '@/components/music/BatchActionDrawer.vue';
+import Cover from '@/components/ui/Cover.vue';
+import ContextMenuPanel from '@/components/music/ContextMenuPanel.vue';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 
 import { usePlaylistStore } from '@/stores/playlist';
 import type { Song } from '@/models/song';
-import { mapAlbumMeta, mapArtistDetailMeta, mapArtistSongV2 } from '@/utils/mappers';
+import type {
+  ArtistHotwordItem,
+  ArtistHotwordMeta,
+  ArtistIntroSection,
+  ArtistMemory,
+  ArtistMemorySong,
+  ArtistMeta,
+} from '@/models/artist';
+import {
+  mapAlbumMeta,
+  mapArtistDetailMeta,
+  mapArtistAuthorMeta,
+  mapArtistMemoryMeta,
+  mapArtistMemorySongs,
+  mapArtistHotwordMeta,
+  mapArtistHotwordSong,
+  mapArtistSongV2,
+} from '@/utils/mappers';
 import { useScrollContainer } from '@/composables/usePageScroll';
 import { useStickyTabsLayout } from '@/composables/useStickyTabsLayout';
 import { usePlayerStore } from '@/stores/player';
@@ -53,6 +78,7 @@ import { useUserStore } from '@/stores/user';
 import { useToastStore } from '@/stores/toast';
 import { useContentBlacklistStore } from '@/stores/contentBlacklist';
 import { PagedSongLoader } from '@/utils/PagedSongLoader';
+import { completeSongMetadata } from '@/services/songMetadata';
 import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import type { SortField, SortOrder } from '@/components/music/SongListHeader.vue';
 import {
@@ -61,14 +87,15 @@ import {
   iconList,
   iconHeart,
   iconHeartFilled,
+  iconClock,
   iconShare,
   iconEyeOff,
 } from '@/icons';
 import { useDeferredResumePlay } from '@/composables/useDeferredResumePlay';
-import { replaceQueueAndPlay } from '@/utils/playback';
+import { playSongInContext, replaceQueueAndPlay } from '@/utils/playback';
 import { copyShareTarget, createShareTarget } from '@/utils/share';
 import Button from '@/components/ui/Button.vue';
-import { extractFirstObject, extractList } from '@/utils/extractors';
+import { extractFirstObject, extractList, extractObject } from '@/utils/extractors';
 import { filterSongsByQuery, sortSongs } from '@/utils/songList';
 
 interface ArtistAlbumCardProps {
@@ -110,6 +137,110 @@ const formatFansCount = (count: number): string => {
   return String(count);
 };
 
+// 听众数按量级缩写（亿/万），无有效数据时返回空串由模板隐藏
+const formatListenerCount = (count?: number): string => {
+  if (!count || !Number.isFinite(count) || count <= 0) return '';
+  if (count >= 100000000) return `${(count / 100000000).toFixed(1).replace(/\.0$/, '')}亿`;
+  if (count >= 10000) return `${(count / 10000).toFixed(1).replace(/\.0$/, '')}万`;
+  return String(count);
+};
+
+// 听歌足迹：歌曲收听占比，接口直接返回百分数数值（0.2 表示 0.2%）
+const formatMemoryPercent = (value?: number): string => {
+  if (!value || !Number.isFinite(value) || value <= 0) return '0%';
+  return `${Number(value.toFixed(2))}%`;
+};
+
+// 听歌足迹：时长口径与酷狗一致，不满 1 分钟按 1 分钟展示，其余向下取整到分钟
+const formatMemoryDurationNumber = (seconds?: number): string => {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return '0';
+  return String(seconds < 60 ? 1 : Math.floor(seconds / 60));
+};
+
+// 头部简介预览优先新接口 profile，旧接口回退 intro
+const artistIntroPreview = computed(() => artist.value?.profile || artist.value?.intro || '');
+
+// 头部展示月听众与累计收听人数；旧接口没有听众字段时回退本来的粉丝数展示
+const artistListenerItems = computed(() => {
+  const meta = artist.value;
+  if (!meta) return [] as { label: string; value: string }[];
+  const items: { label: string; value: string }[] = [];
+  const monthValue = formatListenerCount(
+    meta.monthListener || meta.monthListenerList?.[0]?.listener || 0,
+  );
+  if (monthValue) items.push({ label: '月听众', value: monthValue });
+  const yearValue = formatListenerCount(meta.yearListener);
+  if (yearValue) items.push({ label: '累计收听人数', value: yearValue });
+  return items;
+});
+
+// 介绍弹窗的基础信息：别名/外号、生日、星座、出道信息与各身份月听众/累计收听人数
+const artistIntroMetaRows = computed(() => {
+  const meta = artist.value;
+  if (!meta) return [] as { label: string; value: string }[];
+  const rows: { label: string; value: string }[] = [];
+  if (meta.alias) rows.push({ label: '别名', value: meta.alias });
+  if (meta.othername && meta.othername !== meta.alias) {
+    rows.push({ label: '外号', value: meta.othername });
+  }
+  if (meta.birthday) {
+    // 星座直接跟在生日后面展示在同一行
+    rows.push({
+      label: '生日',
+      value: meta.constellation ? `${meta.birthday}  ${meta.constellation}` : meta.birthday,
+    });
+  } else if (meta.constellation) {
+    rows.push({ label: '星座', value: meta.constellation });
+  }
+  if (meta.debut) rows.push({ label: '出道信息', value: meta.debut });
+  const listenerList = meta.monthListenerList ?? [];
+  if (listenerList.length > 0) {
+    for (const item of listenerList) {
+      const value = formatListenerCount(item.listener);
+      if (!value) continue;
+      rows.push({ label: item.text || '月听众数', value });
+    }
+  } else if (meta.monthListener) {
+    rows.push({ label: '月听众数', value: formatListenerCount(meta.monthListener) });
+  }
+  if (meta.yearListener) {
+    rows.push({ label: '累计收听人数', value: formatListenerCount(meta.yearListener) });
+  }
+  return rows;
+});
+
+// 歌手主页详情（/artist/author）提供的简短介绍与合作歌手
+const artistShortIntro = computed(() => artist.value?.shortIntro?.trim() ?? '');
+const artistCooperateAuthors = computed(() => artist.value?.cooperateAuthors ?? []);
+
+// 听歌足迹概览：当前账号信息与收听占比进度条
+const memoryUserName = computed(
+  () => userStore.info?.nickname?.trim() || userStore.info?.username?.trim() || '',
+);
+const memoryUserAvatar = computed(() => userStore.info?.pic?.trim() || '');
+const memoryPercentBarWidth = computed(() => {
+  const value = memory.value?.listenPercent ?? 0;
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  // 占比很小时保留最小可见宽度
+  return Math.min(100, Math.max(value, 0.5));
+});
+
+const openCooperateAuthor = (id: number) => {
+  if (!id) return;
+  showIntroDialog.value = false;
+  if (String(id) === String(artist.value?.id ?? getArtistId())) return;
+  void router.push({ name: 'artist-detail', params: { id: String(id) } });
+};
+
+// 介绍正文按 long_intro 分段分类展示，严格保持接口返回顺序；缺失时回退整体简介
+const artistIntroSections = computed<ArtistIntroSection[]>(() => {
+  const meta = artist.value;
+  if (!meta) return [];
+  if (meta.introSections && meta.introSections.length > 0) return meta.introSections;
+  const fallback = (meta.profile || meta.intro || '').trim();
+  return fallback ? [{ title: '简介', content: fallback }] : [];
+});
+
 const loading = ref(true);
 const loadingSongs = ref(true);
 const loadingAlbums = ref(false);
@@ -139,13 +270,113 @@ const mvTag = ref<'all' | 'official' | 'live' | 'fan' | 'artist'>('all');
 const {
   state: { tab: activeTab },
   isActive,
-} = useRouteTabs({ tab: ['songs', 'albums', 'mvs'] });
+} = useRouteTabs({ tab: ['songs', 'albums', 'mvs', 'hotwords'] });
 const loadedSongCount = ref(0);
 // const loadedAlbumCount = computed(() => albums.value.length);
 const showBatchDrawer = ref(false);
 const showIntroDialog = ref(false);
 const togglingFollow = ref(false);
 const togglingBlacklist = ref(false);
+
+// 听歌足迹（歌手记忆）弹窗状态
+const MEMORY_PAGE_SIZE = 50;
+const showMemoryDialog = ref(false);
+const memoryLoading = ref(false);
+const memoryLoadingMore = ref(false);
+const memoryError = ref('');
+const memory = ref<ArtistMemory | null>(null);
+const memorySongs = ref<ArtistMemorySong[]>([]);
+const memoryPage = ref(1);
+const memoryHasMore = ref(false);
+const memoryMenuOpen = ref(false);
+const memoryMenuSong = ref<ArtistMemorySong | null>(null);
+const memoryMenuPoint = ref({ x: 0, y: 0 });
+let memoryFetchToken = 0;
+let memoryMoreToken = 0;
+
+const closeMemorySongMenu = () => {
+  memoryMenuOpen.value = false;
+};
+
+const resetArtistMemory = () => {
+  memoryFetchToken += 1;
+  memoryMoreToken += 1;
+  showMemoryDialog.value = false;
+  memoryLoading.value = false;
+  memoryLoadingMore.value = false;
+  memoryError.value = '';
+  memory.value = null;
+  memorySongs.value = [];
+  memoryPage.value = 1;
+  memoryHasMore.value = false;
+  memoryMenuOpen.value = false;
+  memoryMenuSong.value = null;
+};
+
+// 歌手歌曲热词状态
+const HOTWORD_SONGS_PAGE_SIZE = 100;
+const hotwords = ref<ArtistHotwordItem[]>([]);
+const hotwordMeta = ref<ArtistHotwordMeta | null>(null);
+const hotwordsLoading = ref(false);
+const hotwordsFetched = ref(false);
+const selectedHotword = ref('');
+const hotwordSongs = shallowRef<Song[]>([]);
+const hotwordSongsTotal = ref(0);
+const hotwordSongsLoading = ref(false);
+const hotwordSongsPage = ref(1);
+const hotwordSongsHasMore = ref(false);
+const hotwordSortField = ref<SortField | null>(null);
+const hotwordSortOrder = ref<SortOrder>(null);
+let hotwordsFetchToken = 0;
+let hotwordSongsFetchToken = 0;
+
+const resetArtistHotwords = () => {
+  hotwordsFetchToken += 1;
+  hotwordSongsFetchToken += 1;
+  hotwords.value = [];
+  hotwordMeta.value = null;
+  hotwordsLoading.value = false;
+  hotwordsFetched.value = false;
+  selectedHotword.value = '';
+  hotwordSongs.value = [];
+  hotwordSongsTotal.value = 0;
+  hotwordSongsLoading.value = false;
+  hotwordSongsPage.value = 1;
+  hotwordSongsHasMore.value = false;
+  hotwordSortField.value = null;
+  hotwordSortOrder.value = null;
+};
+
+const hotwordSingerName = computed(() => hotwordMeta.value?.singerName || artist.value?.name || '');
+const hotwordCover = computed(() => hotwordMeta.value?.cover || artist.value?.pic || '');
+const hotwordMaxFreq = computed(() =>
+  hotwords.value.reduce((max, item) => Math.max(max, item.freq), 0),
+);
+const hotwordMinFreq = computed(() =>
+  hotwords.value.length > 0
+    ? hotwords.value.reduce((min, item) => Math.min(min, item.freq), hotwords.value[0]?.freq ?? 0)
+    : 0,
+);
+
+// 气泡大小按词频在 74~112px 之间映射
+const hotwordBubbleStyle = (freq: number) => {
+  const max = hotwordMaxFreq.value || 1;
+  const min = hotwordMinFreq.value;
+  const ratio = max === min ? 1 : Math.max(0, Math.min(1, (freq - min) / (max - min)));
+  const size = 74 + Math.round(ratio * 38);
+  return {
+    width: `${size}px`,
+    height: `${size}px`,
+    fontSize: `${Math.max(13, Math.round(size * 0.19))}px`,
+  };
+};
+
+const hotwordQueueOptions = computed(() => ({
+  queueId: `queue:artist:hotword:${artist.value?.id ?? getArtistId()}:${selectedHotword.value}`,
+  title: `${artist.value?.name || hotwordSingerName.value || '歌手'} · 热词「${selectedHotword.value}」`,
+  subtitle: '',
+  type: 'artist' as const,
+}));
 
 const searchQuery = ref('');
 const songListRef = ref<{
@@ -177,6 +408,26 @@ const handleSort = (field: SortField) => {
     sortOrder.value = 'asc';
   }
 };
+
+const handleHotwordSort = (field: SortField) => {
+  if (hotwordSortField.value === field) {
+    if (hotwordSortOrder.value === 'asc') {
+      hotwordSortOrder.value = 'desc';
+    } else if (hotwordSortOrder.value === 'desc') {
+      hotwordSortField.value = null;
+      hotwordSortOrder.value = null;
+    }
+  } else {
+    hotwordSortField.value = field;
+    hotwordSortOrder.value = 'asc';
+  }
+};
+
+const sortedHotwordSongs = computed(() =>
+  sortSongs(hotwordSongs.value, hotwordSortField.value, hotwordSortOrder.value, {
+    indexSource: hotwordSongs.value,
+  }),
+);
 
 const sortedSongs = computed(() =>
   sortSongs(songs.value, sortField.value, sortOrder.value, {
@@ -295,35 +546,68 @@ const fetchData = async () => {
   // 0. 确保关注列表已加载
   void userStore.ensureFollowedArtists();
 
-  // 1. 获取歌手详情
-  const detailTask = getArtistDetail(artistId)
+  // 1. 获取歌手详情：优先新版 artist/info，返回不可用时回退旧版 artist/detail
+  // 歌手主页详情（/artist/author）作为补充数据并行加载，合并生日、星座与合作歌手等字段
+  let authorMeta: Partial<ArtistMeta> = {};
+  const mergeAuthorMeta = (partial: Partial<ArtistMeta> | null | undefined) => {
+    if (!isCurrent() || !partial || Object.keys(partial).length === 0) return;
+    authorMeta = { ...authorMeta, ...partial };
+    if (artist.value) artist.value = { ...artist.value, ...authorMeta };
+  };
+
+  const applyDetail = (res: unknown): boolean => {
+    if (!isCurrent()) return false;
+    const detailRaw = extractFirstObject(res);
+    const meta = detailRaw && mapArtistDetailMeta(detailRaw);
+    if (!meta?.id) return false;
+    artist.value = { ...meta, ...authorMeta };
+    // 进详情页就登记：之后从这里播放的进度都记在这个歌手桶里
+    playerStore.registerResumeScope('artist', String(meta.id), {
+      name: meta.name,
+      cover: meta.pic,
+    });
+    return true;
+  };
+
+  const authorTask = getArtistAuthor(artistId)
     .then((res) => {
       if (!isCurrent()) return;
-
-      const detailRaw = extractFirstObject(res);
-      const meta = detailRaw && mapArtistDetailMeta(detailRaw);
-      if (!meta?.id) return;
-      artist.value = meta;
-      // 进详情页就登记：之后从这里播放的进度都记在这个歌手桶里
-      playerStore.registerResumeScope('artist', String(meta.id), {
-        name: meta.name,
-        cover: meta.pic,
-      });
+      const authorRaw = extractFirstObject(res);
+      if (!authorRaw) return;
+      mergeAuthorMeta(mapArtistAuthorMeta(authorRaw));
     })
     .catch(() => {
-      if (isCurrent() && artist.value) toastStore.loadFailed('歌手详情');
-    })
-    .finally(() => {
-      if (isCurrent()) loading.value = false;
+      // 补充资料失败不影响主详情展示
     });
+
+  const detailTask = (async () => {
+    try {
+      const res = await getArtistInfo(artistId);
+      if (!isCurrent()) return;
+      if (applyDetail(res)) return;
+    } catch {
+      if (!isCurrent()) return;
+    }
+    try {
+      const res = await getArtistDetail(artistId);
+      if (!isCurrent()) return;
+      applyDetail(res);
+    } catch {
+      if (isCurrent() && artist.value) toastStore.loadFailed('歌手详情');
+    }
+  })().finally(() => {
+    if (isCurrent()) loading.value = false;
+  });
 
   const songsTask = loadArtistSongs(artistId);
 
-  await Promise.allSettled([detailTask, songsTask]);
+  await Promise.allSettled([detailTask, songsTask, authorTask]);
 };
 
 // id 变化时重置数据（仅同路由间切换，如歌手A→歌手B）
 onIdChange(() => {
+  resetArtistMemory();
+  resetArtistHotwords();
   songsFullyLoaded = false;
   songsAllLoaded.value = false;
   artist.value = null;
@@ -362,6 +646,7 @@ watch(
   () => {
     followGeneration++;
     togglingFollow.value = false;
+    resetArtistMemory();
   },
   { flush: 'sync' },
 );
@@ -371,6 +656,163 @@ const isRequestSuccessful = (payload: unknown) => {
   const record = payload as Record<string, unknown>;
   return record.status === 1 || record.code === 200 || record.error_code === 0;
 };
+
+const loadArtistMemory = async () => {
+  if (disposed) return;
+  const artistId = getArtistId();
+  const token = ++memoryFetchToken;
+  memoryMoreToken += 1;
+  const isCurrent = () => !disposed && token === memoryFetchToken && artistId === getArtistId();
+  memoryLoading.value = true;
+  memoryLoadingMore.value = false;
+  memoryError.value = '';
+  memory.value = null;
+  memorySongs.value = [];
+  memoryPage.value = 1;
+  memoryHasMore.value = false;
+  try {
+    const res = await getArtistMemory(artistId, MEMORY_PAGE_SIZE);
+    if (!isCurrent()) return;
+    if (!isRequestSuccessful(res)) {
+      memoryError.value = '获取听歌足迹失败，请稍后重试';
+      return;
+    }
+    const raw = extractObject(res);
+    const meta = raw ? mapArtistMemoryMeta(raw) : null;
+    if (!meta) {
+      memoryError.value = '获取听歌足迹失败，请稍后重试';
+      return;
+    }
+    memory.value = meta;
+    memorySongs.value = meta.songs ?? [];
+    memoryPage.value = 1;
+    memoryHasMore.value = memorySongs.value.length >= MEMORY_PAGE_SIZE;
+  } catch {
+    if (isCurrent()) memoryError.value = '获取听歌足迹失败，请稍后重试';
+  } finally {
+    if (isCurrent()) memoryLoading.value = false;
+  }
+};
+
+const loadMoreMemorySongs = async () => {
+  if (disposed || memoryLoading.value || memoryLoadingMore.value || !memoryHasMore.value) return;
+  const artistId = getArtistId();
+  const nextPage = memoryPage.value + 1;
+  const token = ++memoryMoreToken;
+  const isCurrent = () => !disposed && token === memoryMoreToken && artistId === getArtistId();
+  memoryLoadingMore.value = true;
+  try {
+    const res = await getArtistMemoryListened(artistId, nextPage, MEMORY_PAGE_SIZE);
+    if (!isCurrent()) return;
+    if (!isRequestSuccessful(res)) {
+      toastStore.loadFailed('听歌足迹歌曲');
+      return;
+    }
+    const songs = mapArtistMemorySongs(extractList(res));
+    if (songs.length === 0) {
+      memoryHasMore.value = false;
+      return;
+    }
+    memorySongs.value = [...memorySongs.value, ...songs];
+    memoryPage.value = nextPage;
+    memoryHasMore.value = songs.length >= MEMORY_PAGE_SIZE;
+  } catch {
+    if (isCurrent()) toastStore.loadFailed('听歌足迹歌曲');
+  } finally {
+    if (isCurrent()) memoryLoadingMore.value = false;
+  }
+};
+
+const openArtistMemory = async () => {
+  if (!userStore.isLoggedIn) {
+    toastStore.loginRequired('查看听歌足迹');
+    await router.push({ name: 'login' });
+    return;
+  }
+  showMemoryDialog.value = true;
+  await loadArtistMemory();
+};
+
+// 听歌足迹里的歌曲只带 mixsongid/hash/歌名，播放与详情都需要补齐最基本的歌曲信息
+const buildMemorySong = (song: ArtistMemorySong): Song => {
+  const meta = artist.value;
+  const singerName = memory.value?.singerName || meta?.name || '';
+  const cover = memory.value?.singerAvatar || meta?.pic || '';
+  const artists = singerName
+    ? [{ id: meta?.id, name: singerName, ...(cover ? { pic: cover } : {}) }]
+    : undefined;
+  return {
+    id: String(song.id || song.hash),
+    title: song.name,
+    name: song.name,
+    artist: singerName || '未知歌手',
+    ...(artists ? { artists, singers: artists } : {}),
+    album: '',
+    albumName: '',
+    duration: 0,
+    coverUrl: cover,
+    cover,
+    audioUrl: '',
+    hash: song.hash,
+    mixSongId: song.id,
+  };
+};
+
+const playMemorySong = async (song: ArtistMemorySong) => {
+  if (!song || (!song.hash && !song.id)) return;
+  const playable = buildMemorySong(song);
+  try {
+    const played = await playSongInContext(playlistStore, playerStore, playable, [playable]);
+    if (!played) toastStore.unavailable('当前歌曲');
+  } catch {
+    toastStore.actionFailed('播放');
+  }
+};
+
+const openMemorySongDetail = (song: ArtistMemorySong) => {
+  if (!song) return;
+  const meta = artist.value;
+  const singerName = memory.value?.singerName || meta?.name || '';
+  const cover = memory.value?.singerAvatar || meta?.pic || '';
+  const query: Record<string, string> = { type: 'music', title: song.name };
+  if (singerName) query.artist = singerName;
+  if (song.hash) query.hash = song.hash;
+  if (song.id) query.mixSongId = String(song.id);
+  if (meta?.id) query.artistId = String(meta.id);
+  if (cover) query.cover = cover;
+  showMemoryDialog.value = false;
+  void router.push({
+    name: 'song-detail',
+    params: { id: song.hash || String(song.id) },
+    query,
+  });
+};
+
+const openMemorySongMenu = (event: MouseEvent, song: ArtistMemorySong) => {
+  event.preventDefault();
+  memoryMenuSong.value = song;
+  memoryMenuPoint.value = { x: event.clientX, y: event.clientY };
+  memoryMenuOpen.value = true;
+};
+
+const handleMemoryMenuAction = (action: () => void | Promise<void>) => {
+  closeMemorySongMenu();
+  void action();
+};
+
+const ctxMemoryPlay = () => {
+  const song = memoryMenuSong.value;
+  if (song) void playMemorySong(song);
+};
+
+const ctxMemoryDetail = () => {
+  const song = memoryMenuSong.value;
+  if (song) openMemorySongDetail(song);
+};
+
+watch(showMemoryDialog, (open) => {
+  if (!open) closeMemorySongMenu();
+});
 
 const toggleArtistFollow = async () => {
   const meta = artist.value;
@@ -559,6 +1001,12 @@ const secondaryActions = computed(() => {
       });
     }
   }
+
+  actions.push({
+    icon: iconClock,
+    label: '听歌足迹',
+    onTap: openArtistMemory,
+  });
 
   actions.push({
     icon: iconShare,
@@ -1100,11 +1548,174 @@ onActivated(() => {
   }
 });
 
+const mapHotwordSongs = (rawList: unknown[]) => rawList.map((item) => mapArtistHotwordSong(item));
+
+// 热词接口只返回 album_id/album_audio_id，专辑名与封面由 completeSongMetadata 补齐；
+// 补齐后再用歌手头像补缺省封面与歌手信息
+const finalizeHotwordSongs = (songs: Song[]): Song[] => {
+  const cover = hotwordCover.value;
+  const artistId = artist.value?.id;
+  const fallbackArtist = hotwordSingerName.value || '未知歌手';
+  return songs.map((song) => {
+    const artists = song.artists?.map((entry) => ({
+      ...entry,
+      ...(entry.id || !artistId ? {} : { id: artistId }),
+      ...(entry.pic || !cover ? {} : { pic: cover }),
+    }));
+    return {
+      ...song,
+      coverUrl: song.coverUrl || cover,
+      cover: song.cover || cover,
+      ...(artists && artists.length > 0 ? { artists, singers: artists } : {}),
+      ...(!song.artist || song.artist === '未知歌手' ? { artist: fallbackArtist } : {}),
+    };
+  });
+};
+
+const selectHotword = async (word: string) => {
+  const targetWord = word.trim();
+  if (!targetWord) return;
+  if (selectedHotword.value === targetWord && hotwordSongs.value.length > 0) return;
+  selectedHotword.value = targetWord;
+  const artistId = getArtistId();
+  const token = ++hotwordSongsFetchToken;
+  const isCurrent = () =>
+    !disposed &&
+    token === hotwordSongsFetchToken &&
+    artistId === getArtistId() &&
+    selectedHotword.value === targetWord;
+  hotwordSongsLoading.value = true;
+  hotwordSongs.value = [];
+  hotwordSongsTotal.value = 0;
+  hotwordSongsPage.value = 1;
+  hotwordSongsHasMore.value = false;
+  try {
+    const res = await getArtistHotwordSongs(artistId, targetWord, 1, HOTWORD_SONGS_PAGE_SIZE);
+    if (!isCurrent()) return;
+    if (!isRequestSuccessful(res)) {
+      toastStore.loadFailed('热词歌曲');
+      return;
+    }
+    const raw = extractObject(res) as Record<string, unknown> | undefined;
+    const total = Number(raw?.total ?? 0) || 0;
+    const mapped = await completeSongMetadata(mapHotwordSongs(extractList(res)), isCurrent);
+    if (!isCurrent()) return;
+    hotwordSongs.value = finalizeHotwordSongs(mapped);
+    hotwordSongsTotal.value = total > 0 ? total : mapped.length;
+    hotwordSongsHasMore.value =
+      mapped.length >= HOTWORD_SONGS_PAGE_SIZE && mapped.length < hotwordSongsTotal.value;
+  } catch {
+    if (isCurrent()) toastStore.loadFailed('热词歌曲');
+  } finally {
+    if (isCurrent()) hotwordSongsLoading.value = false;
+  }
+};
+
+const loadMoreHotwordSongs = async () => {
+  if (disposed || hotwordSongsLoading.value || !hotwordSongsHasMore.value) return;
+  const word = selectedHotword.value;
+  if (!word) return;
+  const artistId = getArtistId();
+  const nextPage = hotwordSongsPage.value + 1;
+  const token = ++hotwordSongsFetchToken;
+  const isCurrent = () =>
+    !disposed &&
+    token === hotwordSongsFetchToken &&
+    artistId === getArtistId() &&
+    selectedHotword.value === word;
+  hotwordSongsLoading.value = true;
+  try {
+    const res = await getArtistHotwordSongs(artistId, word, nextPage, HOTWORD_SONGS_PAGE_SIZE);
+    if (!isCurrent()) return;
+    if (!isRequestSuccessful(res)) {
+      toastStore.loadFailed('热词歌曲');
+      return;
+    }
+    const mapped = await completeSongMetadata(mapHotwordSongs(extractList(res)), isCurrent);
+    if (!isCurrent()) return;
+    if (mapped.length === 0) {
+      hotwordSongsHasMore.value = false;
+      return;
+    }
+    const finalized = finalizeHotwordSongs(mapped);
+    const existingKeys = new Set(hotwordSongs.value.map((song) => String(song.id || song.hash)));
+    const appended = finalized.filter((song) => !existingKeys.has(String(song.id || song.hash)));
+    hotwordSongs.value = [...hotwordSongs.value, ...appended];
+    hotwordSongsPage.value = nextPage;
+    hotwordSongsHasMore.value =
+      mapped.length >= HOTWORD_SONGS_PAGE_SIZE &&
+      hotwordSongs.value.length < hotwordSongsTotal.value;
+  } catch {
+    if (isCurrent()) toastStore.loadFailed('热词歌曲');
+  } finally {
+    if (isCurrent()) hotwordSongsLoading.value = false;
+  }
+};
+
+const fetchHotwords = async () => {
+  if (disposed || hotwordsLoading.value) return;
+  const artistId = getArtistId();
+  const token = ++hotwordsFetchToken;
+  const isCurrent = () => !disposed && token === hotwordsFetchToken && artistId === getArtistId();
+  hotwordsLoading.value = true;
+  try {
+    const res = await getArtistSongHotword(artistId);
+    if (!isCurrent()) return;
+    if (!isRequestSuccessful(res)) {
+      toastStore.loadFailed('歌手热词');
+      return;
+    }
+    const raw = extractObject(res);
+    const meta = raw ? mapArtistHotwordMeta(raw) : null;
+    if (!meta) {
+      toastStore.loadFailed('歌手热词');
+      return;
+    }
+    hotwordMeta.value = meta;
+    hotwords.value = meta.list;
+    hotwordsFetched.value = true;
+    if (meta.list.length === 0) {
+      selectedHotword.value = '';
+      hotwordSongs.value = [];
+      hotwordSongsTotal.value = 0;
+      hotwordSongsHasMore.value = false;
+      return;
+    }
+    const nextWord = meta.list.some((item) => item.word === selectedHotword.value)
+      ? selectedHotword.value
+      : meta.list[0].word;
+    await selectHotword(nextWord);
+  } catch {
+    if (isCurrent()) toastStore.loadFailed('歌手热词');
+  } finally {
+    if (isCurrent()) hotwordsLoading.value = false;
+  }
+};
+
+const playAllHotwordSongs = async () => {
+  const songs = sortedHotwordSongs.value.slice();
+  if (songs.length === 0) return;
+  try {
+    const played = await replaceQueueAndPlay(
+      playlistStore,
+      playerStore,
+      songs,
+      0,
+      songs[0],
+      hotwordQueueOptions.value,
+    );
+    if (!played) toastStore.unavailable('热词歌曲');
+  } catch {
+    toastStore.actionFailed('播放');
+  }
+};
+
 // 点击和路由恢复共用懒加载逻辑。
 const loadActiveTabData = () => {
   if (!isActive.value) return;
   if (activeTab.value === 'mvs' && !mvFetched.value) void fetchMvs(1);
   if (activeTab.value === 'albums' && !albumFetched.value) void fetchMoreAlbums();
+  if (activeTab.value === 'hotwords' && !hotwordsFetched.value) void fetchHotwords();
 };
 watch(activeTab, loadActiveTabData);
 
@@ -1114,6 +1725,10 @@ onUnmounted(() => {
   songFetchToken++;
   albumFetchToken++;
   mvFetchToken++;
+  memoryFetchToken++;
+  memoryMoreToken++;
+  hotwordsFetchToken++;
+  hotwordSongsFetchToken++;
   songLoader?.abort();
   loadMoreObserver?.disconnect();
   loadMoreObserver = null;
@@ -1137,7 +1752,7 @@ onUnmounted(() => {
           ref="sliverHeaderRef"
           typeLabel="ARTIST"
           :title="artist.name"
-          :description="artist.intro"
+          :description="artistIntroPreview"
           @description-click="showIntroDialog = true"
           :coverUrl="artist.pic"
           :hasDetails="true"
@@ -1152,9 +1767,22 @@ onUnmounted(() => {
                 <template v-if="artist.mvCount"> • {{ artist.mvCount }} MV </template>
               </div>
               <div
-                v-if="artist.fansCount || artist.birthday"
+                v-if="
+                  artistListenerItems.length ||
+                  artist.fansCount ||
+                  artist.birthday ||
+                  artist.constellation
+                "
                 class="flex items-center gap-3 text-[12px] text-text-secondary"
               >
+                <span
+                  v-for="item in artistListenerItems"
+                  :key="item.label"
+                  class="flex items-center gap-1"
+                >
+                  <span class="font-semibold text-text-main">{{ item.value }}</span>
+                  {{ item.label }}
+                </span>
                 <span v-if="artist.fansCount" class="flex items-center gap-1">
                   <span class="font-semibold text-text-main">{{
                     formatFansCount(artist.fansCount)
@@ -1162,6 +1790,7 @@ onUnmounted(() => {
                   粉丝
                 </span>
                 <span v-if="artist.birthday">🎂 {{ artist.birthday }}</span>
+                <span v-if="artist.constellation">{{ artist.constellation }}</span>
               </div>
             </div>
           </template>
@@ -1256,6 +1885,14 @@ onUnmounted(() => {
                     <TabsTrigger value="mvs">
                       <span class="badge-label"
                         >MV <Badge v-if="mvFetched && mvs.length > 0" :count="mvs.length"
+                      /></span>
+                    </TabsTrigger>
+                    <TabsTrigger value="hotwords">
+                      <span class="badge-label"
+                        >热词
+                        <Badge
+                          v-if="hotwordsFetched && hotwords.length > 0"
+                          :count="hotwords.length"
                       /></span>
                     </TabsTrigger>
                   </TabsList>
@@ -1410,16 +2047,266 @@ onUnmounted(() => {
                 {{ loadingMvs ? '加载中...' : '' }}
               </div>
             </TabsContent>
+
+            <TabsContent value="hotwords" class="mt-4 px-6">
+              <div v-if="hotwordsLoading && !hotwordsFetched" class="artist-hotword-state">
+                加载中...
+              </div>
+              <template v-else-if="hotwords.length > 0">
+                <div class="artist-hotword-hero">
+                  <div class="artist-hotword-hero-head">
+                    <Cover
+                      :url="hotwordCover"
+                      :size="100"
+                      :width="52"
+                      :height="52"
+                      :border-radius="26"
+                      alt="歌手头像"
+                    />
+                    <div class="min-w-0">
+                      <h2 class="artist-hotword-heading">{{ hotwordSingerName }}的歌曲热词</h2>
+                      <p class="artist-hotword-subtitle">数据来源自酷狗音乐官方歌曲</p>
+                    </div>
+                  </div>
+                  <div class="artist-hotword-cloud">
+                    <button
+                      v-for="item in hotwords"
+                      :key="item.word"
+                      type="button"
+                      class="artist-hotword-bubble"
+                      :class="{ 'is-active': selectedHotword === item.word }"
+                      :style="hotwordBubbleStyle(item.freq)"
+                      :aria-pressed="selectedHotword === item.word"
+                      @click="selectHotword(item.word)"
+                    >
+                      <span class="artist-hotword-bubble-word">{{ item.word }}</span>
+                      <span class="artist-hotword-bubble-freq">{{ item.freq }}次</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="artist-hotword-songs">
+                  <div class="artist-hotword-songs-title">
+                    包含热词“{{ selectedHotword }}”的歌曲：
+                  </div>
+                  <div class="artist-hotword-songs-toolbar">
+                    <Button
+                      variant="soft-primary"
+                      size="default"
+                      :disabled="hotwordSongs.length === 0 || hotwordSongsLoading"
+                      @click="playAllHotwordSongs"
+                    >
+                      <Icon :icon="iconPlay" width="15" height="15" />
+                      播放全部 {{ hotwordSongsTotal || hotwordSongs.length }}
+                    </Button>
+                  </div>
+                  <SongListHeader
+                    :sortField="hotwordSortField"
+                    :sortOrder="hotwordSortOrder"
+                    :showCover="true"
+                    :showAlbum="true"
+                    paddingClass="px-0"
+                    @sort="handleHotwordSort"
+                  />
+                  <SongList
+                    :songs="sortedHotwordSongs"
+                    :contextSongs="sortedHotwordSongs"
+                    :loading="hotwordSongsLoading && hotwordSongs.length === 0"
+                    :active="activeTab === 'hotwords'"
+                    :activeId="activeSongId"
+                    :showCover="true"
+                    :showAlbum="true"
+                    :showDuration="true"
+                    :queueOptions="hotwordQueueOptions"
+                    :enableDefaultDoubleTapPlay="true"
+                  />
+                  <div v-if="hotwordSongsHasMore" class="flex justify-center py-4">
+                    <Button
+                      variant="soft-secondary"
+                      size="small"
+                      :disabled="hotwordSongsLoading"
+                      @click="loadMoreHotwordSongs"
+                    >
+                      {{ hotwordSongsLoading ? '加载中...' : '加载更多' }}
+                    </Button>
+                  </div>
+                </div>
+              </template>
+              <div v-else-if="!hotwordsLoading" class="artist-hotword-state">暂无热词数据</div>
+            </TabsContent>
           </div>
         </Tabs>
         <Dialog
           v-model:open="showIntroDialog"
           title="歌手介绍"
-          :description="artist.intro"
           contentClass="detail-intro-dialog"
-          descriptionClass="text-[13px]"
           showClose
-        />
+        >
+          <div v-if="artistIntroMetaRows.length" class="artist-intro-meta">
+            <div
+              v-for="item in artistIntroMetaRows"
+              :key="item.label"
+              class="artist-intro-meta-row"
+            >
+              {{ item.label }}：{{ item.value }}
+            </div>
+          </div>
+          <div v-if="artistShortIntro" class="artist-intro-summary">
+            <div class="artist-intro-label">简短介绍</div>
+            <p class="artist-intro-summary-text">{{ artistShortIntro }}</p>
+          </div>
+          <div v-if="artistCooperateAuthors.length" class="artist-intro-cooperate">
+            <div class="artist-cooperate-header">
+              <span class="artist-intro-section-title">合作歌手</span>
+              <span v-if="artist.cooperateAuthorTotal" class="artist-cooperate-total">
+                共 {{ artist.cooperateAuthorTotal }} 位
+              </span>
+            </div>
+            <div class="artist-cooperate-list">
+              <button
+                v-for="singer in artistCooperateAuthors"
+                :key="singer.id || singer.name"
+                type="button"
+                class="artist-cooperate-item"
+                :disabled="!singer.id"
+                :title="
+                  [singer.identityDesc, singer.cooperateDesc].filter(Boolean).join(' · ') ||
+                  undefined
+                "
+                @click="openCooperateAuthor(singer.id)"
+              >
+                <span class="artist-cooperate-name">{{ singer.name }}</span>
+                <span v-if="singer.cooperateDesc" class="artist-cooperate-desc">
+                  {{ singer.cooperateDesc }}
+                </span>
+              </button>
+            </div>
+          </div>
+          <section
+            v-for="(section, index) in artistIntroSections"
+            :key="`${index}-${section.title}`"
+            class="artist-intro-section"
+          >
+            <h4 v-if="section.title" class="artist-intro-section-title">{{ section.title }}</h4>
+            <p class="artist-intro-section-content">{{ section.content }}</p>
+          </section>
+        </Dialog>
+        <Dialog
+          v-model:open="showMemoryDialog"
+          title="听歌回忆坐标"
+          contentClass="detail-intro-dialog"
+          :close-on-interact-outside="!memoryMenuOpen"
+          showClose
+        >
+          <div v-if="memoryLoading" class="artist-memory-state">加载中...</div>
+          <div v-else-if="memoryError" class="artist-memory-state">
+            <span>{{ memoryError }}</span>
+            <Button variant="soft-secondary" size="small" @click="loadArtistMemory"> 重试 </Button>
+          </div>
+          <template v-else-if="memory">
+            <div class="artist-memory-overview">
+              <div v-if="memoryUserName || memoryUserAvatar" class="artist-memory-user-row">
+                <img
+                  v-if="memoryUserAvatar"
+                  :src="memoryUserAvatar"
+                  alt=""
+                  class="artist-memory-avatar"
+                />
+                <span v-if="memoryUserName" class="artist-memory-user-name">
+                  {{ memoryUserName }}
+                </span>
+              </div>
+              <div class="artist-memory-percent-line">
+                <span class="artist-memory-percent-label">歌曲收听占比</span>
+                <span class="artist-memory-percent-value">
+                  {{ formatMemoryPercent(memory.listenPercent) }}
+                </span>
+              </div>
+              <div class="artist-memory-progress">
+                <div
+                  class="artist-memory-progress-fill"
+                  :style="{ width: `${memoryPercentBarWidth}%` }"
+                ></div>
+              </div>
+              <div class="artist-memory-metrics">
+                <div class="artist-memory-metric">
+                  <span class="artist-memory-metric-label">关注时长</span>
+                  <span class="artist-memory-metric-value">
+                    {{ memory.followDay }}<small>天</small>
+                  </span>
+                </div>
+                <div class="artist-memory-metric">
+                  <span class="artist-memory-metric-label">我听过的歌曲数</span>
+                  <span class="artist-memory-metric-value">
+                    {{ memory.listenTotal
+                    }}<small v-if="memory.songTotal">/{{ memory.songTotal }}</small
+                    ><small>首</small>
+                  </span>
+                </div>
+                <div class="artist-memory-metric">
+                  <span class="artist-memory-metric-label">听歌时长</span>
+                  <span class="artist-memory-metric-value">
+                    {{ formatMemoryDurationNumber(memory.listenDuration) }}<small>分钟</small>
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div class="artist-memory-songs">
+              <div class="artist-memory-songs-header">
+                <span class="artist-intro-section-title">TA 的全部歌曲</span>
+                <span class="artist-memory-songs-hint">已收听的歌曲会高亮显示</span>
+              </div>
+              <div v-if="memorySongs.length" class="artist-memory-song-list">
+                <button
+                  v-for="song in memorySongs"
+                  :key="song.id || song.hash"
+                  type="button"
+                  class="artist-memory-song"
+                  :class="{ 'is-listened': song.listened }"
+                  :title="song.name"
+                  @click="playMemorySong(song)"
+                  @contextmenu.prevent="openMemorySongMenu($event, song)"
+                >
+                  <span class="artist-memory-song-name">{{ song.name }}</span>
+                </button>
+              </div>
+              <div v-else class="artist-memory-empty">暂无收听记录</div>
+              <div v-if="memoryHasMore" class="artist-memory-more">
+                <Button
+                  variant="soft-secondary"
+                  size="small"
+                  :disabled="memoryLoadingMore"
+                  @click="loadMoreMemorySongs"
+                >
+                  {{ memoryLoadingMore ? '加载中...' : '加载更多' }}
+                </Button>
+              </div>
+            </div>
+          </template>
+        </Dialog>
+        <ContextMenuPanel
+          :open="memoryMenuOpen && Boolean(memoryMenuSong)"
+          :x="memoryMenuPoint.x"
+          :y="memoryMenuPoint.y"
+          :z-index="9990"
+          @close="closeMemorySongMenu"
+        >
+          <button
+            type="button"
+            class="song-context-item"
+            role="menuitem"
+            @click="handleMemoryMenuAction(ctxMemoryPlay)"
+          >
+            播放
+          </button>
+          <button
+            type="button"
+            class="song-context-item"
+            role="menuitem"
+            @click="handleMemoryMenuAction(ctxMemoryDetail)"
+          >
+            查看详情
+          </button>
+        </ContextMenuPanel>
       </template>
     </div>
   </PageScrollContainer>
@@ -1430,6 +2317,406 @@ onUnmounted(() => {
 
 .artist-sort-select {
   min-width: 88px;
+}
+
+.artist-hotword-state {
+  padding: 48px 0;
+  text-align: center;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
+.artist-hotword-hero {
+  padding: 18px 20px 10px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  background: var(--content-panel-bg);
+}
+
+.artist-hotword-hero-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.artist-hotword-heading {
+  margin: 0;
+  color: var(--color-text-main);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.artist-hotword-subtitle {
+  margin: 3px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.artist-hotword-cloud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 14px 16px;
+  min-height: 240px;
+  padding: 18px 8px 10px;
+}
+
+.artist-hotword-bubble {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--control-muted-bg);
+  color: var(--color-text-main);
+  font-family: inherit;
+  line-height: 1.2;
+  text-align: center;
+  cursor: pointer;
+  transition:
+    transform 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.artist-hotword-bubble:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--color-primary) 35%, var(--border-light));
+}
+
+.artist-hotword-bubble.is-active {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+  color: #fff;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--color-primary) 28%, transparent);
+}
+
+.artist-hotword-bubble-word {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.artist-hotword-bubble-freq {
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+.artist-hotword-songs-title {
+  margin-bottom: 10px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
+.artist-hotword-songs-toolbar {
+  margin-bottom: 8px;
+}
+
+.artist-intro-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 20px;
+  color: var(--color-text-main);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.artist-intro-meta-row {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  /* 保留生日与星座之间的双空格间距 */
+  white-space: pre-wrap;
+}
+
+.artist-intro-summary {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 18%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-primary) 7%, transparent);
+}
+
+.artist-intro-label {
+  margin-bottom: 4px;
+  color: var(--color-primary-text);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.artist-intro-summary-text {
+  margin: 0;
+  color: var(--color-text-main);
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.artist-intro-cooperate {
+  margin-bottom: 20px;
+}
+
+.artist-cooperate-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.artist-cooperate-header .artist-intro-section-title {
+  margin-bottom: 0;
+}
+
+.artist-cooperate-total {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.artist-cooperate-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.artist-cooperate-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--control-muted-bg);
+  color: var(--color-text-main);
+  font-size: 12px;
+  line-height: 1.4;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.artist-cooperate-item:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--color-primary) 30%, var(--border-light));
+  background: var(--control-active-bg);
+}
+
+.artist-cooperate-item:disabled {
+  cursor: default;
+  opacity: 0.8;
+}
+
+.artist-cooperate-name {
+  font-weight: 600;
+}
+
+.artist-cooperate-desc {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.artist-memory-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 120px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
+.artist-memory-overview {
+  margin-bottom: 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--control-muted-bg);
+}
+
+.artist-memory-user-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.artist-memory-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.artist-memory-user-name {
+  color: var(--color-text-main);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.artist-memory-percent-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.artist-memory-percent-label {
+  color: var(--color-text-main);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.artist-memory-percent-value {
+  color: var(--color-text-main);
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.artist-memory-progress {
+  height: 6px;
+  margin-bottom: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+  overflow: hidden;
+}
+
+.artist-memory-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+}
+
+.artist-memory-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.artist-memory-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.artist-memory-metric-label {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.artist-memory-metric-value {
+  color: var(--color-text-main);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.artist-memory-metric-value small {
+  margin-left: 2px;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.artist-memory-songs-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.artist-memory-songs-header .artist-intro-section-title {
+  margin-bottom: 0;
+}
+
+.artist-memory-songs-hint {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.artist-memory-song-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 6px 8px;
+}
+
+.artist-memory-song {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-main);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.artist-memory-song:hover {
+  background: var(--control-muted-bg);
+}
+
+.artist-memory-song.is-listened {
+  color: var(--color-primary-text);
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  font-weight: 600;
+}
+
+.artist-memory-song-name {
+  min-width: 0;
+  max-width: 170px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.artist-memory-empty {
+  padding: 12px 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.artist-memory-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
+}
+
+.artist-intro-section + .artist-intro-section {
+  margin-top: 20px;
+}
+
+.artist-intro-section-title {
+  margin: 0 0 8px;
+  color: var(--color-primary-text);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.artist-intro-section-content {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .search-expand-enter-active,

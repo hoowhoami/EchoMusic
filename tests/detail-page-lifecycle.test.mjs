@@ -150,6 +150,8 @@ function fixture(t, kind) {
     cache = [],
     covers = [],
     queueUpdates = [],
+    memoryPlays = [],
+    pushes = [],
     followed = [],
     mutations = [];
   const user = vue.reactive({
@@ -216,6 +218,12 @@ function fixture(t, kind) {
     unfollowArtist: async () => ({ status: 1 }),
     getAlbumAudios: async () => ({ status: 0 }),
     getAlbumDetail: async () => detail(),
+    getArtistInfo: async () => ({ status: 0 }),
+    getArtistAuthor: async () => ({ status: 1, data: {} }),
+    getArtistMemory: async () => ({ status: 0 }),
+    getArtistMemoryListened: async () => ({ status: 1, data: [] }),
+    getArtistSongHotword: async () => ({ status: 0 }),
+    getArtistHotwordSongs: async () => ({ status: 1, data: { total: 0, list: [] } }),
     getArtistDetail: async () => detail(),
     getPlaylistDetail: async () => ({ status: 1, data: [{ id: 'A', name: 'A', count: 1 }] }),
     getAlbumSongs: async () => page([1]),
@@ -235,6 +243,11 @@ function fixture(t, kind) {
   const mappers = {
     mapAlbumDetailMeta: (r) => r,
     mapArtistDetailMeta: (r) => r,
+    mapArtistAuthorMeta: (r) => r,
+    mapArtistMemoryMeta: (r) => r,
+    mapArtistMemorySongs: (list) => (Array.isArray(list) ? list : []),
+    mapArtistHotwordMeta: (r) => r,
+    mapArtistHotwordSong: (r) => r,
     mapPlaylistMeta: (r) => r,
     mapAlbumMeta: (r) => r,
     mapAlbumSong: (r) => r,
@@ -261,7 +274,10 @@ function fixture(t, kind) {
       onBeforeUnmount: (fn) => unmounts.push(fn),
       onUnmounted: (fn) => unmounts.push(fn),
     },
-    'vue-router': { useRouter: () => ({ push() {} }), useRoute: () => ({ params: {}, query: {} }) },
+    'vue-router': {
+      useRouter: () => ({ push: (target) => pushes.push(target) }),
+      useRoute: () => ({ params: {}, query: {} }),
+    },
     '@/composables/useRouteId': {
       useRouteId: () => ({ id, onIdChange: (fn) => routeCallbacks.push(fn) }),
     },
@@ -315,6 +331,10 @@ function fixture(t, kind) {
       replaceQueueAndPlay: (_store, _player, songs, _filtered, _requested, options) => {
         playlistStore.activeQueueId = options.queueId;
         queues.set(options.queueId, { songs, playbackRevision: 0 });
+        return play();
+      },
+      playSongInContext: (_store, _player, song) => {
+        memoryPlays.push(song);
         return play();
       },
     },
@@ -422,6 +442,8 @@ function fixture(t, kind) {
     covers,
     queues,
     queueUpdates,
+    memoryPlays,
+    pushes,
     id,
     tab,
     active,
@@ -1904,3 +1926,414 @@ for (const [kind, label] of [
     assert.deepEqual(f.notices, []);
   });
 }
+
+test('Artist: 优先使用新版 artist/info，数据不可用时回退旧版 artist/detail', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.api.getArtistInfo = (...args) => {
+    f.reads.push(['getArtistInfo', ...args]);
+    return Promise.resolve({
+      status: 1,
+      data: { id: 'A', name: '新接口歌手', songCount: 3, profile: '新接口简介' },
+    });
+  };
+  await f.view.fetchData();
+  assert.equal(f.view.artist.value.name, '新接口歌手');
+  assert.equal(f.view.artist.value.profile, '新接口简介');
+  assert.equal(
+    f.reads.some(([name]) => name === 'getArtistInfo'),
+    true,
+  );
+  assert.equal(
+    f.reads.some(([name]) => name === 'getArtistDetail'),
+    false,
+  );
+
+  const g = fixture(t, 'Artist');
+  g.api.getArtistInfo = async () => {
+    throw new Error('offline');
+  };
+  await g.view.fetchData();
+  assert.equal(g.view.artist.value.id, 'A');
+  assert.equal(
+    g.reads.some(([name]) => name === 'getArtistDetail'),
+    true,
+  );
+  assert.deepEqual(g.notices, []);
+});
+
+test('Artist: 歌手介绍按 long_intro 分段顺序渲染并展示听众信息', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.view.artist.value = {
+    id: 'A',
+    name: '孙燕姿',
+    songCount: 904,
+    albumCount: 55,
+    mvCount: 749,
+    fansCount: 0,
+    profile: '简介预览',
+    monthListener: 13854791,
+    yearListener: 252213310,
+    monthListenerList: [
+      { text: '演唱月听众数', listener: 13854791, identity: 0 },
+      { text: '作词月听众数', listener: 2339257, identity: 1 },
+    ],
+    // 故意使用非固定顺序，验证渲染不重排
+    introSections: [
+      { title: '荣誉记录', content: 'AAA荣誉正文' },
+      { title: '简介', content: 'BBB简介正文' },
+      { title: '基本资料', content: 'CCC基本资料正文' },
+    ],
+  };
+  // 头部听众摘要与弹窗分段均按接口返回顺序输出
+  assert.deepEqual(f.view.artistListenerItems.value, [
+    { label: '月听众', value: '1385.5万' },
+    { label: '累计收听人数', value: '2.5亿' },
+  ]);
+  assert.deepEqual(
+    f.view.artistIntroSections.value.map(({ title, content }) => ({ title, content })),
+    [
+      { title: '荣誉记录', content: 'AAA荣誉正文' },
+      { title: '简介', content: 'BBB简介正文' },
+      { title: '基本资料', content: 'CCC基本资料正文' },
+    ],
+  );
+  assert.deepEqual(f.view.artistIntroMetaRows.value, [
+    { label: '演唱月听众数', value: '1385.5万' },
+    { label: '作词月听众数', value: '233.9万' },
+    { label: '累计收听人数', value: '2.5亿' },
+  ]);
+  assert.equal(f.view.artistIntroPreview.value, '简介预览');
+});
+
+test('Artist: 旧接口无分段时用 profile/intro 回退简介正文', (t) => {
+  const f = fixture(t, 'Artist');
+  f.view.artist.value = { id: 'A', name: '旧歌手', intro: '旧简介' };
+  assert.equal(f.view.artistIntroPreview.value, '旧简介');
+  assert.deepEqual(f.view.artistIntroSections.value, [{ title: '简介', content: '旧简介' }]);
+});
+
+test('Artist: 合并主页详情接口的生日、星座、短简介与合作歌手', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.api.getArtistInfo = async () => ({
+    status: 1,
+    data: {
+      id: 'A',
+      name: '孙燕姿',
+      songCount: 904,
+      profile: '简介预览',
+      monthListener: 13854791,
+      yearListener: 252213310,
+    },
+  });
+  f.api.getArtistAuthor = async () => ({
+    status: 1,
+    data: {
+      birthday: '1978-07-23',
+      constellation: '狮子座',
+      shortIntro: '新加坡女歌手，亚洲歌后。',
+      cooperateAuthorTotal: 114,
+      cooperateAuthors: [
+        { id: 149624, name: '李偲菘', cooperateDesc: '合作37首歌曲' },
+        { id: 6378257, name: '廖莹如', cooperateDesc: '合作23首歌曲' },
+      ],
+    },
+  });
+  await f.view.fetchData();
+  const artist = f.view.artist.value;
+  assert.equal(artist.name, '孙燕姿');
+  assert.equal(artist.birthday, '1978-07-23');
+  assert.equal(artist.constellation, '狮子座');
+  assert.equal(f.view.artistShortIntro.value, '新加坡女歌手，亚洲歌后。');
+  assert.equal(f.view.artistCooperateAuthors.value.length, 2);
+  assert.deepEqual(f.view.artistIntroMetaRows.value, [
+    { label: '生日', value: '1978-07-23  狮子座' },
+    { label: '月听众数', value: '1385.5万' },
+    { label: '累计收听人数', value: '2.5亿' },
+  ]);
+});
+
+test('Artist: 主页详情先返回时主详情到达后仍保留星座数据', async (t) => {
+  const f = fixture(t, 'Artist');
+  const main = deferred();
+  f.api.getArtistInfo = () => main.promise;
+  f.api.getArtistAuthor = async () => ({
+    status: 1,
+    data: { birthday: '1978-07-23', constellation: '狮子座' },
+  });
+  const pending = f.view.fetchData();
+  await flush();
+  await flush();
+  main.resolve({ status: 1, data: { id: 'A', name: '孙燕姿', songCount: 1 } });
+  await pending;
+  assert.equal(f.view.artist.value.name, '孙燕姿');
+  assert.equal(f.view.artist.value.birthday, '1978-07-23');
+  assert.equal(f.view.artist.value.constellation, '狮子座');
+});
+
+test('Artist: 主页详情失败不影响主详情展示', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.api.getArtistInfo = async () => ({
+    status: 1,
+    data: { id: 'A', name: '孙燕姿', songCount: 1 },
+  });
+  f.api.getArtistAuthor = async () => {
+    throw new Error('network');
+  };
+  await f.view.fetchData();
+  assert.equal(f.view.artist.value.name, '孙燕姿');
+  assert.deepEqual(f.notices, []);
+});
+
+test('Artist: 听歌足迹弹窗加载统计数据并支持分页加载歌曲', async (t) => {
+  const f = fixture(t, 'Artist');
+  const songs = Array.from({ length: 50 }, (_, i) => ({
+    id: 100 + i,
+    name: `song ${i}`,
+    hash: `H${i}`,
+    listened: i === 0,
+  }));
+  f.api.getArtistMemory = async () => ({
+    status: 1,
+    data: {
+      listenPercent: 0.2,
+      followDay: 3,
+      listenTotal: 2,
+      songTotal: 904,
+      listenDuration: 6602,
+      fansNum: 1829678,
+      songs,
+    },
+  });
+  f.api.getArtistMemoryListened = async (_id, page) => {
+    assert.equal(page, 2);
+    return {
+      status: 1,
+      data: [{ id: 900, name: '第二页歌曲', hash: 'H900', listened: true }],
+    };
+  };
+  await f.view.openArtistMemory();
+  assert.equal(f.view.showMemoryDialog.value, true);
+  assert.equal(f.view.memoryLoading.value, false);
+  assert.equal(f.view.memory.value.listenPercent, 0.2);
+  assert.equal(f.view.memory.value.listenTotal, 2);
+  assert.equal(f.view.memorySongs.value.length, 50);
+  assert.equal(f.view.memoryHasMore.value, true);
+  assert.equal(f.view.formatMemoryPercent(0.2), '0.2%');
+  assert.equal(f.view.formatMemoryDurationNumber(6602), '110');
+  assert.equal(f.view.formatMemoryDurationNumber(0), '0');
+  assert.equal(f.view.formatMemoryDurationNumber(30), '1');
+  assert.equal(f.view.memoryPercentBarWidth.value, 0.5);
+  await f.view.loadMoreMemorySongs();
+  assert.equal(f.view.memorySongs.value.length, 51);
+  assert.equal(f.view.memorySongs.value[50].name, '第二页歌曲');
+  assert.equal(f.view.memoryPage.value, 2);
+  assert.equal(f.view.memoryHasMore.value, false);
+});
+
+test('Artist: 未登录时点击听歌足迹跳转登录且不请求记忆接口', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.user.isLoggedIn = false;
+  await f.view.openArtistMemory();
+  assert.equal(f.view.showMemoryDialog.value, false);
+  assert.deepEqual(f.notices, [['loginRequired', '查看听歌足迹']]);
+  assert.equal(
+    f.reads.some(([name]) => name === 'getArtistMemory'),
+    false,
+  );
+});
+
+test('Artist: 听歌足迹接口失败时显示错误并允许重试', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.api.getArtistMemory = async () => {
+    throw new Error('network');
+  };
+  await f.view.openArtistMemory();
+  assert.equal(f.view.showMemoryDialog.value, true);
+  assert.equal(f.view.memoryError.value, '获取听歌足迹失败，请稍后重试');
+  f.api.getArtistMemory = async () => ({
+    status: 1,
+    data: {
+      listenPercent: 1,
+      followDay: 0,
+      listenTotal: 0,
+      songTotal: 0,
+      listenDuration: 0,
+      songs: [],
+    },
+  });
+  await f.view.loadArtistMemory();
+  assert.equal(f.view.memoryError.value, '');
+  assert.equal(f.view.memory.value.listenPercent, 1);
+  assert.equal(f.view.memorySongs.value.length, 0);
+});
+
+test('Artist: 切换歌手或账号时关闭并清空听歌足迹', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.api.getArtistMemory = async () => ({
+    status: 1,
+    data: {
+      listenPercent: 0.2,
+      followDay: 0,
+      listenTotal: 2,
+      songTotal: 904,
+      listenDuration: 60,
+      songs: [],
+    },
+  });
+  await f.view.openArtistMemory();
+  assert.equal(f.view.memory.value.listenPercent, 0.2);
+  f.go('B');
+  assert.equal(f.view.showMemoryDialog.value, false);
+  assert.equal(f.view.memory.value, null);
+  assert.equal(f.view.memorySongs.value.length, 0);
+});
+
+test('Artist: 听歌足迹歌曲点击可直接播放，右键可播放或查看详情', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.view.artist.value = { id: 5826, name: '孙燕姿', pic: 'http://img.kugou.com/artist.jpg' };
+  f.view.memory.value = { singerName: '孙燕姿', singerAvatar: 'http://img.kugou.com/avatar.jpg' };
+  const song = {
+    id: 32078266,
+    name: '遇见',
+    hash: '9F865C787E90E013B2BC847BAAA306AA',
+    listened: true,
+  };
+  await f.view.playMemorySong(song);
+  assert.equal(f.memoryPlays.length, 1);
+  const played = f.memoryPlays[0];
+  assert.equal(played.id, '32078266');
+  assert.equal(played.name, '遇见');
+  assert.equal(played.artist, '孙燕姿');
+  assert.equal(played.hash, song.hash);
+  assert.equal(played.mixSongId, 32078266);
+  assert.equal(played.coverUrl, 'http://img.kugou.com/avatar.jpg');
+  assert.equal(played.artists[0].id, 5826);
+
+  f.view.openMemorySongMenu({ preventDefault() {}, clientX: 12, clientY: 34 }, song);
+  assert.equal(f.view.memoryMenuOpen.value, true);
+  assert.equal(f.view.memoryMenuSong.value.id, song.id);
+  assert.deepEqual(f.view.memoryMenuPoint.value, { x: 12, y: 34 });
+  f.view.handleMemoryMenuAction(f.view.ctxMemoryDetail);
+  assert.equal(f.view.memoryMenuOpen.value, false);
+  assert.equal(f.view.showMemoryDialog.value, false);
+  assert.equal(f.pushes.length, 1);
+  assert.equal(f.pushes[0].name, 'song-detail');
+  assert.equal(f.pushes[0].params.id, song.hash);
+  assert.equal(f.pushes[0].query.type, 'music');
+  assert.equal(f.pushes[0].query.title, '遇见');
+  assert.equal(f.pushes[0].query.artist, '孙燕姿');
+  assert.equal(f.pushes[0].query.mixSongId, '32078266');
+  assert.equal(f.pushes[0].query.artistId, '5826');
+
+  f.view.openMemorySongMenu({ preventDefault() {}, clientX: 5, clientY: 6 }, song);
+  f.view.handleMemoryMenuAction(f.view.ctxMemoryPlay);
+  await flush();
+  assert.equal(f.memoryPlays.length, 2);
+  assert.equal(f.view.memoryMenuOpen.value, false);
+});
+
+test('Artist: 热词标签页加载热词气泡并默认选中首个热词歌曲', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.view.artist.value = { id: 'A', name: '孙燕姿', pic: 'http://img.kugou.com/artist.jpg' };
+  f.api.getArtistSongHotword = async () => ({
+    status: 1,
+    data: {
+      singerName: '孙燕姿',
+      cover: 'http://img.kugou.com/hotword.jpg',
+      sourceCount: 168,
+      list: [
+        { word: '世界', freq: 113 },
+        { word: '时间', freq: 99 },
+      ],
+    },
+  });
+  f.setMetadata(async (rows) =>
+    rows.map((row) => ({
+      ...row,
+      album: '克卜勒',
+      albumName: '克卜勒',
+      cover: 'http://img.kugou.com/album.jpg',
+      coverUrl: 'http://img.kugou.com/album.jpg',
+    })),
+  );
+  const requestedWords = [];
+  f.api.getArtistHotwordSongs = async (_id, word, page) => {
+    requestedWords.push([word, page]);
+    if (word === '时间') {
+      return {
+        status: 1,
+        data: {
+          total: 1,
+          list: [{ id: '12', name: '时间', title: '时间', hash: 'HTIME', artist: '孙燕姿' }],
+        },
+      };
+    }
+    return {
+      status: 1,
+      data: {
+        total: 45,
+        list: [
+          { id: '1', name: '终于', title: '终于', hash: 'H1', artist: '孙燕姿' },
+          { id: '2', name: '懂事', title: '懂事', hash: 'H2', artist: '孙燕姿' },
+        ],
+      },
+    };
+  };
+  await f.view.fetchHotwords();
+  assert.deepEqual(
+    f.view.hotwords.value.map(({ word, freq }) => ({ word, freq })),
+    [
+      { word: '世界', freq: 113 },
+      { word: '时间', freq: 99 },
+    ],
+  );
+  assert.equal(f.view.hotwordsFetched.value, true);
+  assert.equal(f.view.selectedHotword.value, '世界');
+  assert.equal(f.view.hotwordSongs.value.length, 2);
+  assert.equal(f.view.hotwordSongs.value[0].albumName, '克卜勒');
+  assert.equal(f.view.hotwordSongs.value[0].coverUrl, 'http://img.kugou.com/album.jpg');
+  assert.equal(f.view.hotwordSongsTotal.value, 45);
+  assert.equal(f.view.hotwordMaxFreq.value, 113);
+  assert.deepEqual(f.view.hotwordBubbleStyle(113).width, '112px');
+  assert.deepEqual(f.view.hotwordBubbleStyle(99).width, '74px');
+
+  await f.view.selectHotword('时间');
+  assert.equal(f.view.selectedHotword.value, '时间');
+  assert.equal(f.view.hotwordSongs.value.length, 1);
+  assert.equal(f.view.hotwordSongs.value[0].name, '时间');
+  assert.equal(f.view.hotwordSongsTotal.value, 1);
+  assert.deepEqual(requestedWords, [
+    ['世界', 1],
+    ['时间', 1],
+  ]);
+
+  await f.view.playAllHotwordSongs();
+  const queue = f.queues.get('queue:artist:hotword:A:时间');
+  assert.ok(queue);
+  assert.equal(queue.songs.length, 1);
+  assert.equal(queue.songs[0].name, '时间');
+});
+
+test('Artist: 切换歌手时清空热词状态', async (t) => {
+  const f = fixture(t, 'Artist');
+  f.api.getArtistSongHotword = async () => ({
+    status: 1,
+    data: {
+      singerName: '孙燕姿',
+      cover: '',
+      sourceCount: 1,
+      list: [{ word: '世界', freq: 2 }],
+    },
+  });
+  f.api.getArtistHotwordSongs = async () => ({
+    status: 1,
+    data: { total: 1, list: [{ id: '1', name: '终于', hash: 'H1' }] },
+  });
+  await f.view.fetchHotwords();
+  assert.equal(f.view.hotwords.value.length, 1);
+  f.go('B');
+  assert.equal(f.view.hotwords.value.length, 0);
+  assert.equal(f.view.hotwordsFetched.value, false);
+  assert.equal(f.view.selectedHotword.value, '');
+  assert.equal(f.view.hotwordSongs.value.length, 0);
+});

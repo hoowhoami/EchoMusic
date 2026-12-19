@@ -285,3 +285,18 @@ test('successful bounded responses and uploads retain their data and finish norm
   assert.equal(Buffer.concat(f.requests[0].writes).toString(), 'hello');
   assert.equal(f.requests[0].aborted, false);
 });
+
+test('非 ByteString 响应头按 UTF-8 字节保存，不触发 Headers 构造失败', async () => {
+  const rawValue = '{"first_prize_word":"豪华VIP免费领"}';
+  const f = fixture((request) => {
+    request.respond({
+      'content-type': 'application/json; charset=utf-8',
+      ClientOlexpParams: rawValue,
+    });
+    request.response.end('{}');
+  });
+  const { headers } = await bounded(f.client.get('http://example.test'));
+  const encoded = headers['clientolexpparams'];
+  assert.equal(typeof encoded, 'string');
+  assert.equal(Buffer.from(encoded, 'latin1').toString('utf8'), rawValue);
+});
