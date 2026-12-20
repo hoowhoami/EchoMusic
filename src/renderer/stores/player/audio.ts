@@ -10,7 +10,10 @@ export const createAudioManager = (
   state: PlayerState,
   engine: PlayerEngine,
   refreshCurrentTrack: (options?: { seamless?: boolean }) => Promise<void>,
-  settingStore: Pick<ReturnType<typeof useSettingStore>, 'defaultAudioQuality'>,
+  settingStore: Pick<
+    ReturnType<typeof useSettingStore>,
+    'defaultAudioQuality' | 'stemMixingEnabled'
+  >,
 ) => {
   const isSourceSwitching = () =>
     state.audioSourceRefreshRequestSeq != null &&
@@ -84,6 +87,10 @@ export const createAudioManager = (
       (!state.currentTrackId || state.currentResolvedAudioEffect === nextEffect)
     )
       return;
+    // 选择具体歌曲音效会退出伴唱混音，避免混音开关与实际单路音效冲突
+    if (nextEffect !== 'none' && settingStore?.stemMixingEnabled) {
+      settingStore.stemMixingEnabled = false;
+    }
     state.audioEffect = nextEffect;
     if (!state.currentTrackId) return;
     if (getPlaybackIsLoading(state) || state.pendingSettingRefresh) {

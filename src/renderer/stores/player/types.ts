@@ -70,3 +70,8 @@ export type ResolvedAudioSource = {
   qualityFailureReason?: string;
   failureReason?: string;
 };
+
+/** 伴唱混音：人声、原声、伴奏三路同时加载，滑块无级调节混音比例。 */
+export type StemMixStreamState = {
+  trackId: string;
+};

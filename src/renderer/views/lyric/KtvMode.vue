@@ -23,12 +23,8 @@ const props = withDefaults(
 const lyricStore = useLyricStore();
 const playerStore = usePlayerStore();
 const settingStore = useSettingStore();
-const {
-  currentTrack,
-  isResolvedCloudSource,
-  isAudioEffectPresetSelectionDisabled,
-  setAudioEffect,
-} = usePlayerControls();
+const { currentTrack, isResolvedCloudSource, isAudioEffectPresetSelectionDisabled } =
+  usePlayerControls();
 const { settings } = useLyricSkin<LyricSkinConfigKtv>(HOST_SKIN_KEYS.ktv, LYRIC_SKIN_KTV_DEFAULTS);
 
 const lyricFontFamily = computed(() => settingStore.buildLyricFontFamily());
@@ -103,25 +99,47 @@ const hasStaticLyrics = computed(
     visibleLines.value.length === 0 && !lyricStore.isLoading && staticLyricLines.value.length > 0,
 );
 
-// ── 原声 / 伴奏一键切换（复用宿主现有音效切换能力） ──
+// ── 原声 / 伴奏快捷切换：本质是伴唱混音开关与滑块的快捷入口，不再独立实现 ──
+const stemMixingEnabled = computed(() => Boolean(settingStore.stemMixingEnabled));
+const stemBalance = computed(() => {
+  const value = Number(settingStore.stemBalance ?? 0);
+  return Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+});
+const stemMixActive = computed(() => stemMixingEnabled.value && Boolean(playerStore.stemMixStream));
+const presetEffectActive = computed(() => playerStore.audioEffect !== 'none');
 const isAccompaniment = computed(
-  () => !isResolvedCloudSource.value && playerStore.audioEffect === 'accompaniment',
+  () => !presetEffectActive.value && stemMixActive.value && stemBalance.value > 0.005,
 );
 const isOriginal = computed(
-  () => isResolvedCloudSource.value || playerStore.audioEffect === 'none',
+  () => !presetEffectActive.value && (!stemMixActive.value || Math.abs(stemBalance.value) <= 0.005),
 );
-const effectSwitching = computed(() => playerStore.audioEffectApplying);
+const effectSwitching = computed(
+  () => playerStore.audioEffectApplying || (stemMixingEnabled.value && playerStore.isLoading),
+);
 const effectDisabled = computed(
   () =>
     !currentTrack.value ||
+    isResolvedCloudSource.value ||
     isAudioEffectPresetSelectionDisabled.value ||
     playerStore.audioEffectApplying ||
     playerStore.isLoading,
 );
 const selectEffect = (effect: 'none' | 'accompaniment') => {
   if (effectDisabled.value) return;
-  if (effect === 'accompaniment' ? isAccompaniment.value : isOriginal.value) return;
-  setAudioEffect(effect);
+  if (effect === 'accompaniment') {
+    if (stemMixingEnabled.value && stemMixActive.value && stemBalance.value >= 0.995) return;
+    if (!stemMixingEnabled.value) playerStore.setStemMixingEnabled(true);
+    playerStore.setStemBalance(1);
+    return;
+  }
+  // 原声：有其他歌曲音效时先退回原声；混音开启时再把滑块拨回原声位置
+  if (presetEffectActive.value) {
+    playerStore.setAudioEffect('none');
+    return;
+  }
+  if (!stemMixingEnabled.value || (stemMixActive.value && Math.abs(stemBalance.value) <= 0.005))
+    return;
+  playerStore.setStemBalance(0);
 };
 
 // ── 卡拉 OK 逐字进度：当前句左侧用裁剪层铺出已唱部分 ──

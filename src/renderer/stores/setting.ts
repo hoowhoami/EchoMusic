@@ -236,6 +236,10 @@ export const useSettingStore = defineStore('setting', {
     defaultAudioQuality: 'high' as AudioQualityValue,
     viperQualityEnabled: false,
     compatibilityMode: true,
+    /** 伴唱混音：同时加载人声、原声、伴奏三路并按比例混音；默认关闭 */
+    stemMixingEnabled: false,
+    /** 伴唱混音比例：-1 人声、0 原声、1 伴奏 */
+    stemBalance: 0,
     globalShortcutsEnabled: false,
     shortcutConflictPromptEnabled: true,
     shortcutBindings: {} as Record<string, string>,

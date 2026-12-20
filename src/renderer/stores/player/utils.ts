@@ -354,6 +354,16 @@ export const resolvePlaybackNotice = (params: {
     };
   }
 
+  if (params.code === 'stem-mix-unavailable') {
+    return {
+      code: params.code,
+      title: '伴唱混音未生效',
+      reason: '当前歌曲暂不支持人声/伴奏分轨，已使用普通音源',
+      detail: '可关闭伴唱混音后选择其他音效',
+      trackId,
+    };
+  }
+
   if (params.code === 'audio-effect-cloud-fallback') {
     return {
       code: params.code,

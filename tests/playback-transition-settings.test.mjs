@@ -59,6 +59,7 @@ function setup({
   seek,
   load,
   resolve,
+  resolveEffect,
   fm = false,
   discover = false,
   replenish,
@@ -83,6 +84,7 @@ function setup({
     adoptedLoudness: [],
     appliedLoudness: [],
     loads: [],
+    laneLoads: [],
     history: [],
     loops: [],
     resets: 0,
@@ -109,6 +111,7 @@ function setup({
     playMode: 'list',
     playbackRequestSeq: 1,
     audioEffect: 'none',
+    stemMixStream: null,
     currentAudioQualityOverride: null,
     sleepTimer: { deadline: null },
     playbackIntent: { seq: 1, phase: 'ready', shouldPlay: true },
@@ -134,6 +137,8 @@ function setup({
     playbackStallTimeout: 0,
     syncPreventSleep: noop,
     mvAudioFallbackEnabled: mvEnabled,
+    stemMixingEnabled: false,
+    stemBalance: 0,
   };
   let requestId = 0;
   const engine = {
@@ -149,6 +154,12 @@ function setup({
     setSource: async (source) => {
       calls.loads.push(source);
       if (load) await load(source);
+      stateMachine.bindNativeTrackLoad(state, 200 + calls.loads.length);
+      void manager.completeEmbeddedMetadata();
+    },
+    setLanes: async (sources, options) => {
+      calls.laneLoads.push({ sources, options });
+      calls.loads.push(sources[0]?.url ?? sources[0]);
       stateMachine.bindNativeTrackLoad(state, 200 + calls.loads.length);
       void manager.completeEmbeddedMetadata();
     },
@@ -232,6 +243,7 @@ function setup({
       buildMediaState: () => ({}),
       buildStoppedPlaybackState: () => ({}),
       findTrackById: (id, list) => list.find((song) => String(song.id) === String(id)),
+      normalizeEffect: (value) => value ?? 'none',
     },
     './queueAdvancePolicy': queuePolicy,
     './stateMachine': stateMachine,
@@ -276,6 +288,11 @@ function setup({
     lyrics,
     {
       resolveAudioUrl: resolve ?? (async (song) => ({ url: `https://audio.test/${song.id}.flac` })),
+      resolveStemTracks: async (song) => ({
+        vocal: resolveEffect ? await resolveEffect(song, 'vocal') : null,
+        accompaniment: resolveEffect ? await resolveEffect(song, 'accompaniment') : null,
+      }),
+      resolveEffectSource: resolveEffect ?? (async () => null),
       fetchClimaxMarks: noop,
     },
     { resetHistoryUploadState: noop },
@@ -1949,4 +1966,68 @@ test('stop releases the displayed embedded lyric along with the active snapshot'
   e.manager.stop();
   assert.equal(e.state.currentTrackSnapshot, null);
   assert.equal(clears, 1);
+});
+
+const ktvOriginalSource = (song) => ({
+  url: `https://audio.test/${song.id}.flac`,
+  effect: 'none',
+  quality: 'flac',
+  loudness: null,
+  sourceKind: 'catalog',
+});
+const ktvAccompanimentSource = (song) => ({
+  url: `https://audio.test/${song.id}-acc.mp3`,
+  effect: 'accompaniment',
+  quality: 'flac',
+  loudness: null,
+  sourceKind: 'catalog',
+});
+
+test('伴唱混音开关打开后同时加载人声、原声、伴奏三路并按比例混音', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            audioTrackId: effect === 'vocal' ? 2 : 1,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.settings.stemBalance = 0.25;
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.equal(e.calls.laneLoads.length, 1);
+  assert.deepEqual(
+    e.calls.laneLoads[0].sources.map((source) => [source.url, source.audioTrackId ?? null]),
+    [
+      ['https://audio.test/a.flac', null],
+      ['https://audio.test/a-vocal.mkv', 2],
+      ['https://audio.test/a-accompaniment.mkv', 1],
+    ],
+  );
+  assert.equal(e.calls.laneLoads[0].options.balance, 0.25);
+  assert.equal(e.state.stemMixStream?.trackId, 'a');
+  assert.equal(e.state.currentResolvedAudioEffect, 'none');
+});
+
+test('伴唱混音缺少分轨时回退原声单路且不开启混音状态', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'accompaniment' ? ktvAccompanimentSource(song) : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.state.stemMixStream, null);
+  assert.equal(e.state.currentResolvedAudioEffect, 'none');
+  assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
 });

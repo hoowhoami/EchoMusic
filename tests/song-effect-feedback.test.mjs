@@ -658,3 +658,191 @@ test('an old track refresh cannot lock the new track quality controls', () => {
   assert.equal(calls, 1);
   assert.equal(state.currentAudioQualityOverride, '320');
 });
+
+test('伴唱三路混音刷新重载三路分轨并保留混音比例', async () => {
+  const calls = [];
+  const state = {
+    currentTrackId: '1',
+    playbackRequestSeq: 0,
+    currentAudioUrl: 'https://audio.test/old-original.flac',
+    currentPlaybackSource: { url: 'https://audio.test/old-original.flac' },
+    currentAudioCandidateSources: [],
+    currentAudioCandidateUrls: [],
+    currentAudioCandidateIndex: 0,
+    audioEffect: 'none',
+    currentResolvedAudioEffect: 'none',
+    currentAudioQualityOverride: null,
+    currentResolvedAudioQuality: '128',
+    nativeTrackSeq: 10,
+    currentTime: 0,
+    duration: 120,
+    stemMixStream: { trackId: '1' },
+  };
+  const { refresh } = refreshHarness(
+    async () => {
+      throw new Error('switchSource must not be used for stem mixing');
+    },
+    undefined,
+    {
+      state,
+      settingStore: { defaultAudioQuality: '128', stemMixingEnabled: true, stemBalance: -0.5 },
+      playbackManager: {
+        clearGaplessPreparedSource() {},
+        prepareGaplessNext() {},
+        shouldLoadStemMix: () => true,
+        resolveStemMixSources: async () => ({
+          original: {
+            url: 'https://audio.test/original.flac',
+            effect: 'none',
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          },
+          vocal: {
+            url: 'https://audio.test/stems.mkv',
+            audioTrackId: 2,
+            effect: 'vocal',
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          },
+          accompaniment: {
+            url: 'https://audio.test/stems.mkv',
+            audioTrackId: 1,
+            effect: 'accompaniment',
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          },
+        }),
+      },
+      getResolvedPlaybackSources: (resolved) => [
+        { url: resolved.url, audioTrackId: resolved.audioTrackId ?? null },
+      ],
+      engine: {
+        duration: 120,
+        setLanes: async (sources, options) =>
+          calls.push([
+            'lanes',
+            sources.map((source) => [source.url, source.audioTrackId ?? null]),
+            options,
+          ]),
+        setSource: async () => {
+          throw new Error('single setSource must not be called');
+        },
+        play: async () => calls.push(['play']),
+        seek: (time) => calls.push(['seek', time]),
+        applyTrackLoudness: () => {},
+        setPlaybackRate: () => {},
+        setVolume: () => {},
+      },
+      beginPlaybackIntent: () => {},
+      beginNativeTrackLoad: () => {},
+      abortNativeTrackLoad: () => {},
+      completePlaybackIntent: () => {},
+      setEnginePlaybackStatus: () => {},
+      window: { setTimeout: () => 0 },
+    },
+  );
+  await refresh({ seamless: true });
+  assert.deepEqual(calls[0], [
+    'lanes',
+    [
+      ['https://audio.test/original.flac', null],
+      ['https://audio.test/stems.mkv', 2],
+      ['https://audio.test/stems.mkv', 1],
+    ],
+    { force: true, balance: -0.5, timeoutMs: 4000 },
+  ]);
+  assert.equal(state.stemMixStream?.trackId, '1');
+  assert.equal(state.currentResolvedAudioEffect, 'none');
+  assert.equal(state.currentAudioUrl, 'https://audio.test/original.flac');
+});
+
+const flushStemToggle = async () => {
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+};
+
+function stemToggleHarness(overrides = {}) {
+  const source = readFileSync(new URL('../src/renderer/stores/player.ts', import.meta.url), 'utf8');
+  const start = source.indexOf('    // ── 伴唱混音');
+  const end = source.indexOf('    let audioDeviceListListenerRegistered =', start);
+  const code = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  const calls = [];
+  const state = {
+    currentTrackId: '1',
+    currentAudioUrl: 'https://audio.test/a.flac',
+    audioEffect: 'none',
+    currentResolvedAudioEffect: 'none',
+    stemMixStream: { trackId: '1' },
+    nativeSeekActive: false,
+    seekTargetTime: null,
+    pendingSettingRefresh: false,
+    audioEffectError: '',
+    ...overrides.state,
+  };
+  const settings = {
+    stemMixingEnabled: true,
+    stemBalance: 0.5,
+    ...overrides.settings,
+  };
+  const engine = {
+    setStemBalance: async (value) => calls.push(['balance', value]),
+    ...overrides.engine,
+  };
+  let refreshes = 0;
+  const api = new Function(
+    'state',
+    'settingStore',
+    'engine',
+    'refreshCurrentTrack',
+    'getPlaybackIsLoading',
+    'logger',
+    `${code}; return { setStemMixingEnabled, setStemBalance, previewStemBalance };`,
+  )(
+    state,
+    settings,
+    engine,
+    async () => {
+      refreshes++;
+    },
+    () => false,
+    { info() {}, warn() {}, error() {} },
+  );
+  return { api, state, settings, calls, refreshes: () => refreshes };
+}
+
+test('关闭伴唱混音不重载音频只切回原声，本歌内重新开启也无需加载', async () => {
+  const h = stemToggleHarness();
+  h.api.setStemMixingEnabled(false);
+  await flushStemToggle();
+  assert.equal(h.settings.stemMixingEnabled, false);
+  assert.equal(h.refreshes(), 0);
+  assert.deepEqual(h.calls, [['balance', 0]]);
+  assert.equal(h.state.stemMixStream?.trackId, '1');
+
+  h.api.setStemMixingEnabled(true);
+  await flushStemToggle();
+  assert.equal(h.settings.stemMixingEnabled, true);
+  assert.equal(h.refreshes(), 0);
+  assert.deepEqual(h.calls.at(-1), ['balance', 0.5]);
+  assert.equal(h.state.stemMixStream?.trackId, '1');
+});
+
+test('下一首没有三路会话时开启伴唱混音才加载分轨；无会话时关闭不触发重载', async () => {
+  const enable = stemToggleHarness({
+    state: { stemMixStream: null },
+    settings: { stemMixingEnabled: false },
+  });
+  enable.api.setStemMixingEnabled(true);
+  await flushStemToggle();
+  assert.equal(enable.refreshes(), 1);
+  assert.equal(enable.calls.length, 0);
+
+  const disable = stemToggleHarness({ state: { stemMixStream: null } });
+  disable.api.setStemMixingEnabled(false);
+  await flushStemToggle();
+  assert.equal(disable.settings.stemMixingEnabled, false);
+  assert.equal(disable.refreshes(), 0);
+  assert.equal(disable.calls.length, 0);
+});

@@ -645,3 +645,37 @@ test('moving the slider during proxy resolution supersedes the initial balance',
   assert.deepEqual(calls, ['invalidate', ['balance', 0], ['balance', 0.625], 'loaded']);
   await assert.rejects(controller.loadLanes(['a', 'b'], undefined, 0, { trackIds: [2] }));
 });
+
+test('engine setLanes loads track ids together', async () => {
+  const { engine, calls } = engineFixture();
+  await engine.setLanes([{ url: 'original.flac' }, { url: 'stems.mkv', audioTrackId: 1 }], {
+    force: true,
+    startPosition: 3.5,
+  });
+  assert.deepEqual(calls.at(-1), [
+    'lanes',
+    ['original.flac', 'stems.mkv'],
+    1,
+    3.5,
+    { trackIds: [0, 1] },
+  ]);
+});
+
+test('engine setLanes forwards the initial stem balance for three lanes', async () => {
+  const { engine, calls } = engineFixture();
+  await engine.setLanes(
+    ['original.flac', { url: 'stems.mkv', audioTrackId: 2 }, { url: 'stems.mkv', audioTrackId: 1 }],
+    { force: true, balance: -0.25 },
+  );
+  assert.deepEqual(calls.at(-1), [
+    'lanes',
+    ['original.flac', 'stems.mkv', 'stems.mkv'],
+    1,
+    undefined,
+    { trackIds: [0, 2, 1], balance: -0.25 },
+  ]);
+  await assert.rejects(
+    engine.setLanes(['original.flac', 'stems.mkv'], { force: true, balance: 0 }),
+    /伴唱/,
+  );
+});

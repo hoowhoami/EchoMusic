@@ -9,6 +9,7 @@ import type {
   PlaybackNotice,
   PlaybackSource,
   PlaybackSourceKind,
+  StemMixStreamState,
 } from './types';
 import { DEFAULT_PLAYER_VOLUME } from '../../../shared/playback';
 import { createSleepTimerState } from './sleepTimer';
@@ -131,6 +132,8 @@ export const createPlayerState = () => ({
   nativeTrackSeq: null as number | null,
   supersededNativeTrackSeq: null as number | null,
   audioEffect: 'none' as AudioEffectValue,
+  /** 伴唱混音运行时状态：非空表示当前音源以人声 + 原声 + 伴奏三路同时加载。 */
+  stemMixStream: null as StemMixStreamState | null,
   recentSeekIgnoreEnd: false,
   settingsWatcherRegistered: false,
   pendingSettingRefresh: false,

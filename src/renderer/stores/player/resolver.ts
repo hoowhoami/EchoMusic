@@ -20,7 +20,7 @@ import {
   type PluginAudioSourceTransformStage,
 } from '@/plugins/audioSource';
 import { getCloudAudioSourceForSong } from '@/services/cloudAudioIndex';
-import type { AudioQualityValue } from '../../types';
+import type { AudioEffectValue, AudioQualityValue } from '../../types';
 import type { PlayerState } from './state';
 import {
   normalizeEffect,
@@ -227,10 +227,14 @@ export const createResolver = (
     );
   };
 
-  const createPluginAudioSourceContext = (track: Song, forceReload = false) => ({
+  const createPluginAudioSourceContext = (
+    track: Song,
+    forceReload = false,
+    effect: AudioEffectValue = normalizeEffect(state.audioEffect),
+  ) => ({
     track,
     quality: getEffectiveAudioQuality(track),
-    effect: normalizeEffect(state.audioEffect),
+    effect,
     forceReload,
   });
 
@@ -238,11 +242,11 @@ export const createResolver = (
     track: Song,
     source: ResolvedAudioSource,
     stage: PluginAudioSourceTransformStage,
-    options?: { forceReload?: boolean },
+    options?: { forceReload?: boolean; effect?: AudioEffectValue },
   ) => {
     const sourceKind = stage === 'catalog' || stage === 'cloud' ? stage : 'plugin';
     return transformPluginAudioSource(
-      createPluginAudioSourceContext(track, Boolean(options?.forceReload)),
+      createPluginAudioSourceContext(track, Boolean(options?.forceReload), options?.effect),
       {
         ...source,
         sourceKind: source.sourceKind ?? sourceKind,
@@ -313,15 +317,10 @@ export const createResolver = (
     return request;
   };
 
-  const resolveMkvExtractTrackId = async (
-    url: string,
-    effect: string,
-    hash: string,
-  ): Promise<number | null> => {
-    if (effect !== 'vocal' && effect !== 'accompaniment') return null;
-    if (!isMkvUrl(url)) return null;
+  type MkvStemTrackIds = { vocal: number | null; accompaniment: number | null };
 
-    const fallbackTrackId = effect === 'vocal' ? 2 : 1;
+  /** 一次探测 MKV 同时得到人声与伴奏两条音轨编号，供三路混音复用。 */
+  const probeMkvStemTrackIds = async (url: string, hash: string): Promise<MkvStemTrackIds> => {
     let tracks: PlayerTrackInfo[] = [];
     try {
       tracks = ((await window.electron?.player?.getTrackList(url)) ?? []).filter(
@@ -329,31 +328,35 @@ export const createResolver = (
           track?.type === 'audio' && Number.isFinite(Number(track.id)) && Number(track.id) > 0,
       );
     } catch (error) {
-      logger.warn('PlayerResolver', 'Probe MKV audio tracks failed:', error, { effect, hash });
+      logger.warn('PlayerResolver', 'Probe MKV audio tracks failed:', error, { hash });
     }
 
     if (tracks.length === 0) {
-      logger.debug('PlayerResolver', 'Using MKV fallback track without probe result', {
-        effect,
-        trackId: fallbackTrackId,
-        hash,
-      });
-      return fallbackTrackId;
+      logger.debug('PlayerResolver', 'Using MKV fallback tracks without probe result', { hash });
+      return { vocal: 2, accompaniment: 1 };
     }
 
-    const keywords = effect === 'vocal' ? VOCAL_TRACK_KEYWORDS : ACCOMPANIMENT_TRACK_KEYWORDS;
-    const matchedTrack =
+    const pick = (keywords: string[], effect: 'vocal' | 'accompaniment') =>
       tracks.find((track) =>
         keywords.some((keyword) => normalizeTrackText(track).includes(keyword)),
-      ) ?? null;
-    const trackId = matchedTrack?.id ?? getMkvFallbackTrackId(tracks, effect);
-    logger.debug('PlayerResolver', 'Resolved MKV extract track', {
-      effect,
-      trackId,
-      hash,
-      tracks,
-    });
-    return trackId;
+      )?.id ?? getMkvFallbackTrackId(tracks, effect);
+    const ids = {
+      vocal: pick(VOCAL_TRACK_KEYWORDS, 'vocal'),
+      accompaniment: pick(ACCOMPANIMENT_TRACK_KEYWORDS, 'accompaniment'),
+    };
+    logger.debug('PlayerResolver', 'Resolved MKV stem tracks', { ...ids, hash, tracks });
+    return ids;
+  };
+
+  const resolveMkvExtractTrackId = async (
+    url: string,
+    effect: string,
+    hash: string,
+  ): Promise<number | null> => {
+    if (effect !== 'vocal' && effect !== 'accompaniment') return null;
+    if (!isMkvUrl(url)) return null;
+    const ids = await probeMkvStemTrackIds(url, hash);
+    return effect === 'vocal' ? ids.vocal : ids.accompaniment;
   };
 
   const resolveVocalExtractSources = async (
@@ -383,9 +386,16 @@ export const createResolver = (
 
   const resolveAudioUrl = async (
     track: Song,
-    options?: { forceReload?: boolean; reuseRelateGoods?: boolean },
+    options?: {
+      forceReload?: boolean;
+      reuseRelateGoods?: boolean;
+      /** 临时按指定音效解析，不改变当前播放状态里的音效设置。 */
+      effect?: AudioEffectValue;
+    },
   ): Promise<ResolvedAudioSource> => {
+    const effectOverride = options?.effect !== undefined ? normalizeEffect(options.effect) : null;
     const canReuseCurrentSource =
+      !effectOverride &&
       state.currentResolvedSourceKind !== 'mv' &&
       !!track.audioUrl &&
       !options?.forceReload &&
@@ -415,18 +425,22 @@ export const createResolver = (
     }
 
     const audioQuality = getEffectiveAudioQuality(track);
-    const audioEffect = normalizeEffect(state.audioEffect);
+    const audioEffect = effectOverride ?? normalizeEffect(state.audioEffect);
     let qualityFailureReason: string | undefined;
     const compatibilityMode = settingStore.compatibilityMode ?? true;
     const pluginAudioSourceContext = createPluginAudioSourceContext(
       track,
       Boolean(options?.forceReload),
+      audioEffect,
     );
     const finalizeResolvedSource = async (
       source: ResolvedAudioSource,
       stage: Parameters<typeof transformPluginAudioSource>[2],
     ) => {
-      const transformed = await transformAudioSource(track, source, stage, options);
+      const transformed = await transformAudioSource(track, source, stage, {
+        forceReload: options?.forceReload,
+        effect: audioEffect,
+      });
       const resolved =
         transformed && transformed.quality !== audioQuality && qualityFailureReason
           ? { ...transformed, qualityFailureReason }
@@ -930,6 +944,180 @@ export const createResolver = (
     };
   };
 
+  /**
+   * 仅解析指定音效（如人声、伴奏）的曲库音源，不读写当前播放状态里的音效设置。
+   * 供伴唱混音三路加载人声/伴奏分轨；不可用时返回 null 由调用方回退单路。
+   */
+  const resolveEffectSource = async (
+    track: Song,
+    effect: AudioEffectValue,
+    options?: { forceReload?: boolean; reuseRelateGoods?: boolean },
+  ): Promise<ResolvedAudioSource | null> => {
+    const audioEffect = normalizeEffect(effect);
+    if (audioEffect === 'none' || track.source === 'cloud') return null;
+    const catalogHash = track.hash;
+    if (!catalogHash) return null;
+    const audioQuality = getEffectiveAudioQuality(track);
+    let relateGoods: SongRelateGood[] = [];
+    let qualityAccess: SongQualityAccess[] | null = null;
+    try {
+      relateGoods = await ensureTrackRelateGoods(
+        track,
+        options?.reuseRelateGoods
+          ? { forceRefresh: false }
+          : {
+              forceRefresh: true,
+              onPrivilege: (payload) => {
+                qualityAccess = parseSongQualityAccess(payload, catalogHash);
+              },
+            },
+      );
+    } catch (error) {
+      logger.warn('PlayerResolver', 'Resolve effect privilege lite failed:', error, {
+        track: summarizeSong(track),
+        effect: audioEffect,
+      });
+      return null;
+    }
+    if (isViperAudioQuality(audioEffect)) {
+      const reason =
+        settingStore.viperQualityEnabled === false
+          ? '蝰蛇音质未开启'
+          : getPlaybackQualityAccessReason(
+              audioEffect,
+              qualityAccess,
+              qualityAccessStore.membership,
+            );
+      if (reason) return null;
+    }
+    const isVocalEffect = audioEffect === 'vocal' || audioEffect === 'accompaniment';
+    const apiEffect = isVocalEffect ? 'acappella' : audioEffect;
+    const matchedEffect = relateGoods.find((item) => item.quality === apiEffect && item.hash);
+    const effectHashes = [matchedEffect?.hash, catalogHash].filter(
+      (value, index, list): value is string => {
+        if (!value) return false;
+        const normalized = value.toLowerCase();
+        return list.findIndex((item) => item?.toLowerCase() === normalized) === index;
+      },
+    );
+    for (const effectHash of effectHashes) {
+      try {
+        const effectRes = await getSongUrl(effectHash, apiEffect, undefined, {
+          albumId: track.albumId,
+          albumAudioId: readMetadataId(track.albumAudioId, track.mixSongId),
+        });
+        const rawEffectUrls = resolveUrlsFromResponse(effectRes);
+        if (rawEffectUrls.length === 0) continue;
+        const effectSource = await resolveVocalExtractSources(
+          rawEffectUrls,
+          audioEffect,
+          effectHash,
+        );
+        const transformed = await transformAudioSource(
+          track,
+          {
+            ...effectSource,
+            quality: audioQuality,
+            effect: audioEffect,
+            sourceKind: 'catalog',
+            loudness: resolveTrackLoudness(effectRes),
+          },
+          'catalog',
+          { forceReload: options?.forceReload, effect: audioEffect },
+        );
+        if (transformed?.url) return transformed;
+      } catch (error) {
+        logger.warn('PlayerResolver', 'Fetch effect source failed:', error, {
+          effect: audioEffect,
+          hash: effectHash,
+        });
+      }
+    }
+    return null;
+  };
+
+  /**
+   * 一次解析人声与伴奏两条分轨：acappella 音源接口与 MKV 音轨探测各只执行一次，
+   * 供伴唱混音三路加载并行准备。
+   */
+  const resolveStemTracks = async (
+    track: Song,
+    options?: { forceReload?: boolean; reuseRelateGoods?: boolean },
+  ): Promise<{
+    vocal: ResolvedAudioSource | null;
+    accompaniment: ResolvedAudioSource | null;
+  }> => {
+    const empty = { vocal: null, accompaniment: null };
+    if (track.source === 'cloud') return empty;
+    const catalogHash = track.hash;
+    if (!catalogHash) return empty;
+    const audioQuality = getEffectiveAudioQuality(track);
+    let relateGoods: SongRelateGood[] = [];
+    try {
+      relateGoods = await ensureTrackRelateGoods(
+        track,
+        options?.reuseRelateGoods ? { forceRefresh: false } : { forceRefresh: true },
+      );
+    } catch (error) {
+      logger.warn('PlayerResolver', 'Resolve stem privilege lite failed:', error, {
+        track: summarizeSong(track),
+      });
+      return empty;
+    }
+    const apiEffect = 'acappella';
+    const matchedEffect = relateGoods.find((item) => item.quality === apiEffect && item.hash);
+    const effectHashes = [matchedEffect?.hash, catalogHash].filter(
+      (value, index, list): value is string => {
+        if (!value) return false;
+        const normalized = value.toLowerCase();
+        return list.findIndex((item) => item?.toLowerCase() === normalized) === index;
+      },
+    );
+    const albumOptions = {
+      albumId: track.albumId,
+      albumAudioId: readMetadataId(track.albumAudioId, track.mixSongId),
+    };
+    for (const effectHash of effectHashes) {
+      try {
+        const effectRes = await getSongUrl(effectHash, apiEffect, undefined, albumOptions);
+        const rawUrls = resolveUrlsFromResponse(effectRes);
+        if (rawUrls.length === 0) continue;
+        const loudness = resolveTrackLoudness(effectRes);
+        const probeUrl = rawUrls.find(isMkvUrl);
+        const ids = probeUrl ? await probeMkvStemTrackIds(probeUrl, effectHash) : null;
+        const build = async (effect: 'vocal' | 'accompaniment') => {
+          const audioTrackId = ids ? ids[effect] : null;
+          const sources: PlaybackSource[] = rawUrls.map((url) =>
+            isMkvUrl(url) && audioTrackId ? { url, audioTrackId } : { url },
+          );
+          const source = sources[0] ?? { url: rawUrls[0] };
+          const transformed = await transformAudioSource(
+            track,
+            {
+              url: source.url,
+              urls: sources.map((item) => item.url),
+              audioTrackId,
+              source,
+              sources,
+              quality: audioQuality,
+              effect,
+              sourceKind: 'catalog',
+              loudness,
+            },
+            'catalog',
+            { forceReload: options?.forceReload, effect },
+          );
+          return transformed?.url ? transformed : null;
+        };
+        const [vocal, accompaniment] = await Promise.all([build('vocal'), build('accompaniment')]);
+        if (vocal || accompaniment) return { vocal, accompaniment };
+      } catch (error) {
+        logger.warn('PlayerResolver', 'Fetch stem source failed:', error, { hash: effectHash });
+      }
+    }
+    return empty;
+  };
+
   const fetchClimaxMarks = async (track: Song) => {
     if (!track.hash) {
       state.climaxMarks = [];
@@ -1000,6 +1188,8 @@ export const createResolver = (
     resolveVocalExtractSources,
     transformAudioSource,
     resolveAudioUrl,
+    resolveEffectSource,
+    resolveStemTracks,
     fetchClimaxMarks,
   };
 };

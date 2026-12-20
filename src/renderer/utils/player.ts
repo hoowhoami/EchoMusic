@@ -505,6 +505,66 @@ export class PlayerEngine {
     await this.loadSource({ url: urls[0] }, startPosition, urls, options);
   }
 
+  /**
+   * 与 setSource 行为一致的多路加载：两到三路音源在同一个输出时钟下同时解码，
+   * 供伴唱三路混音使用。传入 timeoutMs 时，超时会取消原生长时间装载并回退单路。
+   */
+  async setLanes(
+    sources: Array<string | PlaybackSource>,
+    options?: { force?: boolean; startPosition?: number; balance?: number; timeoutMs?: number },
+  ) {
+    const normalized = sources
+      .map((source) => normalizePlaybackSource(source))
+      .filter((source) => source.url);
+    if (normalized.length < 2 || normalized.length > 3) throw new Error('请提供两到三路音源');
+    if (
+      options?.balance !== undefined &&
+      (!Number.isFinite(options.balance) ||
+        Math.abs(options.balance) > 1 ||
+        normalized.length !== 3)
+    )
+      throw new Error('伴唱需要原声、人声和伴奏三路音源');
+    const sourceKey = JSON.stringify(normalized.map((source) => getPlaybackSourceKey(source)));
+    if (this.sourceUrl === sourceKey && !options?.force) return;
+    this.beginSourceChange(true);
+    this.sourceUrl = sourceKey;
+    this.durationValue = 0;
+    this.lastTimeValue = -1;
+    this.events.durationChange?.(0);
+    const loadTask = this.loadSource(
+      normalized[0],
+      options?.startPosition,
+      normalized.map((s) => s.url),
+      {
+        trackIds: normalized.map((source) => source.audioTrackId ?? 0),
+        ...(options?.balance !== undefined ? { balance: options.balance } : {}),
+      },
+    );
+    const timeoutMs = Number(options?.timeoutMs);
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      await loadTask;
+      return;
+    }
+    let timer: number | null = null;
+    try {
+      await Promise.race([
+        loadTask,
+        new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error('多路音源加载超时')), timeoutMs);
+        }),
+      ]);
+    } catch (error) {
+      // 超时后取消仍在进行的原生多路打开，让调用方立刻回退单路原声
+      void loadTask.catch(() => {});
+      if (String(error instanceof Error ? error.message : error).includes('多路音源加载超时')) {
+        this.beginSourceChange();
+      }
+      throw error;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+    }
+  }
+
   async replaceLane(slot: number, url: string) {
     if (!player) throw new Error('player API not available');
     await player.replaceLane(slot, url);

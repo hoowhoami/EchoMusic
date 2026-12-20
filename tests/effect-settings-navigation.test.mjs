@@ -900,3 +900,86 @@ test('project Select respects disabled state and keeps numeric values', (t) => {
   api.handleSelect(props.options[0]);
   assert.deepEqual(events, [['update:modelValue', 1930]]);
 });
+
+test('歌曲音效面板将原声、人声、伴奏合并为伴唱开关与无级混音滑块', async (t) => {
+  const store = vue.reactive({
+    dspProviderEnabled: false,
+    dspProviderPath: '',
+    dspProviderMode: 'speaker',
+    dspProviderPresetJson: '',
+    impulseResponseEnabled: false,
+    selectedImpulseResponseId: '',
+    impulseResponseFiles: [],
+    showAudioEffectBadge: true,
+    stemMixingEnabled: false,
+    stemBalance: 0,
+    getSelectedImpulseResponse: () => null,
+    getDspProviderPreset: () => '',
+  });
+  const calls = [];
+  const player = vue.reactive({
+    playbackDiagnostics: { graph: null },
+    audioEffect: 'none',
+    audioEffectApplying: false,
+    isLoading: false,
+    getSpatialAudioEffectSupport: () => ({ status: 'supported', reason: '' }),
+    setStemMixingEnabled: (value) => calls.push(['enabled', value]),
+    setStemBalance: (value) => calls.push(['balance', value]),
+    previewStemBalance: (value) => calls.push(['preview', value]),
+    setAudioEffect: (value) => calls.push(['effect', value]),
+  });
+  const { api, descriptor } = setupComponent(
+    t,
+    '../src/renderer/components/player/EffectPopover.vue',
+    {},
+    {
+      '@/composables/usePlayerControls': {
+        usePlayerControls: () => ({
+          player,
+          settingStore: store,
+          currentTrack: vue.computed(() => ({ id: 'a' })),
+          isResolvedCloudSource: vue.computed(() => false),
+          isAudioEffectPresetSelectionDisabled: vue.computed(() => false),
+          setAudioEffect: (value) => player.setAudioEffect(value),
+        }),
+      },
+      '@/composables/useAudioEffectPlaza': { useAudioEffectPlaza: () => ({}) },
+    },
+  );
+  assert.deepEqual(
+    api.audioEffectOptions.map((option) => option.label),
+    ['钢琴', '骨笛', '尤克里里', '唢呐', 'DJ'],
+  );
+  assert.equal(api.stemMixingEnabled.value, false, '伴唱混音默认关闭');
+  assert.equal(api.stemBalance.value, 0, '默认居中在原声');
+  assert.equal(api.stemBalanceLabel.value, '原声');
+  api.toggleStemMixing(true);
+  assert.deepEqual(calls, [['enabled', true]]);
+  store.stemMixingEnabled = true;
+  api.previewStemBalance(-0.5);
+  assert.deepEqual(calls.at(-1), ['preview', -0.5]);
+  assert.equal(api.stemBalanceLabel.value, '人声 50%');
+  api.commitStemBalance(0.25);
+  assert.deepEqual(calls.at(-1), ['balance', 0.25]);
+  assert.equal(api.stemBalance.value, 0.25);
+  assert.equal(api.stemBalanceLabel.value, '伴奏 25%');
+  store.stemMixingEnabled = false;
+  player.audioEffect = 'none';
+  api.selectAudioEffectPreset('piano');
+  assert.deepEqual(calls.at(-1), ['effect', 'piano']);
+  player.audioEffect = 'piano';
+  api.selectAudioEffectPreset('piano');
+  assert.deepEqual(calls.at(-1), ['effect', 'none'], '再次点击当前预设恢复原声');
+  store.stemMixingEnabled = true;
+  api.commitStemBalance(0.5);
+  store.stemMixingEnabled = false;
+  assert.equal(api.displayedStemBalance.value, 0, '关闭混音时滑杆显示在原声挡');
+  assert.equal(api.stemBalanceLabel.value, '原声');
+  store.stemMixingEnabled = true;
+  assert.equal(api.displayedStemBalance.value, 0.5, '重新开启时恢复记忆的比例');
+  assert.match(descriptor.template.content, /aria-label="伴唱混音"/);
+  assert.match(descriptor.template.content, />人声</);
+  assert.match(descriptor.template.content, />原声</);
+  assert.match(descriptor.template.content, />伴奏</);
+  assert.match(descriptor.template.content, /:disabled="effectPresetDisabled"/);
+});

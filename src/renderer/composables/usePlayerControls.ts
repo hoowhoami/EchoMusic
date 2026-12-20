@@ -295,6 +295,7 @@ export function usePlayerControls() {
   });
 
   const audioEffectButtonBadge = computed(() => {
+    if (player.stemMixStream && settingStore.stemMixingEnabled) return 'MIX';
     if (player.currentResolvedAudioEffect !== 'none') return 'FX';
     if (player.playbackDiagnostics.graph?.providerPresetJson) return 'FX';
     if (settingStore.impulseResponseEnabled && settingStore.getSelectedImpulseResponse())

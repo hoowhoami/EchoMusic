@@ -98,10 +98,7 @@ const activeImpulseResponseLibraryTab = ref<ImpulseResponseLibraryTab>(
     : 'mine',
 );
 const audioEffectOptions: readonly { value: AudioEffectValue; label: string }[] = [
-  { value: 'none', label: '原声' },
   { value: 'piano', label: '钢琴' },
-  { value: 'vocal', label: '人声' },
-  { value: 'accompaniment', label: '伴奏' },
   { value: 'subwoofer', label: '骨笛' },
   { value: 'ancient', label: '尤克里里' },
   { value: 'surnay', label: '唢呐' },
@@ -109,6 +106,76 @@ const audioEffectOptions: readonly { value: AudioEffectValue; label: string }[] 
   // { value: 'viper_atmos', label: '蝰蛇全景声' },
   // { value: 'viper_clear', label: '蝰蛇超清' },
 ];
+
+// ── 伴唱混音：人声 / 原声 / 伴奏三路同播，滑杆无级调节混音比例 ──
+const clampStemBalance = (value: unknown) => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.max(-1, Math.min(1, parsed));
+};
+const stemMixingEnabled = computed(() => Boolean(settingStore.stemMixingEnabled));
+const stemBalance = ref(clampStemBalance(settingStore.stemBalance ?? 0));
+watch(
+  () => settingStore.stemBalance,
+  (value) => {
+    stemBalance.value = clampStemBalance(value);
+  },
+);
+// 混音关闭时滑杆展示在原声挡：音频留在原声，内部仍记忆上次的混音比例
+const displayedStemBalance = computed(() => (stemMixingEnabled.value ? stemBalance.value : 0));
+const stemBalanceLabel = computed(() => {
+  const value = displayedStemBalance.value;
+  if (Math.abs(value) < 0.005) return '原声';
+  const percent = Math.round(Math.abs(value) * 100);
+  return value < 0 ? `人声 ${percent}%` : `伴奏 ${percent}%`;
+});
+const stemMixUnavailable = computed(
+  () => Boolean(currentTrack && currentTrack.value) && Boolean(isResolvedCloudSource?.value),
+);
+const stemMixSwitchDisabled = computed(
+  () =>
+    Boolean(isAudioEffectPresetSelectionDisabled?.value) ||
+    Boolean(player.audioEffectApplying) ||
+    Boolean(player.isLoading) ||
+    stemMixUnavailable.value,
+);
+const stemMixSliderDisabled = computed(
+  () =>
+    !stemMixingEnabled.value ||
+    Boolean(player.audioEffectApplying) ||
+    Boolean(player.isLoading) ||
+    stemMixUnavailable.value,
+);
+const effectPresetDisabled = computed(
+  () =>
+    Boolean(isAudioEffectPresetSelectionDisabled?.value) ||
+    Boolean(player.audioEffectApplying) ||
+    Boolean(player.isLoading) ||
+    stemMixingEnabled.value,
+);
+const throttledPreviewStemBalance = useThrottleFn((value: number) => {
+  player.previewStemBalance?.(value);
+}, 50);
+const previewStemBalance = (value: number | undefined) => {
+  if (value === undefined || !stemMixingEnabled.value) return;
+  stemBalance.value = clampStemBalance(value);
+  throttledPreviewStemBalance(stemBalance.value);
+};
+const commitStemBalance = (value: number | undefined) => {
+  if (value === undefined) return;
+  const next = clampStemBalance(value);
+  stemBalance.value = next;
+  player.setStemBalance?.(next);
+};
+const toggleStemMixing = (enabled: boolean) => {
+  if (stemMixSwitchDisabled.value) return;
+  player.setStemMixingEnabled?.(Boolean(enabled));
+};
+// 原声已并入伴唱滑块的默认位置，再次点击当前预设可恢复原声
+const selectAudioEffectPreset = (effect: AudioEffectValue) => {
+  if (effectPresetDisabled.value) return;
+  setAudioEffect(isAudioEffectOptionActive(effect) ? 'none' : effect);
+};
 
 // 内置曲线已按对数频率重采样到当前标准 10 段，运行时不做旧频点迁移。
 const eqPresets = [
@@ -870,6 +937,41 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
           </div>
           <div v-if="isResolvedCloudSource" class="panel-hint">当前使用云盘文件播放</div>
           <Scrollbar class="panel-scroll">
+            <section class="stem-mix-card" :class="{ 'is-enabled': stemMixingEnabled }">
+              <div class="stem-mix-heading">
+                <div class="stem-mix-copy">
+                  <strong>伴唱</strong>
+                  <small>同时加载人声、原声与伴奏，滑杆无级调节混音比例</small>
+                </div>
+                <Switch
+                  :model-value="stemMixingEnabled"
+                  :disabled="stemMixSwitchDisabled"
+                  aria-label="伴唱混音"
+                  @update:model-value="toggleStemMixing"
+                />
+              </div>
+              <div class="stem-mix-control" :class="{ 'is-disabled': !stemMixingEnabled }">
+                <Slider
+                  class="stem-mix-slider"
+                  :model-value="displayedStemBalance"
+                  :min="-1"
+                  :max="1"
+                  :step="0.01"
+                  :disabled="stemMixSliderDisabled"
+                  aria-label="伴唱混音比例"
+                  :aria-valuetext="stemBalanceLabel"
+                  @update:model-value="previewStemBalance"
+                  @value-commit="commitStemBalance"
+                />
+                <div class="stem-mix-labels" aria-hidden="true">
+                  <span :class="{ 'is-active': displayedStemBalance < -0.005 }">人声</span>
+                  <span :class="{ 'is-active': Math.abs(displayedStemBalance) <= 0.005 }"
+                    >原声</span
+                  >
+                  <span :class="{ 'is-active': displayedStemBalance > 0.005 }">伴奏</span>
+                </div>
+              </div>
+            </section>
             <div class="effect-preset-grid" :aria-busy="player.audioEffectApplying">
               <Button
                 v-for="option in audioEffectOptions"
@@ -881,12 +983,9 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                 "
                 class="effect-preset-button"
                 :aria-pressed="isAudioEffectOptionActive(option.value)"
-                :disabled="
-                  isAudioEffectPresetSelectionDisabled ||
-                  player.audioEffectApplying ||
-                  player.isLoading
-                "
-                @click="setAudioEffect(option.value)"
+                :title="isAudioEffectOptionActive(option.value) ? '再次点击恢复原声' : option.label"
+                :disabled="effectPresetDisabled"
+                @click="selectAudioEffectPreset(option.value)"
               >
                 <span class="effect-preset-label">{{ option.label }}</span>
               </Button>
@@ -1925,6 +2024,98 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
   gap: 8px;
   padding: 8px;
   box-sizing: border-box;
+}
+
+.stem-mix-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 8px 8px 0;
+  padding: 10px 12px 8px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--radius-card);
+  background: var(--control-muted-bg);
+  transition:
+    background-color 0.2s,
+    border-color 0.2s;
+}
+
+.stem-mix-card.is-enabled {
+  border-color: color-mix(in srgb, var(--color-primary) 28%, transparent);
+  background: color-mix(in srgb, var(--color-primary) 7%, var(--control-muted-bg));
+}
+
+.stem-mix-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.stem-mix-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stem-mix-copy strong {
+  color: var(--color-text-main);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.stem-mix-copy small {
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.stem-mix-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: opacity 0.2s;
+}
+
+.stem-mix-control.is-disabled {
+  opacity: 0.5;
+}
+
+.stem-mix-slider {
+  width: 100%;
+}
+
+.stem-mix-slider .echo-slider {
+  --slider-thumb-size: 16px;
+  width: 100%;
+}
+
+.stem-mix-slider .echo-slider-track {
+  height: 10px;
+  background: color-mix(in srgb, var(--color-text-main) 14%, transparent);
+}
+
+.stem-mix-slider .echo-slider-thumb {
+  box-shadow:
+    0 0 0 2px var(--color-primary),
+    0 1px 4px rgb(0 0 0 / 24%);
+}
+
+.stem-mix-labels {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 2px;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.stem-mix-labels .is-active {
+  color: var(--color-primary-text);
+  font-weight: 700;
 }
 
 .effect-preset-grid > .effect-preset-button {

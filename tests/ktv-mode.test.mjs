@@ -170,6 +170,8 @@ function setup(t, { interactive = true } = {}) {
     lyricFilterEnabled: false,
     lyricFilterPattern: '',
     buildLyricFontFamily: () => 'sans-serif',
+    stemMixingEnabled: false,
+    stemBalance: 0,
   });
   fixture.player = reactive({
     playbackClock: { positionMs: 1000 },
@@ -180,6 +182,20 @@ function setup(t, { interactive = true } = {}) {
     audioEffectApplying: false,
     audioEffectError: '',
     isLoading: false,
+    stemMixStream: null,
+    setStemMixingEnabled(enabled) {
+      calls.push(['enabled', enabled]);
+      fixture.settings.stemMixingEnabled = enabled;
+      fixture.player.stemMixStream = enabled ? { trackId: 'a' } : null;
+    },
+    setStemBalance(value) {
+      calls.push(['balance', value]);
+      fixture.settings.stemBalance = value;
+    },
+    setAudioEffect(effect) {
+      calls.push(['audio-effect', effect]);
+      fixture.player.audioEffect = effect;
+    },
   });
   const effectDisabled = ref(false);
   fixture.controls = {
@@ -213,7 +229,7 @@ function setup(t, { interactive = true } = {}) {
   return { tree, calls, effectDisabled };
 }
 
-test('渲染当前句、下一句与划词进度，并支持原声/伴奏一键切换', async (t) => {
+test('渲染当前句、下一句与划词进度，原声/伴奏快捷设置伴唱混音开关与滑块', async (t) => {
   const { tree, calls } = setup(t);
   await flush();
 
@@ -228,16 +244,36 @@ test('渲染当前句、下一句与划词进度，并支持原声/伴奏一键�
   assert.equal(original.props['aria-pressed'], true);
   assert.equal(accompaniment.props['aria-pressed'], false);
 
+  // 点击伴奏：打开伴唱混音开关并把滑块拨到伴奏
   accompaniment.props.onClick();
   await flush();
-  assert.deepEqual(calls, ['accompaniment']);
+  assert.deepEqual(calls, [
+    ['enabled', true],
+    ['balance', 1],
+  ]);
+  assert.equal(fixture.settings.stemMixingEnabled, true);
+  assert.equal(fixture.settings.stemBalance, 1);
   assert.equal(accompaniment.props['aria-pressed'], true);
   assert.equal(original.props['aria-pressed'], false);
 
+  // 点击原声：混音保持开启，只把滑块拨回原声；不再重复打开开关
   original.props.onClick();
   await flush();
-  assert.deepEqual(calls, ['accompaniment', 'none']);
+  assert.deepEqual(calls, [
+    ['enabled', true],
+    ['balance', 1],
+    ['balance', 0],
+  ]);
+  assert.equal(fixture.settings.stemMixingEnabled, true);
+  assert.equal(fixture.settings.stemBalance, 0);
   assert.equal(original.props['aria-pressed'], true);
+  assert.equal(accompaniment.props['aria-pressed'], false);
+
+  // 再次点击伴奏：混音已开启，仅滑块切到伴奏
+  accompaniment.props.onClick();
+  await flush();
+  assert.deepEqual(calls.at(-1), ['balance', 1]);
+  assert.equal(calls.length, 4);
 });
 
 test('纯文本歌词按整行匀速推进进度，切歌后更新两行内容', async (t) => {
@@ -378,4 +414,29 @@ test('音效切换被禁用时按钮不可点击', async (t) => {
   btn.props.onClick();
   await flush();
   assert.deepEqual(calls, []);
+});
+
+test('有其他歌曲音效时点击原声先退回原声，再点击才调整伴唱混音', async (t) => {
+  const { tree, calls } = setup(t);
+  fixture.player.audioEffect = 'piano';
+  await flush();
+  const original = findButton(tree, '原声');
+  const accompaniment = findButton(tree, '伴奏');
+  assert.equal(original.props['aria-pressed'], false);
+  assert.equal(accompaniment.props['aria-pressed'], false);
+
+  original.props.onClick();
+  await flush();
+  assert.deepEqual(calls, [['audio-effect', 'none']]);
+  assert.equal(fixture.player.audioEffect, 'none');
+  assert.equal(original.props['aria-pressed'], true);
+
+  // 伴奏快捷项：打开混音并拨到伴奏
+  accompaniment.props.onClick();
+  await flush();
+  assert.deepEqual(calls.slice(-2), [
+    ['enabled', true],
+    ['balance', 1],
+  ]);
+  assert.equal(accompaniment.props['aria-pressed'], true);
 });
