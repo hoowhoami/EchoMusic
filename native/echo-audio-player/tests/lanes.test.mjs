@@ -1,11 +1,14 @@
 // Run after building echo-audio-player on a machine with a local audio output.
-const assert = require('node:assert/strict');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { join } = require('node:path');
-const { test } = require('node:test');
-const { setTimeout: wait } = require('node:timers/promises');
-const audio = require(process.env.ECHO_AUDIO_TEST_ADDON || '../echo-audio-player.node');
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+
+const loadAddon = createRequire(import.meta.url);
+const audio = loadAddon(process.env.ECHO_AUDIO_TEST_ADDON || '../echo-audio-player.node');
 
 function silence(dir, duration, rate) {
   const file = join(dir, duration + '.wav');
