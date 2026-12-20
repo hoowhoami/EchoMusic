@@ -249,10 +249,19 @@ export function registerPlayerIpc(ref: PlayerRef): void {
       requestId: number,
       trackId?: number | null,
       normalizationGainDb?: number,
+      auxUrls?: string[],
+      auxTrackIds?: number[],
     ) => {
       if (getOutputHost()?.ownsTransport) return null;
       return (
-        (await ref.current?.prepareNextSource(url, requestId, trackId, normalizationGainDb)) ?? null
+        (await ref.current?.prepareNextSource(
+          url,
+          requestId,
+          trackId,
+          normalizationGainDb,
+          auxUrls,
+          auxTrackIds,
+        )) ?? null
       );
     },
   );

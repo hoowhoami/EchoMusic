@@ -949,7 +949,7 @@ impl WorkerState {
     }
 
     /// Drop everything transition-related (Stop / source replacement).
-    fn drop_transition_state(&mut self) {
+    fn drop_transition_state(&mut self, shared: &SharedAudio) {
         crate::retire_value_background(
             self.armed_transition.take(),
             "player-transition-armed-reaper".to_string(),
@@ -958,6 +958,7 @@ impl WorkerState {
             self.pending_arm.take(),
             "player-transition-pending-reaper".to_string(),
         );
+        crate::shared::lanes::clear_lane_transition(shared);
         self.fail_start_now("transition cancelled");
     }
 
@@ -993,6 +994,7 @@ fn abort_runner(
     // The output callback publishes the incoming track's sequence exactly when it crosses
     // the boundary; anything queued but not yet rendered was thrown away by the reset.
     let incoming_is_audible = shared.current_track_seq() == incoming_seq;
+    let mut incoming_live = false;
     match runner.abort_for_transport(incoming_is_audible || prefer_incoming) {
         Some((decoder, position)) => {
             // The incoming track is already audible: it is the live decoder now, whatever
@@ -1004,11 +1006,16 @@ fn abort_runner(
             );
             state.decoded_position_secs = position;
             state.live_seq = incoming_seq;
-            shared.bind_interrupt(data.interrupt.clone());
+            incoming_live = true;
         }
-        None => {
-            shared.bind_interrupt(data.interrupt.clone());
-        }
+        None => {}
+    }
+    shared.bind_interrupt(data.interrupt.clone());
+    // 过渡被中止：若下一首已经接管主轨且分轨组已跟随输出，则转正，否则清理过渡分轨组。
+    if incoming_live && shared.lane_transition_active() && shared.lane_transition_engaged() {
+        crate::shared::lanes::promote_lane_transition(shared);
+    } else {
+        crate::shared::lanes::clear_lane_transition(shared);
     }
 }
 
@@ -1028,6 +1035,7 @@ fn disarm_matching_runner(
     shared.bind_secondary_interrupt(None);
     let incoming_seq = runner.incoming_seq();
     let incoming_is_audible = shared.current_track_seq() == incoming_seq;
+    let mut incoming_live = false;
     match runner.abort(incoming_is_audible) {
         Some(AbortedTransition::Live(decoder, position)) => {
             let previous = std::mem::replace(data, decoder);
@@ -1038,6 +1046,7 @@ fn disarm_matching_runner(
             state.decoded_position_secs = position;
             state.live_seq = incoming_seq;
             shared.bind_interrupt(data.interrupt.clone());
+            incoming_live = true;
         }
         Some(AbortedTransition::Rearm(armed)) => {
             crate::retire_value_background(
@@ -1049,6 +1058,11 @@ fn disarm_matching_runner(
         None => {
             shared.bind_interrupt(data.interrupt.clone());
         }
+    }
+    if incoming_live && shared.lane_transition_active() && shared.lane_transition_engaged() {
+        crate::shared::lanes::promote_lane_transition(shared);
+    } else {
+        crate::shared::lanes::clear_lane_transition(shared);
     }
 }
 
@@ -1467,14 +1481,25 @@ fn begin_transition(
     // bound here); route the incoming deck's flag through the outgoing one.
     let incoming_interrupt = armed.decoder.interrupt_handle();
     incoming_interrupt.store(false, Ordering::Release);
-    let runner = TransitionRunner::start(
+    let mut armed = armed;
+    let lane_aux = armed.lane_aux.take();
+    let runner = match TransitionRunner::start(
         shared,
         *armed,
         a_tail,
         a_preroll,
         state.decoded_position_secs,
         generation,
-    )?;
+    ) {
+        Ok(runner) => runner,
+        Err((err, mut armed)) => {
+            armed.lane_aux = lane_aux;
+            return Err((err, armed));
+        }
+    };
+    if let Some(aux) = lane_aux {
+        crate::shared::lanes::install_lane_transition(shared, aux, false);
+    }
     shared.bind_interrupt(data.interrupt.clone());
     shared.bind_secondary_interrupt(Some(incoming_interrupt));
     state.runner = Some(runner);
@@ -1497,7 +1522,8 @@ fn hand_off_armed_directly(
     state: &mut WorkerState,
     generation: u64,
 ) {
-    let armed = *armed;
+    let mut armed = *armed;
+    let lane_aux = armed.lane_aux.take();
     let mut info = armed.info;
     info.start_position_secs = armed.plan.b_start_secs;
     info.transition = Some(crate::events::TrackTransitionInfo {
@@ -1510,6 +1536,9 @@ fn hand_off_armed_directly(
     let live_seq = info.seq;
     shared.set_source_sample_format(armed.decoder.source_sample_format());
     shared.set_preferred_output_sample_format(armed.preferred_output_sample_format);
+    if let Some(aux) = lane_aux {
+        crate::shared::lanes::install_lane_transition(shared, aux, true);
+    }
     shared.mark_track_boundary_continuous(info);
     let previous = std::mem::replace(data, *armed.decoder);
     crate::retire_value_background(
@@ -1727,7 +1756,7 @@ fn handle_decode_command(
             // when the caller names it), otherwise the outgoing track remains live.
             let prefer_incoming = state.targets_incoming(track_seq, shared);
             abort_runner(data, shared, state, prefer_incoming);
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             if let Some(seq) = track_seq {
                 if seq != state.live_seq && state.runner.is_none() {
                     // The caller is on a track we do not have (should not happen); the seek
@@ -1778,7 +1807,7 @@ fn handle_decode_command(
                 let _ = reply.send(Err("source switch cancelled: track changed".to_string()));
                 return DecodeCommandResult::Ignored;
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             if let Some(runner) = state.runner.as_mut() {
                 runner.finish_for_source_switch();
                 emit_decode_info(
@@ -1813,7 +1842,7 @@ fn handle_decode_command(
                 let _ = reply.send(Err("source switch cancelled: track changed".to_string()));
                 return DecodeCommandResult::Ignored;
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             if let Some(runner) = state.runner.as_mut() {
                 runner.finish_for_source_switch();
             }
@@ -1856,7 +1885,7 @@ fn handle_decode_command(
             if let Some(runner) = state.runner.take() {
                 drop(runner.abort(true));
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             decoder.interrupt.store(false, Ordering::Release);
             decoder.discard_before_secs = None;
             // Manual track changes are interactive: discard the old decoded/output backlog
@@ -2020,7 +2049,7 @@ fn handle_decode_command(
             if let Some(runner) = state.runner.take() {
                 drop(runner.abort(true));
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             DecodeCommandResult::Stop
         }
     }
@@ -2643,6 +2672,7 @@ mod tests {
             post_overlap_normalization_gain_db: -6.0,
             request_id: 1,
             outgoing_seq: 1,
+            lane_aux: None,
         };
         state.runner = Some(
             TransitionRunner::start(&shared, armed, None, Vec::new(), 100.0, generation)

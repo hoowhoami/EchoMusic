@@ -680,15 +680,22 @@ export class PlayerEngine {
     source: PlaybackSource,
     requestId: number,
     normalizationGainDb = 0,
+    auxSources?: PlaybackSource[],
   ): Promise<number | null> {
     const playbackSource = normalizePlaybackSource(source);
     if (!playbackSource.url) return null;
+    // 保留每路音源的音轨编号；人声和伴奏可能共用同一个多音轨文件。
+    const extras = (auxSources ?? [])
+      .map((item) => normalizePlaybackSource(item))
+      .filter((item) => item.url);
     return (
       (await player?.prepareNextSource?.(
         playbackSource.url,
         requestId,
         playbackSource.audioTrackId ?? null,
         normalizationGainDb,
+        extras.length > 0 ? extras.map((item) => item.url) : null,
+        extras.length > 0 ? extras.map((item) => item.audioTrackId ?? 0) : null,
       )) ?? null
     );
   }

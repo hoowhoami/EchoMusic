@@ -173,8 +173,14 @@ function setup({
       return seek ? seek(time) : Promise.resolve();
     },
     beginNextSourcePreparation: () => (begin ? begin(++requestId) : Promise.resolve(++requestId)),
-    prepareNextSource: (source, id) => {
-      calls.prepared.push({ source, id, mode: settings.effectiveTrackTransitionMode });
+    prepareNextSource: (source, id, normalizationGainDb, auxSources) => {
+      calls.prepared.push({
+        source,
+        id,
+        normalizationGainDb,
+        auxSources,
+        mode: settings.effectiveTrackTransitionMode,
+      });
       return prepare ? prepare(id) : Promise.resolve(100 + id);
     },
     clearPreparedNextSource: () => {
@@ -2030,4 +2036,206 @@ test('伴唱混音缺少分轨时回退原声单路且不开启混音状态', as
   assert.equal(e.state.stemMixStream, null);
   assert.equal(e.state.currentResolvedAudioEffect, 'none');
   assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+});
+
+test('伴唱混音会话下准备过渡会携带下一首分轨并在边界激活时恢复混音标记', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            audioTrackId: effect === 'vocal' ? 2 : 1,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1);
+  assert.deepEqual(e.calls.prepared[0].auxSources, [
+    { url: 'https://audio.test/b-vocal.mkv', audioTrackId: 2 },
+    { url: 'https://audio.test/b-accompaniment.mkv', audioTrackId: 1 },
+  ]);
+  assert.equal(e.manager.activateGaplessPreparedTransition(101), true);
+  assert.equal(e.state.currentTrackId, 'b');
+  assert.equal(e.state.stemMixStream?.trackId, 'b');
+  // 过渡由原生接管三路分轨，不再触发渲染层完整重载
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.loads.length, 0);
+});
+
+for (const mode of ['gapless', 'fade', 'automix-basic', 'automix-pro']) {
+  test(`连续 ${mode} 自然过渡保留同一 MKV 中的人声和伴奏音轨映射`, async () => {
+    const e = setup({
+      resolve: async (song) => ktvOriginalSource(song),
+      resolveEffect: async (song, effect) =>
+        effect === 'vocal' || effect === 'accompaniment'
+          ? {
+              url: `https://audio.test/${song.id}-stems.mkv`,
+              audioTrackId: effect === 'vocal' ? 2 : 1,
+              effect,
+              quality: 'flac',
+              loudness: null,
+              sourceKind: 'catalog',
+            }
+          : null,
+    });
+    e.settings.stemMixingEnabled = true;
+    e.settings.effectiveTrackTransitionMode = mode;
+    e.state.stemMixStream = { trackId: 'a' };
+    for (const [index, target] of ['b', 'c', 'a'].entries()) {
+      e.state.currentTime = 80;
+      await e.manager.prepareGaplessNext();
+      await flush();
+      assert.equal(e.calls.prepared.length, index + 1);
+      assert.deepEqual(e.calls.prepared.at(-1).auxSources, [
+        { url: `https://audio.test/${target}-stems.mkv`, audioTrackId: 2 },
+        { url: `https://audio.test/${target}-stems.mkv`, audioTrackId: 1 },
+      ]);
+      assert.equal(e.manager.activateGaplessPreparedTransition(101 + index), true);
+      assert.equal(e.state.stemMixStream?.trackId, target);
+    }
+    assert.equal(e.calls.laneLoads.length, 0);
+    assert.equal(e.calls.loads.length, 0);
+  });
+}
+
+test('混音会话下下一首不支持混音或分轨缺失时不准备过渡', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  // 下一首是云盘曲：不走三路混音，与当前三路会话形态不一致，不做过渡准备
+  e.queue.songs[1].source = 'cloud';
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 0);
+});
+
+test('三路混音过渡提交失败时回退为完整三路重载而不是单路换源', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            audioTrackId: effect === 'vocal' ? 2 : 1,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1);
+  e.engine.commitPreparedNextSource = async () => false;
+  await e.manager.next({ gaplessTransition: true });
+  await flush();
+  assert.equal(e.state.currentTrackId, 'b');
+  assert.equal(e.calls.laneLoads.length, 1);
+  assert.equal(e.state.stemMixStream?.trackId, 'b');
+});
+
+test('音质刷新或定位未完成时不启动卡死恢复', async () => {
+  for (const pending of [
+    { audioSourceRefreshRequestSeq: 2 },
+    { nativeSeekActive: true },
+    { seekTargetTime: 103 },
+  ]) {
+    const e = setup();
+    Object.assign(e.state, pending);
+    await e.manager.recoverFromStall(103);
+    assert.equal(e.calls.loads.length, 0);
+    assert.equal(e.calls.plays, 0);
+    assert.equal(e.state.stallRecoverAttempts, undefined);
+  }
+});
+
+test('卡死恢复从断点加载且定位完成前不播放或发起第二次 seek', async () => {
+  const e = setup();
+  let finish;
+  const pending = new Promise((resolve) => (finish = resolve));
+  const reload = e.engine.reloadSource;
+  const requests = [];
+  e.engine.reloadSource = async (source, options) => {
+    requests.push({ source, options });
+    await pending;
+    await reload(source);
+  };
+  const recovery = e.manager.recoverFromStall(60);
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].options, { startPosition: 60 });
+  assert.equal(e.calls.plays, 0);
+  assert.equal(e.state.stallRecovering, true);
+  finish();
+  await recovery;
+  assert.equal(e.calls.plays, 1);
+  assert.deepEqual(e.calls.seeks, []);
+  assert.equal(e.state.enginePlayback.status, 'playing');
+});
+
+test('卡死恢复定位失败后退出加载并进入明确错误状态', async () => {
+  const e = setup();
+  e.engine.reloadSource = async () => {
+    throw new Error('failed to seek decoder: network budget exhausted');
+  };
+  await e.manager.recoverFromStall(60);
+  assert.equal(e.calls.plays, 0);
+  assert.deepEqual(e.calls.seeks, []);
+  assert.equal(e.state.stallRecovering, false);
+  assert.equal(e.state.lastError, 'playback-failed');
+  assert.equal(e.state.enginePlayback.status, 'error');
+  assert.equal(e.state.playbackIntent.shouldPlay, false);
+});
+
+test('卡死恢复等待加载时用户暂停不能被完成后的播放覆盖', async () => {
+  const e = setup();
+  let finish;
+  e.engine.reloadSource = () => new Promise((resolve) => (finish = resolve));
+  const recovery = e.manager.recoverFromStall(60);
+  await flush();
+  e.state.playbackIntent.shouldPlay = false;
+  finish();
+  await recovery;
+  assert.equal(e.calls.plays, 0);
+  assert.equal(e.state.enginePlayback.status, 'paused');
+});
+
+test('旧卡死恢复完成不能播放或覆盖新曲目的状态', async () => {
+  const e = setup();
+  let finish;
+  e.engine.reloadSource = () => new Promise((resolve) => (finish = resolve));
+  const recovery = e.manager.recoverFromStall(60);
+  await flush();
+  e.state.playbackRequestSeq++;
+  e.state.currentTrackId = 'b';
+  e.state.enginePlayback.status = 'loading';
+  finish();
+  await recovery;
+  assert.equal(e.calls.plays, 0);
+  assert.deepEqual(e.calls.seeks, []);
+  assert.equal(e.state.enginePlayback.status, 'loading');
+  assert.equal(e.state.currentTrackId, 'b');
 });

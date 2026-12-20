@@ -398,6 +398,14 @@ export const usePlayerStore = defineStore(
           !wasStemMixActive &&
           !wantStemMix;
         const previousTime = state.currentTime;
+        const savedDuration = state.duration;
+        // 完整重载直接从恢复位置解码，避免加载完成后再做一次网络定位。
+        const knownDuration = savedDuration > 0 ? savedDuration : (track.duration ?? 0);
+        const startPosition =
+          previousTime > 0 && (knownDuration <= 0 || previousTime < knownDuration - 0.5)
+            ? previousTime
+            : 0;
+        let restoredTime = startPosition;
         if (!seamless) {
           beginPlaybackIntent(state, {
             seq: requestSeq,
@@ -518,7 +526,6 @@ export const usePlayerStore = defineStore(
         const playbackSources = getResolvedPlaybackSources(resolved);
         let playbackSource = playbackSources[0] ?? { url: resolved.url };
         let playbackSourceIndex = 0;
-        const savedDuration = state.duration;
         let pendingStemMixStream: StemMixStreamState | null = null;
         try {
           if (!seamless) state.stemMixStream = null;
@@ -580,6 +587,7 @@ export const usePlayerStore = defineStore(
                 state.currentAudioUrl = originalSource.url;
                 await engine.setLanes([originalSource, vocalSource, accompanimentSource], {
                   force: true,
+                  startPosition,
                   balance,
                   timeoutMs: playbackManager?.STEM_MIX_LANE_LOAD_TIMEOUT_MS ?? 4000,
                 });
@@ -599,10 +607,32 @@ export const usePlayerStore = defineStore(
                 state.currentAudioUrl = playbackSource.url;
                 if (!resolved.noticeCode)
                   resolved = { ...resolved, noticeCode: 'stem-mix-unavailable' };
-                await engine.setSource(playbackSource, { force: true });
+                await engine.setSource(playbackSource, { force: true, startPosition });
               }
-            } else await engine.setSource(playbackSource, { force: true });
-          } else await engine.setSource(playbackSource, { force: true });
+            } else await engine.setSource(playbackSource, { force: true, startPosition });
+          } else await engine.setSource(playbackSource, { force: true, startPosition });
+          if (!isRefreshCurrent()) return;
+          if (!seamless && startPosition > 0) {
+            let actualDuration = engine.duration;
+            if (actualDuration <= 0) {
+              for (let i = 0; i < 10; i++) {
+                await new Promise((r) => window.setTimeout(r, 50));
+                if (!isRefreshCurrent()) return;
+                actualDuration = engine.duration;
+                if (actualDuration > 0) break;
+              }
+            }
+            // 只有新源实际时长更短、恢复位置越界时才补定位；完成前不能播放或提交会话。
+            if (actualDuration > 0 && startPosition >= actualDuration - 0.5) {
+              state.recentSeekIgnoreEnd = true;
+              window.setTimeout(() => {
+                if (isRefreshCurrent()) state.recentSeekIgnoreEnd = false;
+              }, 1500);
+              await engine.seek(0);
+              if (!isRefreshCurrent()) return;
+              restoredTime = 0;
+            }
+          }
         } catch (error) {
           if (isRefreshCurrent()) {
             if (seamless) {
@@ -658,39 +688,24 @@ export const usePlayerStore = defineStore(
         void resolver.fetchClimaxMarks(track);
 
         if (!seamless && previousTime > 0) {
-          state.recentSeekIgnoreEnd = true;
-          window.setTimeout(() => {
-            state.recentSeekIgnoreEnd = false;
-          }, 1500);
-          let actualDuration = engine.duration;
-          if (actualDuration <= 0) {
-            for (let i = 0; i < 10; i++) {
-              await new Promise((r) => window.setTimeout(r, 50));
-              if (requestSeq !== state.playbackRequestSeq) return;
-              actualDuration = engine.duration;
-              if (actualDuration > 0) break;
-            }
-          }
-          if (requestSeq !== state.playbackRequestSeq) return;
-          let safeTime = previousTime;
-          if (actualDuration > 0 && previousTime >= actualDuration - 0.5) safeTime = 0;
-          engine.seek(safeTime);
-          state.currentTime = safeTime;
+          // 加载及必要的越界纠正全部完成后，才更新界面位置。
+          state.currentTime = restoredTime;
           state.currentTimeUpdatedAt = Date.now();
         }
 
         let resumed = seamless || !wasPlaying;
         if (!seamless && wasPlaying) {
           try {
+            if (!isRefreshCurrent()) return;
             await engine.play();
-            if (requestSeq !== state.playbackRequestSeq) return;
+            if (!isRefreshCurrent()) return;
             resumed = true;
           } catch (error) {
             logger.error('PlayerStore', 'Reload track failed:', error);
             resumed = false;
           }
         }
-        if (requestSeq !== state.playbackRequestSeq) return;
+        if (!isRefreshCurrent()) return;
         if (!state.duration && !engine.duration && track.duration) state.duration = track.duration;
         if (wasPlaying && resumed) engine.setVolume(state.volume);
         if (!seamless) {

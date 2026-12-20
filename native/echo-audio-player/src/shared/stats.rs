@@ -100,6 +100,10 @@ impl SharedAudio {
             return Some(signal);
         }
 
+        if self.take_lane_transition_promote_request() {
+            return Some(PlaybackSignal::LaneTransitionPromote);
+        }
+
         self.pending_playback_end
             .swap(false, Ordering::AcqRel)
             .then_some(PlaybackSignal::PlaybackEnd)

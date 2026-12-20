@@ -303,6 +303,10 @@ function engineFixture() {
       async setStemBalance(position) {
         calls.push(['balance', position]);
       },
+      async prepareNextSource(...args) {
+        calls.push(['prepare', ...args]);
+        return 101;
+      },
       load(url, requestId) {
         const pending = defer();
         loads.push({ url, requestId, ...pending });
@@ -612,6 +616,121 @@ test('the stem slider moves without reloading a shared MKV or advancing the sour
     ['lanes', ['original', 'stems.mkv', 'stems.mkv'], 1, 12.5, { trackIds: [0, 2, 1], balance: 0 }],
     ...[-1, -0.25, 0, 0.375, 1].map((value) => ['balance', value]),
   ]);
+});
+
+test('过渡预加载从渲染引擎到原生保留同地址分轨及音轨编号', async () => {
+  const { engine, calls } = engineFixture();
+  const auxSources = [
+    { url: 'stems.mkv', audioTrackId: 2 },
+    { url: 'stems.mkv', audioTrackId: 1 },
+  ];
+  assert.equal(
+    await engine.prepareNextSource({ url: 'original.flac', audioTrackId: 3 }, 7, -2, auxSources),
+    101,
+  );
+  assert.deepEqual(calls, [
+    ['prepare', 'original.flac', 7, 3, -2, ['stems.mkv', 'stems.mkv'], [2, 1]],
+  ]);
+
+  const { controller, addon } = controllerFixture();
+  const prepared = [];
+  addon.prepareNextSource = async (...args) => {
+    prepared.push(args);
+    return true;
+  };
+  const seq = await controller.prepareNextSource(
+    'original.flac',
+    7,
+    3,
+    -2,
+    ['stems.mkv', 'stems.mkv'],
+    [2, 1],
+  );
+  assert.deepEqual(prepared, [
+    ['original.flac', 3, seq, 7, -2, ['stems.mkv', 'stems.mkv'], [2, 1]],
+  ]);
+});
+
+test('独立分轨与单路过渡继续使用默认音轨', async () => {
+  const { engine, calls } = engineFixture();
+  await engine.prepareNextSource({ url: 'original.flac' }, 7, 0, [
+    { url: 'vocal.flac' },
+    { url: 'accompaniment.flac' },
+  ]);
+  await engine.prepareNextSource({ url: 'original.flac' }, 8);
+  assert.deepEqual(calls, [
+    ['prepare', 'original.flac', 7, null, 0, ['vocal.flac', 'accompaniment.flac'], [0, 0]],
+    ['prepare', 'original.flac', 8, null, 0, null, null],
+  ]);
+  const { controller, addon } = controllerFixture();
+  addon.prepareNextSource = async (...args) => {
+    assert.deepEqual(args.slice(-2), [
+      ['vocal.flac', 'accompaniment.flac'],
+      [0, 0],
+    ]);
+    return true;
+  };
+  assert.equal(
+    typeof (await controller.prepareNextSource('original.flac', 7, null, 0, [
+      'vocal.flac',
+      'accompaniment.flac',
+    ])),
+    'number',
+  );
+});
+
+test('过渡分轨映射不完整时拒绝准备而不静默选错音轨', async () => {
+  const { controller, addon } = controllerFixture();
+  addon.prepareNextSource = () => assert.fail('无效映射不能进入原生准备');
+  for (const [urls, ids] of [
+    [['stems.mkv', 'stems.mkv'], [2]],
+    [
+      ['', 'stems.mkv'],
+      [2, 1],
+    ],
+    [
+      ['stems.mkv', 'stems.mkv'],
+      [257, 1],
+    ],
+    [
+      ['stems.mkv', 'stems.mkv'],
+      [2, -1],
+    ],
+  ])
+    await assert.rejects(controller.prepareNextSource('original.flac', 7, null, 0, urls, ids));
+});
+
+test('过渡预加载 IPC 与 preload 透传分轨音轨编号', async () => {
+  const source = readFileSync(new URL('../src/main/ipc/player.ts', import.meta.url), 'utf8');
+  const start = source.lastIndexOf(
+    '  ipcRegistry.registerHandler(',
+    source.indexOf("'player:prepare-next-source'"),
+  );
+  const end = source.indexOf('  ipcRegistry.registerHandler(', start + 1);
+  const code = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  let handler;
+  const calls = [];
+  new Function('ipcRegistry', 'ref', 'getOutputHost', code)(
+    { registerHandler: (_name, fn) => (handler = fn) },
+    { current: { prepareNextSource: async (...args) => (calls.push(args), 101) } },
+    () => null,
+  );
+  const args = ['original.flac', 7, null, 0, ['stems.mkv', 'stems.mkv'], [2, 1]];
+  assert.equal(await handler(null, ...args), 101);
+  assert.deepEqual(calls, [args]);
+
+  const preload = readFileSync(new URL('../src/preload/index.ts', import.meta.url), 'utf8');
+  const preloadStart = preload.indexOf('    prepareNextSource: (');
+  const preloadEnd = preload.indexOf('    clearPreparedNextSource:', preloadStart);
+  const bridge = transformSync(`({${preload.slice(preloadStart, preloadEnd)}})`, {
+    loader: 'ts',
+  }).code;
+  const invokeCalls = [];
+  const api = new Function('ipcRenderer', `return ${bridge}`)({
+    invoke: async (...args) => (invokeCalls.push(args), 101),
+  });
+  assert.equal(await api.prepareNextSource(...args), 101);
+  assert.deepEqual(invokeCalls, [['player:prepare-next-source', ...args]]);
 });
 
 test('initial stem balance is published before the native load, including coincident URLs', async () => {

@@ -4,8 +4,33 @@ use shared::lanes::{Auxiliary, LaneDecoder, MultiBus, MAX_LANES};
 
 #[derive(Clone, Default)]
 pub(crate) struct LaneSource {
-    url: String,
-    ordinal: Option<usize>,
+    pub(crate) url: String,
+    pub(crate) ordinal: Option<usize>,
+}
+
+/// 过渡分轨保留地址顺序及音轨选择，禁止按 URL 去重或丢弃空地址后错位配对。
+pub(super) fn transition_lane_sources(
+    urls: &[String],
+    track_ids: Option<&[u32]>,
+) -> Result<Vec<LaneSource>, String> {
+    if urls.len() > MAX_LANES - 1 || urls.iter().any(|url| url.trim().is_empty()) {
+        return Err("invalid transition audio sources".into());
+    }
+    if let Some(ids) = track_ids {
+        if ids.len() != urls.len() || ids.iter().any(|id| *id > 256) {
+            return Err("invalid transition audio track selection".into());
+        }
+    }
+    Ok(urls
+        .iter()
+        .enumerate()
+        .map(|(index, url)| LaneSource {
+            url: url.clone(),
+            ordinal: track_ids
+                .and_then(|ids| ids.get(index))
+                .and_then(|id| audio_stream_ordinal_from_track_id((*id).into())),
+        })
+        .collect())
 }
 
 #[napi]
@@ -83,6 +108,7 @@ pub(super) fn prepare(
     position: f64,
     duration: f64,
     interrupt: Arc<AtomicBool>,
+    open_request_seq: u64,
 ) -> Result<(), String> {
     if urls.is_empty() {
         return Ok(());
@@ -92,28 +118,40 @@ pub(super) fn prepare(
     main.set_lane_duration(duration);
     main.set_lane_position(position);
     for (index, url) in urls.into_iter().enumerate() {
-        // A reader can toggle its I/O interrupt for a seek, shutdown or EOF.
-        // Share cancellation ownership during open, never the reader flag.
+        // 每路使用独立的 I/O 标记；请求序号取消后，即使 seek 重置标记也不能复活。
         let lane_interrupt = Arc::new(AtomicBool::new(false));
-        if let Some(runtime) = runtime_guard().as_mut().filter(|runtime| {
-            runtime
-                .source_open_interrupt
-                .as_ref()
-                .is_some_and(|(_, flag)| Arc::ptr_eq(flag, &interrupt))
-        }) {
+        {
+            let mut guard = runtime_guard();
+            let runtime = guard.as_mut().filter(|runtime| {
+                runtime.source_open_is_current(open_request_seq, &interrupt)
+                    && !source_open_cancelled(open_request_seq, &interrupt)
+            }).ok_or_else(|| SOURCE_OPEN_CANCELLED.to_string())?;
             runtime.lane_open_interrupts.push(lane_interrupt.clone());
         }
-        if interrupt.load(Ordering::Acquire) {
-            return Err("source open cancelled".into());
+        let cancelled = || source_open_cancelled(open_request_seq, &interrupt);
+        if cancelled() {
+            return Err(SOURCE_OPEN_CANCELLED.to_string());
         }
         let mut data = open(&url, config, main.current_track_seq(), lane_interrupt)
-            .map_err(|e| format!("audio lane {} open failed: {e}", index + 1))?;
+            .map_err(|error| {
+                if cancelled() {
+                    SOURCE_OPEN_CANCELLED.to_string()
+                } else {
+                    format!("audio lane {} open failed: {error}", index + 1)
+                }
+            })?;
         if position > 0. {
-            data.seek(position)?;
+            seek_source_open(&mut data, position, open_request_seq, &interrupt)?;
             data.set_discard_before_secs(Some(position));
+        }
+        if cancelled() {
+            return Err(SOURCE_OPEN_CANCELLED.to_string());
         }
         let graph = audio_graph::AudioFilterGraph::new(main.mix_format, &settings)
             .map_err(|e| format!("audio lane {} DSP initialization failed: {e}", index + 1))?;
+        if cancelled() {
+            return Err(SOURCE_OPEN_CANCELLED.to_string());
+        }
         let shared = Arc::new(SharedAudio::with_output_buffer(
             main.mix_format,
             config.audio_buffer_secs,
@@ -149,13 +187,80 @@ pub(super) fn prepare(
         worker.commands = Some(commands);
         aux.push(lane);
     }
+    if source_open_cancelled(open_request_seq, &interrupt) {
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
+    }
     main.lanes
-        .set(MultiBus {
-            aux,
-            replacing: AtomicBool::new(false),
-            rendering: AtomicBool::new(false),
-        })
+        .set(MultiBus::new(aux))
         .map_err(|_| "audio lanes already initialized".to_string())
+}
+
+/// 为过渡期间的下一首准备一组分轨通道（人声/伴奏）。通道从 `position` 开始解码，
+/// 与下一首主轨的过渡入点对齐；由调用方在过渡开始时挂接到 lanes 总线。
+/// 通道自身的响度归一化设为 `normalization_gain_db`（下一首的响度增益）。
+pub(super) fn prepare_transition_aux(
+    main: &Arc<SharedAudio>,
+    urls: Vec<LaneSource>,
+    config: &PlayerConfig,
+    position: f64,
+    interrupt: Arc<AtomicBool>,
+    normalization_gain_db: f32,
+) -> Result<Vec<Auxiliary>, String> {
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let settings = main.dsp_settings();
+    let mut aux = Vec::with_capacity(urls.len());
+    for (index, url) in urls.into_iter().enumerate() {
+        if interrupt.load(Ordering::Acquire) {
+            return Err("next source preparation cancelled".into());
+        }
+        let lane_interrupt = interrupt.clone();
+        let mut data = open(&url, config, main.current_track_seq(), lane_interrupt)
+            .map_err(|e| format!("transition audio lane {} open failed: {e}", index + 1))?;
+        if position > 0. {
+            data.seek(position)?;
+            data.set_discard_before_secs(Some(position));
+        }
+        let graph = audio_graph::AudioFilterGraph::new(main.mix_format, &settings)
+            .map_err(|e| format!("transition audio lane {} DSP initialization failed: {e}", index + 1))?;
+        let shared = Arc::new(SharedAudio::with_output_buffer(
+            main.mix_format,
+            config.audio_buffer_secs,
+            config.playback_stall_timeout_secs,
+            &settings,
+        ));
+        shared.set_secondary();
+        shared.set_normalization_gain_db(normalization_gain_db);
+        shared.set_track_seq(main.current_track_seq());
+        shared.set_lane_duration(data.duration_secs());
+        shared.bind_interrupt(data.interrupt_handle());
+        let filter = filter::spawn_filter_thread_with_graph(shared.clone(), Some(graph))?;
+        let mut lane = Auxiliary {
+            shared,
+            filter: Some(filter),
+            decoder: Mutex::new(LaneDecoder {
+                url,
+                thread: None,
+                commands: None,
+            }),
+        };
+        if data.duration_secs() > 0. && position >= data.duration_secs() {
+            lane.shared.mark_eof();
+            aux.push(lane);
+            continue;
+        }
+        let (handle, commands) = decoder::spawn_decode_worker(
+            data,
+            lane.shared.clone(),
+            lane.shared.current_decode_generation(),
+        )?;
+        let worker = lane.decoder.get_mut().unwrap_or_else(|e| e.into_inner());
+        worker.thread = Some(handle);
+        worker.commands = Some(commands);
+        aux.push(lane);
+    }
+    Ok(aux)
 }
 
 fn restart_auxiliary(
@@ -283,6 +388,7 @@ impl Task for ReplaceLaneTask {
                 .map(|s| s.shared.clone())
                 .filter(|m| {
                     m.lanes.get().is_some()
+                        && !m.lane_transition_active()
                         && slot <= m.auxiliaries().len()
                         && m.current_track_seq() == sequence
                         && is_latest_source_open_request_seq(request)
@@ -376,4 +482,46 @@ pub fn get_lane_state(slot: u32) -> Option<serde_json::Value> {
         "volume":state.volume,"duration":state.duration,"bufferedFrames":state.buffered_frames,
         "underruns":state.underruns,"ended":state.ended,"failed":state.failed,"paused":state.paused
     }))
+}
+
+#[cfg(test)]
+mod transition_lane_tests {
+    use super::*;
+
+    #[test]
+    fn same_url_stems_keep_distinct_audio_stream_ordinals() {
+        // 同一文件第一轨为伴奏、第二轨为人声，滑块槽位仍是人声在前。
+        let urls = vec!["stems.mkv".into(), "stems.mkv".into()];
+        let sources = transition_lane_sources(&urls, Some(&[2, 1])).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].url, sources[1].url);
+        assert_eq!(sources[0].ordinal, Some(1));
+        assert_eq!(sources[1].ordinal, Some(0));
+    }
+
+    #[test]
+    fn standalone_stems_and_legacy_requests_use_default_streams() {
+        let urls = vec!["vocal.flac".into(), "accompaniment.flac".into()];
+        for ids in [None, Some(&[0, 0][..])] {
+            let sources = transition_lane_sources(&urls, ids).unwrap();
+            assert_eq!(sources[0].url, "vocal.flac");
+            assert_eq!(sources[1].url, "accompaniment.flac");
+            assert!(sources.iter().all(|source| source.ordinal.is_none()));
+        }
+    }
+
+    #[test]
+    fn invalid_track_mapping_is_rejected_instead_of_selecting_default() {
+        let urls = vec!["stems.mkv".into(), "stems.mkv".into()];
+        for ids in [&[2][..], &[2, 1, 0][..], &[257, 1][..]] {
+            assert!(transition_lane_sources(&urls, Some(ids)).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_url_is_rejected_without_shifting_track_ids() {
+        let urls = vec!["".into(), "stems.mkv".into()];
+        assert!(transition_lane_sources(&urls, Some(&[2, 1])).is_err());
+        assert!(transition_lane_sources(&[], None).unwrap().is_empty());
+    }
 }

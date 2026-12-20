@@ -327,6 +327,9 @@ pub struct TransitionMixer {
     finished: bool,
     scratch_a: Vec<f32>,
     scratch_b: Vec<f32>,
+    /// 最近渲染块末端的 A/B 包络（含效果链自动化增益），用于驱动三路分轨分组包络。
+    a_envelope: f32,
+    b_envelope: f32,
 }
 
 impl TransitionMixer {
@@ -403,7 +406,19 @@ impl TransitionMixer {
             finished: false,
             scratch_a: Vec::new(),
             scratch_b: Vec::new(),
+            a_envelope: 1.0,
+            b_envelope: 0.0,
         })
+    }
+
+    /// 最近渲染块末端的 A 包络（含效果链增益自动化）。
+    pub fn a_envelope(&self) -> f32 {
+        self.a_envelope
+    }
+
+    /// 最近渲染块末端的 B 包络（含效果链增益自动化）。
+    pub fn b_envelope(&self) -> f32 {
+        self.b_envelope
     }
 
     /// Normalised overlap position for the next frame to be rendered.
@@ -568,6 +583,8 @@ impl TransitionMixer {
             let block = &mut output.samples[start..];
             let a_gain = self.a.gain;
             let b_gain = self.b.gain;
+            let mut block_a_envelope = self.a_envelope;
+            let mut block_b_envelope = self.b_envelope;
             for (frame_index, frame) in block.chunks_exact_mut(channels).enumerate() {
                 let (a_envelope, b_envelope) = if let Some(finish) = &self.early_finish {
                     let progress = (self.rendered_frames + frame_index - finish.start_frame) as f32
@@ -586,6 +603,8 @@ impl TransitionMixer {
                 } else {
                     (1.0, 1.0)
                 };
+                block_a_envelope = a_envelope;
+                block_b_envelope = b_envelope;
                 for (channel, sample) in frame.iter_mut().enumerate() {
                     let index = frame_index * channels + channel;
                     let a = self.scratch_a.get(index).copied().unwrap_or(0.0) * a_gain;
@@ -595,6 +614,8 @@ impl TransitionMixer {
             }
             produced += frames;
             self.rendered_frames += frames;
+            self.a_envelope = (block_a_envelope * self.a.chain.current_gain()).clamp(0.0, 4.0);
+            self.b_envelope = (block_b_envelope * self.b.chain.current_gain()).clamp(0.0, 4.0);
         }
         self.refresh_state();
         output

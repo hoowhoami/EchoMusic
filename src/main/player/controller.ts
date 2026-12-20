@@ -354,6 +354,8 @@ interface PlayerAddon {
     seq: number,
     requestId: number,
     normalizationGainDb?: number,
+    auxUrls?: string[] | null,
+    auxTrackIds?: number[] | null,
   ): Promise<boolean>;
   commitPreparedNextSource(transitionMs?: number): Promise<boolean>;
   clearPreparedNextSource(): void;
@@ -802,15 +804,45 @@ export class PlayerController extends EventEmitter {
     requestId: number,
     trackId?: number | null,
     normalizationGainDb?: number,
+    auxUrls?: string[],
+    auxTrackIds?: number[],
   ): Promise<number | null> {
     const seq = ++this.loadSeq;
-    await this.applyProxyForUrl(url);
+    // 三路混音过渡会同时打开下一首的人声/伴奏分轨，代理策略与主轨保持一致。
+    // 先校验整组映射，不单独过滤 URL，以免音轨编号错位或同地址分轨被合并。
+    const lanes = auxUrls ?? [];
+    const tracks = auxTrackIds ?? lanes.map(() => 0);
+    if (
+      lanes.length > 2 ||
+      lanes.some((item) => typeof item !== 'string' || !item.trim()) ||
+      tracks.length !== lanes.length ||
+      tracks.some((id) => !Number.isInteger(id) || id < 0 || id > 256)
+    )
+      throw new Error('无效的过渡分轨音源或音轨编号');
+    if (lanes.length > 0) {
+      let proxies: string[] | null = null;
+      try {
+        proxies = await this.laneProxies([url, ...lanes]);
+      } catch {
+        proxies = null;
+      }
+      if (proxies) {
+        this.syncNativeDohUrls(this.getAddonOrThrow());
+        this.getAddonOrThrow().setHttpProxies(proxies);
+      } else {
+        await this.applyProxyForUrl(url);
+      }
+    } else {
+      await this.applyProxyForUrl(url);
+    }
     const prepared = await this.getAddonOrThrow().prepareNextSource(
       url,
       trackId ?? null,
       seq,
       requestId,
       normalizationGainDb ?? 0,
+      lanes.length > 0 ? lanes : null,
+      lanes.length > 0 ? tracks : null,
     );
     return prepared ? seq : null;
   }

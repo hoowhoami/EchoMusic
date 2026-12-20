@@ -251,6 +251,8 @@ struct PreparedNextSource {
     /// Loudness gain of the track that was playing when the plan was made.
     current_normalization_gain_db: f32,
     request_id: u64,
+    /// 三路混音会话下过渡期间下一首的人声/伴奏分轨通道（已按下一首入点与响度准备）。
+    lane_aux: Option<Vec<shared::lanes::Auxiliary>>,
 }
 
 fn retire_prepared_next_background(prepared: Option<PreparedNextSource>, reason: &'static str) {
@@ -505,6 +507,35 @@ fn is_latest_source_open_request_seq(seq: u64) -> bool {
     LATEST_SOURCE_OPEN_REQUEST_SEQ.load(Ordering::Acquire) == seq
 }
 
+/// 请求序号是不可恢复的取消凭据，不能只依赖会被读者 seek 重置的 I/O 中断标记。
+fn source_open_cancelled(request_seq: u64, interrupt: &AtomicBool) -> bool {
+    !is_latest_source_open_request_seq(request_seq) || interrupt.load(Ordering::Acquire)
+}
+
+fn seek_source_open(
+    decoder: &mut decoder::DecoderData,
+    position: f64,
+    request_seq: u64,
+    interrupt: &AtomicBool,
+) -> Result<(), String> {
+    let cancelled = || source_open_cancelled(request_seq, interrupt);
+    if cancelled() {
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
+    }
+    decoder
+        .prepare_cancellable_seek(position, cancelled)
+        .map_err(|error| {
+            if cancelled() {
+                SOURCE_OPEN_CANCELLED.to_string()
+            } else {
+                error
+            }
+        })?;
+    // 与原加载定位一致，在实际 PCM 到达后确认播放位置。
+    decoder.confirm_playback_restart_when_audio_ready(position);
+    Ok(())
+}
+
 fn invalidate_seek_requests() {
     let _ = next_seek_request_seq();
 }
@@ -541,10 +572,9 @@ pub(crate) fn prepare_next_source_task_for_test(
             .session
             .as_ref()
             .filter(|session| {
-                session.shared.lanes.get().is_none()
-                    && session
-                        .shared
-                        .gapless_prepare_request_is_current(request_id)
+                session
+                    .shared
+                    .gapless_prepare_request_is_current(request_id)
             })
             .map(|session| (session.shared.clone(), request_id));
         if pending.is_some() {
@@ -561,6 +591,8 @@ pub(crate) fn prepare_next_source_task_for_test(
         pending_prepare,
         interrupt,
         normalization_gain_db,
+        aux_urls: Vec::new(),
+        aux_track_ids: None,
     }
 }
 
@@ -782,6 +814,7 @@ fn prepare_source(
     spatial_file_path: Option<String>,
     pause_on_device_disconnect: bool,
     interrupt: Arc<AtomicBool>,
+    open_request_seq: u64,
 ) -> Result<PreparedSource, String> {
     prepare_source_with_decoder(
         auxiliaries,
@@ -794,6 +827,7 @@ fn prepare_source(
         spatial_file_path,
         pause_on_device_disconnect,
         interrupt,
+        open_request_seq,
         None,
         true,
     )
@@ -816,9 +850,13 @@ fn prepare_source_with_decoder(
     spatial_file_path: Option<String>,
     pause_on_device_disconnect: bool,
     interrupt: Arc<AtomicBool>,
+    open_request_seq: u64,
     decoder: Option<decoder::DecoderData>,
     prewarm_output: bool,
 ) -> Result<PreparedSource, String> {
+    if source_open_cancelled(open_request_seq, &interrupt) {
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
+    }
     let mut decoder = match decoder {
         Some(decoder) => decoder,
         None => open_decoder_with_interrupt(
@@ -830,11 +868,11 @@ fn prepare_source_with_decoder(
             &config.stream_options().for_sequence(seq),
         )?,
     };
-    if interrupt.load(Ordering::Acquire) {
+    if source_open_cancelled(open_request_seq, &interrupt) {
         return Err(SOURCE_OPEN_CANCELLED.to_string());
     }
     if start_position > 0.0 {
-        decoder.seek(start_position)?;
+        seek_source_open(&mut decoder, start_position, open_request_seq, &interrupt)?;
     }
     let embedded_metadata = decoder.embedded_metadata();
     let duration = decoder.duration_secs();
@@ -852,7 +890,7 @@ fn prepare_source_with_decoder(
         source_sample_rate,
         requested_mix_sample_rate,
     )?;
-    if interrupt.load(Ordering::Acquire) {
+    if source_open_cancelled(open_request_seq, &interrupt) {
         return Err(SOURCE_OPEN_CANCELLED.to_string());
     }
     let mix_sample_rate = mix_format.sample_rate;
@@ -916,7 +954,11 @@ fn prepare_source_with_decoder(
         start_position,
         duration,
         interrupt.clone(),
+        open_request_seq,
     )?;
+    if source_open_cancelled(open_request_seq, &interrupt) {
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
+    }
     let decoder_interrupt = decoder.interrupt_handle();
     shared.bind_interrupt(decoder_interrupt);
 
@@ -1053,6 +1095,9 @@ fn prepare_source_with_decoder(
                         PlaybackSignal::TrackSwitch(info) => {
                             apply_track_switch(info, signal_shared.clone());
                         }
+                        PlaybackSignal::LaneTransitionPromote => {
+                            shared::lanes::promote_lane_transition(&signal_shared);
+                        }
                         PlaybackSignal::PlaybackEnd => {
                             if !restart_loop_if_enabled(signal_shared.clone()) {
                                 mark_playback_idle_after_end(signal_shared.clone());
@@ -1143,7 +1188,7 @@ fn prepare_source_with_decoder(
     // 预热前先做 staleness 检查：快速连点切歌时旧 load 必须尽早退出，不能排在端点
     // 闸门后面把最新一首的首帧拖成 (N-1)×启动耗时，也不能长期占满 AsyncTask 池。
     if prewarm_output {
-        if interrupt.load(Ordering::Acquire) {
+        if source_open_cancelled(open_request_seq, &interrupt) {
             session.stop_background();
             return Err(SOURCE_OPEN_CANCELLED.to_string());
         }
@@ -1155,14 +1200,14 @@ fn prepare_source_with_decoder(
             Ok(output) => {
                 // 预热成功与返回之间仍可能被新 load 取代：复查一次，命中就立刻收掉，
                 // 不把这条流留给 apply 阶段的 stop_background 再拆。
-                if interrupt.load(Ordering::Acquire) {
+                if source_open_cancelled(open_request_seq, &interrupt) {
                     output.shutdown();
                     session.stop_background();
                     return Err(SOURCE_OPEN_CANCELLED.to_string());
                 }
                 session.output_thread = Some(output);
             }
-            Err(_) if interrupt.load(Ordering::Acquire) => {
+            Err(_) if source_open_cancelled(open_request_seq, &interrupt) => {
                 // 预热等待期间被新 load 取代：尽快退出，不再让后续 play/apply 处理。
                 session.stop_background();
                 return Err(SOURCE_OPEN_CANCELLED.to_string());
@@ -1176,6 +1221,10 @@ fn prepare_source_with_decoder(
                 ));
             }
         }
+    }
+    if source_open_cancelled(open_request_seq, &interrupt) {
+        session.stop_background();
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
     }
     Ok(PreparedSource {
         session,
@@ -1331,6 +1380,7 @@ fn replace_source_async(
         spatial_file_path,
         pause_on_device_disconnect,
         interrupt.clone(),
+        open_request_seq,
     );
     let mut prepared = match prepared {
         Ok(prepared) => Some(prepared),
@@ -1450,7 +1500,7 @@ pub(crate) fn activate_gapless_next_decoder(
     .ok()
     .flatten();
 
-    let Some(next) = next else {
+    let Some(mut next) = next else {
         return GaplessDecodeResult::NotPrepared;
     };
 
@@ -1477,6 +1527,9 @@ pub(crate) fn activate_gapless_next_decoder(
         mode: "gapless".to_string(),
         overlap_secs: 0.0,
     });
+    if let Some(aux) = next.lane_aux.take() {
+        shared::lanes::install_lane_transition(&shared, aux, true);
+    }
     shared.mark_gapless_boundary(info);
     let mut decoded_position_secs = 0.0;
     let mut produced_frames = 0u64;
@@ -2100,7 +2153,10 @@ impl Task for LoadFileTask {
                 .and_then(|mut decoder| {
                     // 恢复位置在首段 PCM 之前定位，使首次定位的网络等待同样受启动预算约束。
                     if start_position > 0.0 {
-                        decoder.seek(start_position)?;
+                        seek_source_open(&mut decoder, start_position, open_request_seq, &interrupt)?;
+                    }
+                    if source_open_cancelled(open_request_seq, &interrupt) {
+                        return Err(SOURCE_OPEN_CANCELLED.to_string());
                     }
                     Ok(decoder)
                 });
@@ -2472,6 +2528,10 @@ pub struct PrepareNextSourceTask {
     pending_prepare: Option<(Arc<SharedAudio>, u64)>,
     interrupt: Arc<PreparationCancellation>,
     normalization_gain_db: f32,
+    /// 三路混音会话下下一首的人声/伴奏分轨地址（人声在前、伴奏在后）。
+    aux_urls: Vec<String>,
+    /// 与分轨地址逐项对应的音轨编号；0 表示默认音轨。
+    aux_track_ids: Option<Vec<u32>>,
 }
 
 pub struct CommitPreparedNextSourceTask {
@@ -2597,6 +2657,72 @@ impl Task for PrepareNextSourceTask {
         let duration = decoder.duration_secs();
         let preferred_output_sample_format =
             config.resolve_output_sample_format(decoder.source_sample_format());
+        // 三路混音会话：为下一首准备人声/伴奏分轨，入点与主轨过渡入点一致。
+        // 通道自身的响度归一化直接设为下一首的增益，过渡后无需再改写。
+        let lane_aux = if shared.lanes.get().is_some() && !self.aux_urls.is_empty() {
+            let b_start = transition
+                .as_ref()
+                .map_or(0.0, |plan| plan.b_start_secs)
+                .max(0.0);
+            let urls = match multitrack::transition_lane_sources(
+                &self.aux_urls,
+                self.aux_track_ids.as_deref(),
+            ) {
+                Ok(sources) => sources,
+                Err(err) => {
+                    emit_event(PlayerEvent::log("warn", err));
+                    return Ok(false);
+                }
+            };
+            if urls.is_empty() {
+                None
+            } else {
+                match multitrack::prepare_transition_aux(
+                    &shared,
+                    urls,
+                    &config,
+                    b_start,
+                    self.interrupt.reader_interrupt(),
+                    self.normalization_gain_db,
+                ) {
+                    Ok(aux) => Some(aux),
+                    Err(err) => {
+                        if self.interrupt.is_cancelled() {
+                            emit_event(PlayerEvent::log(
+                                "info",
+                                format!("next source preparation cancelled: {err}"),
+                            ));
+                            return Ok(false);
+                        }
+                        emit_event(PlayerEvent::log(
+                            "warn",
+                            format!(
+                                "transition stem lanes unavailable; skipping stem mix in transition: {err}"
+                            ),
+                        ));
+                        return Ok(false);
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        // 三路混音会话必须带齐下一首分轨，否则 A 组衰减时缺少 B 组分轨可混。
+        if shared.lanes.get().is_some() && lane_aux.is_none() {
+            emit_event(PlayerEvent::log(
+                "warn",
+                "transition skipped: multi-source session without next stem lanes".to_string(),
+            ));
+            return Ok(false);
+        }
+        // 渲染层要求三路混音过渡但当前会话并非多路会话：拒绝准备，交由渲染层完整重载。
+        if !self.aux_urls.is_empty() && shared.lanes.get().is_none() {
+            emit_event(PlayerEvent::log(
+                "warn",
+                "transition skipped: stem mix requested without multi-source session".to_string(),
+            ));
+            return Ok(false);
+        }
         let mut prepared = Some(PreparedNextSource {
             decoder,
             predecoded,
@@ -2609,6 +2735,7 @@ impl Task for PrepareNextSourceTask {
             transition,
             current_normalization_gain_db: current_gain_db,
             request_id,
+            lane_aux,
         });
 
         let url_for_log = self.url.clone();
@@ -2682,7 +2809,9 @@ fn arm_prepared_transition(runtime: &mut PlayerRuntime, prepared: PreparedNextSo
     );
     info.embedded_metadata = Some(prepared.decoder.embedded_metadata());
     info.capabilities = Some(prepared.decoder.capabilities());
-    let armed = armed_transition_from_prepared(
+    let mut prepared = prepared;
+    let lane_aux = prepared.lane_aux.take();
+    let mut armed = armed_transition_from_prepared(
         plan,
         prepared.decoder,
         prepared.predecoded,
@@ -2693,6 +2822,7 @@ fn arm_prepared_transition(runtime: &mut PlayerRuntime, prepared: PreparedNextSo
         prepared.request_id,
         runtime.current_seq,
     );
+    armed.lane_aux = lane_aux;
     let request_id = prepared.request_id;
     match commands.try_send(decoder::DecodeCommand::ArmTransition {
         armed: Box::new(armed),
@@ -2998,9 +3128,6 @@ pub fn begin_next_source_preparation() -> napi::Result<f64> {
         let Some(session) = runtime.session.as_ref() else {
             return Ok(0.0);
         };
-        if session.shared.lanes.get().is_some() {
-            return Ok(0.);
-        }
         Ok(session.shared.begin_gapless_prepare() as f64)
     })
 }
@@ -3044,6 +3171,8 @@ pub fn prepare_next_source(
     seq: Option<f64>,
     request_id: f64,
     normalization_gain_db: Option<f64>,
+    aux_urls: Option<Vec<String>>,
+    aux_track_ids: Option<Vec<u32>>,
 ) -> AsyncTask<PrepareNextSourceTask> {
     let request_id = request_id.max(0.0) as u64;
     let interrupt = Arc::new(PreparationCancellation::default());
@@ -3053,10 +3182,9 @@ pub fn prepare_next_source(
             .session
             .as_ref()
             .filter(|session| {
-                session.shared.lanes.get().is_none()
-                    && session
-                        .shared
-                        .gapless_prepare_request_is_current(request_id)
+                session
+                    .shared
+                    .gapless_prepare_request_is_current(request_id)
             })
             .map(|session| (session.shared.clone(), request_id));
         if pending.is_some() {
@@ -3073,6 +3201,8 @@ pub fn prepare_next_source(
         pending_prepare,
         interrupt,
         normalization_gain_db: normalization_gain_db.unwrap_or(0.0) as f32,
+        aux_urls: aux_urls.unwrap_or_default(),
+        aux_track_ids,
     })
 }
 

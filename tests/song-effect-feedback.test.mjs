@@ -674,7 +674,7 @@ test('伴唱三路混音刷新重载三路分轨并保留混音比例', async ()
     currentAudioQualityOverride: null,
     currentResolvedAudioQuality: '128',
     nativeTrackSeq: 10,
-    currentTime: 0,
+    currentTime: 20,
     duration: 120,
     stemMixStream: { trackId: '1' },
   };
@@ -752,12 +752,405 @@ test('伴唱三路混音刷新重载三路分轨并保留混音比例', async ()
       ['https://audio.test/stems.mkv', 2],
       ['https://audio.test/stems.mkv', 1],
     ],
-    { force: true, balance: -0.5, timeoutMs: 4000 },
+    { force: true, startPosition: 20, balance: -0.5, timeoutMs: 4000 },
   ]);
+  assert.deepEqual(calls.slice(1), [['play']]);
+  assert.equal(state.currentTime, 20);
   assert.equal(state.stemMixStream?.trackId, '1');
   assert.equal(state.currentResolvedAudioEffect, 'none');
   assert.equal(state.currentAudioUrl, 'https://audio.test/original.flac');
 });
+
+const stateMachine = { exports: {} };
+new Function(
+  'module',
+  transformSync(
+    readFileSync(new URL('../src/renderer/stores/player/stateMachine.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  ).code,
+)(stateMachine);
+
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+};
+const flushRefresh = async () => {
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+};
+
+// 使用真实播放状态机，加载和定位由可控 promise 模拟，避免依赖原生或真实网络。
+function fullRefreshHarness(options = {}) {
+  const calls = [];
+  const timers = [];
+  const track = { id: '1', duration: options.trackDuration ?? 120, audioUrl: 'old' };
+  const state = {
+    currentTrackId: '1',
+    playbackRequestSeq: 0,
+    currentAudioUrl: 'old',
+    currentPlaybackSource: { url: 'old' },
+    audioEffect: 'none',
+    currentResolvedAudioEffect: 'none',
+    currentAudioQualityOverride: null,
+    currentResolvedAudioQuality: '128',
+    currentTime: options.previousTime ?? 20,
+    currentTimeUpdatedAt: 100,
+    duration: options.duration ?? 120,
+    nativeTrackSeq: 10,
+    stemMixStream: options.stem === false ? null : { trackId: '1' },
+    playbackIntent: { seq: 0, phase: 'ready', shouldPlay: options.playing !== false },
+    enginePlayback: { status: options.playing === false ? 'paused' : 'playing' },
+  };
+  const original = { url: 'new', effect: 'none', quality: 'flac' };
+  const engine = {
+    duration: options.actualDuration ?? 120,
+    async setLanes(sources, loadOptions) {
+      calls.push(['lanes', sources, loadOptions]);
+      await options.loadLanes?.(sources, loadOptions);
+    },
+    async setSource(source, loadOptions) {
+      calls.push(['source', source, loadOptions]);
+      await options.loadSource?.(source, loadOptions);
+    },
+    async seek(time) {
+      calls.push(['seek', time]);
+      await options.seek?.(time);
+    },
+    async play() {
+      calls.push(['play']);
+    },
+    switchSource() {
+      assert.fail('完整刷新不能走 seamless 切源');
+    },
+    applyTrackLoudness() {},
+    setPlaybackRate() {},
+    setVolume() {},
+  };
+  const h = refreshHarness(engine.switchSource, async () => original, {
+    state,
+    engine,
+    ...stateMachine.exports,
+    findTrackById: () => track,
+    settingStore: { defaultAudioQuality: '128', stemBalance: -0.5 },
+    getResolvedPlaybackSources: (resolved) =>
+      options.missingLaneSource && resolved.effect === 'vocal' ? [] : [{ url: resolved.url }],
+    playbackManager: {
+      clearGaplessPreparedSource() {},
+      prepareGaplessNext() {},
+      shouldLoadStemMix: () => options.stem !== false,
+      resolveStemMixSources: async () => ({
+        original,
+        vocal: options.missingStem ? null : { url: 'vocal', effect: 'vocal' },
+        accompaniment: { url: 'accompaniment', effect: 'accompaniment' },
+      }),
+    },
+    window: {
+      setTimeout(callback, delay) {
+        if (delay === 50) {
+          queueMicrotask(() => {
+            options.onDurationWait?.(engine);
+            callback();
+          });
+        } else timers.push(callback);
+        return 0;
+      },
+    },
+  });
+  return { ...h, state, engine, track, calls, timers };
+}
+
+for (const stem of [true, false]) {
+  test(`${stem ? '三路' : '单路'}完整刷新在加载时恢复位置，不独立 seek 或提前 play`, async () => {
+    const load = deferred();
+    const h = fullRefreshHarness({
+      stem,
+      loadLanes: () => load.promise,
+      loadSource: () => load.promise,
+    });
+    const pending = h.refresh({ seamless: stem });
+    await flushRefresh();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0][0], stem ? 'lanes' : 'source');
+    assert.equal(h.calls[0][2].startPosition, 20);
+    assert.equal(h.state.currentTime, 20);
+    assert.equal(h.state.currentTimeUpdatedAt, 100);
+    assert.equal(h.state.playbackIntent.phase, 'loading');
+    assert.equal(h.state.audioSourceRefreshRequestSeq, 1);
+    load.resolve();
+    await pending;
+    assert.deepEqual(
+      h.calls.map(([name]) => name),
+      [stem ? 'lanes' : 'source', 'play'],
+    );
+    assert.equal(h.state.currentTime, 20);
+    assert.equal(h.state.playbackIntent.phase, 'ready');
+    assert.equal(h.state.enginePlayback.status, 'playing');
+    assert.equal(h.state.audioSourceRefreshRequestSeq, null);
+  });
+}
+
+test('三路定位加载失败后单路 fallback 仍携带恢复位置，完成前不播放', async () => {
+  const load = deferred();
+  const h = fullRefreshHarness({
+    loadLanes: async () => {
+      throw new Error('三路定位失败');
+    },
+    loadSource: () => load.promise,
+  });
+  const pending = h.refresh({ seamless: true });
+  await flushRefresh();
+  assert.deepEqual(
+    h.calls.map(([name]) => name),
+    ['lanes', 'source'],
+  );
+  assert.equal(h.calls[0][2].startPosition, 20);
+  assert.deepEqual(h.calls[1][2], { force: true, startPosition: 20 });
+  assert.equal(h.state.currentTime, 20);
+  assert.equal(h.state.currentTimeUpdatedAt, 100);
+  assert.equal(h.state.playbackIntent.phase, 'loading');
+  load.resolve();
+  await pending;
+  assert.deepEqual(
+    h.calls.map(([name]) => name),
+    ['lanes', 'source', 'play'],
+  );
+  assert.equal(h.state.stemMixStream, null);
+  assert.deepEqual(h.notices, ['stem-mix-unavailable']);
+});
+
+for (const fallback of [{ missingStem: true }, { missingLaneSource: true }]) {
+  test(`分轨${fallback.missingStem ? '未解析成功' : '候选源缺失'}的单路 fallback 携带恢复位置`, async () => {
+    const h = fullRefreshHarness(fallback);
+    await h.refresh({ seamless: true });
+    assert.deepEqual(
+      h.calls.map(([name]) => name),
+      ['source', 'play'],
+    );
+    assert.deepEqual(h.calls[0][2], { force: true, startPosition: 20 });
+    assert.equal(h.state.currentTime, 20);
+    assert.equal(h.state.stemMixStream, null);
+  });
+}
+
+for (const stem of [true, false]) {
+  test(`${stem ? '三路及 fallback' : '单路'}恢复位置加载错误不播放且反馈原始错误`, async () => {
+    const failure = new Error('恢复位置加载失败');
+    const fail = async () => {
+      throw failure;
+    };
+    const h = fullRefreshHarness({ stem, loadLanes: fail, loadSource: fail });
+    await h.refresh({ seamless: false });
+    assert.deepEqual(
+      h.calls.map(([name]) => name),
+      stem ? ['lanes', 'source'] : ['source'],
+    );
+    assert.equal(h.state.currentTime, 20);
+    assert.equal(h.state.currentTimeUpdatedAt, 100);
+    assert.equal(h.state.currentResolvedAudioQuality, '128');
+    assert.equal(h.state.lastError, 'playback-failed');
+    assert.equal(h.state.enginePlayback.status, 'error');
+    assert.equal(h.state.playbackIntent.shouldPlay, false);
+    assert.deepEqual(h.notices, ['playback-failed']);
+    assert.equal(h.noticeDetails[0].error, failure);
+    assert.equal(h.state.audioSourceRefreshRequestSeq, null);
+  });
+}
+
+for (const duration of [120, 0]) {
+  test(`已知${duration ? '播放' : '曲目'}时长近尾使用零起点，加载期间保持 UI 位置`, async () => {
+    const load = deferred();
+    const h = fullRefreshHarness({ duration, previousTime: 119.5, loadLanes: () => load.promise });
+    const pending = h.refresh({ seamless: false });
+    await flushRefresh();
+    assert.equal(h.calls[0][2].startPosition, 0);
+    assert.equal(h.state.currentTime, 119.5);
+    load.resolve();
+    await pending;
+    assert.equal(h.state.currentTime, 0);
+    assert.deepEqual(
+      h.calls.map(([name]) => name),
+      ['lanes', 'play'],
+    );
+  });
+}
+
+test('距末尾超过半秒仍直接恢复，暂停刷新不会自动播放', async () => {
+  const h = fullRefreshHarness({ previousTime: 119.49, playing: false });
+  await h.refresh({ seamless: false });
+  assert.equal(h.calls[0][2].startPosition, 119.49);
+  assert.deepEqual(
+    h.calls.map(([name]) => name),
+    ['lanes'],
+  );
+  assert.equal(h.state.currentTime, 119.49);
+  assert.equal(h.state.enginePlayback.status, 'paused');
+});
+
+test('未知曲目时长仍携带恢复位置，真实时长迟到不产生第二次定位', async () => {
+  for (const reportDuration of [false, true]) {
+    const h = fullRefreshHarness({
+      duration: 0,
+      trackDuration: 0,
+      actualDuration: 0,
+      onDurationWait: (engine) => {
+        if (reportDuration) engine.duration = 120;
+      },
+    });
+    await h.refresh({ seamless: false });
+    assert.equal(h.calls[0][2].startPosition, 20);
+    assert.deepEqual(
+      h.calls.map(([name]) => name),
+      ['lanes', 'play'],
+    );
+    assert.equal(h.state.currentTime, 20);
+  }
+});
+
+test('迟到的真实短曲时长触发必要的零点纠正', async () => {
+  const h = fullRefreshHarness({
+    actualDuration: 0,
+    onDurationWait: (engine) => {
+      engine.duration = 10;
+    },
+  });
+  await h.refresh({ seamless: false });
+  assert.equal(h.calls[0][2].startPosition, 20);
+  assert.deepEqual(h.calls.slice(1), [['seek', 0], ['play']]);
+  assert.equal(h.state.currentTime, 0);
+});
+
+test('音效刷新定位失败反馈音效应用错误，不播放或宣称已应用', async () => {
+  const failure = new Error('音效源恢复位置不可用');
+  const h = fullRefreshHarness({
+    stem: false,
+    loadSource: async () => {
+      throw failure;
+    },
+  });
+  h.state.audioEffect = 'vocal';
+  await h.refresh({ seamless: false });
+  assert.deepEqual(
+    h.calls.map(([name]) => name),
+    ['source'],
+  );
+  assert.deepEqual(h.notices, ['audio-effect-apply-failed']);
+  assert.equal(h.noticeDetails[0].error, failure);
+  assert.equal(h.state.currentResolvedAudioEffect, 'none');
+  assert.equal(h.state.enginePlayback.status, 'error');
+});
+
+test('实际短曲越界时 await seek(0)，定位完成前不提交源信息或播放', async () => {
+  const seek = deferred();
+  const h = fullRefreshHarness({ actualDuration: 20.5, seek: () => seek.promise });
+  const pending = h.refresh({ seamless: false });
+  await flushRefresh();
+  assert.equal(h.calls[0][2].startPosition, 20);
+  assert.deepEqual(h.calls.slice(1), [['seek', 0]]);
+  assert.equal(h.state.currentTime, 20);
+  assert.equal(h.state.currentTimeUpdatedAt, 100);
+  assert.equal(h.state.currentResolvedAudioQuality, '128');
+  assert.equal(h.track.audioUrl, 'old');
+  assert.equal(h.state.playbackIntent.phase, 'loading');
+  assert.equal(h.state.audioSourceRefreshRequestSeq, 1);
+  seek.resolve();
+  await pending;
+  assert.deepEqual(h.calls.slice(1), [['seek', 0], ['play']]);
+  assert.equal(h.state.currentTime, 0);
+  assert.equal(h.state.currentResolvedAudioQuality, 'flac');
+  assert.equal(h.track.audioUrl, 'new');
+  assert.equal(h.state.playbackIntent.phase, 'ready');
+});
+
+test('越界纠正 seek reject 被捕获，不播放且反馈定位错误', async () => {
+  const failure = new Error('零点定位失败');
+  const h = fullRefreshHarness({
+    actualDuration: 10,
+    seek: async () => {
+      throw failure;
+    },
+  });
+  await h.refresh({ seamless: false });
+  assert.deepEqual(
+    h.calls.map(([name]) => name),
+    ['lanes', 'seek'],
+  );
+  assert.equal(h.state.currentTime, 20);
+  assert.equal(h.state.currentResolvedAudioQuality, '128');
+  assert.equal(h.state.enginePlayback.status, 'error');
+  assert.equal(h.state.playbackIntent.shouldPlay, false);
+  assert.equal(h.state.lastError, 'playback-failed');
+  assert.equal(h.noticeDetails[0].error, failure);
+  assert.equal(h.state.audioSourceRefreshRequestSeq, null);
+});
+
+for (const outcome of ['resolve', 'reject']) {
+  for (const invalidation of ['requestSeq', 'trackId']) {
+    test(`越界 seek ${outcome} 后旧请求因 ${invalidation} 失效，不覆盖新会话`, async () => {
+      const seek = deferred();
+      const h = fullRefreshHarness({ actualDuration: 10, seek: () => seek.promise });
+      const pending = h.refresh({ seamless: false });
+      await flushRefresh();
+      assert.deepEqual(h.calls.slice(1), [['seek', 0]]);
+      if (invalidation === 'requestSeq') h.state.playbackRequestSeq++;
+      else h.state.currentTrackId = '2';
+      Object.assign(h.state, {
+        currentAudioUrl: 'next-song',
+        currentPlaybackSource: { url: 'next-song' },
+        currentTime: 7,
+        currentTimeUpdatedAt: 200,
+        currentResolvedAudioQuality: '128',
+        stemMixStream: { trackId: '2' },
+        nativeTrackSeq: 12,
+        recentSeekIgnoreEnd: true,
+        playbackIntent: { seq: 2, phase: 'ready', shouldPlay: true },
+        enginePlayback: { status: 'playing' },
+        audioSourceRefreshRequestSeq: 2,
+        audioSourceRefreshQuality: 'high',
+      });
+      const snapshot = structuredClone(h.state);
+      if (outcome === 'resolve') seek.resolve();
+      else seek.reject(new Error('旧定位取消'));
+      await pending;
+      h.timers.forEach((callback) => callback());
+      assert.deepEqual(h.state, snapshot);
+      assert.equal(h.track.audioUrl, 'old');
+      assert.deepEqual(h.notices, []);
+      assert.deepEqual(
+        h.calls.map(([name]) => name),
+        ['lanes', 'seek'],
+      );
+    });
+  }
+}
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`三路加载 ${outcome} 时请求已被替换，不 fallback 或播放`, async () => {
+    const load = deferred();
+    const h = fullRefreshHarness({ loadLanes: () => load.promise });
+    const pending = h.refresh({ seamless: false });
+    await flushRefresh();
+    h.state.playbackRequestSeq++;
+    h.state.currentTrackId = '2';
+    h.state.currentAudioUrl = 'next-song';
+    h.state.currentTime = 7;
+    const snapshot = structuredClone(h.state);
+    if (outcome === 'resolve') load.resolve();
+    else load.reject(new Error('旧加载取消'));
+    await pending;
+    // 旧请求仅能释放自己的加载指示，不得改写新曲目的时间或音源。
+    assert.equal(h.state.currentAudioUrl, snapshot.currentAudioUrl);
+    assert.equal(h.state.currentTime, snapshot.currentTime);
+    assert.deepEqual(
+      h.calls.map(([name]) => name),
+      ['lanes'],
+    );
+    assert.deepEqual(h.notices, []);
+  });
+}
 
 const flushStemToggle = async () => {
   for (let i = 0; i < 6; i += 1) await Promise.resolve();

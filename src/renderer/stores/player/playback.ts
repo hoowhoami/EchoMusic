@@ -91,6 +91,8 @@ type GaplessPreparedSource = {
   requestSeq: number;
   fmCandidate?: PersonalFmCandidate;
   fromPersonalFm?: boolean;
+  /** 三路混音过渡：该次准备由原生同时携带下一首的人声/伴奏分轨。 */
+  stemMix?: boolean;
 };
 
 type PlaybackNextDecision = NextTrackTargetDecision<Song> & {
@@ -1059,6 +1061,8 @@ export const createPlaybackManager = (
       state.audioEffect,
       // 伴唱混音会改变下一首的加载方式，预准备的单路音源必须随之失效
       settingStore.stemMixingEnabled ? 'stem-mix' : '',
+      // 当前是否处于三路混音会话：混音过渡需要两侧都是三路会话
+      state.stemMixStream ? 'stem-lanes' : '',
       state.currentAudioQualityOverride ?? settingStore.defaultAudioQuality,
       settingStore.defaultAudioQuality,
       settingStore.compatibilityMode ? 'compat' : 'strict',
@@ -1259,6 +1263,10 @@ export const createPlaybackManager = (
     historyManager.resetHistoryUploadState(targetTrack);
     clearPlaybackNotice();
     applyResolvedAudioSource(targetTrack, prepared.resolved);
+    if (prepared.stemMix) {
+      // 过渡由原生把下一首三路分轨组转正，渲染层恢复混音会话标记
+      state.stemMixStream = { trackId: String(targetTrack.id) };
+    }
     engine.adoptPreparedSource(state.currentPlaybackSource ?? prepared.resolved.url);
     // Smart mixes enter the next track at its cue point, not at 0.
     state.currentTime = Number.isFinite(startTime) ? Math.max(0, startTime) : 0;
@@ -1324,11 +1332,6 @@ export const createPlaybackManager = (
     allowAtEnd?: boolean;
     requirePlaying?: boolean;
   }): Promise<void> => {
-    // 伴唱三路混音会话不参与单路预取与过渡，切歌走完整加载流程
-    if (state.stemMixStream) {
-      if (gaplessPreparingKey || gaplessPreparedSource) clearGaplessPreparedSource();
-      return Promise.resolve();
-    }
     // Gapless belongs to the source currently producing audio, not whichever queue
     // happens to be selected in the UI while that source is still playing.
     const gaplessAllowed = canAutoAdvanceGaplessly();
@@ -1375,7 +1378,17 @@ export const createPlaybackManager = (
       clearGaplessPreparedSource();
       return Promise.resolve();
     }
-    if (shouldLoadStemMix(next.track)) {
+    // 当前曲与下一首必须同为三路混音会话（或同为单路）才能走过渡；
+    // 单路与三路会话互换仍走完整重载，避免会话形态中途切换。
+    const stemMixActive = Boolean(state.stemMixStream);
+    const nextStemMix = shouldLoadStemMix(next.track);
+    const stemMixTransition = stemMixActive && nextStemMix;
+    // 私人 FM 走自己的切歌流程（不提交原生预准备过渡），三路混音下保持完整重载，
+    // 避免走单路预解析回退时丢掉混音。
+    if (
+      stemMixActive !== nextStemMix ||
+      (stemMixTransition && getPlaybackSourceQueueId() === PERSONAL_FM_QUEUE_ID)
+    ) {
       clearGaplessPreparedSource();
       return Promise.resolve();
     }
@@ -1453,7 +1466,20 @@ export const createPlaybackManager = (
         gaplessPreparingRequestId = requestId;
         settleRegistration();
 
-        const resolved: ResolvedAudioSource = await resolver.resolveAudioUrl(next.track);
+        let resolved: ResolvedAudioSource;
+        let stemMixAuxSources: PlaybackSource[] = [];
+        if (stemMixTransition) {
+          // 三路混音过渡：下一首同样解析原声/人声/伴奏，分轨交给原生过渡期间同步混入
+          const stem = await resolveStemMixSources(next.track);
+          resolved = stem.original;
+          const vocalSource = getPrimaryPlaybackSource(stem.vocal);
+          const accompanimentSource = getPrimaryPlaybackSource(stem.accompaniment);
+          // URL 相同也必须保留两路及各自的音轨编号，避免人声回落为默认伴奏轨。
+          if (vocalSource && accompanimentSource)
+            stemMixAuxSources = [vocalSource, accompanimentSource];
+        } else {
+          resolved = await resolver.resolveAudioUrl(next.track);
+        }
         if (gaplessPreparingContext !== context || gaplessPreparingRequestId !== requestId) return;
         if (!resolved.url) {
           logger.warn('PlayerPlayback', 'Gapless prepare skipped: empty resolved url', {
@@ -1461,6 +1487,25 @@ export const createPlaybackManager = (
           });
           return;
         }
+        if (stemMixTransition && stemMixAuxSources.length !== 2) {
+          logger.warn(
+            'PlayerPlayback',
+            'Stem-mix transition skipped: next track stems unavailable',
+            { targetTrackId },
+          );
+          return;
+        }
+        const buildPrepared = (nativeSeqValue: number | null): GaplessPreparedSource => {
+          const prepared = createGaplessPreparedSource(
+            next,
+            key,
+            resolved,
+            nativeSeqValue,
+            requestSeq,
+          );
+          if (stemMixTransition) prepared.stemMix = true;
+          return prepared;
+        };
         const sources = getAudioCandidateSources(resolved);
         const primarySource = sources[0] ?? normalizePlaybackSource(resolved.url);
         const sameTrack = String(next.track.id) === String(state.currentTrackId);
@@ -1486,7 +1531,12 @@ export const createPlaybackManager = (
         });
         const nativeSeq = primarySource
           ? await engine
-              .prepareNextSource(primarySource, requestId, normalizationGainDb)
+              .prepareNextSource(
+                primarySource,
+                requestId,
+                normalizationGainDb,
+                stemMixTransition ? stemMixAuxSources : undefined,
+              )
               .catch((error: unknown) => {
                 logger.warn('PlayerPlayback', 'Native gapless prepare failed:', error);
                 return null;
@@ -1495,23 +1545,27 @@ export const createPlaybackManager = (
         if (gaplessPreparingContext !== context || gaplessPreparingRequestId !== requestId) {
           if (nativeSeq !== null) {
             rememberInvalidatedGaplessSource(
-              createGaplessPreparedSource(next, key, resolved, nativeSeq, requestSeq),
+              buildPrepared(nativeSeq),
               context.allowCompletion ? context.invalidationKey : undefined,
             );
           }
           return;
         }
+        if (stemMixTransition && nativeSeq === null) {
+          // 原生拒绝了三路混音过渡：不保留单路预准备，切歌时完整重载三路
+          logger.warn(
+            'PlayerPlayback',
+            'Stem-mix transition prepare refused by native; using full track change',
+            { targetTrackId },
+          );
+          return;
+        }
         logger.info('PlayerPlayback', 'Gapless prepare completed', {
           targetTrackId,
           nativeSeq,
+          stemMix: stemMixTransition,
         });
-        gaplessPreparedSource = createGaplessPreparedSource(
-          next,
-          key,
-          resolved,
-          nativeSeq,
-          requestSeq,
-        );
+        gaplessPreparedSource = buildPrepared(nativeSeq);
         preparedCommitted = true;
       } catch (error) {
         logger.warn('PlayerPlayback', 'Prepare gapless next source failed:', error);
@@ -2349,12 +2403,15 @@ export const createPlaybackManager = (
         playlistStore.consumeQueuedNextTrackIds(decision.queuedNextTrackIdsToConsume, queue.id);
         continue;
       }
+      const usablePrepared =
+        prepared && !prepared.stemMix && prepared.targetTrackId === decision.targetTrackId
+          ? prepared
+          : null;
       const playback = playTrack(decision.targetTrackId, queue.songs.slice(), {
         sourceQueueId: queue.id,
         preserveFailureChain,
-        preResolved:
-          prepared?.targetTrackId === decision.targetTrackId ? prepared.resolved : undefined,
-        fallbackOnPreResolvedFailure: Boolean(prepared),
+        preResolved: usablePrepared?.resolved,
+        fallbackOnPreResolvedFailure: Boolean(usablePrepared),
       });
       playlistStore.setActiveQueue(queue.id);
       await playback;
@@ -2364,7 +2421,9 @@ export const createPlaybackManager = (
     await playPersonalFmTrack(
       disliked ? nextCandidate?.track : undefined,
       preserveFailureChain,
-      prepared?.fmCandidate && prepared.targetTrackId === String(nextCandidate?.track.id ?? '')
+      !prepared?.stemMix &&
+        prepared?.fmCandidate &&
+        prepared.targetTrackId === String(nextCandidate?.track.id ?? '')
         ? prepared.resolved
         : undefined,
       natural,
@@ -2442,7 +2501,9 @@ export const createPlaybackManager = (
     );
     await playTrack(decision.targetTrackId, decision.list, {
       sourceQueueId: decision.sourceQueueId,
-      preResolved: prepared?.resolved,
+      // 三路混音过渡原生提交失败时必须走完整三路重载：
+      // 单路预解析结果会让 lanes 会话试图用 switchSource 替换主轨而被拒绝。
+      preResolved: prepared?.stemMix ? undefined : prepared?.resolved,
       preserveFailureChain: options?.preserveFailureChain,
     });
   };
@@ -2553,7 +2614,14 @@ export const createPlaybackManager = (
     if (!state.currentTrackId) return;
     if (sourceRecovery?.requestSeq === state.playbackRequestSeq) return;
     // 用户已暂停 / 正在加载 / 已在恢复中，均不处理
-    if (!getPlaybackIsPlaying(state) || getPlaybackIsLoading(state) || state.stallRecovering)
+    if (
+      !getPlaybackIsPlaying(state) ||
+      getPlaybackIsLoading(state) ||
+      state.stallRecovering ||
+      state.audioSourceRefreshRequestSeq != null ||
+      state.nativeSeekActive ||
+      state.seekTargetTime != null
+    )
       return;
 
     const trackId = String(state.currentTrackId);
@@ -2637,17 +2705,25 @@ export const createPlaybackManager = (
       }
       applyResolvedAudioSource(track, resolved);
       beginNativeTrackLoad(state);
-      await engine.reloadSource(state.currentPlaybackSource ?? resolved.url);
+      // 从断点完成加载定位后才允许播放，避免先播放 0 秒再异步 seek 触发第二轮恢复。
+      await engine.reloadSource(state.currentPlaybackSource ?? resolved.url, {
+        startPosition: targetPosition > 0 ? targetPosition : undefined,
+      });
       nativeLoadCompleted = true;
       if (!isCurrentRequest()) {
         return;
       }
       engine.applyTrackLoudness(resolved.loudness);
-      await engine.play();
-      if (!isCurrentRequest()) {
-        return;
+      if (state.playbackIntent.shouldPlay) {
+        await engine.play();
+        if (!isCurrentRequest()) return;
       }
-      if (targetPosition > 0) engine.seek(targetPosition);
+      completePlaybackIntent(state, requestSeq, { isPlaying: state.playbackIntent.shouldPlay });
+      setEnginePlaybackStatus(
+        state,
+        state.playbackIntent.shouldPlay ? 'playing' : 'paused',
+        trackId,
+      );
     } catch (error) {
       logger.error('PlayerPlayback', 'Recover from stall failed:', error);
       if (isCurrentRequest()) {
@@ -2655,6 +2731,9 @@ export const createPlaybackManager = (
           abortNativeTrackLoad(state);
         }
         state.stallRecovering = false;
+        state.lastError = 'playback-failed';
+        showPlaybackNotice('playback-failed', track, error);
+        applyFailedPlaybackState({ keepResolvedSource: true });
       }
     }
   };

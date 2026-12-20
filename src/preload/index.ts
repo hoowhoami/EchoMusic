@@ -954,6 +954,8 @@ contextBridge.exposeInMainWorld('electron', {
       requestId: number,
       trackId?: number | null,
       normalizationGainDb?: number,
+      auxUrls?: string[] | null,
+      auxTrackIds?: number[] | null,
     ) =>
       ipcRenderer.invoke(
         'player:prepare-next-source',
@@ -961,6 +963,8 @@ contextBridge.exposeInMainWorld('electron', {
         requestId,
         trackId,
         normalizationGainDb,
+        auxUrls,
+        auxTrackIds,
       ),
     clearPreparedNextSource: () => ipcRenderer.invoke('player:clear-prepared-next-source'),
     commitPreparedNextSource: (transitionMs?: number) =>
