@@ -3,7 +3,16 @@ import { useRouteTabs } from '@/composables/useRouteTabs';
 import { useTabDoubleClickTop, type PageScrollHandle } from '@/composables/useTabDoubleClickTop';
 import PageStickyHeader from '@/components/ui/PageStickyHeader.vue';
 defineOptions({ name: 'artist-detail' });
-import { ref, shallowRef, onMounted, onActivated, onUnmounted, computed, watch } from 'vue';
+import {
+  ref,
+  shallowRef,
+  onMounted,
+  onActivated,
+  onUnmounted,
+  computed,
+  watch,
+  nextTick,
+} from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useRouteId } from '@/composables/useRouteId';
 import {
@@ -38,7 +47,6 @@ import Badge from '@/components/ui/Badge.vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Select from '@/components/ui/Select.vue';
 import BatchActionDrawer from '@/components/music/BatchActionDrawer.vue';
-import Cover from '@/components/ui/Cover.vue';
 import ContextMenuPanel from '@/components/music/ContextMenuPanel.vue';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 
@@ -345,6 +353,8 @@ const resetArtistHotwords = () => {
   hotwordSongsHasMore.value = false;
   hotwordSortField.value = null;
   hotwordSortOrder.value = null;
+  hotwordCloudReady.value = false;
+  hotwordCloudPositions.value = {};
 };
 
 const hotwordSingerName = computed(() => hotwordMeta.value?.singerName || artist.value?.name || '');
@@ -358,18 +368,242 @@ const hotwordMinFreq = computed(() =>
     : 0,
 );
 
-// 气泡大小按词频在 74~112px 之间映射
+// 气泡按词频比例映射字号与内边距，形成由小到大的胶囊排布
 const hotwordBubbleStyle = (freq: number) => {
   const max = hotwordMaxFreq.value || 1;
   const min = hotwordMinFreq.value;
   const ratio = max === min ? 1 : Math.max(0, Math.min(1, (freq - min) / (max - min)));
-  const size = 74 + Math.round(ratio * 38);
+  const fontSize = 15 + Math.round(ratio * 10);
+  const paddingY = 6 + Math.round(ratio * 5);
+  const paddingX = 14 + Math.round(ratio * 10);
   return {
-    width: `${size}px`,
-    height: `${size}px`,
-    fontSize: `${Math.max(13, Math.round(size * 0.19))}px`,
+    fontSize: `${fontSize}px`,
+    padding: `${paddingY}px ${paddingX}px`,
   };
 };
+
+// 当前热词匹配到的歌曲数量
+const hotwordMatchedCount = computed(() => hotwordSongsTotal.value || hotwordSongs.value.length);
+
+// 根据字符串生成稳定的伪随机哈希，保证同一组热词的分布每次渲染都一致
+const hashHotwordText = (value: string) => {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+};
+
+// 使用稳定的伪随机方式打乱热词顺序
+const shuffleHotwords = (items: ArtistHotwordItem[], seed: string) => {
+  const result = items.slice();
+  for (let i = result.length - 1; i > 0; i -= 1) {
+    const target = hashHotwordText(`${seed}:${i}:${result[i].word}`) % (i + 1);
+    [result[i], result[target]] = [result[target], result[i]];
+  }
+  return result;
+};
+
+// 生成可复现的伪随机序列，保证同一组热词每次渲染的分布都一致
+const createHotwordRandom = (seedText: string) => {
+  let state = hashHotwordText(seedText) || 1;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+// 词频最高的热词，用于固定在热词云中心
+const hottestHotword = computed(() => {
+  const list = hotwords.value;
+  if (list.length === 0) return null;
+  return list.reduce((best, item) => (item.freq > best.freq ? item : best), list[0]);
+});
+
+// 热词展示列表：其余词按稳定伪随机打乱顺序，最热词放在末尾单独居中
+const hotwordDisplayList = computed(() => {
+  const list = hotwords.value;
+  const hottest = hottestHotword.value;
+  if (!hottest || list.length <= 1) return list;
+  const rest = list.filter((item) => item.word !== hottest.word);
+  const seed = `${artist.value?.id ?? getArtistId()}:${list.map((item) => item.word).join('|')}`;
+  return [...shuffleHotwords(rest, seed), hottest];
+});
+
+const hotwordCloudRef = ref<HTMLElement | null>(null);
+const hotwordCloudHeight = ref(190);
+const hotwordCloudPositions = ref<Record<string, { left: number; top: number }>>({});
+const hotwordCloudReady = ref(false);
+let hotwordCloudObserver: ResizeObserver | null = null;
+let hotwordCloudLastWidth = 0;
+
+// 先测量每个气泡的实际尺寸，再从中心向外随机寻找空位，形成不超过 4 行的散落分布
+const layoutHotwordCloud = () => {
+  const container = hotwordCloudRef.value;
+  if (!container) return;
+  const width = container.clientWidth;
+  const buttons = Array.from(container.querySelectorAll<HTMLElement>('[data-hotword]'));
+  if (width <= 0 || buttons.length === 0) return;
+  hotwordCloudLastWidth = width;
+
+  const seed = `${artist.value?.id ?? getArtistId()}:${hotwords.value.map((item) => item.word).join('|')}`;
+  const hottestWord = hottestHotword.value?.word ?? '';
+  const gap = 10;
+
+  const measured = buttons.map((button) => ({
+    word: button.dataset.hotword ?? '',
+    width: button.offsetWidth,
+    height: button.offsetHeight,
+  }));
+  const hottestSize = measured.find((item) => item.word === hottestWord) ?? measured[0];
+
+  // 大词优先靠近中心，小词向外围填补空隙
+  const rest = measured
+    .filter((item) => item.word !== hottestSize.word)
+    .sort((a, b) => b.width * b.height - a.width * a.height);
+
+  // 按给定的纵向扁平系数排布所有气泡
+  const placeAll = (verticalFactor: number) => {
+    const random = createHotwordRandom(seed);
+    const placed = [
+      {
+        word: hottestSize.word,
+        cx: 0,
+        cy: 0,
+        width: hottestSize.width,
+        height: hottestSize.height,
+      },
+    ];
+    const overlaps = (candidate: { cx: number; cy: number; width: number; height: number }) =>
+      placed.some(
+        (item) =>
+          Math.abs(candidate.cx - item.cx) < (candidate.width + item.width) / 2 + gap &&
+          Math.abs(candidate.cy - item.cy) < (candidate.height + item.height) / 2 + gap,
+      );
+
+    for (const item of rest) {
+      let chosen: { word: string; cx: number; cy: number; width: number; height: number } | null =
+        null;
+      // 按半径由内向外扫描，角度带随机起点
+      for (let radius = 0; radius <= 1200 && !chosen; radius += 5) {
+        const circumference = Math.max(1, 2 * Math.PI * Math.max(radius, item.height));
+        const steps = Math.max(4, Math.round(circumference / (item.width * 0.55 + gap)));
+        const baseAngle = random() * Math.PI * 2;
+        for (let step = 0; step < steps; step += 1) {
+          const angle = baseAngle + (step / steps) * Math.PI * 2;
+          const candidate = {
+            word: item.word,
+            cx: Math.cos(angle) * radius,
+            cy: Math.sin(angle) * radius * verticalFactor,
+            width: item.width,
+            height: item.height,
+          };
+          if (!overlaps(candidate)) {
+            chosen = candidate;
+            break;
+          }
+        }
+      }
+      if (!chosen) {
+        const angle = random() * Math.PI * 2;
+        chosen = {
+          word: item.word,
+          cx: Math.cos(angle) * 1200,
+          cy: Math.sin(angle) * 1200 * verticalFactor,
+          width: item.width,
+          height: item.height,
+        };
+      }
+      placed.push(chosen);
+    }
+    return placed;
+  };
+
+  const measureBounds = (placed: ReturnType<typeof placeAll>) => {
+    const minX = Math.min(...placed.map((item) => item.cx - item.width / 2));
+    const maxX = Math.max(...placed.map((item) => item.cx + item.width / 2));
+    const minY = Math.min(...placed.map((item) => item.cy - item.height / 2));
+    const maxY = Math.max(...placed.map((item) => item.cy + item.height / 2));
+    return {
+      minX,
+      maxX,
+      minY,
+      maxY,
+      contentWidth: maxX - minX,
+      contentHeight: maxY - minY,
+    };
+  };
+
+  // 以平均气泡高度估算最多 4 行的纵向空间，逐步压扁纵向分布直到满足
+  const averageHeight = measured.reduce((sum, item) => sum + item.height, 0) / measured.length;
+  const maxContentHeight = 4 * (averageHeight + gap) - gap;
+  let verticalFactor = 0.78;
+  let placed = placeAll(verticalFactor);
+  let bounds = measureBounds(placed);
+  while (bounds.contentHeight > maxContentHeight && verticalFactor > 0.25) {
+    verticalFactor = Math.max(0.25, verticalFactor - 0.05);
+    placed = placeAll(verticalFactor);
+    bounds = measureBounds(placed);
+  }
+
+  const { minX, maxX, minY, maxY, contentWidth, contentHeight } = bounds;
+  const horizontalPadding = 8;
+  const verticalPadding = 12;
+  const availableWidth = Math.max(0, width - horizontalPadding * 2);
+  const scaleX = contentWidth > availableWidth ? availableWidth / contentWidth : 1;
+  const height = Math.max(170, Math.ceil(contentHeight + verticalPadding * 2));
+  const midX = (minX + maxX) / 2;
+  const midY = (minY + maxY) / 2;
+
+  const nextPositions: Record<string, { left: number; top: number }> = {};
+  for (const item of placed) {
+    nextPositions[item.word] = {
+      left: Math.round(width / 2 + (item.cx - midX) * scaleX - item.width / 2),
+      top: Math.round(height / 2 + (item.cy - midY) - item.height / 2),
+    };
+  }
+  hotwordCloudPositions.value = nextPositions;
+  hotwordCloudHeight.value = height;
+  hotwordCloudReady.value = true;
+};
+
+const hotwordBubbleItemStyle = (item: ArtistHotwordItem) => {
+  const position = hotwordCloudPositions.value[item.word];
+  return {
+    ...hotwordBubbleStyle(item.freq),
+    position: 'absolute' as const,
+    left: `${position?.left ?? 0}px`,
+    top: `${position?.top ?? 0}px`,
+  };
+};
+
+// 热词列表或标签页变化后重新测量并排布热词云
+watch(
+  [hotwordCloudRef, hotwordDisplayList],
+  async ([container]) => {
+    hotwordCloudObserver?.disconnect();
+    hotwordCloudObserver = null;
+    hotwordCloudReady.value = false;
+    hotwordCloudPositions.value = {};
+    if (!container) return;
+    hotwordCloudLastWidth = 0;
+    await nextTick();
+    layoutHotwordCloud();
+    if (typeof ResizeObserver === 'undefined') return;
+    hotwordCloudObserver = new ResizeObserver(() => {
+      const current = hotwordCloudRef.value;
+      if (!current) return;
+      if (Math.round(current.clientWidth) === Math.round(hotwordCloudLastWidth)) return;
+      layoutHotwordCloud();
+    });
+    hotwordCloudObserver.observe(container);
+  },
+  { flush: 'post' },
+);
 
 const hotwordQueueOptions = computed(() => ({
   queueId: `queue:artist:hotword:${artist.value?.id ?? getArtistId()}:${selectedHotword.value}`,
@@ -1729,6 +1963,8 @@ onUnmounted(() => {
   memoryMoreToken++;
   hotwordsFetchToken++;
   hotwordSongsFetchToken++;
+  hotwordCloudObserver?.disconnect();
+  hotwordCloudObserver = null;
   songLoader?.abort();
   loadMoreObserver?.disconnect();
   loadMoreObserver = null;
@@ -2054,40 +2290,38 @@ onUnmounted(() => {
               </div>
               <template v-else-if="hotwords.length > 0">
                 <div class="artist-hotword-hero">
-                  <div class="artist-hotword-hero-head">
-                    <Cover
-                      :url="hotwordCover"
-                      :size="100"
-                      :width="52"
-                      :height="52"
-                      :border-radius="26"
-                      alt="歌手头像"
-                    />
-                    <div class="min-w-0">
-                      <h2 class="artist-hotword-heading">{{ hotwordSingerName }}的歌曲热词</h2>
-                      <p class="artist-hotword-subtitle">数据来源自酷狗音乐官方歌曲</p>
-                    </div>
+                  <div v-if="selectedHotword" class="artist-hotword-match">
+                    <span class="artist-hotword-match-word">“{{ selectedHotword }}”</span>
+                    <span v-if="hotwordSongsLoading && hotwordMatchedCount === 0">匹配中…</span>
+                    <span v-else>匹配 {{ hotwordMatchedCount }} 首</span>
                   </div>
-                  <div class="artist-hotword-cloud">
+                  <div
+                    ref="hotwordCloudRef"
+                    class="artist-hotword-cloud"
+                    :class="{ 'is-ready': hotwordCloudReady }"
+                    :style="{
+                      position: 'relative',
+                      width: '100%',
+                      height: `${hotwordCloudHeight}px`,
+                    }"
+                  >
                     <button
-                      v-for="item in hotwords"
+                      v-for="item in hotwordDisplayList"
                       :key="item.word"
                       type="button"
                       class="artist-hotword-bubble"
                       :class="{ 'is-active': selectedHotword === item.word }"
-                      :style="hotwordBubbleStyle(item.freq)"
+                      :data-hotword="item.word"
+                      :style="hotwordBubbleItemStyle(item)"
                       :aria-pressed="selectedHotword === item.word"
                       @click="selectHotword(item.word)"
                     >
                       <span class="artist-hotword-bubble-word">{{ item.word }}</span>
-                      <span class="artist-hotword-bubble-freq">{{ item.freq }}次</span>
+                      <span class="artist-hotword-bubble-freq">{{ item.freq }}</span>
                     </button>
                   </div>
                 </div>
                 <div class="artist-hotword-songs">
-                  <div class="artist-hotword-songs-title">
-                    包含热词“{{ selectedHotword }}”的歌曲：
-                  </div>
                   <div class="artist-hotword-songs-toolbar">
                     <Button
                       variant="soft-primary"
@@ -2327,77 +2561,88 @@ onUnmounted(() => {
 }
 
 .artist-hotword-hero {
-  padding: 18px 20px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 22px 24px;
   margin-bottom: 16px;
   border: 1px solid var(--border-subtle);
   border-radius: 14px;
   background: var(--content-panel-bg);
 }
 
-.artist-hotword-hero-head {
+.artist-hotword-match {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-
-.artist-hotword-heading {
-  margin: 0;
-  color: var(--color-text-main);
-  font-size: 18px;
-  font-weight: 700;
-  line-height: 1.3;
-}
-
-.artist-hotword-subtitle {
-  margin: 3px 0 0;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
   color: var(--color-text-secondary);
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.artist-hotword-match-word {
+  color: var(--color-text-main);
+  font-weight: 700;
 }
 
 .artist-hotword-cloud {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 14px 16px;
-  min-height: 240px;
-  padding: 18px 8px 10px;
+  position: relative;
+  width: 100%;
+  opacity: 0;
+  transition:
+    height 0.2s ease,
+    opacity 0.2s ease;
+}
+
+.artist-hotword-cloud.is-ready {
+  opacity: 1;
 }
 
 .artist-hotword-bubble {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
   flex-shrink: 0;
-  padding: 8px;
-  border: 1px solid var(--border-subtle);
+  border: none;
   border-radius: 999px;
-  background: var(--control-muted-bg);
-  color: var(--color-text-main);
+  background: color-mix(in srgb, var(--color-text-main) 8%, transparent);
+  color: color-mix(in srgb, var(--color-text-main) 88%, transparent);
   font-family: inherit;
+  font-weight: 700;
   line-height: 1.2;
-  text-align: center;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     transform 0.15s ease,
     background-color 0.15s ease,
-    color 0.15s ease,
-    border-color 0.15s ease;
+    color 0.15s ease;
 }
 
 .artist-hotword-bubble:hover {
-  transform: translateY(-2px);
-  border-color: color-mix(in srgb, var(--color-primary) 35%, var(--border-light));
+  transform: translateY(-1px);
+  background: color-mix(in srgb, var(--color-text-main) 14%, transparent);
 }
 
 .artist-hotword-bubble.is-active {
-  border-color: var(--color-primary);
-  background: var(--color-primary);
-  color: #fff;
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--color-primary) 28%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--color-primary) 82%, #fff),
+    var(--color-primary)
+  );
+  color: var(--color-on-primary);
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--color-primary) 26%, transparent);
+}
+
+.artist-hotword-bubble.is-active:hover {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--color-primary) 82%, #fff),
+    var(--color-primary)
+  );
 }
 
 .artist-hotword-bubble-word {
@@ -2406,14 +2651,13 @@ onUnmounted(() => {
 }
 
 .artist-hotword-bubble-freq {
-  font-size: 11px;
-  opacity: 0.75;
+  font-size: clamp(12px, 0.62em, 17px);
+  font-weight: 600;
+  opacity: 0.55;
 }
 
-.artist-hotword-songs-title {
-  margin-bottom: 10px;
-  color: var(--color-text-secondary);
-  font-size: 13px;
+.artist-hotword-bubble.is-active .artist-hotword-bubble-freq {
+  opacity: 0.72;
 }
 
 .artist-hotword-songs-toolbar {

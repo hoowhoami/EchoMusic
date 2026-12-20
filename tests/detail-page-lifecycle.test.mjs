@@ -2294,8 +2294,9 @@ test('Artist: 热词标签页加载热词气泡并默认选中首个热词歌曲
   assert.equal(f.view.hotwordSongs.value[0].coverUrl, 'http://img.kugou.com/album.jpg');
   assert.equal(f.view.hotwordSongsTotal.value, 45);
   assert.equal(f.view.hotwordMaxFreq.value, 113);
-  assert.deepEqual(f.view.hotwordBubbleStyle(113).width, '112px');
-  assert.deepEqual(f.view.hotwordBubbleStyle(99).width, '74px');
+  assert.equal(f.view.hotwordMatchedCount.value, 45);
+  assert.deepEqual(f.view.hotwordBubbleStyle(113), { fontSize: '25px', padding: '11px 24px' });
+  assert.deepEqual(f.view.hotwordBubbleStyle(99), { fontSize: '15px', padding: '6px 14px' });
 
   await f.view.selectHotword('时间');
   assert.equal(f.view.selectedHotword.value, '时间');
