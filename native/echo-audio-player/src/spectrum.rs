@@ -1,6 +1,7 @@
 use crate::config::SpectrumConfig;
 use crate::events::SpectrumFrame;
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,35 +13,43 @@ const HANN_COHERENT_GAIN: f64 = 0.5;
 
 #[derive(Debug)]
 pub struct SampleRing {
-    samples: Vec<f32>,
-    cursor: usize,
-    filled: bool,
+    samples: Vec<AtomicU32>,
+    // One output writer, occasional visual snapshots. A reader may skip a
+    // snapshot during wraparound but can never delay audio.
+    published: AtomicUsize,
+    writing_to: AtomicUsize,
+    cleared: AtomicUsize,
 }
 
 impl SampleRing {
     pub fn new(capacity: usize) -> Self {
         Self {
-            samples: vec![0.0; capacity.max(2)],
-            cursor: 0,
-            filled: false,
+            samples: (0..capacity.max(2)).map(|_| AtomicU32::new(0)).collect(),
+            published: AtomicUsize::new(0),
+            writing_to: AtomicUsize::new(0),
+            cleared: AtomicUsize::new(0),
         }
     }
 
-    pub fn push_interleaved(&mut self, input: &[f32], channels: usize) {
-        let channels = channels.max(1);
-        for frame in input.chunks(channels) {
-            self.samples[self.cursor] = downmix_for_spectrum(frame);
-            self.cursor += 1;
-            if self.cursor >= self.samples.len() {
-                self.cursor = 0;
-                self.filled = true;
+    pub fn push_interleaved(&self, input: &[f32], channels: usize) {
+        let frames = input.chunks(channels.max(1));
+        let start = self.published.load(Ordering::Relaxed);
+        let end = start.wrapping_add(frames.len());
+        self.writing_to.store(end, Ordering::Release);
+        let mut cursor = start % self.samples.len();
+        for frame in frames {
+            self.samples[cursor].store(downmix_for_spectrum(frame).to_bits(), Ordering::Relaxed);
+            cursor += 1;
+            if cursor == self.samples.len() {
+                cursor = 0;
             }
         }
+        self.published.store(end, Ordering::Release);
     }
 
-    pub fn clear(&mut self) {
-        self.cursor = 0;
-        self.filled = false;
+    pub fn clear(&self) {
+        self.cleared
+            .store(self.published.load(Ordering::Acquire), Ordering::Release);
     }
 
     #[cfg(test)]
@@ -52,21 +61,23 @@ impl SampleRing {
 
     pub fn latest_into(&self, count: usize, output: &mut Vec<f32>) {
         output.clear();
-        let available = if self.filled {
-            self.samples.len()
-        } else {
-            self.cursor
-        };
-        let count = count.min(available);
-        if count == 0 {
-            return;
+        let end = self.published.load(Ordering::Acquire);
+        let start = end
+            .saturating_sub(count.min(self.samples.len()))
+            .max(self.cleared.load(Ordering::Acquire));
+        for index in start..end {
+            output.push(f32::from_bits(
+                self.samples[index % self.samples.len()].load(Ordering::Relaxed),
+            ));
         }
-        let start = (self.cursor + self.samples.len() - count) % self.samples.len();
-        let first_count = count.min(self.samples.len() - start);
-        output.extend_from_slice(&self.samples[start..start + first_count]);
-        let remaining = count - first_count;
-        if remaining > 0 {
-            output.extend_from_slice(&self.samples[..remaining]);
+        if self
+            .writing_to
+            .load(Ordering::Acquire)
+            .saturating_sub(start)
+            > self.samples.len()
+            || self.cleared.load(Ordering::Acquire) > start
+        {
+            output.clear();
         }
     }
 }
@@ -234,7 +245,7 @@ mod tests {
 
     #[test]
     fn sample_ring_keeps_latest_mono_samples() {
-        let mut ring = SampleRing::new(4);
+        let ring = SampleRing::new(4);
         ring.push_interleaved(&[1.0, 0.0, 0.5, -0.5], 2);
         ring.push_interleaved(&[0.25, -0.25], 2);
 
@@ -243,7 +254,7 @@ mod tests {
 
     #[test]
     fn sample_ring_does_not_cancel_opposite_phase_channels() {
-        let mut ring = SampleRing::new(2);
+        let ring = SampleRing::new(2);
         ring.push_interleaved(&[0.75, -0.75], 2);
 
         assert_eq!(ring.latest(1), vec![-0.75]);
@@ -251,7 +262,7 @@ mod tests {
 
     #[test]
     fn sample_ring_latest_into_reuses_capacity_across_wrap() {
-        let mut ring = SampleRing::new(4);
+        let ring = SampleRing::new(4);
         ring.push_interleaved(&[1.0, 2.0, 3.0, 4.0, 5.0], 1);
         let mut output = Vec::with_capacity(4);
         let capacity = output.capacity();
@@ -265,7 +276,7 @@ mod tests {
     #[test]
     fn analyzer_outputs_nonzero_bins_for_tone() {
         let sample_rate = 48_000;
-        let mut ring = SampleRing::new(SPECTRUM_FFT_SIZE);
+        let ring = SampleRing::new(SPECTRUM_FFT_SIZE);
         let mut samples = Vec::with_capacity(SPECTRUM_FFT_SIZE * 2);
         for index in 0..SPECTRUM_FFT_SIZE {
             let phase = 2.0 * std::f32::consts::PI * 1_000.0 * index as f32 / sample_rate as f32;

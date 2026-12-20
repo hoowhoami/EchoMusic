@@ -219,6 +219,7 @@ function localTransport(getController: () => PlayerController | null) {
     return current;
   };
   return {
+    multiSource: () => getController()?.multiSource() ?? false,
     beginSourceChange() {
       return getController()?.beginSourceChange() ?? 0;
     },

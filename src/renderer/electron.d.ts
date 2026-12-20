@@ -1,3 +1,4 @@
+import type { AudioLaneOptions } from '../shared/audio';
 import type {
   PluginResourcesNativeApi,
   PluginResourceResult,
@@ -984,7 +985,18 @@ export interface IElectronAPI {
     getEmbeddedMetadata: (
       request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest,
     ) => Promise<import('../shared/embeddedMetadata').EmbeddedTrackMetadata | null>;
-    beginSourceChange: () => Promise<number>;
+    beginSourceChange: (lanes?: boolean) => Promise<number>;
+    loadLanes: (
+      urls: string[],
+      requestId?: number,
+      startPosition?: number,
+      options?: AudioLaneOptions,
+    ) => Promise<{ seq: number; duration: number } | null>;
+    replaceLane: (slot: number, url: string) => Promise<void>;
+    setStemBalance: (position: number) => Promise<void>;
+    setLaneVolume: (slot: number, volume: number) => Promise<void>;
+    laneVolume: (slot: number) => Promise<number | null>;
+    getLaneState: (slot: number) => Promise<import('../shared/audio').AudioLaneState | null>;
     load: (
       url: string,
       requestId?: number,

@@ -175,7 +175,7 @@ fn run_exclusive_output(
         shared.mix_format.channels,
         format.channels,
     )?;
-    resampler.reserve_realtime_capacity(format.period_frames)?;
+    resampler.reserve_for_session(format.period_frames, &shared)?;
     let mut paused = false;
 
     while !stop.should_stop(&shared) {

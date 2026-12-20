@@ -46,13 +46,10 @@ impl Task for GetSpectrumSnapshotTask {
             }) else {
                 return Ok(None);
             };
-            let snapshot_ready = shared
-                .spectrum_ring
-                .lock()
-                .map(|ring| runtime.spectrum_analyzer.snapshot_ring(&ring))
-                .is_ok();
-            let frame =
-                snapshot_ready.then(|| runtime.spectrum_analyzer.analyze_snapshot(sample_rate));
+            runtime
+                .spectrum_analyzer
+                .snapshot_ring(&shared.spectrum_ring);
+            let frame = Some(runtime.spectrum_analyzer.analyze_snapshot(sample_rate));
             if let Some(frame) = frame.as_ref() {
                 if !runtime.spectrum_signal_logged && (frame.peak > 0.0 || frame.rms > 0.0) {
                     runtime.spectrum_signal_logged = true;

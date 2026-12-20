@@ -1,5 +1,5 @@
-mod airplay_tap;
-mod cpal_shared;
+pub(crate) mod airplay_tap;
+pub(crate) mod cpal_shared;
 
 pub(crate) const MIN_REALTIME_BUFFER_FRAMES: usize = 32_768;
 
@@ -435,7 +435,10 @@ pub(crate) fn output_start_was_cancelled(
     if !stop.should_stop(shared) {
         return false;
     }
-    report_output_start(start_notify, Err(OUTPUT_START_CANCELLED_MESSAGE.to_string()));
+    report_output_start(
+        start_notify,
+        Err(OUTPUT_START_CANCELLED_MESSAGE.to_string()),
+    );
     true
 }
 

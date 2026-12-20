@@ -1270,3 +1270,26 @@ test('re-enabling casting during an old AirPlay scan starts one new scan after i
   assert.ok(!box.host.targets().some((target) => target.targetId === 'stale'));
   assert.equal(box.host.searching, false);
 });
+
+test('multi-source playback and remote handoff are mutually exclusive in either request order', async () => {
+  let active = false;
+  const { host } = harness({ local: { multiSource: () => active } });
+  try {
+    const opening = host.runLocalPlayback(async () => {
+      await tick();
+      active = true;
+    });
+    const connect = host.connect('speaker');
+    await opening;
+    assert.match((await connect).error, /多路播放/);
+    assert.match((await host.connect('dlna')).error, /多路播放/);
+    active = false;
+    assert.equal((await host.connect('speaker')).ok, true);
+    await assert.rejects(
+      host.runLocalPlayback(async () => {}),
+      /本地输出/,
+    );
+  } finally {
+    await host.shutdown();
+  }
+});
