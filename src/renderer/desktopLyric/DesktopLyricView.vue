@@ -364,10 +364,6 @@ const lyricFilterConfig = computed(() => ({
 const visibleCurrentIndex = computed(() =>
   resolveVisibleLyricIndex(lyrics.value, currentIndex.value, lyricFilterConfig.value),
 );
-const secondaryEnabled = computed(() => {
-  const s = settings.value;
-  return (s?.wantTranslation ?? false) || (s?.wantRomanization ?? false);
-});
 const lyricsMode = computed(() => {
   const s = settings.value;
   const canTrans = (s?.wantTranslation ?? false) && hasTranslation.value;
@@ -582,11 +578,11 @@ const renderLyricLines = computed<RenderLine[]>(() => {
     ? (next.characters?.[0]?.startTime ?? next.time * 1000)
     : (current.characters?.[current.characters.length - 1]?.endTime ?? 0);
 
-  // 翻译模式
-  if (secondaryEnabled.value && hasSecondary.value) {
+  // 只有用户开启且当前歌词有对应数据时，才显示副歌词。
+  const mode = lyricsMode.value;
+  if (mode !== 'none') {
     const tran = current.translated?.trim() ?? '';
     const roman = current.romanized?.trim() ?? '';
-    const mode = lyricsMode.value;
     // 注音行：音译已标注在每个字上方，副歌词只保留翻译
     const romanShownAsRuby = isRubyLine(current);
 
@@ -648,10 +644,8 @@ const renderLyricLines = computed<RenderLine[]>(() => {
       secondaryText = romanShownAsRuby ? tran : roman || tran;
     } else if (mode === 'translation') {
       secondaryText = tran;
-    } else if (mode === 'romanization') {
-      secondaryText = romanShownAsRuby ? '' : roman;
     } else {
-      secondaryText = roman || tran;
+      secondaryText = romanShownAsRuby ? '' : roman;
     }
     if (secondaryText) {
       // 纯翻译 / 纯音译副歌词支持逐字卡拉OK（与播放页歌词一致）；
