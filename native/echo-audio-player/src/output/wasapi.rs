@@ -682,7 +682,7 @@ fn run_wasapi_output(
     )
     .map_err(WasapiOutputFailure::backend)?;
     resampler
-        .reserve_realtime_capacity(realtime_frames)
+        .reserve_for_session(realtime_frames, &shared)
         .map_err(WasapiOutputFailure::backend)?;
 
     unsafe {

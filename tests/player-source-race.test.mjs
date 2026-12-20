@@ -296,6 +296,13 @@ function engineFixture() {
   const api = new Proxy(
     {
       beginSourceChange: async () => ++request,
+      async loadLanes(urls, requestId, startPosition, options) {
+        calls.push(['lanes', urls, requestId, startPosition, options]);
+        return { seq: requestId, duration: 45 };
+      },
+      async setStemBalance(position) {
+        calls.push(['balance', position]);
+      },
       load(url, requestId) {
         const pending = defer();
         loads.push({ url, requestId, ...pending });
@@ -556,4 +563,85 @@ test('late native artwork is still counted in the disk budget without updating a
   gate.resolve({ artist: 'Old singer', coverFile: 'late.png' });
   assert.equal(await pending, null);
   assert.deepEqual(adopted, ['late.png']);
+});
+
+test('multi-source loads keep the main sequence and volume writes bypass pending opens', async () => {
+  const { controller, addon, calls } = controllerFixture();
+  const pending = defer();
+  addon.loadLanes = async (urls, seq, position) => {
+    calls.push([urls, seq, position]);
+    await pending.promise;
+  };
+  addon.getLaneState = () => ({ paused: true });
+  addon.replaceLane = async (...args) => calls.push(args);
+  addon.setLaneVolume = (...args) => calls.push(args);
+  const load = controller.loadLanes(['a', 'b', 'c'], undefined, 1.25);
+  await flush();
+  controller.setLaneVolume(2, 125);
+  assert.deepEqual(calls.at(-1), [2, 125]);
+  pending.resolve();
+  const loaded = await load;
+  assert.deepEqual(calls[1], [['a', 'b', 'c'], loaded.seq, 1.25]);
+  await controller.replaceLane(1, 'd');
+  assert.deepEqual(calls.at(-1), [1, 'd', loaded.seq]);
+  assert.throws(() => controller.setLaneVolume(3, 1));
+  await assert.rejects(controller.loadLanes(['a']));
+});
+
+test('a superseded multi-source request cannot adopt a stale proxy result', async () => {
+  const resolving = defer();
+  const { controller, addon } = controllerFixture(() => resolving.promise);
+  addon.loadLanes = () => assert.fail('stale load was submitted');
+  const pending = controller.loadLanes(['https://audio.invalid/a', 'b']);
+  controller.beginSourceChange();
+  resolving.resolve(['']);
+  assert.equal(await pending, null);
+});
+
+test('the stem slider moves without reloading a shared MKV or advancing the source sequence', async () => {
+  const { engine, calls } = engineFixture();
+  await engine.loadStems(
+    'original',
+    { url: 'stems.mkv', audioTrackId: 2 },
+    { url: 'stems.mkv', audioTrackId: 1 },
+    0,
+    12.5,
+  );
+  for (const position of [-1, -0.25, 0, 0.375, 1]) await engine.setStemBalance(position);
+  assert.deepEqual(calls, [
+    ['lanes', ['original', 'stems.mkv', 'stems.mkv'], 1, 12.5, { trackIds: [0, 2, 1], balance: 0 }],
+    ...[-1, -0.25, 0, 0.375, 1].map((value) => ['balance', value]),
+  ]);
+});
+
+test('initial stem balance is published before the native load, including coincident URLs', async () => {
+  const { controller, addon, calls } = controllerFixture();
+  addon.loadLanes = async (...args) => calls.push(['lanes', ...args]);
+  addon.setStemBalance = (value) => calls.push(['balance', value]);
+  const urls = ['a', 'b', 'b'];
+  const loaded = await controller.loadLanes(urls, undefined, 2, {
+    trackIds: [0, 2, 1],
+    balance: -0.125,
+  });
+  assert.deepEqual(calls, [
+    'invalidate',
+    ['balance', -0.125],
+    ['lanes', urls, loaded.seq, 2, [0, 2, 1]],
+  ]);
+  assert.throws(() => controller.setStemBalance(Number.NaN));
+});
+
+test('moving the slider during proxy resolution supersedes the initial balance', async () => {
+  const resolving = defer();
+  const { controller, addon, calls } = controllerFixture(() => resolving.promise);
+  addon.setStemBalance = (value) => calls.push(['balance', value]);
+  addon.loadLanes = async () => calls.push('loaded');
+  const pending = controller.loadLanes(['https://audio.invalid/a', 'v', 'i'], undefined, 0, {
+    balance: 0,
+  });
+  controller.setStemBalance(0.625);
+  resolving.resolve(['']);
+  await pending;
+  assert.deepEqual(calls, ['invalidate', ['balance', 0], ['balance', 0.625], 'loaded']);
+  await assert.rejects(controller.loadLanes(['a', 'b'], undefined, 0, { trackIds: [2] }));
 });

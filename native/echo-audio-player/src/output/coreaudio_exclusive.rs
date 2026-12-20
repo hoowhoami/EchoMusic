@@ -159,7 +159,7 @@ fn run_exclusive_output(
         shared.mix_format.channels,
         format.channels,
     )?;
-    resampler.reserve_realtime_capacity(realtime_frames)?;
+    resampler.reserve_for_session(realtime_frames, &shared)?;
     let context = Box::into_raw(Box::new(CoreAudioOutputContext {
         resampler: UnsafeCell::new(resampler),
         format,

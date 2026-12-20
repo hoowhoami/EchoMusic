@@ -6,19 +6,20 @@ mod ao_state;
 mod clock;
 mod decoded_queue;
 mod gapless;
+pub(crate) mod lanes;
 mod normalization;
 mod realtime_ring;
-mod session;
-mod stats;
+pub(crate) mod session;
 pub(crate) mod startup_probe;
+mod stats;
 mod types;
 
 use ao_state::{AoBufferState, AoBufferingMetrics, AoBufferingState};
 use decoded_queue::{DecodedAudioQueue, DecodedQueueItem};
 use gapless::{GaplessBoundary, GaplessPrepareState};
 use realtime_ring::RealtimeAudioRing;
-use startup_probe::OutputStartupProbe;
 pub use session::PlaybackSession;
+use startup_probe::OutputStartupProbe;
 pub use types::{
     AudioOutputStats, AudioSampleFormat, DecodedAudioChunk, DecodedAudioData, DecodedAudioFormat,
     FilterInput, MixFormat, PacketCacheSeekableRange, PacketCacheStats, PlaybackSignal,
@@ -56,10 +57,12 @@ pub(crate) struct FilterGraphUpdate {
 }
 
 pub struct SharedAudio {
+    pub(crate) lanes: OnceLock<lanes::MultiBus>,
+    lane: lanes::LaneClock,
     output_queue_wait: Mutex<()>,
     realtime_output: RealtimeAudioRing,
     decoded_queue: Mutex<DecodedAudioQueue>,
-    output_queue_changed: Condvar,
+    output_producer: OnceLock<std::thread::Thread>,
     decoded_queue_changed: Condvar,
     output_ring_capacity: usize,
     configured_output_buffer_samples: usize,
@@ -70,7 +73,7 @@ pub struct SharedAudio {
     decoded_queue_capacity_frames: usize,
     requested_output_buffer_secs: f64,
     ao_state: AoBufferingState,
-    pub spectrum_ring: Mutex<SampleRing>,
+    pub spectrum_ring: SampleRing,
     dsp_settings: Mutex<DspSettings>,
     staged_filter_graph: Mutex<Option<(u64, AudioFilterGraph, bool)>>,
     provider_descriptor: Mutex<Option<ProviderDescriptor>>,
@@ -166,10 +169,12 @@ impl SharedAudio {
             .saturating_mul(mix_channels)
             .max(configured_output_buffer_samples);
         Self {
+            lanes: OnceLock::new(),
+            lane: lanes::LaneClock::default(),
             output_queue_wait: Mutex::new(()),
             realtime_output: RealtimeAudioRing::new(output_ring_capacity),
             decoded_queue: Mutex::new(DecodedAudioQueue::default()),
-            output_queue_changed: Condvar::new(),
+            output_producer: OnceLock::new(),
             decoded_queue_changed: Condvar::new(),
             output_ring_capacity,
             configured_output_buffer_samples,
@@ -180,7 +185,7 @@ impl SharedAudio {
             decoded_queue_capacity_frames,
             requested_output_buffer_secs: buffer_secs.clamp(0.0, 10.0),
             ao_state: AoBufferingState::new(),
-            spectrum_ring: Mutex::new(SampleRing::new(mix_sample_rate as usize)),
+            spectrum_ring: SampleRing::new(mix_sample_rate as usize),
             dsp_settings: Mutex::new(dsp_settings.clone()),
             staged_filter_graph: Mutex::new(None),
             provider_descriptor: Mutex::new(None),
@@ -242,7 +247,25 @@ impl SharedAudio {
         }
     }
 
+    pub(crate) fn register_output_producer(&self) {
+        let producer = self.output_producer.get_or_init(std::thread::current);
+        assert_eq!(
+            producer.id(),
+            std::thread::current().id(),
+            "one session must retain its single output producer"
+        );
+    }
+
+    fn wake_output_producer(&self) {
+        if let Some(producer) = self.output_producer.get() {
+            producer.unpark();
+        }
+    }
+
     pub fn request_stop(&self) {
+        for aux in self.auxiliaries() {
+            aux.shared.request_stop();
+        }
         self.stop.store(true, Ordering::Release);
         self.output_recovering.store(false, Ordering::Release);
         self.decode_stop.store(true, Ordering::Release);
@@ -253,7 +276,7 @@ impl SharedAudio {
             self.interrupt_secondary();
         }
         self.wake_control_signal();
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
         self.gapless_prepare_changed.notify_all();
     }
@@ -274,7 +297,7 @@ impl SharedAudio {
         // A fresh output stream should apply the current target gain directly
         // rather than ramping from whatever the previous stream last applied.
         self.reset_applied_output_gain();
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
     }
 
     pub fn try_begin_output_recovery(&self) -> bool {
@@ -308,7 +331,7 @@ impl SharedAudio {
 
     pub fn begin_output_preroll(&self) {
         self.ao_state.begin_preroll();
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
     }
 
     pub fn request_decode_stop(&self) {
@@ -319,7 +342,7 @@ impl SharedAudio {
             }
             self.interrupt_secondary();
         }
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
         self.gapless_prepare_changed.notify_all();
     }
@@ -331,7 +354,7 @@ impl SharedAudio {
             }
             self.interrupt_secondary();
         }
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
         self.gapless_prepare_changed.notify_all();
     }
@@ -750,14 +773,18 @@ impl SharedAudio {
                 source_frames_remaining =
                     source_frames_remaining.saturating_sub(pushed_source_frames);
                 self.publish_restart_buffering_progress(pushed_samples);
-                self.output_queue_changed.notify_all();
+                self.wake_output_producer();
                 continue;
             }
+            #[cfg(test)]
+            self.register_output_producer();
             while self.realtime_output.buffered_samples() >= self.output_buffer_target_samples()
                 && !self.should_stop_decoding()
                 && !decode_generation.is_some_and(|value| !self.is_decode_generation_current(value))
             {
-                queue = match self.output_queue_changed.wait(queue) {
+                drop(queue);
+                std::thread::park();
+                queue = match self.output_queue_wait.lock() {
                     Ok(queue) => queue,
                     Err(poisoned) => poisoned.into_inner(),
                 };
@@ -934,7 +961,7 @@ impl SharedAudio {
                     self.mix_format.channels,
                 );
             }
-            self.output_queue_changed.notify_all();
+            self.wake_output_producer();
             let underrun = consumed_samples < output.len()
                 && !self.decoded_eof.load(Ordering::Acquire)
                 && !self.eof.load(Ordering::Acquire);
@@ -1057,9 +1084,7 @@ impl SharedAudio {
                         output_position_secs: info.start_position_secs,
                     });
                 }
-                if let Ok(mut ring) = self.spectrum_ring.try_lock() {
-                    ring.clear();
-                }
+                self.spectrum_ring.clear();
                 self.reset_output_buffering_state();
                 if let Some(pending) = pending_track_switch.as_mut() {
                     **pending = Some(info);
@@ -1160,6 +1185,10 @@ impl SharedAudio {
         self.output_device_buffer_samples
             .store(device_samples, Ordering::Release);
         self.raise_output_buffer_target(device_samples);
+        for lane in self.auxiliaries() {
+            lane.shared
+                .register_output_device_buffer(device_frames, device_sample_rate);
+        }
     }
 
     pub(super) fn reset_adaptive_output_buffer_target(&self) {
@@ -1198,7 +1227,7 @@ impl SharedAudio {
         self.max_output_request_samples.store(0, Ordering::Release);
         self.output_demand_since_producer_progress
             .store(0, Ordering::Release);
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
     }
 
     fn raise_output_buffer_target(&self, required_samples: usize) {
@@ -1209,7 +1238,7 @@ impl SharedAudio {
             .output_buffer_target_samples
             .fetch_max(target, Ordering::AcqRel);
         if target > previous {
-            self.output_queue_changed.notify_all();
+            self.wake_output_producer();
         }
     }
 
@@ -1254,7 +1283,7 @@ impl SharedAudio {
     pub fn mark_eof(&self) {
         self.eof.store(true, Ordering::Release);
         self.ao_state.reset();
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
     }
 
     pub fn mark_decoded_eof(&self) {
@@ -1296,6 +1325,10 @@ impl SharedAudio {
     }
 
     fn reset_decode_pipeline(&self, position_secs: f64, dsp_settings: &DspSettings) -> u64 {
+        if let Some(bus) = self.lanes.get() {
+            bus.wait_for_callback();
+        }
+        self.reset_lane_clock(position_secs);
         let _queue = self.output_queue_wait.lock();
         self.realtime_output.clear();
         if let Ok(mut queue) = self.decoded_queue.lock() {
@@ -1327,17 +1360,18 @@ impl SharedAudio {
         }
         self.set_position_secs(position_secs);
         self.set_speed(dsp_settings.speed);
-        if let Ok(mut ring) = self.spectrum_ring.lock() {
-            *ring = SampleRing::new(self.mix_format.sample_rate as usize);
-        }
+        self.spectrum_ring.clear();
         self.update_dsp_settings(dsp_settings);
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
         self.gapless_prepare_changed.notify_all();
         generation
     }
 
     pub fn reset_filter_for_dsp_change(&self, dsp_settings: &DspSettings) {
+        for lane in self.auxiliaries() {
+            lane.shared.reset_filter_for_dsp_change(dsp_settings);
+        }
         let _queue = self.output_queue_wait.lock();
         // Keep both ready output and the chunk currently being published. They form a
         // lossless hand-off tail while the filter worker adopts the new speed/tempo graph.
@@ -1349,7 +1383,7 @@ impl SharedAudio {
         self.end_reported.store(false, Ordering::Release);
         self.set_speed(dsp_settings.speed);
         self.update_dsp_settings(dsp_settings);
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
     }
 
@@ -1374,7 +1408,7 @@ impl SharedAudio {
         self.end_reported.store(false, Ordering::Release);
         self.set_speed(dsp_settings.speed);
         self.update_dsp_settings(dsp_settings);
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
     }
 

@@ -15,7 +15,7 @@ impl Task for SetSpeedTask {
     fn compute(&mut self) -> napi::Result<Self::Output> {
         ensure_finite_parameter(self.speed, "playback speed")?;
         let speed = tempo::normalize_speed(self.speed);
-        call_core_command("set-speed", move |runtime| {
+        super::seek::apply_with_tempo_sync("set-speed", move |runtime| {
             if (runtime.dsp_settings.speed - speed).abs() < f32::EPSILON {
                 return Ok(());
             }
@@ -88,9 +88,16 @@ pub(crate) fn sync_current_session_dsp_settings(runtime: &PlayerRuntime) {
     if let Some(session) = runtime.session.as_ref() {
         // Output-time gain markers own the overlap reference. Synchronizing EQ or
         // graph settings must not replace it with the track's final gain.
-        session
-            .shared
-            .update_dsp_settings_preserving_normalization(&runtime.dsp_settings);
+        if session.shared.lanes.get().is_some() {
+            session.shared.update_dsp_settings(&runtime.dsp_settings);
+            for lane in session.shared.auxiliaries() {
+                lane.shared.update_dsp_settings(&runtime.dsp_settings);
+            }
+        } else {
+            session
+                .shared
+                .update_dsp_settings_preserving_normalization(&runtime.dsp_settings);
+        }
     }
 }
 
@@ -203,6 +210,21 @@ impl Task for SetAudioEffectTask {
             &candidate,
         );
         let provider_process_sample_rate = candidate.provider_process_sample_rate;
+        // Validate all instances at the rate negotiated by the primary before
+        // publishing any part of the preset. Each worker owns its fallback.
+        let mut secondary_graphs = Vec::new();
+        if let Some(main) = &session_shared {
+            for (index, _) in main.auxiliaries().iter().enumerate() {
+                secondary_graphs.push(
+                    audio_graph::AudioFilterGraph::new(mix_format, &candidate).map_err(|e| {
+                        napi::Error::from_reason(format!(
+                            "audio lane {} DSP initialization failed: {e}",
+                            index + 1
+                        ))
+                    })?,
+                );
+            }
+        }
         let mut prepared_graph = Some(prepared_graph);
 
         call_core_command("commit-audio-effect", move |runtime| {
@@ -239,6 +261,13 @@ impl Task for SetAudioEffectTask {
                 // Keep the validated candidate until the filter worker knows whether the running
                 // Provider accepted configure(). If opaque in-place configuration fails, the
                 // candidate becomes the transactional fallback instead of killing playback.
+                for (lane, graph) in shared.auxiliaries().iter().zip(secondary_graphs) {
+                    lane.shared.stage_audio_effect_graph(
+                        &runtime.dsp_settings,
+                        graph,
+                        can_reconfigure_provider_in_place,
+                    );
+                }
                 shared.stage_audio_effect_graph(
                     &runtime.dsp_settings,
                     prepared_graph

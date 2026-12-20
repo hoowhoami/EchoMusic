@@ -43,7 +43,7 @@ impl Task for SetAudioGraphParameterTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let patch = self.patch.clone();
-        call_core_command("set-audio-graph-parameter", move |runtime| {
+        super::seek::apply_with_tempo_sync("set-audio-graph-parameter", move |runtime| {
             apply_audio_graph_parameter_patches(runtime, &[patch])
         })
     }
@@ -59,7 +59,7 @@ impl Task for SetAudioGraphPlanTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let plan = self.plan.clone();
-        call_core_command("set-audio-graph-plan", move |runtime| {
+        super::seek::apply_with_tempo_sync("set-audio-graph-plan", move |runtime| {
             apply_audio_graph_plan_patch(runtime, &plan)
         })
     }

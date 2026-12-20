@@ -1,3 +1,4 @@
+import type { AudioLaneOptions } from '../shared/audio';
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import { pluginResourcesNative, managePluginGrants } from './pluginResources';
 import log from 'electron-log/renderer';
@@ -925,7 +926,20 @@ contextBridge.exposeInMainWorld('electron', {
   player: {
     getEmbeddedMetadata: (request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest) =>
       invokeWithPlainPayload('player:get-embedded-metadata', request),
-    beginSourceChange: () => ipcRenderer.invoke('player:begin-source-change'),
+    beginSourceChange: (lanes?: boolean) => ipcRenderer.invoke('player:begin-source-change', lanes),
+    loadLanes: (
+      urls: string[],
+      requestId?: number,
+      startPosition?: number,
+      options?: AudioLaneOptions,
+    ) => ipcRenderer.invoke('player:load-lanes', urls, requestId, startPosition, options),
+    setStemBalance: (position: number) => ipcRenderer.invoke('player:set-stem-balance', position),
+    replaceLane: (slot: number, url: string) =>
+      ipcRenderer.invoke('player:replace-lane', slot, url),
+    setLaneVolume: (slot: number, volume: number) =>
+      ipcRenderer.invoke('player:set-lane-volume', slot, volume),
+    laneVolume: (slot: number) => ipcRenderer.invoke('player:lane-volume', slot),
+    getLaneState: (slot: number) => ipcRenderer.invoke('player:lane-state', slot),
     load: (url: string, requestId?: number, startPosition?: number) =>
       ipcRenderer.invoke('player:load', url, requestId, startPosition),
     loadMkvTrack: (url: string, trackId: number, requestId?: number, startPosition?: number) =>
