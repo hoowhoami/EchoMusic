@@ -192,12 +192,12 @@ export function getAudioMetadata(hashes: string[]) {
   });
 }
 
-/** 按专辑歌曲 ID 批量获取歌曲、歌手和专辑信息。 */
-export function getSongMetadata(albumAudioIds: string[]) {
+/** 按专辑歌曲 ID 批量获取元信息；详情页可显式请求附加字段。 */
+export function getSongMetadata(albumAudioIds: string[], fields = 'album_info,base,authors.base') {
   return request.get('/krm/audio', {
     params: {
       album_audio_id: [...new Set(albumAudioIds)].join(','),
-      fields: 'album_info,base,authors.base',
+      fields,
     },
   });
 }
@@ -379,6 +379,28 @@ export function getSongRanking(albumAudioId: string | number) {
 export function getSongRankingFilter(albumAudioId: string | number, page = 1, pagesize = 30) {
   return request.get('/song/ranking/filter', {
     params: { album_audio_id: albumAudioId, page, pagesize },
+  });
+}
+
+/** 获取歌曲指数、排名和累计听众基础数据。 */
+export function getSongExponent(mixSongId: string | number) {
+  return request.get('/song/exponent', { params: { mixsongid: mixSongId } });
+}
+
+/** 获取歌曲历史榜单记录。 */
+export function getSongExponentRank(albumAudioId: string | number) {
+  return request.get('/song/exponent/rank', { params: { album_audio_id: albumAudioId } });
+}
+
+/** 获取最近 30 天、90 天或近一年（366 天）的歌曲指数趋势。 */
+export function getSongExponentTrend(mixSongId: string | number, lastday: 30 | 90 | 366 = 30) {
+  return request.get('/song/exponent/trend', { params: { mixsongid: mixSongId, lastday } });
+}
+
+/** 获取播放页关联数据（歌曲回忆、我和歌手的听歌回忆等，需登录）。 */
+export function getPlayPageRelated(mixSongId: string | number, singerId: string | number) {
+  return request.get('/play/page/related', {
+    params: { mixsongid: mixSongId, singerid: singerId },
   });
 }
 
