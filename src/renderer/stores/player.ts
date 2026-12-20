@@ -1871,6 +1871,7 @@ export const usePlayerStore = defineStore(
         albumName: playback.album ?? '',
         coverUrl: playback.coverUrl ?? '',
         duration: playback.duration,
+        albumAudioId: playback.albumAudioId,
         // 快照里的 trackId 就是主窗口的曲目标识，历史/收藏也按它认同一首；
         // 歌词标识走 hash，与主窗口派生方式一致（nowPlaying/sync 用 track.hash 作为 lyricHash）。
         mixSongId: playback.trackId,

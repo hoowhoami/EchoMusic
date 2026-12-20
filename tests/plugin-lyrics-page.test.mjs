@@ -296,7 +296,7 @@ test('registrations are namespaced, validated, and old disposers cannot remove r
     assert.throws(() => one.register(input));
   assert.throws(() => one.usePage(), /setup/);
   api.removeLyricsPagesByPlugin('test');
-  assert.equal(api.lyricsPages.value.length, 6); // 5 built-in skins + 1 plugin page
+  assert.equal(api.lyricsPages.value.length, 7); // 6 built-in skins + 1 plugin page
 });
 
 test('host and none modes replace native content, keep shared panels, and revoke stale actions', async (t) => {
@@ -566,6 +566,18 @@ test('full cover skin is built in and resolves from provider or view mode', asyn
   assert.equal(api.resolveLyricSkinKey('host:fullCover', 'fullCover'), 'host:fullCover');
   assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:fullCover');
   assert.equal(api.resolveLyricSkinKey('host', 'portrait'), 'host:portrait');
+});
+
+test('ktv skin is built in and resolves from provider or view mode', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:ktv';
+  fixture.settings.lyricViewMode = 'ktv';
+  const tree = mountPage();
+  await flush();
+  assert.equal(api.resolveLyricsPage('host:ktv').title, 'KTV');
+  assert.equal(api.resolveLyricSkinKey('host:ktv', 'ktv'), 'host:ktv');
+  assert.equal(api.resolveLyricSkinKey('host', 'ktv'), 'host:ktv');
+  assert.ok(find(tree, 'KtvMode.vue'));
 });
 
 test('full cover layout stays stable while a switched track is loading lyrics', async (t) => {

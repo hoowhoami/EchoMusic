@@ -78,6 +78,8 @@ export const isNowPlayingCommand = (value: unknown): value is NowPlayingCommand 
 
 export interface NowPlayingPlaybackPayload {
   trackId: string;
+  /** 曲库 album_audio_id：KTV 等需要曲库关联 ID 的镜像窗口使用 */
+  albumAudioId?: string;
   lyricHash: string;
   title: string;
   artist: string;

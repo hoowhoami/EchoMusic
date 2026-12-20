@@ -405,6 +405,22 @@ export function getPlayPageRelated(mixSongId: string | number, singerId: string 
 }
 
 /**
+ * 获取 KTV 模式背景视频（批量接口，单曲调用传一个 album_audio_id）。
+ * 需登录 Cookie；无正式 MV 时会返回服务端兜底背景视频。
+ */
+export function getKtvBgVideo(albumAudioId: string | number, quality = 2, videoId = 0) {
+  return request.get('/ktv/bg/video', {
+    params: {
+      album_audio_id: albumAudioId,
+      quality,
+      ...(videoId ? { video_id: videoId } : {}),
+    },
+    // 背景视频是可选装饰资源，失败时静默回退普通背景，不弹验证码打断播放
+    skipKugouVerification: true,
+  });
+}
+
+/**
  * 获取歌曲关联歌手图片
  */
 export function getAudioImages(params: {

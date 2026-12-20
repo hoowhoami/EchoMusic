@@ -157,6 +157,7 @@ const sanitizePlayback = (payload: unknown): NowPlayingPlaybackPayload | null =>
   if (!trackId) return null;
   const playback: NowPlayingPlaybackPayload = {
     trackId,
+    albumAudioId: toOptionalString(payload.albumAudioId),
     lyricHash: String(payload.lyricHash || trackId),
     title: String(payload.title || '未知歌曲'),
     artist: String(payload.artist || '未知歌手'),

@@ -7,7 +7,7 @@ function loaders() {
   const calls = [],
     failures = new Set();
   const source = readFileSync('src/renderer/views/lyric/loaders.ts', 'utf8').replace(
-    /import\('\.\/(LyricPage|AmllMode|FullCoverMode)\.vue'\)/g,
+    /import\('\.\/(LyricPage|AmllMode|FullCoverMode|KtvMode)\.vue'\)/g,
     "loadModule('$1')",
   );
   const code = transformSync(source, { loader: 'ts', format: 'cjs' }).code;
@@ -67,6 +67,26 @@ test('full cover only preloads its own async skin, including the legacy host set
     const api = loaders();
     await api.preloadLyricPage(provider, mode);
     assert.deepEqual(api.calls, ['LyricPage', 'FullCoverMode']);
+  }
+});
+
+test('ktv only preloads its own async skin, including the legacy host setting', async () => {
+  for (const [provider, mode] of [
+    ['host:cover', 'ktv'],
+    ['plugin:custom', 'ktv'],
+  ]) {
+    const api = loaders();
+    await api.preloadLyricPage(provider, mode);
+    assert.deepEqual(api.calls, ['LyricPage']);
+  }
+  for (const [provider, mode] of [
+    ['host', 'ktv'],
+    ['host:ktv', 'cover'],
+    ['host:ktv', 'ktv'],
+  ]) {
+    const api = loaders();
+    await api.preloadLyricPage(provider, mode);
+    assert.deepEqual(api.calls, ['LyricPage', 'KtvMode']);
   }
 });
 

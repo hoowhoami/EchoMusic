@@ -132,6 +132,7 @@ const buildPlaybackPayload = (): NowPlayingPlaybackPayload | null => {
 
   return {
     trackId,
+    albumAudioId: String(track.albumAudioId ?? track.mixSongId ?? '').trim() || undefined,
     lyricHash,
     title: String(track.name || '未知歌曲'),
     artist: String(
