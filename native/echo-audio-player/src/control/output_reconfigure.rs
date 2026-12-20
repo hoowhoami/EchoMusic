@@ -169,6 +169,11 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
     ));
 
     let prepared = prepare_source_with_decoder(
+        plan.shared
+            .lanes
+            .get()
+            .map(|bus| bus.urls())
+            .unwrap_or_default(),
         plan.url.clone(),
         plan.audio_stream_ordinal,
         plan.seq,

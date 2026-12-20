@@ -32,6 +32,7 @@ import {
 } from '../mediaTransport/upnpClient';
 
 export interface LocalTransport {
+  multiSource?(): boolean;
   beginSourceChange(): number;
   loadFile(url: string, requestId?: number): Promise<{ seq: number; duration: number } | null>;
   pause(): Promise<void>;
@@ -442,6 +443,14 @@ export class OutputHost {
   constructor(private readonly deps: OutputHostDeps) {
     this.now = deps.now ?? (() => Date.now());
     this.log = deps.log ?? (() => {});
+  }
+
+  runLocalPlayback<T>(task: () => Promise<T>): Promise<T> {
+    return this.runRoute(async () => {
+      if (this.shuttingDown || this.mode !== 'local')
+        throw new Error('多路播放仅支持本地输出，请先断开投放');
+      return task();
+    });
   }
 
   get ownsTransport(): boolean {
@@ -917,6 +926,8 @@ export class OutputHost {
       this.publish();
       return { ok: true };
     }
+    if (this.deps.local.multiSource?.())
+      return { ok: false, error: '多路播放仅支持本地输出，请先停止多路播放' };
     const dlna = this.dlnaTargets.get(targetId);
     if (dlna) return this.connectDlna(dlna);
     const airplay = this.airplayTargets.get(targetId);

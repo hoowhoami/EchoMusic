@@ -149,6 +149,11 @@ fn stop_feeder() {
 
 #[napi]
 pub fn set_airplay_tap(port: u32, enabled: bool) -> napi::Result<()> {
+    if enabled && port != 0 && crate::current_shared().is_some_and(|s| s.lanes.get().is_some()) {
+        return Err(napi::Error::from_reason(
+            "AirPlay does not support multi-source playback",
+        ));
+    }
     stop_feeder();
     if !enabled || port == 0 {
         return Ok(());

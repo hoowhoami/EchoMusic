@@ -115,3 +115,21 @@ export const normalizeAudioEffectName = (name: string): string => {
     .trim();
   return normalized || '未命名音效';
 };
+
+/** A local source slot. Timings are seconds and volume is a percentage. */
+export interface AudioLaneState {
+  volume: number;
+  duration: number;
+  bufferedFrames: number;
+  underruns: number;
+  paused: boolean;
+  ended: boolean;
+  failed: boolean;
+}
+
+export interface AudioLaneOptions {
+  /** One-based audio IDs for sources sharing a container. Zero selects the default. */
+  trackIds?: number[];
+  /** Vocal (-1), original (0), accompaniment (1). */
+  balance?: number;
+}

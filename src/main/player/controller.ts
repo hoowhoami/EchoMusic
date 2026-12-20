@@ -11,7 +11,11 @@ import type { TrackTransitionPlaybackInfo } from '../../shared/trackTransition';
 import type { MediaCapabilitiesInfo } from '../../shared/mediaCapabilities';
 import { resolveNativeProxyUrls } from '../networkPolicy';
 import { getDohResolverUrls } from '../dohResolver';
-import type { AudioEffectPlaybackOptions } from '../../shared/audio';
+import type {
+  AudioEffectPlaybackOptions,
+  AudioLaneOptions,
+  AudioLaneState,
+} from '../../shared/audio';
 import { normalizeConvolutionMix } from '../../shared/audioEffectSupport';
 import { registerNativeLogHandler } from '../native/logging';
 import type { PlayerErrorCode, PlayerErrorPayload } from '../../shared/playerError';
@@ -324,6 +328,12 @@ interface PlayerAddon {
   ) => void;
   registerEventHandler(callback: (err: Error | null, event: PlayerAddonEvent) => void): void;
   loadFile(url: string, seq?: number, startPosition?: number): Promise<void>;
+  loadLanes(urls: string[], seq: number, startPosition?: number, tracks?: number[]): Promise<void>;
+  setStemBalance(position: number): void;
+  replaceLane(slot: number, url: string, seq: number): Promise<void>;
+  getLaneState(slot: number): AudioLaneState | null;
+  setLaneVolume(slot: number, volume: number): void;
+  laneVolume(slot: number): number | null;
   getEmbeddedMetadata(
     seq: number,
     coverCacheDir?: string,
@@ -457,6 +467,7 @@ export class PlayerController extends EventEmitter {
   private loadSeq = 0;
   private sourceRequestSeq = 0;
   private sourceSwitchSeq = 0;
+  private activeLanes: string[] = [];
   private activeTrackSeq = 0;
   private activeGeneration = 0;
   private seekSeq = 0;
@@ -607,7 +618,100 @@ export class PlayerController extends EventEmitter {
     return requestId;
   }
 
-  async loadFile(url: string, requestId?: number, startPosition?: number) {
+  multiSource() {
+    return !!this.addon?.getLaneState?.(0);
+  }
+
+  private async laneProxies(urls: string[]) {
+    // The native stream configuration is shared by the transport, including seeks.
+    const policies = await Promise.all(
+      urls.filter((url) => /^https?:\/\//i.test(url)).map(resolveNativeProxyUrls),
+    );
+    const primary = policies[0] ?? [''];
+    if (policies.some((policy) => JSON.stringify(policy) !== JSON.stringify(primary))) {
+      throw new Error('多路音源需要一致的代理设置');
+    }
+    return primary;
+  }
+
+  setStemBalance(position: number) {
+    if (!Number.isFinite(position) || Math.abs(position) > 1) throw new Error('伴唱平衡位置无效');
+    this.getAddonOrThrow().setStemBalance(position);
+  }
+
+  async loadLanes(
+    urls: string[],
+    requestId?: number,
+    startPosition?: number,
+    options?: AudioLaneOptions,
+  ) {
+    if (
+      !Array.isArray(urls) ||
+      urls.length < 2 ||
+      urls.length > 3 ||
+      urls.some((url) => typeof url !== 'string' || !url.trim())
+    )
+      throw new Error('请提供两到三路音源');
+    if (options?.balance !== undefined && urls.length !== 3)
+      throw new Error('伴唱需要原曲、人声和伴奏');
+    const ids = options?.trackIds;
+    if (
+      ids &&
+      (!Array.isArray(ids) ||
+        ids.length !== urls.length ||
+        ids.some((id) => !Number.isInteger(id) || id < 0 || id > 256))
+    ) {
+      throw new Error('音源与音轨编号不匹配');
+    }
+    return this.loadFile(urls[0], requestId, startPosition, urls, options);
+  }
+
+  replaceLane(slot: number, url: string) {
+    const seq = this.activeTrackSeq;
+    return this.enqueue(() => this.replaceActiveLane(slot, url, seq));
+  }
+
+  private async replaceActiveLane(slot: number, url: string, seq: number) {
+    const urls = [...this.activeLanes];
+    if (
+      seq !== this.activeTrackSeq ||
+      !Number.isInteger(slot) ||
+      !urls[slot] ||
+      !url.trim() ||
+      !this.multiSource() ||
+      this.pendingLoadSeq !== null
+    )
+      throw new Error('当前音轨不可替换');
+    urls[slot] = url;
+    const proxies = await this.laneProxies(urls);
+    if (seq !== this.activeTrackSeq || this.pendingLoadSeq !== null) throw new Error('音源已切换');
+    const addon = this.getAddonOrThrow();
+    addon.setHttpProxies(proxies);
+    await addon.replaceLane(slot, url, seq);
+    if (seq !== this.activeTrackSeq || this.pendingLoadSeq !== null) return;
+    this.activeLanes = urls;
+    if (slot === 0) this.state.path = url;
+  }
+
+  setLaneVolume(slot: number, volume: number) {
+    if (!Number.isInteger(slot) || slot < 0 || slot > 2 || !Number.isFinite(volume))
+      throw new Error('音轨或音量无效');
+    this.getAddonOrThrow().setLaneVolume(slot, volume);
+  }
+  laneVolume(slot: number) {
+    return this.getAddonOrThrow().laneVolume(slot);
+  }
+  getLaneState(slot: number) {
+    return this.getAddonOrThrow().getLaneState(slot);
+  }
+
+  async loadFile(
+    url: string,
+    requestId?: number,
+    startPosition?: number,
+    lanes?: string[],
+    options?: AudioLaneOptions,
+  ) {
     requestId ??= this.beginSourceChange();
     if (requestId !== this.sourceRequestSeq) return null;
     const seq = ++this.loadSeq;
@@ -615,8 +719,10 @@ export class PlayerController extends EventEmitter {
     this.state.idle = false;
     this.pendingLoadSeq = seq;
     try {
+      // A newer slider event during proxy resolution must win over the initial position.
+      if (lanes && options?.balance !== undefined) this.setStemBalance(options.balance);
       // Native load cancellation must see the new request while an old open is running.
-      await this.loadFileWithResolvedProxy(url, seq, startPosition);
+      await this.loadFileWithResolvedProxy(url, seq, startPosition, lanes, options);
       if (requestId !== this.sourceRequestSeq || seq !== this.activeTrackSeq) return null;
       return { seq, duration: this.getState().duration };
     } catch (err) {
@@ -739,6 +845,7 @@ export class PlayerController extends EventEmitter {
   async stop(): Promise<void> {
     ++this.sourceRequestSeq;
     this.pendingLoadSeq = ++this.loadSeq;
+    this.activeLanes = [];
     this.getAddonOrThrow().stop();
   }
 
@@ -935,14 +1042,23 @@ export class PlayerController extends EventEmitter {
     this.getAddonOrThrow().setHttpProxies(await resolveNativeProxyUrls(url));
   }
 
-  private async loadFileWithResolvedProxy(url: string, seq: number, startPosition?: number) {
-    const proxies = await resolveNativeProxyUrls(url);
+  private async loadFileWithResolvedProxy(
+    url: string,
+    seq: number,
+    startPosition?: number,
+    lanes?: string[],
+    options?: AudioLaneOptions,
+  ) {
+    const proxies = lanes ? await this.laneProxies(lanes) : await resolveNativeProxyUrls(url);
     if (this.pendingLoadSeq !== seq) return;
     const addon = this.getAddonOrThrow();
     this.syncNativeDohUrls(addon);
     addon.setHttpProxies(proxies);
-    await addon.loadFile(url, seq, startPosition);
+    if (lanes) {
+      await addon.loadLanes(lanes, seq, startPosition, options?.trackIds);
+    } else await addon.loadFile(url, seq, startPosition);
     this.acceptCompletedLoad(seq);
+    if (this.activeTrackSeq === seq) this.activeLanes = lanes ?? [];
   }
 
   private async loadMkvTrackWithResolvedProxy(

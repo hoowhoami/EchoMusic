@@ -1,3 +1,4 @@
+import type { AudioLaneOptions } from '../../shared/audio';
 import { ipcRegistry } from './registry';
 import { showOpenDialogSafely } from './dialogHost';
 import { app } from 'electron';
@@ -87,7 +88,45 @@ export function registerPlayerIpc(ref: PlayerRef): void {
     },
     (message, error) => log.warn(`[DspProviderRegistry] ${message}`, error),
   );
-  ipcRegistry.registerHandler('player:begin-source-change', () => {
+  ipcRegistry.registerHandler(
+    'player:load-lanes',
+    async (
+      _e,
+      urls: string[],
+      requestId?: number,
+      startPosition?: number,
+      options?: AudioLaneOptions,
+    ) => {
+      const load = async () =>
+        (await ref.current?.loadLanes(urls, requestId, startPosition, options)) ?? null;
+      return getOutputHost()?.runLocalPlayback(load) ?? load();
+    },
+  );
+  ipcRegistry.registerHandler('player:replace-lane', (_e, slot: number, url: string) =>
+    ref.current?.replaceLane(slot, url),
+  );
+  ipcRegistry.registerHandler('player:set-stem-balance', (_e, position: number) =>
+    ref.current?.setStemBalance(position),
+  );
+  ipcRegistry.registerHandler('player:set-lane-volume', (_e, slot: number, volume: number) =>
+    ref.current?.setLaneVolume(slot, volume),
+  );
+  ipcRegistry.registerHandler(
+    'player:lane-volume',
+    (_e, slot: number) => ref.current?.laneVolume(slot) ?? null,
+  );
+  ipcRegistry.registerHandler(
+    'player:lane-state',
+    (_e, slot: number) => ref.current?.getLaneState(slot) ?? null,
+  );
+  ipcRegistry.registerHandler('player:begin-source-change', (_e, lanes = false) => {
+    if (lanes) {
+      const begin = async () => {
+        if (!ref.current) throw new Error('播放器未初始化');
+        return ref.current.beginSourceChange();
+      };
+      return getOutputHost()?.runLocalPlayback(begin) ?? begin();
+    }
     const output = getOutputHost();
     if (output?.ownsTransport) return output.beginSourceChange();
     if (!ref.current) throw new Error('播放器未初始化');

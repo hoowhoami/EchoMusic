@@ -1,3 +1,4 @@
+import type { AudioLaneOptions } from '../../shared/audio';
 import logger from './logger';
 import type { AudioEffectPlaybackOptions } from '../../shared/audio';
 import type { PlayerErrorPayload } from '../../shared/playerError';
@@ -450,7 +451,7 @@ export class PlayerEngine {
   }
 
   /** Invalidate transport work immediately, including the URL-resolution window. */
-  beginSourceChange(): void {
+  beginSourceChange(lanes = false): void {
     ++this.sourceRevision;
     this.sourcePending = true;
     this.sourceUrl = '';
@@ -461,14 +462,70 @@ export class PlayerEngine {
     this.lastTimeUpdateMs = 0;
     this.capabilitiesValue = undefined;
     this.sourceRequest =
-      player?.beginSourceChange() ?? Promise.reject(new Error('player API not available'));
+      player?.beginSourceChange(lanes) ?? Promise.reject(new Error('player API not available'));
     // Resolution can fail before setSource consumes this promise.
     void this.sourceRequest.catch((error) =>
       logger.warn('PlayerEngine', 'Begin source change failed', error),
     );
   }
 
-  private async loadSource(source: PlaybackSource, startPosition?: number): Promise<void> {
+  async loadStems(
+    original: string | PlaybackSource,
+    vocals: string | PlaybackSource,
+    accompaniment: string | PlaybackSource,
+    position = 0,
+    startPosition?: number,
+  ) {
+    if (!Number.isFinite(position) || Math.abs(position) > 1) throw new Error('伴唱平衡位置无效');
+    const stems = [original, vocals, accompaniment].map((source) =>
+      normalizePlaybackSource(source),
+    );
+    await this.loadLanes(
+      stems.map((source) => source.url),
+      startPosition,
+      {
+        trackIds: stems.map((source) => source.audioTrackId ?? 0),
+        balance: position,
+      },
+    );
+  }
+
+  async setStemBalance(position: number) {
+    if (!player) throw new Error('player API not available');
+    await player.setStemBalance(position);
+  }
+
+  async loadLanes(urls: string[], startPosition?: number, options?: AudioLaneOptions) {
+    if (urls.length < 2 || urls.length > 3 || urls.some((url) => !url.trim()))
+      throw new Error('请提供两到三路音源');
+    this.beginSourceChange(true);
+    this.sourceUrl = JSON.stringify(urls);
+    this.durationValue = 0;
+    this.events.durationChange?.(0);
+    await this.loadSource({ url: urls[0] }, startPosition, urls, options);
+  }
+
+  async replaceLane(slot: number, url: string) {
+    if (!player) throw new Error('player API not available');
+    await player.replaceLane(slot, url);
+  }
+  async setLaneVolume(slot: number, volume: number) {
+    if (!player) throw new Error('player API not available');
+    await player.setLaneVolume(slot, volume);
+  }
+  async laneVolume(slot: number) {
+    return (await player?.laneVolume(slot)) ?? null;
+  }
+  async getLaneState(slot: number) {
+    return (await player?.getLaneState(slot)) ?? null;
+  }
+
+  private async loadSource(
+    source: PlaybackSource,
+    startPosition?: number,
+    lanes?: string[],
+    options?: AudioLaneOptions,
+  ): Promise<void> {
     const revision = this.sourceRevision;
     const requestId = await this.sourceRequest;
     if (revision !== this.sourceRevision) return;
@@ -477,8 +534,9 @@ export class PlayerEngine {
         ? startPosition
         : undefined;
     const loadTask = (async () => {
-      const result =
-        source.audioTrackId && source.audioTrackId > 0
+      const result = lanes
+        ? await player?.loadLanes(lanes, requestId ?? undefined, normalizedStart, options)
+        : source.audioTrackId && source.audioTrackId > 0
           ? await player?.loadMkvTrack(
               source.url,
               source.audioTrackId,

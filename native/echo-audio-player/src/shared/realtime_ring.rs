@@ -88,6 +88,17 @@ impl RealtimeAudioRing {
         (take, stored_source_frames)
     }
 
+    pub(super) fn discard(&self, samples: usize) -> usize {
+        let read = self.effective_read(Ordering::Acquire);
+        let count = self
+            .write
+            .load(Ordering::Acquire)
+            .saturating_sub(read)
+            .min(samples);
+        self.read.store(read + count, Ordering::Release);
+        count
+    }
+
     pub(super) fn pop_into(&self, output: &mut [f32]) -> (usize, u64) {
         let observed_read = self.read.load(Ordering::Relaxed);
         let read = observed_read.max(self.clear_before.load(Ordering::Acquire));

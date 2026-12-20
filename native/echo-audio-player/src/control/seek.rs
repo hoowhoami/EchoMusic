@@ -383,6 +383,34 @@ fn prepare_reopen_seek_plan(previous: &SeekPlan, position: f64) -> napi::Result<
     })
 }
 
+// Independent filter queues can contain different amounts of old-tempo PCM.
+// Start all lanes at the same source frame when a speed change commits. Issue
+// the request on the dispatcher so a later user seek/load always supersedes it.
+pub(super) fn apply_with_tempo_sync(
+    name: &'static str,
+    apply: impl FnOnce(&mut PlayerRuntime) -> napi::Result<()> + Send + 'static,
+) -> napi::Result<()> {
+    let pending = call_core_command(name, move |runtime| {
+        let before = runtime.dsp_settings.speed;
+        apply(runtime)?;
+        if before == runtime.dsp_settings.speed || runtime.seek_restore_paused.is_some() {
+            return Ok(None);
+        }
+        Ok(runtime
+            .session
+            .as_ref()
+            .filter(|s| s.shared.lanes.get().is_some())
+            .map(|s| SeekTask {
+                position: s.shared.position_secs(),
+                request_seq: next_seek_request_seq(),
+            }))
+    })?;
+    if let Some(mut task) = pending {
+        task.compute()?;
+    }
+    Ok(())
+}
+
 impl Task for SeekTask {
     type Output = ();
     type JsValue = ();
@@ -438,6 +466,13 @@ impl Task for SeekTask {
             return Ok(());
         };
 
+        if let Err(error) = crate::multitrack::seek_auxiliaries(&plan, position) {
+            if !is_seek_plan_current(&plan)? {
+                return Ok(());
+            }
+            mark_seek_plan_failed(&plan)?;
+            return Err(error);
+        }
         if try_seek_current_decoder(&plan, position)? {
             return Ok(());
         }
