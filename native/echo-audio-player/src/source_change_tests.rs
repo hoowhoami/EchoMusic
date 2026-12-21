@@ -284,6 +284,7 @@ fn cancelled_stem_prepare_cannot_open_following_lanes() {
     ));
     let sources = vec![multitrack::LaneSource {
         url: "must-not-be-opened".into(), ordinal: None,
+        ..multitrack::LaneSource::default()
     }];
     let result = multitrack::prepare(
         &main, sources, &PlayerConfig::default(), 103.0, 200.0,

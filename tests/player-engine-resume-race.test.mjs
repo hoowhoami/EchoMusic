@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as loudness from '../src/shared/loudness.ts';
+import * as audio from '../src/shared/audio.ts';
 import * as playback from '../src/shared/playback.ts';
 
 const require = createRequire(import.meta.url);
@@ -67,6 +68,7 @@ function engineFixture(windowTimers = {}) {
     {
       './logger': logger,
       '../../shared/loudness': loudness,
+      '../../shared/audio': audio,
       '../../shared/playback': playback,
     },
     {

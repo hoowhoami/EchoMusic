@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as audio from '../src/shared/audio.ts';
 
 const require = createRequire(import.meta.url);
 const logger = { info() {}, warn() {}, error() {}, debug() {} };
@@ -92,6 +93,7 @@ function engineWindow(bridgeCalls) {
 }
 const engineMocks = {
   './logger': logger,
+  '../../shared/audio': audio,
   '../../shared/loudness': {
     calculateNormalizationGainDb: () => 0,
     DEFAULT_REFERENCE_LUFS: -14,

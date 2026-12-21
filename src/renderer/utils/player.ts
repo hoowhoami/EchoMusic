@@ -1,4 +1,4 @@
-import type { AudioLaneOptions } from '../../shared/audio';
+import { normalizeAudioLaneCandidateUrls, type AudioLaneOptions } from '../../shared/audio';
 import logger from './logger';
 import type { AudioEffectPlaybackOptions } from '../../shared/audio';
 import type { PlayerErrorPayload } from '../../shared/playerError';
@@ -518,6 +518,8 @@ export class PlayerEngine {
   async loadLanes(urls: string[], startPosition?: number, options?: AudioLaneOptions) {
     if (urls.length < 2 || urls.length > 3 || urls.some((url) => !url.trim()))
       throw new Error('请提供两到三路音源');
+    const candidateUrls = normalizeAudioLaneCandidateUrls(urls, options?.candidateUrls);
+    if (candidateUrls !== undefined) options = { ...options, candidateUrls };
     this.beginSourceChange(true);
     this.sourceUrl = JSON.stringify(urls);
     this.durationValue = 0;
@@ -531,12 +533,19 @@ export class PlayerEngine {
    */
   async setLanes(
     sources: Array<string | PlaybackSource>,
-    options?: { force?: boolean; startPosition?: number; balance?: number; timeoutMs?: number },
+    options?: AudioLaneOptions & { force?: boolean; startPosition?: number; timeoutMs?: number },
   ) {
-    const normalized = sources
-      .map((source) => normalizePlaybackSource(source))
-      .filter((source) => source.url);
-    if (normalized.length < 2 || normalized.length > 3) throw new Error('请提供两到三路音源');
+    const normalized = Array.from(sources).map((source) => normalizePlaybackSource(source));
+    if (
+      normalized.length < 2 ||
+      normalized.length > 3 ||
+      normalized.some((source) => !source.url.trim())
+    )
+      throw new Error('请提供两到三路音源');
+    const candidateUrls = normalizeAudioLaneCandidateUrls(
+      normalized.map((source) => source.url),
+      options?.candidateUrls,
+    );
     if (
       options?.balance !== undefined &&
       (!Number.isFinite(options.balance) ||
@@ -559,6 +568,7 @@ export class PlayerEngine {
       {
         trackIds: normalized.map((source) => source.audioTrackId ?? 0),
         ...(options?.balance !== undefined ? { balance: options.balance } : {}),
+        ...(candidateUrls !== undefined ? { candidateUrls } : {}),
       },
     );
     const timeoutMs = Number(options?.timeoutMs);
@@ -592,11 +602,11 @@ export class PlayerEngine {
   /** 原声已起播后后台附加人声、伴奏；不重新加载或发送媒体/文件加载事件。 */
   async attachLanes(
     sources: Array<string | PlaybackSource>,
-    options?: { balance?: number; timeoutMs?: number },
+    options?: AudioLaneOptions & { timeoutMs?: number },
   ): Promise<boolean> {
     if (!Array.isArray(sources) || sources.length !== 2)
       throw new Error('附加需要人声和伴奏两路音源');
-    const normalized = sources.map((source) => normalizePlaybackSource(source));
+    const normalized = Array.from(sources).map((source) => normalizePlaybackSource(source));
     if (
       normalized.some(
         (source) =>
@@ -613,6 +623,10 @@ export class PlayerEngine {
       (!Number.isFinite(options.balance) || Math.abs(options.balance) > 1)
     )
       throw new Error('伴唱平衡位置无效');
+    const candidateUrls = normalizeAudioLaneCandidateUrls(
+      normalized.map((source) => source.url),
+      options?.candidateUrls,
+    );
     if (!player?.attachLanes || !player.cancelLaneAttachment)
       throw new Error('当前播放器不支持后台附加分轨，请保留原声播放');
     const revision = this.sourceRevision;
@@ -668,6 +682,7 @@ export class PlayerEngine {
         {
           trackIds: normalized.map((source) => source.audioTrackId ?? 0),
           ...(attachment.balance !== undefined ? { balance: attachment.balance } : {}),
+          ...(candidateUrls !== undefined ? { candidateUrls } : {}),
         },
       );
       return isCurrent() && result === true;
@@ -823,13 +838,30 @@ export class PlayerEngine {
     requestId: number,
     normalizationGainDb = 0,
     auxSources?: PlaybackSource[],
+    auxiliaryCandidateUrls?: string[][],
   ): Promise<number | null> {
     const playbackSource = normalizePlaybackSource(source);
     if (!playbackSource.url) return null;
     // 保留每路音源的音轨编号；人声和伴奏可能共用同一个多音轨文件。
-    const extras = (auxSources ?? [])
-      .map((item) => normalizePlaybackSource(item))
-      .filter((item) => item.url);
+    if (auxSources != null && !Array.isArray(auxSources))
+      throw new Error('无效的过渡分轨音源或音轨编号');
+    const extras = Array.from(auxSources ?? []).map((item) => normalizePlaybackSource(item));
+    if (
+      extras.length > 2 ||
+      extras.some(
+        (item) =>
+          !item.url.trim() ||
+          (item.audioTrackId != null &&
+            (!Number.isInteger(item.audioTrackId) ||
+              item.audioTrackId < 0 ||
+              item.audioTrackId > 256)),
+      )
+    )
+      throw new Error('无效的过渡分轨音源或音轨编号');
+    const candidateUrls = normalizeAudioLaneCandidateUrls(
+      extras.map((item) => item.url),
+      auxiliaryCandidateUrls,
+    );
     return (
       (await player?.prepareNextSource?.(
         playbackSource.url,
@@ -838,6 +870,7 @@ export class PlayerEngine {
         normalizationGainDb,
         extras.length > 0 ? extras.map((item) => item.url) : null,
         extras.length > 0 ? extras.map((item) => item.audioTrackId ?? 0) : null,
+        ...(candidateUrls !== undefined ? [candidateUrls] : []),
       )) ?? null
     );
   }

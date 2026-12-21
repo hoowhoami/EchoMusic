@@ -325,13 +325,6 @@ export const createPlaybackManager = (
     return sources;
   };
 
-  const getPrimaryPlaybackSource = (
-    resolved: ResolvedAudioSource | null | undefined,
-  ): PlaybackSource | null => {
-    if (!resolved) return null;
-    return getAudioCandidateSources(resolved)[0] ?? normalizePlaybackSource(resolved.url);
-  };
-
   const applyResolvedAudioSource = (track: Song, resolved: ResolvedAudioSource) => {
     // 任何单路音源状态写入都意味着三路混音会话已结束
     state.stemMixStream = null;
@@ -471,8 +464,10 @@ export const createPlaybackManager = (
         const stems = await (prepared ??
           resolveStemTracksCached(track, { reuseRelateGoods: true }));
         if (!isCurrent()) return false;
-        const vocal = getPrimaryPlaybackSource(stems.vocal);
-        const accompaniment = getPrimaryPlaybackSource(stems.accompaniment);
+        const candidates = [stems.vocal, stems.accompaniment].map((resolved) =>
+          resolved ? getAudioCandidateSources(resolved) : [],
+        );
+        const [vocal, accompaniment] = candidates.map((sources) => sources[0]);
         if (
           !vocal ||
           !accompaniment ||
@@ -482,10 +477,14 @@ export const createPlaybackManager = (
           showPlaybackNotice('stem-mix-unavailable', track);
           return false;
         }
+        const candidateUrls = candidates.map((sources) => sources.map((source) => source.url));
+        // 同容器两轨只下载一份；为每个去重后的地址保留 8 秒下载预算及对齐余量。
+        const downloadCount = new Set(candidateUrls.flat()).size;
         const attached = await engine.attachLanes([vocal, accompaniment], {
+          candidateUrls,
           balance: normalizeStemBalance(settingStore.stemBalance),
-          // 后台等待不会影响首帧；仍有边界，且超时只取消附加任务，不取消主轨。
-          timeoutMs: 15000,
+          // 后台等待不会影响首帧；超时只取消附加任务，不取消主轨。
+          timeoutMs: Math.max(15000, downloadCount * 8000 + 4000),
         });
         if (!isCurrent()) return false;
         if (!attached) {
@@ -1557,15 +1556,22 @@ export const createPlaybackManager = (
 
         let resolved: ResolvedAudioSource;
         let stemMixAuxSources: PlaybackSource[] = [];
+        let auxiliaryCandidateUrls: string[][] | undefined;
         if (stemMixTransition) {
           // 三路混音过渡：下一首同样解析原声/人声/伴奏，分轨交给原生过渡期间同步混入
           const stem = await resolveStemMixSources(next.track);
           resolved = stem.original;
-          const vocalSource = getPrimaryPlaybackSource(stem.vocal);
-          const accompanimentSource = getPrimaryPlaybackSource(stem.accompaniment);
-          // URL 相同也必须保留两路及各自的音轨编号，避免人声回落为默认伴奏轨。
-          if (vocalSource && accompanimentSource)
+          const candidates = [stem.vocal, stem.accompaniment].map((source) =>
+            source ? getAudioCandidateSources(source) : [],
+          );
+          const [vocalSource, accompanimentSource] = candidates.map((sources) => sources[0]);
+          // URL 相同也必须保留两路及各自的音轨编号和全部备用地址。
+          if (vocalSource && accompanimentSource) {
             stemMixAuxSources = [vocalSource, accompanimentSource];
+            auxiliaryCandidateUrls = candidates.map((sources) =>
+              sources.map((source) => source.url),
+            );
+          }
         } else {
           resolved = await resolver.resolveAudioUrl(next.track);
         }
@@ -1625,6 +1631,7 @@ export const createPlaybackManager = (
                 requestId,
                 normalizationGainDb,
                 stemMixTransition ? stemMixAuxSources : undefined,
+                ...(auxiliaryCandidateUrls !== undefined ? [auxiliaryCandidateUrls] : []),
               )
               .catch((error: unknown) => {
                 logger.warn('PlayerPlayback', 'Native gapless prepare failed:', error);
@@ -1641,6 +1648,8 @@ export const createPlaybackManager = (
           return;
         }
         if (stemMixTransition && nativeSeq === null) {
+          // 全部候选都失败后，同一准备上下文不逐帧重复下载，切歌时仍走完整重载。
+          timedOutGaplessPrepareKey = attemptKey;
           // 原生拒绝了三路混音过渡：不保留单路预准备，切歌时完整重载三路
           logger.warn(
             'PlayerPlayback',

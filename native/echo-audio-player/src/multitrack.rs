@@ -6,6 +6,8 @@ use shared::lanes::{Auxiliary, LaneDecoder, MultiBus, MAX_LANES};
 pub(crate) struct LaneSource {
     pub(crate) url: String,
     pub(crate) ordinal: Option<usize>,
+    pub(crate) candidate_urls: Vec<String>,
+    pub(crate) shared_input: Option<Arc<crate::stream::shared_input::SharedInput>>,
 }
 
 /// 过渡分轨保留地址顺序及音轨选择，禁止按 URL 去重或丢弃空地址后错位配对。
@@ -29,8 +31,138 @@ pub(super) fn transition_lane_sources(
             ordinal: track_ids
                 .and_then(|ids| ids.get(index))
                 .and_then(|id| audio_stream_ordinal_from_track_id((*id).into())),
+            ..LaneSource::default()
         })
         .collect())
+}
+
+/// 保留槽位与音轨映射，候选仅在槽内去重，不能按 URL 合并人声/伴奏。
+pub(super) fn lane_sources_with_candidates(
+    urls: &[String],
+    tracks: Option<&[u32]>,
+    candidates: Option<&[Vec<String>]>,
+) -> Result<Vec<LaneSource>, String> {
+    let mut sources = transition_lane_sources(urls, tracks)?;
+    if let Some(candidates) = candidates {
+        if candidates.len() != sources.len()
+            || candidates.iter().flatten().any(|url| url.trim().is_empty())
+        {
+            return Err("invalid audio lane candidate mapping".into());
+        }
+        for (source, candidates) in sources.iter_mut().zip(candidates) {
+            for candidate in std::iter::once(&source.url).chain(candidates) {
+                if !source.candidate_urls.contains(candidate) {
+                    source.candidate_urls.push(candidate.clone());
+                }
+            }
+        }
+    }
+    Ok(sources)
+}
+
+/// 网络字节按容器分组下载一次，备用地址成功且所有指定音轨可解码后才认领整组。
+fn prepare_shared_sources(
+    sources: &[LaneSource],
+    config: &PlayerConfig,
+    sequence: u64,
+    mut new_interrupt: impl FnMut() -> Arc<AtomicBool>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Vec<LaneSource>, String> {
+    let mut resolved = sources.to_vec();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| sources[group[0]].url == source.url)
+        {
+            group.push(index);
+        } else {
+            groups.push(vec![index]);
+        }
+    }
+    for group in groups {
+        if is_cancelled() {
+            return Err("audio lane preparation cancelled".into());
+        }
+        let first = &sources[group[0]];
+        // 本地独立文件沿用原路径；网络或有主备候选的容器才需要下载缓存。
+        if !stream::is_network_url(&first.url) && first.candidate_urls.is_empty() {
+            continue;
+        }
+        let mut urls = vec![first.url.clone()];
+        for url in &first.candidate_urls {
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+        let mut selected = None;
+        let mut last_error = "no usable shared audio input".to_string();
+        for (candidate_index, url) in urls.iter().enumerate() {
+            if is_cancelled() {
+                return Err("audio lane preparation cancelled".into());
+            }
+            // 同容器两轨必须选同一个候选，不能让两条车道的地址/音轨错配。
+            if group.iter().any(|index| {
+                let source = &sources[*index];
+                source.url != *url && !source.candidate_urls.contains(url)
+            }) {
+                continue;
+            }
+            let attempt: Result<Arc<crate::stream::shared_input::SharedInput>, String> = (|| {
+                let input = crate::stream::shared_input::SharedInput::download(
+                    url,
+                    new_interrupt(),
+                    &config.stream_options().for_sequence(sequence),
+                )?;
+                // 完整下载不代表文件有效：任何音轨解码失败，整组尝试下一地址。
+                for index in &group {
+                    if is_cancelled() {
+                        return Err("audio lane preparation cancelled".into());
+                    }
+                    let mut decoder = decoder::DecoderData::open_shared_input(
+                        &input,
+                        sources[*index].ordinal,
+                        new_interrupt(),
+                        config.packet_cache_options_for_url(url),
+                    )?;
+                    if decoder.is_live() || decoder.decode_next_chunk()?.is_none() {
+                        return Err("shared audio input has no playable audio track".into());
+                    }
+                }
+                Ok(input)
+            })(
+            );
+            match attempt {
+                Ok(input) => {
+                    echo_native_log::info(format!(
+                        "共享分轨输入就绪：候选={} 音轨数={} 下载字节={}",
+                        candidate_index + 1,
+                        group.len(),
+                        input.len()
+                    ));
+                    selected = Some((url.clone(), input));
+                    break;
+                }
+                Err(error) => {
+                    last_error = error;
+                    if is_cancelled() {
+                        return Err("audio lane preparation cancelled".into());
+                    }
+                    echo_native_log::warn(format!(
+                        "共享分轨候选 {} 不可用，继续尝试备用：{}",
+                        candidate_index + 1,
+                        last_error
+                    ));
+                }
+            }
+        }
+        let (url, input) = selected.ok_or(last_error)?;
+        for index in group {
+            resolved[index].url = url.clone();
+            resolved[index].shared_input = Some(input.clone());
+        }
+    }
+    Ok(resolved)
 }
 
 #[napi]
@@ -44,6 +176,7 @@ pub fn load_lanes(
     seq: Option<f64>,
     start_position: Option<f64>,
     tracks: Option<Vec<u32>>,
+    candidate_urls: Option<Vec<Vec<String>>>,
 ) -> napi::Result<AsyncTask<LoadFileTask>> {
     if !(2..=MAX_LANES).contains(&urls.len()) || urls.iter().any(|s| s.trim().is_empty()) {
         return Err(napi::Error::from_reason(
@@ -59,10 +192,28 @@ pub fn load_lanes(
     if tracks.len() != urls.len() || tracks.iter().any(|id| *id > 256) {
         return Err(napi::Error::from_reason("invalid audio track selection"));
     }
-    let mut sources = urls.into_iter().zip(tracks).map(|(url, id)| LaneSource {
-        url,
-        ordinal: audio_stream_ordinal_from_track_id(id.into()),
-    });
+    if candidate_urls.as_ref().is_some_and(|candidates| {
+        candidates.len() != urls.len()
+            || candidates.iter().flatten().any(|url| url.trim().is_empty())
+    }) {
+        return Err(napi::Error::from_reason(
+            "invalid audio lane candidate mapping",
+        ));
+    }
+    let mut sources = urls
+        .into_iter()
+        .zip(tracks)
+        .enumerate()
+        .map(|(index, (url, id))| LaneSource {
+            url,
+            ordinal: audio_stream_ordinal_from_track_id(id.into()),
+            candidate_urls: candidate_urls
+                .as_ref()
+                .and_then(|candidates| candidates.get(index))
+                .cloned()
+                .unwrap_or_default(),
+            ..LaneSource::default()
+        });
     let primary = sources.next().unwrap();
     call_core_command("cancel-lane-open", |runtime| {
         runtime.cancel_pending_source_open();
@@ -91,6 +242,13 @@ pub(crate) struct LaneAttachmentRequest {
 }
 
 impl LaneAttachmentRequest {
+    fn reader_interrupt(&self) -> Arc<AtomicBool> {
+        let mut interrupts = self.interrupts.lock().unwrap_or_else(|e| e.into_inner());
+        let interrupt = Arc::new(AtomicBool::new(!self.valid()));
+        interrupts.push(interrupt.clone());
+        interrupt
+    }
+
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         for io in self
@@ -129,7 +287,8 @@ fn matches_attached_sources(main: &SharedAudio, sources: &[LaneSource]) -> bool 
     lanes.len() == sources.len()
         && lanes.iter().zip(sources).all(|(lane, source)| {
             let decoder = lane.decoder.lock().unwrap_or_else(|e| e.into_inner());
-            decoder.url.url == source.url && decoder.url.ordinal == source.ordinal
+            (decoder.url.url == source.url || source.candidate_urls.contains(&decoder.url.url))
+                && decoder.url.ordinal == source.ordinal
         })
 }
 
@@ -147,17 +306,19 @@ pub fn attach_lanes(
     sequence: f64,
     tracks: Option<Vec<u32>>,
     balance: Option<f64>,
+    candidate_urls: Option<Vec<Vec<String>>>,
 ) -> AsyncTask<AttachLanesTask> {
-    let sources = transition_lane_sources(&urls, tracks.as_deref()).and_then(|sources| {
-        if sources.len() != 2
-            || !sequence.is_finite()
-            || sequence < 0.
-            || balance.is_some_and(|b| !(-1.0..=1.0).contains(&b))
-        {
-            return Err("invalid lane attachment".into());
-        }
-        Ok(sources)
-    });
+    let sources = lane_sources_with_candidates(&urls, tracks.as_deref(), candidate_urls.as_deref())
+        .and_then(|sources| {
+            if sources.len() != 2
+                || !sequence.is_finite()
+                || sequence < 0.
+                || balance.is_some_and(|b| !(-1.0..=1.0).contains(&b))
+            {
+                return Err("invalid lane attachment".into());
+            }
+            Ok(sources)
+        });
     let expected_sources = sources.as_ref().ok().cloned().unwrap_or_default();
     let registration = if sources.is_ok() && !output::airplay_tap::is_enabled() {
         call_core_command("begin-lane-attachment", move |runtime| {
@@ -226,8 +387,15 @@ impl AttachLanesTask {
     ) -> Result<Vec<Auxiliary>, String> {
         let main = &request.main;
         let settings = main.dsp_settings();
+        let sources = prepare_shared_sources(
+            self.sources.as_ref().map_err(Clone::clone)?,
+            &self.config,
+            request.sequence,
+            || request.reader_interrupt(),
+            || !request.valid(),
+        )?;
         let mut lanes = Vec::with_capacity(2);
-        for source in self.sources.as_ref().map_err(Clone::clone)? {
+        for source in &sources {
             if !request.valid() {
                 return Err("lane attachment cancelled".into());
             }
@@ -401,6 +569,14 @@ fn open(
     seq: u64,
     interrupt: Arc<AtomicBool>,
 ) -> Result<decoder::DecoderData, String> {
+    if let Some(input) = &source.shared_input {
+        return decoder::DecoderData::open_shared_input(
+            input,
+            source.ordinal,
+            interrupt,
+            config.packet_cache_options_for_url(&source.url),
+        );
+    }
     let decoder = open_decoder_with_interrupt(
         source.url.clone(),
         source.ordinal,
@@ -427,6 +603,32 @@ pub(super) fn prepare(
     if urls.is_empty() {
         return Ok(());
     }
+    let urls = prepare_shared_sources(
+        &urls,
+        config,
+        main.current_track_seq(),
+        || {
+            let io = Arc::new(AtomicBool::new(false));
+            let mut guard = runtime_guard();
+            if let Some(runtime) = guard.as_mut().filter(|runtime| {
+                runtime.source_open_is_current(open_request_seq, &interrupt)
+                    && !source_open_cancelled(open_request_seq, &interrupt)
+            }) {
+                runtime.lane_open_interrupts.push(io.clone());
+            } else {
+                io.store(true, Ordering::Release);
+            }
+            io
+        },
+        || source_open_cancelled(open_request_seq, &interrupt),
+    )
+    .map_err(|error| {
+        if source_open_cancelled(open_request_seq, &interrupt) {
+            SOURCE_OPEN_CANCELLED.to_string()
+        } else {
+            error
+        }
+    })?;
     let settings = main.dsp_settings();
     let mut aux = Vec::with_capacity(urls.len());
     main.set_lane_duration(duration);
@@ -526,6 +728,13 @@ pub(super) fn prepare_transition_aux(
     if urls.is_empty() {
         return Ok(Vec::new());
     }
+    let urls = prepare_shared_sources(
+        &urls,
+        config,
+        main.current_track_seq(),
+        || cancellation.reader_interrupt(),
+        || cancellation.is_cancelled(),
+    )?;
     let settings = main.dsp_settings();
     let mut aux = Vec::with_capacity(urls.len());
     for (index, url) in urls.into_iter().enumerate() {
@@ -536,16 +745,20 @@ pub(super) fn prepare_transition_aux(
         // 后一路定位或回收不能把前一路的缓存解封装中断并锁存为已取消。
         let lane_interrupt = cancellation.reader_interrupt();
         // 下一首分轨与下一首主轨一样属于后台准备，不能提前消耗首播的 8 秒预算。
-        let mut data = decoder::open_decoder_for_preparation(
-            url.url.clone(),
-            url.ordinal,
-            None,
-            lane_interrupt,
-            config.packet_cache_options_for_url(&url.url),
-            &config
-                .stream_options()
-                .for_sequence(main.current_track_seq()),
-        )
+        let mut data = if url.shared_input.is_some() {
+            open(&url, config, main.current_track_seq(), lane_interrupt)
+        } else {
+            decoder::open_decoder_for_preparation(
+                url.url.clone(),
+                url.ordinal,
+                None,
+                lane_interrupt,
+                config.packet_cache_options_for_url(&url.url),
+                &config
+                    .stream_options()
+                    .for_sequence(main.current_track_seq()),
+            )
+        }
         .map_err(|e| format!("transition audio lane {} open failed: {e}", index + 1))?;
         if data.is_live() {
             return Err("live inputs cannot be aligned to a file timeline".into());
@@ -783,7 +996,17 @@ impl Task for ReplaceLaneTask {
             runtime.begin_source_open(request, guard);
             Ok((main, runtime.config.clone()))
         })?;
-        let source = LaneSource { url, ordinal: None };
+        let shared_input = main.auxiliaries().iter().find_map(|lane| {
+            let decoder = lane.decoder.lock().unwrap_or_else(|e| e.into_inner());
+            (decoder.url.url == url)
+                .then(|| decoder.url.shared_input.clone())
+                .flatten()
+        });
+        let source = LaneSource {
+            url,
+            shared_input,
+            ..LaneSource::default()
+        };
         let mut candidate = open(&source, &config, sequence, interrupt.clone());
         // No callback can advance either queue during positioning. The device
         // continues rendering silence and pause/play intent remains untouched.
@@ -1274,6 +1497,30 @@ mod transition_lane_tests {
             assert_eq!(sources[1].url, "accompaniment.flac");
             assert!(sources.iter().all(|source| source.ordinal.is_none()));
         }
+    }
+
+    #[test]
+    fn candidate_mapping_keeps_distinct_stems_and_deduplicates_only_within_slots() {
+        let urls = vec!["primary.mkv".into(); 2];
+        let candidates = vec![
+            vec![
+                "primary.mkv".into(),
+                "backup.mkv".into(),
+                "backup.mkv".into()
+            ];
+            2
+        ];
+        let sources =
+            lane_sources_with_candidates(&urls, Some(&[2, 1]), Some(&candidates)).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].ordinal, Some(1));
+        assert_eq!(sources[1].ordinal, Some(0));
+        for source in sources {
+            assert_eq!(source.candidate_urls, vec!["primary.mkv", "backup.mkv"]);
+        }
+        assert!(lane_sources_with_candidates(&urls, None, Some(&candidates[..1])).is_err());
+        let invalid = vec![vec!["".into()]; 2];
+        assert!(lane_sources_with_candidates(&urls, None, Some(&invalid)).is_err());
     }
 
     #[test]

@@ -960,6 +960,7 @@ contextBridge.exposeInMainWorld('electron', {
       normalizationGainDb?: number,
       auxUrls?: string[] | null,
       auxTrackIds?: number[] | null,
+      auxiliaryCandidateUrls?: string[][],
     ) =>
       ipcRenderer.invoke(
         'player:prepare-next-source',
@@ -969,6 +970,7 @@ contextBridge.exposeInMainWorld('electron', {
         normalizationGainDb,
         auxUrls,
         auxTrackIds,
+        ...(auxiliaryCandidateUrls !== undefined ? [auxiliaryCandidateUrls] : []),
       ),
     clearPreparedNextSource: () => ipcRenderer.invoke('player:clear-prepared-next-source'),
     commitPreparedNextSource: (transitionMs?: number) =>

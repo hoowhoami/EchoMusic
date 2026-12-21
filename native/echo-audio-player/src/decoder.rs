@@ -252,6 +252,24 @@ impl DecoderData {
         )
     }
 
+    /// 同一分轨容器的各音轨共用下载缓存，但各持有自己的读游标与中断标志。
+    pub(crate) fn open_shared_input(
+        input: &crate::stream::shared_input::SharedInput,
+        audio_stream_ordinal: Option<usize>,
+        interrupt: Arc<AtomicBool>,
+        packet_cache: PacketCacheOptions,
+    ) -> Result<Self, String> {
+        Self::from_source(
+            String::new(),
+            audio_stream_ordinal,
+            None,
+            interrupt.clone(),
+            input.reader(interrupt),
+            packet_cache,
+            false,
+        )
+    }
+
     fn from_source(
         _url: String,
         audio_stream_ordinal: Option<usize>,

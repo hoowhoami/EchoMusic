@@ -1028,6 +1028,7 @@ export interface IElectronAPI {
       normalizationGainDb?: number,
       auxUrls?: string[] | null,
       auxTrackIds?: number[] | null,
+      auxiliaryCandidateUrls?: string[][],
     ) => Promise<number | null>;
     clearPreparedNextSource: () => Promise<void>;
     commitPreparedNextSource: (transitionMs?: number) => Promise<boolean>;

@@ -1037,8 +1037,8 @@ export const createResolver = (
   };
 
   /**
-   * 一次解析人声与伴奏两条分轨：acappella 音源接口与 MKV 音轨探测各只执行一次，
-   * 供伴唱混音三路加载并行准备。
+   * 一次解析人声与伴奏两条分轨，保留全部主备地址供原生共享下载与重试。
+   * 酷狗 acappella MKV 固定使用人声 2、伴奏 1，不远程探测，避免额外 GET。
    */
   const resolveStemTracks = async (
     track: Song,
@@ -1083,14 +1083,13 @@ export const createResolver = (
         const rawUrls = resolveUrlsFromResponse(effectRes);
         if (rawUrls.length === 0) continue;
         const loudness = resolveTrackLoudness(effectRes);
-        const probeUrl = rawUrls.find(isMkvUrl);
-        const ids = probeUrl ? await probeMkvStemTrackIds(probeUrl, effectHash) : null;
         const build = async (effect: 'vocal' | 'accompaniment') => {
-          const audioTrackId = ids ? ids[effect] : null;
+          const mkvTrackId = effect === 'vocal' ? 2 : 1;
           const sources: PlaybackSource[] = rawUrls.map((url) =>
-            isMkvUrl(url) && audioTrackId ? { url, audioTrackId } : { url },
+            isMkvUrl(url) ? { url, audioTrackId: mkvTrackId } : { url },
           );
           const source = sources[0] ?? { url: rawUrls[0] };
+          const audioTrackId = source.audioTrackId ?? null;
           const transformed = await transformAudioSource(
             track,
             {

@@ -522,7 +522,7 @@ test('indexed effect resolution reuses privilege data without touching the playb
   assert.equal(e.state.audioEffect, 'accompaniment');
 });
 
-test('伴唱分轨解析只请求一次 acappella 音源并只探测一次 MKV 音轨', async () => {
+test('伴唱分轨解析只请求一次 acappella、零远程探测并保留主备 MKV 音轨', async () => {
   const calls = [];
   const probes = [];
   const previousWindow = globalThis.window;
@@ -550,7 +550,15 @@ test('伴唱分轨解析只请求一次 acappella 音源并只探测一次 MKV �
     const e = setupResolver(payload, '', {
       getSongUrl: async (hash, quality, _ppage, options) => {
         calls.push({ hash, quality, options });
-        return { status: 1, url: ['https://audio.test/stems.mkv'], volume: 0 };
+        return {
+          status: 1,
+          url: [
+            'https://audio.test/stems.mkv',
+            'https://backup.test/stems.mkv',
+            'https://audio.test/stems.mkv',
+          ],
+          volume: 0,
+        };
       },
     });
     const track = {
@@ -567,7 +575,39 @@ test('伴唱分轨解析只请求一次 acappella 音源并只探测一次 MKV �
     assert.equal(stems.vocal.audioTrackId, 2);
     assert.equal(stems.accompaniment.audioTrackId, 1);
     assert.equal(calls.filter((call) => call.quality === 'acappella').length, 1);
-    assert.deepEqual(probes, ['https://audio.test/stems.mkv']);
+    assert.deepEqual(probes, []);
+    for (const [effect, id] of [
+      ['vocal', 2],
+      ['accompaniment', 1],
+    ]) {
+      assert.deepEqual(stems[effect].sources, [
+        { url: 'https://audio.test/stems.mkv', audioTrackId: id },
+        { url: 'https://backup.test/stems.mkv', audioTrackId: id },
+      ]);
+      assert.deepEqual(stems[effect].urls, [
+        'https://audio.test/stems.mkv',
+        'https://backup.test/stems.mkv',
+      ]);
+    }
+    // 非 MKV 即使拥有 MKV 备用地址，也不能给主地址选择容器音轨。
+    const nonMkv = setupResolver(payload, '', {
+      getSongUrl: async () => ({
+        status: 1,
+        url: ['https://audio.test/stems.mp3', 'https://backup.test/stems.mkv'],
+      }),
+    });
+    const mixed = await nonMkv.resolver.resolveStemTracks({ ...track, relateGoods: [] });
+    for (const [effect, id] of [
+      ['vocal', 2],
+      ['accompaniment', 1],
+    ]) {
+      assert.equal(mixed[effect].audioTrackId, null);
+      assert.deepEqual(mixed[effect].sources, [
+        { url: 'https://audio.test/stems.mp3' },
+        { url: 'https://backup.test/stems.mkv', audioTrackId: id },
+      ]);
+    }
+    assert.deepEqual(probes, []);
   } finally {
     globalThis.window = previousWindow;
   }

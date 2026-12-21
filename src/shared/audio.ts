@@ -127,9 +127,31 @@ export interface AudioLaneState {
   failed: boolean;
 }
 
+/** 先校验完整槽位映射，再仅在各槽位内部去重候选地址。 */
+export const normalizeAudioLaneCandidateUrls = (
+  urls: string[],
+  candidateUrls?: string[][],
+): string[][] | undefined => {
+  if (candidateUrls === undefined) return undefined;
+  if (
+    !Array.isArray(candidateUrls) ||
+    candidateUrls.length !== urls.length ||
+    Array.from(candidateUrls).some(
+      (candidates) =>
+        !Array.isArray(candidates) ||
+        candidates.length === 0 ||
+        Array.from(candidates).some((url) => typeof url !== 'string' || !url.trim()),
+    )
+  )
+    throw new Error('音源与备用候选地址不匹配');
+  return candidateUrls.map((candidates, slot) => [...new Set([urls[slot], ...candidates])]);
+};
+
 export interface AudioLaneOptions {
   /** One-based audio IDs for sources sharing a container. Zero selects the default. */
   trackIds?: number[];
+  /** 每槽按主地址、备用地址排列；同容器的人声与伴奏仍保留独立槽位。 */
+  candidateUrls?: string[][];
   /** Vocal (-1), original (0), accompaniment (1). */
   balance?: number;
 }

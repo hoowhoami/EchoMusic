@@ -609,6 +609,7 @@ pub(crate) fn prepare_next_source_task_for_test(
         normalization_gain_db,
         aux_urls: Vec::new(),
         aux_track_ids: None,
+        aux_candidate_urls: None,
     }
 }
 
@@ -2559,6 +2560,8 @@ pub struct PrepareNextSourceTask {
     aux_urls: Vec<String>,
     /// 与分轨地址逐项对应的音轨编号；0 表示默认音轨。
     aux_track_ids: Option<Vec<u32>>,
+    /// 每条分轨按主地址、备用地址排列的候选，保留同容器不同音轨槽位。
+    aux_candidate_urls: Option<Vec<Vec<String>>>,
 }
 
 pub struct CommitPreparedNextSourceTask {
@@ -2615,6 +2618,17 @@ impl Task for PrepareNextSourceTask {
         if !pending_shared.gapless_prepare_request_is_current(request_id) {
             return Ok(false);
         }
+        let aux_sources = match multitrack::lane_sources_with_candidates(
+            &self.aux_urls,
+            self.aux_track_ids.as_deref(),
+            self.aux_candidate_urls.as_deref(),
+        ) {
+            Ok(sources) => sources,
+            Err(error) => {
+                emit_event(PlayerEvent::log("warn", error));
+                return Ok(false);
+            }
+        };
         let (sample_rate, current_seq, shared, config) =
             call_core_command("snapshot-next-source-preparation", |runtime| {
                 let Some(session) = runtime.session.as_ref() else {
@@ -2691,16 +2705,7 @@ impl Task for PrepareNextSourceTask {
                 .as_ref()
                 .map_or(0.0, |plan| plan.b_start_secs)
                 .max(0.0);
-            let urls = match multitrack::transition_lane_sources(
-                &self.aux_urls,
-                self.aux_track_ids.as_deref(),
-            ) {
-                Ok(sources) => sources,
-                Err(err) => {
-                    emit_event(PlayerEvent::log("warn", err));
-                    return Ok(false);
-                }
-            };
+            let urls = aux_sources;
             if urls.is_empty() {
                 None
             } else {
@@ -3211,6 +3216,7 @@ pub fn prepare_next_source(
     normalization_gain_db: Option<f64>,
     aux_urls: Option<Vec<String>>,
     aux_track_ids: Option<Vec<u32>>,
+    aux_candidate_urls: Option<Vec<Vec<String>>>,
 ) -> AsyncTask<PrepareNextSourceTask> {
     let request_id = request_id.max(0.0) as u64;
     let interrupt = Arc::new(PreparationCancellation::default());
@@ -3241,6 +3247,7 @@ pub fn prepare_next_source(
         normalization_gain_db: normalization_gain_db.unwrap_or(0.0) as f32,
         aux_urls: aux_urls.unwrap_or_default(),
         aux_track_ids,
+        aux_candidate_urls,
     })
 }
 

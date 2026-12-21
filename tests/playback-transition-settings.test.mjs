@@ -195,12 +195,13 @@ function setup({
       return seek ? seek(time) : Promise.resolve();
     },
     beginNextSourcePreparation: () => (begin ? begin(++requestId) : Promise.resolve(++requestId)),
-    prepareNextSource: (source, id, normalizationGainDb, auxSources) => {
+    prepareNextSource: (source, id, normalizationGainDb, auxSources, auxiliaryCandidateUrls) => {
       calls.prepared.push({
         source,
         id,
         normalizationGainDb,
         auxSources,
+        auxiliaryCandidateUrls,
         mode: settings.effectiveTrackTransitionMode,
       });
       return prepare ? prepare(id) : Promise.resolve(100 + id);
@@ -2282,6 +2283,61 @@ for (const invalidation of [
   });
 }
 
+test('伴唱附加和下一首过渡从 resolver 保留每槽全部主备候选及各自音轨', async () => {
+  const candidatesFor = (id) => [
+    `https://audio.test/${id}-stems.mkv`,
+    `https://backup.test/${id}-stems.mkv`,
+    `https://backup2.test/${id}-stems.mkv`,
+  ];
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveStems: async (song) =>
+      Object.fromEntries(
+        ['vocal', 'accompaniment'].map((effect) => {
+          const urls = candidatesFor(song.id);
+          const sources = urls.map((url) => ({ url, audioTrackId: effect === 'vocal' ? 2 : 1 }));
+          return [
+            effect,
+            {
+              url: urls[0],
+              urls: [...urls, urls[1]],
+              source: sources[0],
+              sources,
+              effect,
+              sourceKind: 'catalog',
+            },
+          ];
+        }),
+      ),
+  });
+  e.settings.stemMixingEnabled = true;
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.deepEqual(e.calls.laneAttachments[0].options.candidateUrls, [
+    candidatesFor('a'),
+    candidatesFor('a'),
+  ]);
+  assert.equal(e.calls.laneAttachments[0].options.timeoutMs, 28000, '每个备用地址都有下载预算');
+  assert.deepEqual(
+    e.calls.laneAttachments[0].sources.map((source) => source.audioTrackId),
+    [2, 1],
+  );
+  e.state.currentTime = 80;
+  e.state.duration = 100;
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.deepEqual(e.calls.prepared[0].auxiliaryCandidateUrls, [
+    candidatesFor('b'),
+    candidatesFor('b'),
+  ]);
+  assert.deepEqual(e.calls.prepared[0].auxSources, [
+    { url: candidatesFor('b')[0], audioTrackId: 2 },
+    { url: candidatesFor('b')[0], audioTrackId: 1 },
+  ]);
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.calls.laneLoads.length, 0);
+});
+
 test('伴唱先加载原声并提交播放，再附加同一 MKV 的人声和伴奏且不增加主轨序号', async () => {
   const e = setup({
     resolve: async (song) => ktvOriginalSource(song),
@@ -2312,7 +2368,11 @@ test('伴唱先加载原声并提交播放，再附加同一 MKV 的人声和伴
       ['https://audio.test/a-stems.mkv', 1],
     ],
   );
-  assert.deepEqual(e.calls.laneAttachments[0].options, { balance: 0.25, timeoutMs: 15000 });
+  assert.deepEqual(e.calls.laneAttachments[0].options, {
+    balance: 0.25,
+    timeoutMs: 15000,
+    candidateUrls: [['https://audio.test/a-stems.mkv'], ['https://audio.test/a-stems.mkv']],
+  });
   assert.deepEqual(e.calls.balances, [0.25]);
   assert.deepEqual(e.calls.events, ['source', 'play', 'history', 'attach']);
   assert.equal(e.state.nativeTrackSeq, 201);
@@ -2336,6 +2396,26 @@ test('伴唱混音缺少分轨时回退原声单路且不开启混音状态', as
   assert.equal(e.state.stemMixStream, null);
   assert.equal(e.state.currentResolvedAudioEffect, 'none');
   assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+});
+
+test('三路过渡候选全部失败后不重复下载，准备上下文变化时允许重试', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveStems: async (song) => ktvStems(song),
+    prepare: async () => null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1);
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1, '同一失败上下文不能逐帧重试所有候选');
+  e.state.playbackRequestSeq++;
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 2, '新的播放代次不沿用旧失败标记');
 });
 
 test('伴唱混音会话下准备过渡会携带下一首分轨并在边界激活时恢复混音标记', async () => {

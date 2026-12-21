@@ -6,6 +6,7 @@ import { transformSync } from 'esbuild';
 import * as vue from 'vue';
 import * as playback from '../src/shared/playback.ts';
 import * as loudness from '../src/shared/loudness.ts';
+import * as audio from '../src/shared/audio.ts';
 import * as nowPlaying from '../src/shared/nowPlaying.ts';
 import * as opencc from '../src/shared/opencc.ts';
 import * as lyricPageBackground from '../src/shared/lyricPageBackground.ts';
@@ -209,6 +210,7 @@ const engineFixture = () => {
     {
       './logger': logger,
       '../../shared/loudness': loudness,
+      '../../shared/audio': audio,
       '../../shared/playback': playback,
     },
     { electron: { player: api } },

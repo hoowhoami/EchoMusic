@@ -286,6 +286,7 @@ export function registerPlayerIpc(ref: PlayerRef): void {
       normalizationGainDb?: number,
       auxUrls?: string[],
       auxTrackIds?: number[],
+      auxiliaryCandidateUrls?: string[][],
     ) => {
       if (getOutputHost()?.ownsTransport) return null;
       return (
@@ -296,6 +297,7 @@ export function registerPlayerIpc(ref: PlayerRef): void {
           normalizationGainDb,
           auxUrls,
           auxTrackIds,
+          ...(auxiliaryCandidateUrls !== undefined ? [auxiliaryCandidateUrls] : []),
         )) ?? null
       );
     },
