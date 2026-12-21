@@ -167,10 +167,9 @@ pub struct SharedAudio {
     lane_transition_promote_marker: Mutex<Option<usize>>,
     /// 转正请求标志（输出回调置位并唤醒信号线程）。
     lane_transition_promote_ready: AtomicBool,
-    interrupt: Mutex<Option<Arc<AtomicBool>>>,
-    /// Interrupt flag of a second decoder that is active at the same time as the primary
-    /// one (the incoming deck while a song transition renders).
-    secondary_interrupt: Mutex<Option<Arc<AtomicBool>>>,
+    interrupt: Mutex<Option<ffmpeg_audio::DecoderInterrupt>>,
+    /// 歌曲过渡期间并发工作的副解码器；临时定位唤醒与底层输入取消分开处理。
+    secondary_interrupt: Mutex<Option<ffmpeg_audio::DecoderInterrupt>>,
     control_signal_tx: OnceLock<SyncSender<()>>,
     telemetry_signal_tx: OnceLock<SyncSender<PlaybackSignal>>,
 }
@@ -322,10 +321,10 @@ impl SharedAudio {
         self.decode_stop.store(true, Ordering::Release);
         if let Ok(guard) = self.interrupt.lock() {
             if let Some(interrupt) = guard.as_ref() {
-                interrupt.store(true, Ordering::Release);
+                interrupt.cancel();
             }
-            self.interrupt_secondary();
         }
+        self.cancel_secondary();
         self.wake_control_signal();
         self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
@@ -389,22 +388,23 @@ impl SharedAudio {
         self.decode_stop.store(true, Ordering::Release);
         if let Ok(guard) = self.interrupt.lock() {
             if let Some(interrupt) = guard.as_ref() {
-                interrupt.store(true, Ordering::Release);
+                interrupt.cancel();
             }
-            self.interrupt_secondary();
         }
+        self.cancel_secondary();
         self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
         self.gapless_prepare_changed.notify_all();
     }
 
     pub fn request_decode_interrupt(&self) {
+        // 定位只唤醒包消费者，让解码线程接收命令，不永久取消底层 AVIO。
         if let Ok(guard) = self.interrupt.lock() {
             if let Some(interrupt) = guard.as_ref() {
-                interrupt.store(true, Ordering::Release);
+                interrupt.request_seek();
             }
-            self.interrupt_secondary();
         }
+        self.seek_secondary();
         self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
         self.gapless_prepare_changed.notify_all();
@@ -594,28 +594,36 @@ impl SharedAudio {
         self.filter_generation.load(Ordering::Acquire) == generation
     }
 
-    pub fn bind_interrupt(&self, interrupt: Arc<AtomicBool>) {
-        interrupt.store(false, Ordering::Release);
+    pub fn bind_interrupt(&self, interrupt: ffmpeg_audio::DecoderInterrupt) {
+        interrupt.reset();
         if let Ok(mut guard) = self.interrupt.lock() {
             *guard = Some(interrupt);
         }
     }
 
-    /// Register (or clear) the interrupt flag of a concurrently active second decoder so
-    /// stop / seek cancel both readers.
-    pub fn bind_secondary_interrupt(&self, interrupt: Option<Arc<AtomicBool>>) {
-        if let Some(flag) = interrupt.as_ref() {
-            flag.store(false, Ordering::Release);
+    /// 注册或清除并发副解码器；停止时取消输入，定位时仅唤醒消费者。
+    pub fn bind_secondary_interrupt(&self, interrupt: Option<ffmpeg_audio::DecoderInterrupt>) {
+        if let Some(interrupt) = interrupt.as_ref() {
+            interrupt.reset();
         }
         if let Ok(mut guard) = self.secondary_interrupt.lock() {
             *guard = interrupt;
         }
     }
 
-    fn interrupt_secondary(&self) {
+    // 主副绑定分别加锁，副解码器的取消不依赖主绑定锁是否可用。
+    fn cancel_secondary(&self) {
         if let Ok(guard) = self.secondary_interrupt.lock() {
             if let Some(interrupt) = guard.as_ref() {
-                interrupt.store(true, Ordering::Release);
+                interrupt.cancel();
+            }
+        }
+    }
+
+    fn seek_secondary(&self) {
+        if let Ok(guard) = self.secondary_interrupt.lock() {
+            if let Some(interrupt) = guard.as_ref() {
+                interrupt.request_seek();
             }
         }
     }

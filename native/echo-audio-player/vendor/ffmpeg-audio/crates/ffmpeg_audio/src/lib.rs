@@ -19,7 +19,8 @@ use std::{
 };
 
 pub use decode::{
-    PacketCacheOptions, PacketCacheSeekableRange, PacketCacheStats, ScanMode, SeekMode,
+    DecoderInterrupt, PacketCacheOptions, PacketCacheSeekableRange, PacketCacheStats, ScanMode,
+    SeekMode,
 };
 pub use error::{AudioError, FfErrorExt, Result};
 pub use ffmpeg_audio_sys as sys;
@@ -175,6 +176,12 @@ impl AudioReader {
 
     pub fn receive_frame(&mut self) -> Result<Option<AudioFrame<'_>>> {
         self.engine.receive_frame()
+    }
+
+    /// 返回可跨线程唤醒消费者、请求定位或取消解码的控制句柄。
+    #[must_use]
+    pub fn interrupt_handle(&self) -> DecoderInterrupt {
+        self.engine.interrupt_handle()
     }
 
     #[must_use]

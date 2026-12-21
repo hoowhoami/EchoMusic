@@ -212,7 +212,8 @@ struct PacketCacheState {
     error: Option<AudioError>,
     read_failed: bool,
     read_cancelled: bool,
-    resume_after_cancel: bool,
+    seek_requested: bool,
+    cancel_requested: bool,
     epoch: u64,
     seek_completed_epoch: u64,
     access_clock: u64,
@@ -224,6 +225,57 @@ struct SharedPacketCache {
     changed: Condvar,
     disk_cache: Option<Arc<PacketFile>>,
     disk_cache_error: Option<String>,
+}
+
+/// 定位请求先唤醒消费者，只有物理定位或取消才中断 AVIO。
+/// 中断 av_read_frame 可能留下半包或解析残留，不能仅清理 AVIO 后继续缓存。
+pub struct DecoderInterrupt {
+    cache: std::sync::Weak<SharedPacketCache>,
+    io: Arc<AtomicBool>,
+}
+
+impl DecoderInterrupt {
+    pub fn request_seek(&self) {
+        if let Some(shared) = self.cache.upgrade()
+            && let Ok(mut state) = shared.state.lock()
+        {
+            state.seek_requested = true;
+            if state.seek_completed_epoch < state.epoch {
+                // 新请求取代仍在等待传输完成的物理定位。
+                self.io.store(true, Ordering::Release);
+            }
+            shared.changed.notify_all();
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Some(shared) = self.cache.upgrade()
+            && let Ok(mut state) = shared.state.lock()
+        {
+            // 与消费者检查、进入等待使用同一把锁，避免通知丢失。
+            self.io.store(true, Ordering::Release);
+            state.cancel_requested = true;
+            state.read_cancelled = true;
+            shared.changed.notify_all();
+        } else {
+            self.io.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn reset(&self) {
+        if let Some(shared) = self.cache.upgrade()
+            && let Ok(mut state) = shared.state.lock()
+            && state.cancel_requested
+        {
+            state.cancel_requested = false;
+            // 只恢复实际取消的控制标记；解析残留仍须物理定位清理。
+            // 不吞掉随后发布的定位请求，也不撤销正在进行的物理定位中断。
+            if !state.stop && !state.seek_requested && state.seek_completed_epoch >= state.epoch {
+                self.io.store(false, Ordering::Release);
+            }
+            shared.changed.notify_all();
+        }
+    }
 }
 
 pub(crate) struct PacketCache {
@@ -268,7 +320,8 @@ impl PacketCache {
                 error: None,
                 read_failed: false,
                 read_cancelled: false,
-                resume_after_cancel: false,
+                seek_requested: false,
+                cancel_requested: false,
                 epoch: 0,
                 seek_completed_epoch: 0,
                 access_clock: 0,
@@ -295,6 +348,13 @@ impl PacketCache {
         }
     }
 
+    pub(crate) fn interrupt_handle(&self) -> DecoderInterrupt {
+        DecoderInterrupt {
+            cache: Arc::downgrade(&self.shared),
+            io: self.interrupt.clone(),
+        }
+    }
+
     pub(crate) fn read_packet(&mut self) -> Result<Option<CachedPacket>> {
         let mut state = self
             .shared
@@ -305,6 +365,9 @@ impl PacketCache {
         loop {
             if state.stop {
                 return Ok(None);
+            }
+            if state.seek_requested || state.cancel_requested || state.read_cancelled {
+                return Err(AudioError::from_ffmpeg(sys::AVERROR_EXIT));
             }
             let current_range = state.current_range;
             if state.ranges[current_range].read_index < state.ranges[current_range].base_index {
@@ -332,12 +395,16 @@ impl PacketCache {
                 // statistics and cancellation/seek control remain responsive.
                 let cloned = if cloned.disk.is_some() {
                     drop(state);
-                    let cloned = cloned.materialize()?;
+                    let cloned = cloned.materialize();
                     state = self.shared.state.lock().map_err(|_| {
                         AudioError::InvalidData("packet cache lock poisoned".to_string())
                     })?;
                     if state.stop {
                         return Ok(None);
+                    }
+                    // 磁盘还原期间释放过队列锁，控制请求必须优先于数据和磁盘错误。
+                    if state.seek_requested || state.cancel_requested || state.read_cancelled {
+                        return Err(AudioError::from_ffmpeg(sys::AVERROR_EXIT));
                     }
                     if state.epoch != epoch
                         || state.current_range != current_range
@@ -345,7 +412,7 @@ impl PacketCache {
                     {
                         continue;
                     }
-                    cloned
+                    cloned?
                 } else {
                     cloned
                 };
@@ -373,9 +440,6 @@ impl PacketCache {
                     )
                 }));
             }
-            if state.read_cancelled {
-                return Err(AudioError::from_ffmpeg(sys::AVERROR_EXIT));
-            }
             if state.ranges[current_range].eof {
                 return Ok(None);
             }
@@ -401,25 +465,28 @@ impl PacketCache {
 
     fn seek(&mut self, target: Option<Duration>, raw_pts: i64) -> Result<()> {
         self.has_returned_packet = false;
-        // Interrupt an in-flight read before deciding whether this seek can be
-        // satisfied from the current range. The worker owns clearing the flag
-        // once it has observed the request and selected a resume/seek action.
-        self.interrupt.store(true, Ordering::Release);
-        if target.is_some_and(|target| self.try_seek_cached(target)) {
-            return Ok(());
-        }
-
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| AudioError::InvalidData("packet cache lock poisoned".to_string()))?;
+        state.seek_requested = false;
+        if state.cancel_requested {
+            return Err(AudioError::from_ffmpeg(sys::AVERROR_EXIT));
+        }
+        if !self.interrupt.load(Ordering::Acquire)
+            && target.is_some_and(|target| apply_cached_seek(&mut state, target))
+        {
+            self.shared.changed.notify_all();
+            return Ok(());
+        }
+        // 缓存命中不得中断 AVIO；真实定位同锁废弃旧 epoch 后才允许工作线程发布结果。
+        self.interrupt.store(true, Ordering::Release);
         let range_index = push_empty_range(&mut state);
         state.current_range = range_index;
         state.error = None;
         state.read_failed = false;
         state.read_cancelled = false;
-        state.resume_after_cancel = false;
         state.pending_seek = Some(raw_pts);
         state.epoch = state.epoch.wrapping_add(1);
         let epoch = state.epoch;
@@ -428,7 +495,12 @@ impl PacketCache {
         self.shared.changed.notify_all();
 
         let deadline = Instant::now() + self.options.seek_timeout;
-        while !state.stop && state.epoch == epoch && state.seek_completed_epoch < epoch {
+        while !state.stop
+            && !state.seek_requested
+            && !state.cancel_requested
+            && state.epoch == epoch
+            && state.seek_completed_epoch < epoch
+        {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 abort_timed_out_packet_cache_seek(&self.shared, &self.interrupt, &mut state, epoch);
@@ -444,6 +516,8 @@ impl PacketCache {
             state = next_state;
             if wait_result.timed_out()
                 && !state.stop
+                && !state.seek_requested
+                && !state.cancel_requested
                 && state.epoch == epoch
                 && state.seek_completed_epoch < epoch
             {
@@ -454,6 +528,9 @@ impl PacketCache {
             }
         }
 
+        if state.seek_requested || state.cancel_requested {
+            return Err(AudioError::from_ffmpeg(sys::AVERROR_EXIT));
+        }
         if state.stop || state.epoch != epoch {
             return Err(AudioError::InvalidData(
                 "packet cache seek interrupted".to_string(),
@@ -489,21 +566,10 @@ impl PacketCache {
             has_error: state.read_failed,
         }
     }
-
-    fn try_seek_cached(&mut self, target: Duration) -> bool {
-        let Ok(mut state) = self.shared.state.lock() else {
-            return false;
-        };
-        if !apply_cached_seek(&mut state, target) {
-            return false;
-        }
-        self.shared.changed.notify_all();
-        true
-    }
 }
 
 fn apply_cached_seek(state: &mut PacketCacheState, target: Duration) -> bool {
-    if state.read_failed {
+    if state.read_failed || state.read_cancelled || state.cancel_requested {
         return false;
     }
     let Some((range_index, offset)) = packet_cache_seek_offset(state, target) else {
@@ -516,7 +582,6 @@ fn apply_cached_seek(state: &mut PacketCacheState, target: Duration) -> bool {
     state.pending_seek = None;
     state.error = None;
     state.read_cancelled = false;
-    state.resume_after_cancel = true;
     state.read_hysteresis = false;
     true
 }
@@ -610,20 +675,21 @@ fn run_packet_cache_worker(
                 if state.stop {
                     return;
                 }
+                // 新命令尚未发布或取消尚未恢复时，不能清除传输中断。
+                if state.seek_requested || state.cancel_requested {
+                    state = match shared.changed.wait(state) {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    };
+                    continue;
+                }
                 if let Some(target) = state.pending_seek.take() {
                     state.read_cancelled = false;
-                    state.resume_after_cancel = false;
                     interrupt.store(false, Ordering::Release);
                     break PacketCacheAction::Seek {
                         target,
                         epoch: state.epoch,
                     };
-                }
-                if state.resume_after_cancel {
-                    state.resume_after_cancel = false;
-                    state.read_cancelled = false;
-                    interrupt.store(false, Ordering::Release);
-                    break PacketCacheAction::Resume;
                 }
 
                 prune_packet_cache(&mut state, &options);
@@ -643,7 +709,6 @@ fn run_packet_cache_worker(
         };
 
         match action {
-            PacketCacheAction::Resume => demuxer.clear_read_interrupt(),
             PacketCacheAction::Seek { target, epoch } => {
                 let result = demuxer.seek_to(target);
                 complete_packet_cache_seek(&shared, epoch, result);
@@ -653,18 +718,7 @@ fn run_packet_cache_worker(
                     if let Some(file) = &shared.disk_cache {
                         packet.offload(file);
                     }
-                    if let Ok(mut state) = shared.state.lock() {
-                        if state.epoch != epoch {
-                            continue;
-                        }
-                        let current_range = state.current_range;
-                        state.total_bytes = state.total_bytes.saturating_add(packet.size);
-                        state.next_packet_index = state.next_packet_index.saturating_add(1);
-                        push_packet_cache_packet(&mut state.ranges[current_range], packet);
-                        touch_current_range(&mut state);
-                        prune_packet_cache(&mut state, &options);
-                        shared.changed.notify_all();
-                    }
+                    publish_packet_cache_packet(&shared, &options, &interrupt, epoch, packet);
                 }
                 Ok(None) => {
                     if interrupt.load(Ordering::Acquire) {
@@ -692,9 +746,35 @@ fn run_packet_cache_worker(
 }
 
 enum PacketCacheAction {
-    Resume,
     Seek { target: i64, epoch: u64 },
     Read { epoch: u64 },
+}
+
+fn publish_packet_cache_packet(
+    shared: &SharedPacketCache,
+    options: &PacketCacheOptions,
+    interrupt: &AtomicBool,
+    epoch: u64,
+    packet: CachedPacket,
+) {
+    if let Ok(mut state) = shared.state.lock() {
+        if state.stop || state.epoch != epoch {
+            return;
+        }
+        // 即使 FFmpeg 返回成功，中断期间形成的半包也不能发布；reset 不清除此残留标记。
+        if state.read_cancelled || state.cancel_requested || interrupt.load(Ordering::Acquire) {
+            state.read_cancelled = true;
+            shared.changed.notify_all();
+            return;
+        }
+        let current_range = state.current_range;
+        state.total_bytes = state.total_bytes.saturating_add(packet.size);
+        state.next_packet_index = state.next_packet_index.saturating_add(1);
+        push_packet_cache_packet(&mut state.ranges[current_range], packet);
+        touch_current_range(&mut state);
+        prune_packet_cache(&mut state, options);
+        shared.changed.notify_all();
+    }
 }
 
 fn complete_packet_cache_seek(shared: &SharedPacketCache, epoch: u64, result: Result<()>) {
@@ -703,11 +783,18 @@ fn complete_packet_cache_seek(shared: &SharedPacketCache, epoch: u64, result: Re
             return;
         }
         state.seek_completed_epoch = epoch;
+        // 控制请求可能在物理定位完成前到达；即使传输返回成功，也不能宣告恢复。
+        let result = if result.is_ok()
+            && (state.read_cancelled || state.cancel_requested || state.seek_requested)
+        {
+            Err(AudioError::from_ffmpeg(sys::AVERROR_EXIT))
+        } else {
+            result
+        };
         if let Err(error) = result {
             if is_interrupt_error(&error) {
-                // A newer control operation intentionally interrupted this
-                // seek. Report it to the waiter without poisoning the cache;
-                // the next seek will resume or reposition the worker.
+                // 新控制请求中断定位时向等待者报告，但不标记永久读失败。
+                // 下次必须物理定位清理解复用器，不能直接续读。
                 state.error = Some(error);
                 state.read_cancelled = true;
             } else {
@@ -1014,9 +1101,8 @@ fn set_packet_cache_error(shared: &SharedPacketCache, epoch: u64, error: AudioEr
             return;
         }
         if is_interrupt_error(&error) {
-            // AVERROR_EXIT acknowledges an intentional control interrupt.
-            // Wait for a cached-seek resume or a real seek instead of
-            // poisoning the cache or retrying the sticky AVIO error.
+            // AVERROR_EXIT 表示控制中断；须等待物理定位清理解复用器，
+            // 不能缓存定位续读或重试仍有残留的 AVIO。
             state.read_cancelled = true;
         } else {
             state.error = Some(error);
@@ -1116,7 +1202,8 @@ mod tests {
             error: None,
             read_failed: false,
             read_cancelled: false,
-            resume_after_cancel: false,
+            seek_requested: false,
+            cancel_requested: false,
             epoch: 0,
             seek_completed_epoch: 0,
             access_clock: 0,
@@ -1136,6 +1223,319 @@ mod tests {
         }
         set_packet_cache_read_offset(&mut range, read_index.saturating_sub(base_index) as usize);
         range
+    }
+
+    fn cache_for_state(state: PacketCacheState) -> PacketCache {
+        PacketCache {
+            shared: Arc::new(SharedPacketCache {
+                state: Mutex::new(state),
+                changed: Condvar::new(),
+                disk_cache: None,
+                disk_cache_error: None,
+            }),
+            options: PacketCacheOptions::default(),
+            timeline: Timeline::new(sys::AVRational { num: 1, den: 1 }, 0).unwrap(),
+            has_returned_packet: false,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn seek_wakes_packet_consumer_without_interrupting_transport() {
+        let mut cache = cache_for_state(single_range_state(Vec::new(), 0, 0));
+        let handle = cache.interrupt_handle();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let consumer = thread::spawn(move || {
+            let read = cache.read_packet();
+            tx.send(
+                matches!(read, Err(AudioError::FFmpeg(code, _)) if code == sys::AVERROR_EXIT)
+                    && !cache.interrupt.load(Ordering::Acquire),
+            )
+            .unwrap();
+        });
+        handle.request_seek();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        consumer.join().unwrap();
+    }
+
+    #[test]
+    fn seek_request_takes_priority_over_cached_packets() {
+        let mut cache = cache_for_state(single_range_state(
+            vec![packet_with_time(10, 11, 100)],
+            0,
+            0,
+        ));
+        cache.interrupt_handle().request_seek();
+        assert!(matches!(cache.read_packet(), Err(error) if is_interrupt_error(&error)));
+        assert_eq!(cache.shared.state.lock().unwrap().ranges[0].read_index, 0);
+        assert!(!cache.interrupt.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cached_seek_does_not_interrupt_avio_or_change_epoch() {
+        let mut cache = cache_for_state(single_range_state(
+            vec![packet_with_time(10, 11, 100), packet_with_time(11, 12, 100)],
+            0,
+            2,
+        ));
+        cache.interrupt_handle().request_seek();
+        cache.seek_to(Duration::from_millis(10_500)).unwrap();
+        assert!(!cache.interrupt.load(Ordering::Acquire));
+        let state = cache.shared.state.lock().unwrap();
+        assert_eq!(state.epoch, 0);
+        assert_eq!(state.seek_completed_epoch, 0);
+        assert_eq!(state.ranges.len(), 1);
+        assert_eq!(state.ranges[0].read_index, 0);
+        assert!(state.pending_seek.is_none());
+        assert!(!state.seek_requested);
+        assert!(!state.read_cancelled);
+    }
+
+    #[test]
+    fn request_seek_interrupts_an_outstanding_physical_seek() {
+        let mut state = single_range_state(Vec::new(), 0, 0);
+        state.epoch = 3;
+        state.seek_completed_epoch = 2;
+        let cache = cache_for_state(state);
+        let handle = cache.interrupt_handle();
+        handle.request_seek();
+        assert!(cache.interrupt.load(Ordering::Acquire));
+        handle.reset();
+        assert!(cache.interrupt.load(Ordering::Acquire));
+        assert!(cache.shared.state.lock().unwrap().seek_requested);
+    }
+
+    #[test]
+    fn new_control_requests_wake_an_outstanding_physical_seek() {
+        for cancel in [false, true] {
+            let mut cache = cache_for_state(single_range_state(Vec::new(), 0, 0));
+            let shared = cache.shared.clone();
+            let handle = cache.interrupt_handle();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let seeker = thread::spawn(move || {
+                tx.send(matches!(cache.seek_raw(10), Err(error) if is_interrupt_error(&error)))
+                    .unwrap();
+            });
+            let state = shared.state.lock().unwrap();
+            let (mut state, timeout) = shared
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    state.pending_seek.is_none()
+                })
+                .unwrap();
+            assert!(!timeout.timed_out());
+            assert_eq!(state.epoch, 1);
+            assert_eq!(state.seek_completed_epoch, 0);
+            state.pending_seek.take();
+            // 模拟工作线程已开始物理定位，下一次请求必须重新中断传输。
+            handle.io.store(false, Ordering::Release);
+            drop(state);
+            if cancel {
+                handle.cancel();
+            } else {
+                handle.request_seek();
+            }
+            assert!(handle.io.load(Ordering::Acquire));
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            seeker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn cancel_wakes_packet_consumer_without_a_demux_worker() {
+        let mut cache = cache_for_state(single_range_state(Vec::new(), 0, 0));
+        let handle = cache.interrupt_handle();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let consumer = thread::spawn(move || {
+            tx.send(matches!(cache.read_packet(), Err(error) if is_interrupt_error(&error)))
+                .unwrap();
+        });
+        handle.cancel();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        consumer.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_notifies_a_blocked_consumer_and_returns_exit_before_cached_data() {
+        let mut cache = cache_for_state(single_range_state(
+            vec![packet_with_time(10, 11, 100)],
+            0,
+            0,
+        ));
+        let handle = cache.interrupt_handle();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let consumer = thread::spawn(move || {
+            let state = cache.shared.state.lock().unwrap();
+            ready_tx.send(()).unwrap();
+            // 控制线程须取得同锁，因此就绪通知后必然在等待释放锁之后才能取消。
+            let (state, timeout) = cache
+                .shared
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    !state.cancel_requested
+                })
+                .unwrap();
+            let notified = !timeout.timed_out() && state.cancel_requested;
+            drop(state);
+            tx.send(
+                notified && matches!(cache.read_packet(), Err(error) if is_interrupt_error(&error)),
+            )
+            .unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.cancel();
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        consumer.join().unwrap();
+    }
+
+    #[test]
+    fn reset_preserves_a_new_seek_and_the_cancelled_demux_latch() {
+        let mut cache = cache_for_state(single_range_state(Vec::new(), 0, 0));
+        let handle = cache.interrupt_handle();
+        handle.cancel();
+        handle.request_seek();
+        handle.reset();
+        assert!(cache.interrupt.load(Ordering::Acquire));
+        let state = cache.shared.state.lock().unwrap();
+        assert!(state.seek_requested);
+        assert!(state.read_cancelled);
+        assert!(!state.cancel_requested);
+        drop(state);
+        assert!(matches!(cache.read_packet(), Err(error) if is_interrupt_error(&error)));
+    }
+
+    #[test]
+    fn reset_does_not_clear_an_outstanding_physical_seek_interrupt() {
+        let mut state = single_range_state(Vec::new(), 0, 0);
+        state.epoch = 2;
+        state.seek_completed_epoch = 1;
+        let cache = cache_for_state(state);
+        let handle = cache.interrupt_handle();
+        handle.cancel();
+        handle.reset();
+        assert!(cache.interrupt.load(Ordering::Acquire));
+        assert!(cache.shared.state.lock().unwrap().read_cancelled);
+    }
+
+    #[test]
+    fn cancelled_physical_seek_cannot_report_success_after_reset() {
+        let mut state = single_range_state(Vec::new(), 0, 0);
+        state.epoch = 1;
+        let cache = cache_for_state(state);
+        let handle = cache.interrupt_handle();
+        handle.cancel();
+        handle.reset();
+        complete_packet_cache_seek(&cache.shared, 1, Ok(()));
+        let state = cache.shared.state.lock().unwrap();
+        assert_eq!(state.seek_completed_epoch, 1);
+        assert!(state.read_cancelled);
+        assert!(!state.read_failed);
+        assert!(state.error.as_ref().is_some_and(is_interrupt_error));
+    }
+
+    #[test]
+    fn cancelled_read_requires_a_physical_seek_even_after_reset() {
+        let mut cache = cache_for_state(single_range_state(
+            vec![packet_with_time(10, 11, 100), packet_with_time(11, 12, 100)],
+            0,
+            0,
+        ));
+        let shared = cache.shared.clone();
+        let interrupt = cache.interrupt.clone();
+        let handle = cache.interrupt_handle();
+        handle.cancel();
+        handle.reset();
+        assert!(!interrupt.load(Ordering::Acquire));
+        assert!(matches!(cache.read_packet(), Err(error) if is_interrupt_error(&error)));
+        let physical_seek = thread::spawn(move || {
+            let state = shared.state.lock().unwrap();
+            let (mut state, timeout) = shared
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    state.pending_seek.is_none()
+                })
+                .unwrap();
+            assert!(!timeout.timed_out());
+            assert_eq!(state.pending_seek.take(), Some(10));
+            assert_eq!(state.epoch, 1);
+            assert_ne!(state.current_range, 0);
+            assert!(state.ranges[state.current_range].packets.is_empty());
+            assert!(interrupt.load(Ordering::Acquire));
+            let epoch = state.epoch;
+            // 模拟工作线程接受物理定位，再发布对应 epoch 的完成结果。
+            state.read_cancelled = false;
+            interrupt.store(false, Ordering::Release);
+            drop(state);
+            complete_packet_cache_seek(&shared, epoch, Ok(()));
+        });
+        cache.seek_to(Duration::from_millis(10_500)).unwrap();
+        physical_seek.join().unwrap();
+        assert_eq!(cache.shared.state.lock().unwrap().seek_completed_epoch, 1);
+    }
+
+    #[test]
+    fn physical_seek_retires_old_packet_and_error_results_before_publication() {
+        let mut cache = cache_for_state(single_range_state(Vec::new(), 0, 0));
+        let shared = cache.shared.clone();
+        let interrupt = cache.interrupt.clone();
+        let options = cache.options.clone();
+        let physical_seek = thread::spawn(move || {
+            let state = shared.state.lock().unwrap();
+            let (mut state, timeout) = shared
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    state.pending_seek.is_none()
+                })
+                .unwrap();
+            assert!(!timeout.timed_out());
+            assert_eq!(state.epoch, 1);
+            assert!(interrupt.load(Ordering::Acquire));
+            state.pending_seek.take();
+            let epoch = state.epoch;
+            interrupt.store(false, Ordering::Release);
+            drop(state);
+            publish_packet_cache_packet(
+                &shared,
+                &options,
+                &interrupt,
+                0,
+                packet_with_time(1, 2, 100),
+            );
+            set_packet_cache_error(&shared, 0, AudioError::InvalidData("old read".into()));
+            complete_packet_cache_seek(&shared, 0, Err(AudioError::InvalidData("old seek".into())));
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.total_bytes, 0);
+            assert_eq!(state.next_packet_index, 0);
+            assert!(state.ranges[state.current_range].packets.is_empty());
+            assert!(state.error.is_none());
+            assert!(!state.read_failed);
+            assert_eq!(state.seek_completed_epoch, 0);
+            drop(state);
+            complete_packet_cache_seek(&shared, epoch, Ok(()));
+        });
+        cache.seek_raw(10).unwrap();
+        physical_seek.join().unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_successful_read_is_not_published_after_reset() {
+        let cache = cache_for_state(single_range_state(Vec::new(), 0, 0));
+        let handle = cache.interrupt_handle();
+        handle.cancel();
+        handle.reset();
+        publish_packet_cache_packet(
+            &cache.shared,
+            &cache.options,
+            &cache.interrupt,
+            0,
+            packet_with_time(1, 2, 100),
+        );
+        let state = cache.shared.state.lock().unwrap();
+        assert!(state.read_cancelled);
+        assert_eq!(state.total_bytes, 0);
+        assert!(state.ranges[0].packets.is_empty());
     }
 
     #[test]
@@ -1532,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn intentional_read_interrupt_waits_without_poisoning_cached_seek() {
+    fn interrupted_demux_must_reposition_before_appending_to_cache() {
         let state = single_range_state(
             vec![packet_with_time(10, 11, 100), packet_with_time(11, 12, 100)],
             0,
@@ -1559,9 +1959,11 @@ mod tests {
             packet_cache_seek_offset(&state, Duration::from_millis(10_500)),
             Some((0, 0))
         );
-        assert!(apply_cached_seek(&mut state, Duration::from_millis(10_500)));
-        assert!(!state.read_cancelled);
-        assert!(state.resume_after_cancel);
+        assert!(!apply_cached_seek(
+            &mut state,
+            Duration::from_millis(10_500)
+        ));
+        assert!(state.read_cancelled);
         assert!(!state.read_failed);
     }
 
@@ -1701,6 +2103,69 @@ mod disk_tests {
         drop(io_lock);
         let (_, duration) = reader.join().unwrap();
         assert_eq!(duration, Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn control_requests_during_disk_materialization_take_priority_over_packets() {
+        for cancel in [false, true] {
+            let file = Arc::new(PacketFile::new(None, None).unwrap());
+            let raw = unsafe { sys::av_packet_alloc() };
+            assert!(!raw.is_null());
+            unsafe {
+                assert_eq!(sys::av_new_packet(raw, 16), 0);
+                std::ptr::write_bytes((*raw).data, 37, 16);
+            }
+            let mut packet = CachedPacket {
+                packet: raw,
+                disk: None,
+                pts: Some(Duration::from_secs(1)),
+                end: Some(Duration::from_secs(2)),
+                size: 16,
+            };
+            packet.offload(&file);
+            assert!(packet.disk.is_some());
+            let shared = Arc::new(SharedPacketCache {
+                state: Mutex::new(super::tests::single_range_state(vec![packet], 0, 0)),
+                changed: Condvar::new(),
+                disk_cache: Some(file.clone()),
+                disk_cache_error: None,
+            });
+            let mut cache = PacketCache {
+                shared: shared.clone(),
+                options: PacketCacheOptions::default(),
+                timeline: Timeline::new(sys::AVRational { num: 1, den: 1 }, 0).unwrap(),
+                has_returned_packet: false,
+                interrupt: Arc::new(AtomicBool::new(false)),
+                worker: None,
+            };
+            let handle = cache.interrupt_handle();
+            let io_lock = file.hold_io_for_test();
+            let references = Arc::strong_count(&file);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let consumer = thread::spawn(move || {
+                tx.send(matches!(cache.read_packet(), Err(error) if is_interrupt_error(&error)))
+                    .unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(&file) == references {
+                assert!(
+                    Instant::now() < deadline,
+                    "consumer did not start materialization"
+                );
+                thread::yield_now();
+            }
+            // 文件锁确保还原未完成，队列锁已释放，控制请求在重新加锁前到达。
+            if cancel {
+                handle.cancel();
+            } else {
+                handle.request_seek();
+                assert!(!handle.io.load(Ordering::Acquire));
+            }
+            drop(io_lock);
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            consumer.join().unwrap();
+            assert_eq!(shared.state.lock().unwrap().ranges[0].read_index, 0);
+        }
     }
 
     #[test]

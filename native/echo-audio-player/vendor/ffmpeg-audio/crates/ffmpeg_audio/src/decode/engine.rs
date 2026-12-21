@@ -322,6 +322,10 @@ impl DecodeEngine {
         self.cursor.stream_position()
     }
 
+    pub(crate) fn interrupt_handle(&self) -> super::DecoderInterrupt {
+        self.packet_cache.interrupt_handle()
+    }
+
     pub fn packet_cache_stats(&self) -> PacketCacheStats {
         self.packet_cache.stats()
     }

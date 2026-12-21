@@ -260,7 +260,7 @@ impl AttachLanesTask {
             shared.set_lane_position(position);
             shared.set_lane_duration(data.duration_secs());
             shared.set_normalization_gain_db(20. * main.normalization_gain().max(0.000001).log10());
-            shared.bind_interrupt(data.interrupt_handle());
+            shared.bind_interrupt(data.decoder_interrupt());
             let graph = audio_graph::AudioFilterGraph::new(main.mix_format, &settings)?;
             let filter = filter::spawn_filter_thread_with_graph(shared.clone(), Some(graph))?;
             let mut lane = Auxiliary {
@@ -478,7 +478,7 @@ pub(super) fn prepare(
         shared.set_secondary();
         shared.set_track_seq(main.current_track_seq());
         shared.set_lane_duration(data.duration_secs());
-        shared.bind_interrupt(data.interrupt_handle());
+        shared.bind_interrupt(data.decoder_interrupt());
         let filter = filter::spawn_filter_thread_with_graph(shared.clone(), Some(graph))?;
         let mut lane = Auxiliary {
             shared,
@@ -520,7 +520,7 @@ pub(super) fn prepare_transition_aux(
     urls: Vec<LaneSource>,
     config: &PlayerConfig,
     position: f64,
-    interrupt: Arc<AtomicBool>,
+    cancellation: &PreparationCancellation,
     normalization_gain_db: f32,
 ) -> Result<Vec<Auxiliary>, String> {
     if urls.is_empty() {
@@ -529,15 +529,20 @@ pub(super) fn prepare_transition_aux(
     let settings = main.dsp_settings();
     let mut aux = Vec::with_capacity(urls.len());
     for (index, url) in urls.into_iter().enumerate() {
-        if interrupt.load(Ordering::Acquire) {
+        if cancellation.is_cancelled() {
             return Err("next source preparation cancelled".into());
         }
-        let lane_interrupt = interrupt.clone();
+        // 每个读者拥有独立 I/O 标志；整组取消仍通过准备请求的读者登记统一传播。
+        // 后一路定位或回收不能把前一路的缓存解封装中断并锁存为已取消。
+        let lane_interrupt = cancellation.reader_interrupt();
         let mut data = open(&url, config, main.current_track_seq(), lane_interrupt)
             .map_err(|e| format!("transition audio lane {} open failed: {e}", index + 1))?;
         if position > 0. {
-            data.seek(position)?;
+            data.prepare_cancellable_seek(position, || cancellation.is_cancelled())?;
             data.set_discard_before_secs(Some(position));
+        }
+        if cancellation.is_cancelled() {
+            return Err("next source preparation cancelled".into());
         }
         let graph =
             audio_graph::AudioFilterGraph::new(main.mix_format, &settings).map_err(|e| {
@@ -557,7 +562,7 @@ pub(super) fn prepare_transition_aux(
         shared.set_lane_position(position);
         shared.set_track_seq(main.current_track_seq());
         shared.set_lane_duration(data.duration_secs());
-        shared.bind_interrupt(data.interrupt_handle());
+        shared.bind_interrupt(data.decoder_interrupt());
         let filter = filter::spawn_filter_thread_with_graph(shared.clone(), Some(graph))?;
         let mut lane = Auxiliary {
             shared,
@@ -610,7 +615,7 @@ fn restart_auxiliary(
         lane.shared.mark_eof();
         return Ok(());
     }
-    lane.shared.bind_interrupt(data.interrupt_handle());
+    lane.shared.bind_interrupt(data.decoder_interrupt());
     let (handle, commands) = decoder::spawn_decode_worker(data, lane.shared.clone(), generation)
         .map_err(napi::Error::from_reason)?;
     worker.thread = Some(handle);
@@ -772,7 +777,7 @@ impl Task for ReplaceLaneTask {
             let generation = active.reset_for_decode_resume(position, &runtime.dsp_settings);
             active.set_lane_duration(duration);
             active.set_lane_position(position);
-            active.bind_interrupt(data.interrupt_handle());
+            active.bind_interrupt(data.decoder_interrupt());
             active.set_source_sample_format(data.source_sample_format());
             let (handle, commands) = decoder::spawn_decode_worker(data, active.clone(), generation)
                 .map_err(napi::Error::from_reason)?;

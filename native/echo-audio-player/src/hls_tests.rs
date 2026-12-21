@@ -53,6 +53,11 @@ impl Server {
                         Ok(count) => request.extend_from_slice(&part[..count]),
                     }
                 }
+                // 取消时 TCP 连接可能已入 accept 队列，但客户端未发送完整 HTTP 请求。
+                // 不能把空连接或半截请求头记成新的媒体请求，造成取消后的计数误报。
+                if !request.ends_with(b"\r\n\r\n") {
+                    continue;
+                }
                 let request = String::from_utf8_lossy(&request);
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                 seen.lock().unwrap().push(path.clone());
@@ -199,7 +204,8 @@ fn rolling_hls_decodes_new_relative_segments_and_cancels_without_eof() {
     assert!(start.elapsed() < Duration::from_secs(1));
     let count = server.requests.lock().unwrap().len();
     thread::sleep(Duration::from_millis(150));
-    assert_eq!(count, server.requests.lock().unwrap().len());
+    let after_cancel = server.requests.lock().unwrap().clone();
+    assert_eq!(count, after_cancel.len(), "取消后请求记录：{after_cancel:?}");
 }
 
 #[test]

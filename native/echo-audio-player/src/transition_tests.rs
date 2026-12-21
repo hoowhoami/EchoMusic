@@ -1528,6 +1528,226 @@ fn http_flac_reader_replacement_keeps_frames_and_timestamps() {
 }
 
 #[test]
+fn http_flac_cached_seek_keeps_input_intact_and_decodes_through_eof() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let server = RangeServer::start_chunked(root, 4093);
+    let url = server.url("gapless-silence.flac");
+    let config = PlayerConfig::default();
+    let mut decoder = DecoderData::open(
+        url.clone(),
+        None,
+        Some(SR),
+        Arc::new(AtomicBool::new(false)),
+        config.packet_cache_options_for_url(&url),
+        &config.stream_options(),
+    )
+    .unwrap();
+    decoder.predecode_chunks(6.0).unwrap();
+    let input_interrupt = decoder.interrupt_handle();
+
+    // 模拟定位命令发布前唤醒消费者；不能取消正在填充缓存的 HTTP 输入。
+    decoder.decoder_interrupt().request_seek();
+    // 解码器可以先交付已缓存的帧，下一次取包时才观察到定位唤醒。
+    let mut interrupted = false;
+    for _ in 0..64 {
+        if decoder.decode_next_chunk().is_err() {
+            interrupted = true;
+            break;
+        }
+    }
+    assert!(interrupted, "定位唤醒必须到达解码消费者");
+    assert!(!input_interrupt.load(Ordering::Acquire));
+    decoder.prepare_seamless_seek(2.0).unwrap();
+    decoder.predecode_chunks(2.0).unwrap();
+    decoder.decoder_interrupt().request_seek();
+    decoder.prepare_seamless_seek(1.0).unwrap();
+    decoder.set_discard_before_secs(Some(1.0));
+    assert!(!input_interrupt.load(Ordering::Acquire));
+
+    let mut frames = 0usize;
+    while let Some(chunk) = decoder
+        .decode_next_chunk()
+        .expect("缓存定位后持续解码至结尾")
+    {
+        let expected_pts = 1.0 + frames as f64 / f64::from(SR);
+        assert!(
+            (chunk.pts_secs.unwrap() - expected_pts).abs() < 1.0 / f64::from(SR) + 1.0e-6,
+            "缓存定位后的时间戳必须连续"
+        );
+        frames += chunk.frames;
+    }
+    assert!(
+        frames.abs_diff(15 * SR as usize) <= 1,
+        "decoded {frames} frames"
+    );
+}
+
+#[test]
+fn http_flac_backup_resumes_through_eof_after_startup_timeout() {
+    // 首选地址只接收连接而不返回响应，预算耗尽后打开独立备用输入。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_url = format!("http://{}/silent.flac", listener.local_addr().unwrap());
+    let (stop, wait) = std::sync::mpsc::channel();
+    let silent_server = std::thread::spawn(move || {
+        let (_socket, _) = listener.accept().unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    });
+    let config = PlayerConfig::default();
+    let started = Instant::now();
+    let failed = DecoderData::open(
+        bad_url.clone(),
+        None,
+        Some(SR),
+        Arc::new(AtomicBool::new(false)),
+        config.packet_cache_options_for_url(&bad_url),
+        &crate::stream::StreamOptions {
+            network_timeout: Duration::from_millis(100),
+            ..crate::stream::StreamOptions::default()
+        },
+    );
+    let _ = stop.send(());
+    silent_server.join().unwrap();
+    assert!(failed.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let server = RangeServer::start_chunked(root, 4093);
+    let url = server.url("gapless-silence.flac");
+    let mut decoder = DecoderData::open(
+        url.clone(),
+        None,
+        Some(SR),
+        Arc::new(AtomicBool::new(false)),
+        config.packet_cache_options_for_url(&url),
+        &config.stream_options(),
+    )
+    .unwrap();
+    // 与备用源的 startPosition 路径一致：先定位，再产出可播放的 PCM。
+    decoder.prepare_seamless_seek(1.0).unwrap();
+    decoder.set_discard_before_secs(Some(1.0));
+    let mut frames = 0usize;
+    while let Some(chunk) = decoder.decode_next_chunk().expect("备用源断点续播至结尾") {
+        frames += chunk.frames;
+    }
+    assert!(
+        frames.abs_diff(15 * SR as usize) <= 1,
+        "decoded {frames} frames"
+    );
+    assert!(!decoder.startup_budget_active_for_test());
+}
+
+#[test]
+fn plain_gapless_activation_rebinds_seek_and_stop_to_the_incoming_reader() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    let wav = TestWav::new(3.0, 440.0, 120.0, 0.0, 0.0);
+    let old_decoder = open(&wav.url());
+    let old_io = old_decoder.interrupt_handle();
+    let next_decoder = open(&wav.url());
+    let next_io = next_decoder.interrupt_handle();
+    let shared = Arc::new(SharedAudio::new(
+        MixFormat::stereo_f32(SR),
+        0.2,
+        8.0,
+        &DspSettings::default(),
+    ));
+    shared.set_track_seq(1);
+    shared.bind_interrupt(old_decoder.decoder_interrupt());
+    let for_core = shared.clone();
+    let url = wav.url();
+    call_core_command("test-plain-gapless-binding", move |runtime| {
+        runtime.session = Some(PlaybackSession {
+            shared: for_core,
+            output_thread: None,
+            filter_thread: None,
+            decode_thread: None,
+            decode_commands: None,
+            position_thread: None,
+        });
+        runtime.prepared_next = Some(PreparedNextSource {
+            duration: next_decoder.duration_secs(),
+            preferred_output_sample_format: next_decoder.source_sample_format(),
+            decoder: next_decoder,
+            predecoded: Vec::new(),
+            url,
+            audio_stream_ordinal: None,
+            seq: 2,
+            normalization_gain_db: 0.0,
+            transition: None,
+            current_normalization_gain_db: 0.0,
+            request_id: 1,
+            lane_aux: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let GaplessDecodeResult::Activated(Some(mut activation)) =
+        activate_gapless_next_decoder(shared.clone(), shared.current_decode_generation())
+    else {
+        panic!("无过渡计划也必须接管下一首");
+    };
+    shared.request_decode_interrupt();
+    assert!(!old_io.load(Ordering::Acquire));
+    assert!(!next_io.load(Ordering::Acquire));
+    assert!(activation.decoder.decode_next_chunk().is_err());
+    activation.decoder.prepare_seamless_seek(0.0).unwrap();
+    assert!(activation.decoder.decode_next_chunk().unwrap().is_some());
+    shared.request_stop();
+    assert!(next_io.load(Ordering::Acquire));
+    assert!(!old_io.load(Ordering::Acquire));
+    destroy().unwrap();
+}
+
+#[test]
+fn transition_stem_readers_keep_independent_io_and_stop_boundaries() {
+    let wav = TestWav::new(4.0, 660.0, 120.0, 0.0, 0.0);
+    let main = Arc::new(SharedAudio::new(
+        MixFormat::stereo_f32(SR),
+        0.2,
+        8.0,
+        &DspSettings::default(),
+    ));
+    let cancellation = PreparationCancellation::default();
+    let sources = (0..2)
+        .map(|_| multitrack::LaneSource {
+            url: wav.url(),
+            ordinal: None,
+        })
+        .collect();
+    let mut aux = multitrack::prepare_transition_aux(
+        &main,
+        sources,
+        &PlayerConfig::default(),
+        1.0,
+        &cancellation,
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(aux.len(), 2);
+    for lane in &aux {
+        lane.shared.paused.store(false, Ordering::Release);
+    }
+    // 停止/回收第一路不能取消第二路；消费量必须超过输出和解码队列的缓存容量。
+    let first = aux.remove(0);
+    first.shared.request_stop();
+    drop(first);
+    let second = aux.remove(0);
+    let started = Instant::now();
+    let mut output = vec![0.0; 2048];
+    let mut frames = 0usize;
+    while frames < SR as usize && started.elapsed() < Duration::from_secs(3) {
+        frames += second.shared.pop_into(&mut output);
+        std::thread::yield_now();
+    }
+    drop(second);
+    assert!(
+        frames >= SR as usize,
+        "第二路必须持续出声，实际 {frames} 帧"
+    );
+    assert!(!cancellation.is_cancelled());
+}
+
+#[test]
 fn failed_tail_analysis_reopens_b_at_zero() {
     let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     set_mode(TransitionMode::Gapless, 0.0);

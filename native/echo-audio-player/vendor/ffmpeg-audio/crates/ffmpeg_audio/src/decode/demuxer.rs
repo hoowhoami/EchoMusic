@@ -171,10 +171,6 @@ impl Demuxer {
         self.interrupt.clone()
     }
 
-    pub(crate) fn clear_read_interrupt(&mut self) {
-        self.io_ctx.clear_read_error();
-    }
-
     pub fn read_packet(&mut self) -> Result<Option<*mut sys::AVPacket>> {
         if let Some(io) = self.resources.as_mut() {
             io.begin_read();

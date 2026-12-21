@@ -12,6 +12,99 @@ fn bind_test_signal_senders(shared: &SharedAudio) -> (Receiver<()>, Receiver<Pla
     (control_rx, telemetry_rx)
 }
 
+fn interrupt_test_decoder() -> crate::decoder::DecoderData {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("vendor/ffmpeg-audio/crates/ffmpeg_audio/tests/assets/seek_test.aac");
+    crate::decoder::DecoderData::open(
+        path.to_string_lossy().into_owned(),
+        None,
+        Some(48_000),
+        Arc::new(AtomicBool::new(false)),
+        ffmpeg_audio::PacketCacheOptions::default(),
+        &crate::stream::StreamOptions::default(),
+    )
+    .expect("test asset decoder")
+}
+
+#[test]
+fn seek_interrupt_wakes_both_consumers_without_cancelling_io() {
+    let shared = SharedAudio::new(
+        MixFormat::stereo_f32(48_000),
+        0.05,
+        8.0,
+        &DspSettings::default(),
+    );
+    let mut primary = interrupt_test_decoder();
+    let mut secondary = interrupt_test_decoder();
+    let primary_io = primary.interrupt_handle();
+    let secondary_io = secondary.interrupt_handle();
+    shared.bind_interrupt(primary.decoder_interrupt());
+    shared.bind_secondary_interrupt(Some(secondary.decoder_interrupt()));
+    let generation = shared.current_decode_generation();
+    shared.request_decode_interrupt();
+    assert!(!primary_io.load(Ordering::Acquire));
+    assert!(!secondary_io.load(Ordering::Acquire));
+    assert!(primary.decode_next_chunk().is_err());
+    assert!(secondary.decode_next_chunk().is_err());
+    primary.prepare_cancellable_seek(0.0, || false).unwrap();
+    secondary.prepare_cancellable_seek(0.0, || false).unwrap();
+    assert!(primary.decode_next_chunk().unwrap().is_some());
+    assert!(secondary.decode_next_chunk().unwrap().is_some());
+    assert!(!shared.should_stop_decoding());
+    assert!(shared.is_decode_generation_current(generation));
+}
+
+#[test]
+fn stop_cancels_both_inputs_and_binding_resets_cancellation() {
+    for stop_output in [false, true] {
+        let shared = SharedAudio::new(
+            MixFormat::stereo_f32(48_000),
+            0.05,
+            8.0,
+            &DspSettings::default(),
+        );
+        let primary = interrupt_test_decoder();
+        let secondary = interrupt_test_decoder();
+        let primary_interrupt = primary.decoder_interrupt();
+        let secondary_interrupt = secondary.decoder_interrupt();
+        let primary_io = primary.interrupt_handle();
+        let secondary_io = secondary.interrupt_handle();
+        primary_interrupt.cancel();
+        secondary_interrupt.cancel();
+        assert!(primary_io.load(Ordering::Acquire));
+        assert!(secondary_io.load(Ordering::Acquire));
+        shared.bind_interrupt(primary_interrupt);
+        shared.bind_secondary_interrupt(Some(secondary_interrupt));
+        assert!(!primary_io.load(Ordering::Acquire));
+        assert!(!secondary_io.load(Ordering::Acquire));
+        if stop_output {
+            shared.request_stop();
+        } else {
+            shared.request_decode_stop();
+        }
+        assert!(primary_io.load(Ordering::Acquire));
+        assert!(secondary_io.load(Ordering::Acquire));
+        assert!(shared.should_stop_decoding());
+        assert_eq!(shared.should_stop_output(), stop_output);
+    }
+}
+
+#[test]
+fn cleared_secondary_binding_is_not_cancelled_by_primary_stop() {
+    let shared = SharedAudio::new(
+        MixFormat::stereo_f32(48_000),
+        0.05,
+        8.0,
+        &DspSettings::default(),
+    );
+    let secondary = interrupt_test_decoder();
+    let secondary_io = secondary.interrupt_handle();
+    shared.bind_secondary_interrupt(Some(secondary.decoder_interrupt()));
+    shared.bind_secondary_interrupt(None);
+    shared.request_decode_stop();
+    assert!(!secondary_io.load(Ordering::Acquire));
+}
+
 #[test]
 fn audio_sample_format_candidates_prefer_lossless_conversions() {
     assert_eq!(

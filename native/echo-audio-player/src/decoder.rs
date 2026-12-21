@@ -343,6 +343,12 @@ impl DecoderData {
         self.live_chunk_end = Some(decoded_chunk_end_secs(chunk, base));
     }
 
+    /// 播放控制只唤醒包消费者；真正停止或物理定位才中断底层输入。
+    pub fn decoder_interrupt(&self) -> ffmpeg_audio::DecoderInterrupt {
+        self.reader.interrupt_handle()
+    }
+
+    /// 请求级取消仍保留独立输入标志，供准备任务和打开任务使用。
     pub fn interrupt_handle(&self) -> Arc<AtomicBool> {
         self.interrupt.clone()
     }
@@ -1009,7 +1015,7 @@ fn abort_runner(
         }
         None => {}
     }
-    shared.bind_interrupt(data.interrupt.clone());
+    shared.bind_interrupt(data.decoder_interrupt());
     // 过渡被中止：若下一首已经接管主轨且分轨组已跟随输出，则转正，否则清理过渡分轨组。
     if incoming_live && shared.lane_transition_active() && shared.lane_transition_engaged() {
         crate::shared::lanes::promote_lane_transition(shared);
@@ -1044,7 +1050,7 @@ fn disarm_matching_runner(
             );
             state.decoded_position_secs = position;
             state.live_seq = incoming_seq;
-            shared.bind_interrupt(data.interrupt.clone());
+            shared.bind_interrupt(data.decoder_interrupt());
             incoming_live = true;
         }
         Some(AbortedTransition::Rearm(armed)) => {
@@ -1052,10 +1058,10 @@ fn disarm_matching_runner(
                 Some(armed),
                 "player-transition-disarm-incoming-reaper".to_string(),
             );
-            shared.bind_interrupt(data.interrupt.clone());
+            shared.bind_interrupt(data.decoder_interrupt());
         }
         None => {
-            shared.bind_interrupt(data.interrupt.clone());
+            shared.bind_interrupt(data.decoder_interrupt());
         }
     }
     if incoming_live && shared.lane_transition_active() && shared.lane_transition_engaged() {
@@ -1071,7 +1077,7 @@ fn decode_worker_loop(
     mut generation: u64,
     commands: Receiver<DecodeCommand>,
 ) -> Option<DecoderData> {
-    shared.bind_interrupt(data.interrupt.clone());
+    shared.bind_interrupt(data.decoder_interrupt());
     let mut produced_frames = 0u64;
     let mut state = WorkerState::new(shared.position_secs(), shared.current_track_seq());
 
@@ -1133,7 +1139,7 @@ fn decode_worker_loop(
                     state.decoded_position_secs = handoff.decoded_position_secs;
                     state.live_seq = finished_seq;
                     produced_frames = handoff.produced_frames;
-                    shared.bind_interrupt(data.interrupt.clone());
+                    shared.bind_interrupt(data.decoder_interrupt());
                     shared.bind_secondary_interrupt(None);
                     data.publish_packet_cache_stats(&shared);
                     // A transition prepared for the track that just became live can now
@@ -1476,10 +1482,9 @@ fn begin_transition(
     }
     shared.set_source_sample_format(armed.decoder.source_sample_format());
     shared.set_preferred_output_sample_format(armed.preferred_output_sample_format);
-    // Both decoders must be cancellable while the blend runs (seek/stop set the flag
-    // bound here); route the incoming deck's flag through the outgoing one.
-    let incoming_interrupt = armed.decoder.interrupt_handle();
-    incoming_interrupt.store(false, Ordering::Release);
+    // 过渡中的 A/B 读者同时接收定位唤醒与停止取消，缓存定位不能打断底层解封装。
+    let incoming_interrupt = armed.decoder.decoder_interrupt();
+    incoming_interrupt.reset();
     let mut armed = armed;
     let lane_aux = armed.lane_aux.take();
     let runner = match TransitionRunner::start(
@@ -1499,7 +1504,7 @@ fn begin_transition(
     if let Some(aux) = lane_aux {
         crate::shared::lanes::install_lane_transition(shared, aux, false);
     }
-    shared.bind_interrupt(data.interrupt.clone());
+    shared.bind_interrupt(data.decoder_interrupt());
     shared.bind_secondary_interrupt(Some(incoming_interrupt));
     state.runner = Some(runner);
     emit_decode_info(
@@ -1544,7 +1549,7 @@ fn hand_off_armed_directly(
         Some(previous),
         "player-transition-outgoing-reaper".to_string(),
     );
-    shared.bind_interrupt(data.interrupt.clone());
+    shared.bind_interrupt(data.decoder_interrupt());
     shared.bind_secondary_interrupt(None);
     state.live_seq = live_seq;
     state.decoded_position_secs = armed.plan.b_start_secs;
@@ -1908,7 +1913,7 @@ fn handle_decode_command(
             }
             let switched_seq = info.seq;
             shared.mark_track_boundary(info, transition_fade_frames);
-            shared.bind_interrupt(decoder.interrupt.clone());
+            shared.bind_interrupt(decoder.decoder_interrupt());
             let previous = std::mem::replace(data, *decoder);
             crate::retire_value_background(
                 Some(previous),
@@ -2180,7 +2185,7 @@ fn activate_pending_source_switch(
     decoder.interrupt.store(false, Ordering::Release);
     decoder.discard_before_secs = Some(handoff_position);
     shared.set_source_sample_format(decoder.source_sample_format());
-    shared.bind_interrupt(decoder.interrupt.clone());
+    shared.bind_interrupt(decoder.decoder_interrupt());
     let previous = std::mem::replace(data, *decoder);
     crate::retire_value_background(Some(previous), "player-source-switch-reaper".to_string());
     state.pts_warnings = DecodedPtsWarnings::default();

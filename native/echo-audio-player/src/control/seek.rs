@@ -141,7 +141,7 @@ pub(crate) fn attach_restarted_decoder(
         session.shared.set_preferred_output_sample_format(
             config.resolve_output_sample_format(source_sample_format),
         );
-        session.shared.bind_interrupt(decoder.interrupt_handle());
+        session.shared.bind_interrupt(decoder.decoder_interrupt());
         let (decode_thread, decode_commands) =
             decoder::spawn_decode_worker(decoder, session.shared.clone(), generation)
                 .map_err(napi::Error::from_reason)?;
@@ -207,6 +207,32 @@ fn restore_seek_playback_state(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_SEEK_COMMAND_ENQUEUED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+fn publish_seek_command(
+    shared: &SharedAudio,
+    sender: &SyncSender<decoder::DecodeCommand>,
+    command: decoder::DecodeCommand,
+) -> Result<(), TrySendError<decoder::DecodeCommand>> {
+    // 本地或缓存定位可能在发送线程恢复前完成；必须先唤醒再发布命令，
+    // 避免解码线程清除临时唤醒后，又留下没有待处理命令的唤醒状态。
+    shared.request_decode_interrupt();
+    let result = sender.try_send(command);
+    #[cfg(test)]
+    if result.is_ok() {
+        AFTER_SEEK_COMMAND_ENQUEUED.with(|hook| {
+            if let Some(after_enqueue) = hook.borrow_mut().take() {
+                after_enqueue();
+            }
+        });
+    }
+    result
+}
+
 fn try_seek_current_decoder(plan: &SeekPlan, position: f64) -> napi::Result<bool> {
     let Some(sender) = plan.decode_commands.as_ref() else {
         return Ok(false);
@@ -224,12 +250,16 @@ fn try_seek_current_decoder(plan: &SeekPlan, position: f64) -> napi::Result<bool
         let mut retries = 0u32;
         loop {
             let (reply_tx, reply_rx) = sync_channel(1);
-            match sender.try_send(decoder::DecodeCommand::Seek {
-                position_secs: position,
-                generation: plan.generation,
-                track_seq: Some(plan.track_seq),
-                reply: reply_tx,
-            }) {
+            match publish_seek_command(
+                &plan.shared,
+                sender,
+                decoder::DecodeCommand::Seek {
+                    position_secs: position,
+                    generation: plan.generation,
+                    track_seq: Some(plan.track_seq),
+                    reply: reply_tx,
+                },
+            ) {
                 Ok(()) => break reply_rx,
                 Err(TrySendError::Full(_)) => {
                     retries += 1;
@@ -237,7 +267,6 @@ fn try_seek_current_decoder(plan: &SeekPlan, position: f64) -> napi::Result<bool
                         return Ok(true);
                     }
                     if retries >= SEEK_COMMAND_RETRIES {
-                        plan.shared.request_decode_interrupt();
                         emit_shared_event(
                             &plan.shared,
                             PlayerEvent::log(
@@ -269,8 +298,6 @@ fn try_seek_current_decoder(plan: &SeekPlan, position: f64) -> napi::Result<bool
             }
         }
     };
-
-    plan.shared.request_decode_interrupt();
 
     // A network demuxer may need a fresh HTTP range request before it can acknowledge the
     // command. Reopening after the local two-second budget cancels that useful request and starts
@@ -528,4 +555,125 @@ pub fn seek(time: f64) -> AsyncTask<SeekTask> {
         position: time,
         request_seq,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{FilterInput, MixFormat};
+
+    fn test_decoder() -> decoder::DecoderData {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor/ffmpeg-audio/crates/ffmpeg_audio/tests/assets/seek_test.aac");
+        decoder::DecoderData::open(
+            path.to_string_lossy().into_owned(),
+            None,
+            Some(48_000),
+            Arc::new(AtomicBool::new(false)),
+            ffmpeg_audio::PacketCacheOptions::default(),
+            &crate::stream::StreamOptions::default(),
+        )
+        .expect("test asset decoder")
+    }
+
+    #[test]
+    fn seek_acknowledged_before_sender_returns_keeps_decoder_reading() {
+        let shared = Arc::new(SharedAudio::new(
+            MixFormat::stereo_f32(48_000),
+            0.05,
+            8.0,
+            &DspSettings::default(),
+        ));
+        let decoder = test_decoder();
+        let interrupt = decoder.interrupt_handle();
+        shared.bind_interrupt(decoder.decoder_interrupt());
+        let (worker, sender) = decoder::spawn_decode_worker(decoder, shared.clone(), 0).unwrap();
+        let generation = shared.reset_for_decode_resume(0.0, &DspSettings::default());
+        let (reply, replied) = sync_channel(1);
+        let acknowledgement = Arc::new(Mutex::new(None));
+        let observed = acknowledgement.clone();
+        AFTER_SEEK_COMMAND_ENQUEUED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // 暂停发送线程，确保真实解码线程完成定位并清除唤醒后才继续。
+                *observed.lock().unwrap() = Some(replied.recv_timeout(Duration::from_secs(1)));
+            }));
+        });
+        let published = publish_seek_command(
+            &shared,
+            &sender,
+            decoder::DecodeCommand::Seek {
+                position_secs: 0.0,
+                generation,
+                track_seq: None,
+                reply,
+            },
+        );
+        let interrupted_after_acknowledgement = interrupt.load(Ordering::Acquire);
+        let drain_shared = shared.clone();
+        let (drained, received) = sync_channel(1);
+        let drain = thread::spawn(move || {
+            let mut frames = 0;
+            // 消费量超过有界解码队列，不能由定位前的残留帧伪造继续解码。
+            while frames < 12_000 {
+                match drain_shared.pop_decoded_for_filter(drain_shared.current_filter_generation())
+                {
+                    FilterInput::Frame(chunk) => frames += chunk.frames,
+                    _ => break,
+                }
+            }
+            let _ = drained.send(frames);
+        });
+        let produced = received.recv_timeout(Duration::from_secs(1));
+        // 先停止并回收线程，再断言；竞态回归时也不留下忙循环或等待线程。
+        shared.request_stop();
+        worker.join().unwrap();
+        drain.join().unwrap();
+        assert!(published.is_ok());
+        assert!(matches!(
+            acknowledgement.lock().unwrap().as_ref(),
+            Some(Ok(Ok(())))
+        ));
+        assert!(!interrupted_after_acknowledgement);
+        assert!(
+            matches!(produced, Ok(frames) if frames >= 12_000),
+            "decoder must continue beyond its bounded queue: {produced:?}"
+        );
+    }
+
+    #[test]
+    fn full_seek_command_wakes_consumer_on_every_publish_attempt() {
+        let shared = SharedAudio::new(
+            MixFormat::stereo_f32(48_000),
+            0.05,
+            8.0,
+            &DspSettings::default(),
+        );
+        let mut decoder = test_decoder();
+        let interrupt = decoder.interrupt_handle();
+        shared.bind_interrupt(decoder.decoder_interrupt());
+        let (sender, _receiver) = sync_channel(1);
+        assert!(sender.try_send(decoder::DecodeCommand::Stop).is_ok());
+        for _ in 0..2 {
+            let (reply, _replied) = sync_channel(1);
+            assert!(matches!(
+                publish_seek_command(
+                    &shared,
+                    &sender,
+                    decoder::DecodeCommand::Seek {
+                        position_secs: 0.0,
+                        generation: shared.current_decode_generation(),
+                        track_seq: None,
+                        reply,
+                    },
+                ),
+                Err(TrySendError::Full(_))
+            ));
+            assert!(!interrupt.load(Ordering::Acquire));
+            // 精确定位可能留下已解码的裁剪帧；越过这些帧后，消费者仍应退出包等待。
+            assert!((0..32).any(|_| decoder.decode_next_chunk().is_err()));
+            // 真正定位清除临时唤醒，下一次发布必须重新唤醒同一个消费者。
+            decoder.prepare_cancellable_seek(0.0, || false).unwrap();
+        }
+        assert!(!shared.should_stop_decoding());
+    }
 }

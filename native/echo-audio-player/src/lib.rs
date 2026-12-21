@@ -975,7 +975,7 @@ fn prepare_source_with_decoder(
     if source_open_cancelled(open_request_seq, &interrupt) {
         return Err(SOURCE_OPEN_CANCELLED.to_string());
     }
-    let decoder_interrupt = decoder.interrupt_handle();
+    let decoder_interrupt = decoder.decoder_interrupt();
     shared.bind_interrupt(decoder_interrupt);
 
     let (control_signal_tx, control_signal_rx) = sync_channel::<()>(CONTROL_SIGNAL_WAKE_CAPACITY);
@@ -1530,6 +1530,9 @@ pub(crate) fn activate_gapless_next_decoder(
             ),
         ),
     );
+    // 无过渡计划的接管同样必须重绑新读者，避免定位和停止仍发给已退役输入。
+    shared.bind_interrupt(next.decoder.decoder_interrupt());
+    shared.bind_secondary_interrupt(None);
     shared.set_source_sample_format(next.decoder.source_sample_format());
     shared.set_preferred_output_sample_format(next.preferred_output_sample_format);
     // Apply the target track's loudness before any predecoded samples cross the
@@ -2331,7 +2334,7 @@ impl Task for LoadFileTask {
                             session
                                 .shared
                                 .set_preferred_output_sample_format(preferred_output_sample_format);
-                            session.shared.bind_interrupt(decoder.interrupt_handle());
+                            session.shared.bind_interrupt(decoder.decoder_interrupt());
                             session.shared.set_track_seq(seq);
                             let (decode_thread, decode_commands) = decoder::spawn_decode_worker(
                                 decoder,
@@ -2706,7 +2709,7 @@ impl Task for PrepareNextSourceTask {
                     urls,
                     &config,
                     b_start,
-                    self.interrupt.reader_interrupt(),
+                    &self.interrupt,
                     self.normalization_gain_db,
                 ) {
                     Ok(aux) => Some(aux),
