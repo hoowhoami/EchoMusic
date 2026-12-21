@@ -347,6 +347,10 @@ impl SharedAudio {
         self.decode_failed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn lane_output_ended(&self) -> bool {
+        self.eof.load(Ordering::Acquire)
+    }
+
     pub(crate) fn buffered_output_samples(&self) -> usize {
         self.realtime_output.buffered_samples()
     }

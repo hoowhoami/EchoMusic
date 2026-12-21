@@ -535,8 +535,21 @@ pub(super) fn prepare_transition_aux(
         // 每个读者拥有独立 I/O 标志；整组取消仍通过准备请求的读者登记统一传播。
         // 后一路定位或回收不能把前一路的缓存解封装中断并锁存为已取消。
         let lane_interrupt = cancellation.reader_interrupt();
-        let mut data = open(&url, config, main.current_track_seq(), lane_interrupt)
-            .map_err(|e| format!("transition audio lane {} open failed: {e}", index + 1))?;
+        // 下一首分轨与下一首主轨一样属于后台准备，不能提前消耗首播的 8 秒预算。
+        let mut data = decoder::open_decoder_for_preparation(
+            url.url.clone(),
+            url.ordinal,
+            None,
+            lane_interrupt,
+            config.packet_cache_options_for_url(&url.url),
+            &config
+                .stream_options()
+                .for_sequence(main.current_track_seq()),
+        )
+        .map_err(|e| format!("transition audio lane {} open failed: {e}", index + 1))?;
+        if data.is_live() {
+            return Err("live inputs cannot be aligned to a file timeline".into());
+        }
         if position > 0. {
             data.prepare_cancellable_seek(position, || cancellation.is_cancelled())?;
             data.set_discard_before_secs(Some(position));
@@ -588,7 +601,48 @@ pub(super) fn prepare_transition_aux(
         worker.commands = Some(commands);
         aux.push(lane);
     }
+    wait_for_transition_aux(&aux, main, config, cancellation)?;
     Ok(aux)
+}
+
+/// 创建读者不等于可播放：两路必须实际产出 PCM，失败时整组拒绝，保留当前曲输出。
+fn wait_for_transition_aux(
+    aux: &[Auxiliary],
+    main: &SharedAudio,
+    config: &PlayerConfig,
+    cancellation: &PreparationCancellation,
+) -> Result<(), String> {
+    let preroll = (f64::from(main.mix_format.sample_rate)
+        * config.audio_buffer_secs.clamp(0.05, 0.1)) as usize
+        * main.mix_format.channels;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if cancellation.is_cancelled() {
+            return Err("next source preparation cancelled".into());
+        }
+        let mut ready = true;
+        for (index, lane) in aux.iter().enumerate() {
+            let buffered = lane.shared.buffered_output_samples();
+            if lane.shared.lane_decode_failed() {
+                return Err(format!("transition audio lane {} decode failed", index + 1));
+            }
+            if lane.shared.is_drained_for_output() {
+                return Err(format!(
+                    "transition audio lane {} ended before producing playable PCM",
+                    index + 1
+                ));
+            }
+            // 短分轨允许带着不足 preroll 的尾段接入，但空 EOF 绝不能认作就绪。
+            ready &= buffered >= preroll || (buffered > 0 && lane.shared.lane_output_ended());
+        }
+        if ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("transition audio lanes timed out before playable PCM".into());
+        }
+        thread::park_timeout(Duration::from_millis(2));
+    }
 }
 
 fn restart_auxiliary(
@@ -1067,6 +1121,137 @@ mod transition_lane_tests {
         assert!(main.lanes.get().is_none());
         assert_eq!(main.current_track_seq(), 71);
         destroy().unwrap();
+    }
+
+    fn transition_ready_fixture() -> (Arc<SharedAudio>, Vec<Auxiliary>) {
+        let make = || {
+            Arc::new(SharedAudio::new(
+                MixFormat::stereo_f32(48000),
+                0.2,
+                8.,
+                &DspSettings::default(),
+            ))
+        };
+        let main = make();
+        let aux = (0..2)
+            .map(|_| Auxiliary {
+                shared: make(),
+                filter: None,
+                decoder: Mutex::new(LaneDecoder {
+                    url: Default::default(),
+                    thread: None,
+                    commands: None,
+                }),
+            })
+            .collect();
+        (main, aux)
+    }
+
+    #[test]
+    fn transition_stems_reject_any_dead_lane_instead_of_claiming_ready() {
+        for failed in [false, true] {
+            for slots in [vec![0], vec![1], vec![0, 1]] {
+                let (main, aux) = transition_ready_fixture();
+                main.set_track_seq(71);
+                main.push_samples(&[0.1; 256]);
+                for (index, lane) in aux.iter().enumerate() {
+                    if slots.contains(&index) {
+                        if failed {
+                            lane.shared.mark_decode_failed();
+                        } else {
+                            lane.shared.mark_eof();
+                        }
+                    } else {
+                        lane.shared.push_samples(&vec![0.2; 9600]);
+                    }
+                }
+                let result = wait_for_transition_aux(
+                    &aux,
+                    &main,
+                    &PlayerConfig::default(),
+                    &PreparationCancellation::default(),
+                );
+                let message = result.unwrap_err();
+                assert!(message.contains(&format!("lane {}", slots[0] + 1)));
+                assert_eq!(main.current_track_seq(), 71);
+                assert_eq!(main.played_sample_count(), 0);
+                assert_eq!(main.buffered_output_samples(), 256);
+                assert!(main.lanes.get().is_none(), "失败分轨不能改变当前曲总线");
+            }
+        }
+    }
+
+    #[test]
+    fn transition_stems_wait_for_both_pcm_without_consuming_their_input() {
+        let (main, aux) = transition_ready_fixture();
+        let incoming = aux[1].shared.clone();
+        aux[0].shared.push_samples(&vec![0.; 4800]);
+        let producer = thread::spawn(move || {
+            thread::park_timeout(Duration::from_millis(20));
+            incoming.push_samples(&vec![0.2; 4800]);
+        });
+        wait_for_transition_aux(
+            &aux,
+            &main,
+            &PlayerConfig {
+                audio_buffer_secs: 0.05,
+                ..PlayerConfig::default()
+            },
+            &PreparationCancellation::default(),
+        )
+        .unwrap();
+        producer.join().unwrap();
+        for lane in &aux {
+            assert_eq!(lane.shared.buffered_output_samples(), 4800);
+            assert_eq!(lane.shared.lane_input_frame(), 0);
+        }
+    }
+
+    #[test]
+    fn transition_stems_allow_short_buffered_tails_but_cancel_empty_waits() {
+        let (main, aux) = transition_ready_fixture();
+        for lane in &aux {
+            lane.shared.push_samples(&[0.; 32]);
+            lane.shared.mark_eof();
+        }
+        let cancellation = PreparationCancellation::default();
+        wait_for_transition_aux(&aux, &main, &PlayerConfig::default(), &cancellation).unwrap();
+        let (main, aux) = transition_ready_fixture();
+        let cancellation = Arc::new(PreparationCancellation::default());
+        let pending = cancellation.clone();
+        let canceller = thread::spawn(move || {
+            thread::park_timeout(Duration::from_millis(20));
+            pending.cancel();
+        });
+        let started = Instant::now();
+        assert!(
+            wait_for_transition_aux(&aux, &main, &PlayerConfig::default(), &cancellation)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        canceller.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn transition_real_readers_reject_a_stem_ended_before_the_entry_point() {
+        let (main, _) = transition_ready_fixture();
+        let path = test_wav(44100);
+        let sources =
+            transition_lane_sources(&vec![path.to_string_lossy().into(); 2], None).unwrap();
+        let result = prepare_transition_aux(
+            &main,
+            sources,
+            &PlayerConfig::default(),
+            3.,
+            &PreparationCancellation::default(),
+            0.,
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(result
+            .err()
+            .unwrap()
+            .contains("ended before producing playable PCM"));
     }
 
     #[test]

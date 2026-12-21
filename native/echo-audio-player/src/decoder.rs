@@ -168,7 +168,13 @@ impl DecoderData {
             interrupt,
             packet_cache,
             &options,
-        );
+        )
+        .and_then(|decoder| {
+            if let Some(timing) = &timing {
+                timing.check_startup_budget()?;
+            }
+            Ok(decoder)
+        });
         match result {
             Ok(mut decoder) => {
                 if let Some(timing) = &timing {
@@ -452,6 +458,10 @@ impl DecoderData {
                 .map(|frame| decoded_chunk_from_frame(&frame))
                 .transpose()?;
             let Some(mut chunk) = chunk else {
+                // 底层网络失败可能被解封装器折叠成 EOF，首帧前预算耗尽仍必须报错。
+                if let Some(timing) = &self.input_timing {
+                    timing.check_startup_budget()?;
+                }
                 return Ok(None);
             };
             if chunk.frames > 0 {
@@ -1334,6 +1344,17 @@ fn decode_worker_loop(
                 data.publish_packet_cache_stats(&shared);
                 if !shared.is_decode_generation_current(generation) {
                     continue;
+                }
+                // 实际播放线程直接读取 reader，同样不能把首帧前网络超时认作正常结束。
+                if let Some(timing) = &data.input_timing {
+                    if let Err(error) = timing.check_startup_budget() {
+                        if data.interrupt.load(Ordering::Acquire) || shared.should_stop_decoding() {
+                            continue;
+                        }
+                        shared.mark_decode_failed();
+                        emit_decode_error(&shared, error);
+                        return None;
+                    }
                 }
                 // A transition armed for a cut point we never reached (track shorter than
                 // expected, trailing-silence trim beyond the real end): run it now as a
@@ -2284,6 +2305,39 @@ mod tests {
             pts_secs: Some(start),
             frames,
             data: DecodedAudioData::F32(vec![0.25; frames * 2]),
+        }
+    }
+
+    #[test]
+    fn exhausted_startup_budget_is_failure_in_both_chunk_and_worker_eof_paths() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for worker in [false, true] {
+            let mut data = source_switch_decoder();
+            while data.decode_next_chunk().unwrap().is_some() {}
+            // 模拟 FFmpeg 把启动网络错误折叠成 reader EOF，而尚未交付首帧。
+            data.input_timing = Some(crate::input_timing::InputTiming::new(None, Duration::ZERO));
+            if worker {
+                let shared = Arc::new(SharedAudio::new(
+                    crate::MixFormat::stereo_f32(48000),
+                    0.2,
+                    8.,
+                    &crate::DspSettings::default(),
+                ));
+                shared.set_secondary();
+                let (handle, _commands) =
+                    spawn_decode_worker(data, shared.clone(), shared.current_decode_generation())
+                        .unwrap();
+                assert!(handle.join().unwrap().is_none());
+                assert!(shared.lane_decode_failed());
+                assert!(!shared.has_decoded_eof(), "网络失败不能发布正常 EOF");
+            } else {
+                assert!(data
+                    .decode_next_chunk()
+                    .unwrap_err()
+                    .contains("budget exhausted"));
+            }
         }
     }
 

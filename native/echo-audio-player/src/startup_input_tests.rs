@@ -137,6 +137,48 @@ fn preparation_reader_skips_playback_startup_budget() {
 }
 
 #[test]
+fn startup_exhausted_budget_is_not_success_or_normal_eof() {
+    let timing = input_timing::InputTiming::new(None, Duration::ZERO);
+    assert!(timing.check_startup_budget().is_err());
+    timing.first_pcm();
+    assert!(timing.check_startup_budget().is_ok());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/empty-body.wav", listener.local_addr().unwrap());
+    let (stop, wait) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request);
+        let bytes = wav();
+        write!(
+            socket,
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+            bytes.len(), bytes.len() - 1, bytes.len()
+        ).unwrap();
+        // 完整 WAV 头可让 FFmpeg 完成探测，PCM 正文却一直没有到达。
+        socket.write_all(&bytes[..44]).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    });
+    let started = Instant::now();
+    let result = decoder::open_decoder(
+        url,
+        None,
+        None,
+        PacketCacheOptions::default(),
+        &stream::StreamOptions {
+            network_timeout: Duration::from_millis(100),
+            ..stream::StreamOptions::default()
+        },
+    )
+    .and_then(|mut data| data.decode_next_chunk());
+    let _ = stop.send(());
+    server.join().unwrap();
+    assert!(result.is_err(), "没有首帧的网络超时不能折叠成正常 EOF");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn startup_partial_header_stall_returns_network_failure_before_backoff() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/audio.wav", listener.local_addr().unwrap());
