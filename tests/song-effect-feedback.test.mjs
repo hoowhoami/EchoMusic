@@ -206,6 +206,10 @@ function refreshHarness(
       prepareGaplessNext() {
         preloads.push(settings.defaultAudioQuality);
       },
+      cancelStemMixPreparation() {},
+      prepareStemMix() {
+        assert.fail('普通音质/音效刷新不应附加分轨');
+      },
     },
     audioManager: { setVolume() {} },
     engine: { switchSource, applyTrackLoudness() {}, setPlaybackRate() {}, setVolume() {} },
@@ -659,106 +663,51 @@ test('an old track refresh cannot lock the new track quality controls', () => {
   assert.equal(state.currentAudioQualityOverride, '320');
 });
 
-test('伴唱三路混音刷新重载三路分轨并保留混音比例', async () => {
-  const calls = [];
-  const state = {
-    currentTrackId: '1',
-    playbackRequestSeq: 0,
-    currentAudioUrl: 'https://audio.test/old-original.flac',
-    currentPlaybackSource: { url: 'https://audio.test/old-original.flac' },
-    currentAudioCandidateSources: [],
-    currentAudioCandidateUrls: [],
-    currentAudioCandidateIndex: 0,
-    audioEffect: 'none',
-    currentResolvedAudioEffect: 'none',
-    currentAudioQualityOverride: null,
-    currentResolvedAudioQuality: '128',
-    nativeTrackSeq: 10,
-    currentTime: 20,
-    duration: 120,
-    stemMixStream: { trackId: '1' },
-  };
-  const { refresh } = refreshHarness(
-    async () => {
-      throw new Error('switchSource must not be used for stem mixing');
-    },
-    undefined,
-    {
-      state,
-      settingStore: { defaultAudioQuality: '128', stemMixingEnabled: true, stemBalance: -0.5 },
-      playbackManager: {
-        clearGaplessPreparedSource() {},
-        prepareGaplessNext() {},
-        shouldLoadStemMix: () => true,
-        resolveStemMixSources: async () => ({
-          original: {
-            url: 'https://audio.test/original.flac',
-            effect: 'none',
-            quality: 'flac',
-            loudness: null,
-            sourceKind: 'catalog',
-          },
-          vocal: {
-            url: 'https://audio.test/stems.mkv',
-            audioTrackId: 2,
-            effect: 'vocal',
-            quality: 'flac',
-            loudness: null,
-            sourceKind: 'catalog',
-          },
-          accompaniment: {
-            url: 'https://audio.test/stems.mkv',
-            audioTrackId: 1,
-            effect: 'accompaniment',
-            quality: 'flac',
-            loudness: null,
-            sourceKind: 'catalog',
-          },
-        }),
-      },
-      getResolvedPlaybackSources: (resolved) => [
-        { url: resolved.url, audioTrackId: resolved.audioTrackId ?? null },
-      ],
-      engine: {
-        duration: 120,
-        setLanes: async (sources, options) =>
-          calls.push([
-            'lanes',
-            sources.map((source) => [source.url, source.audioTrackId ?? null]),
-            options,
-          ]),
-        setSource: async () => {
-          throw new Error('single setSource must not be called');
-        },
-        play: async () => calls.push(['play']),
-        seek: (time) => calls.push(['seek', time]),
-        applyTrackLoudness: () => {},
-        setPlaybackRate: () => {},
-        setVolume: () => {},
-      },
-      beginPlaybackIntent: () => {},
-      beginNativeTrackLoad: () => {},
-      abortNativeTrackLoad: () => {},
-      completePlaybackIntent: () => {},
-      setEnginePlaybackStatus: () => {},
-      window: { setTimeout: () => 0 },
-    },
-  );
-  await refresh({ seamless: true });
-  assert.deepEqual(calls[0], [
-    'lanes',
-    [
-      ['https://audio.test/original.flac', null],
-      ['https://audio.test/stems.mkv', 2],
-      ['https://audio.test/stems.mkv', 1],
-    ],
-    { force: true, startPosition: 20, balance: -0.5, timeoutMs: 4000 },
+test('伴唱刷新先恢复原声再调用后台附加 helper，解析与附加挂起均不阻塞 ready', async () => {
+  const stems = deferred();
+  const attachment = deferred();
+  const h = fullRefreshHarness({
+    resolveStems: () => stems.promise,
+    prepareStemMix: () => attachment.promise,
+  });
+  let finished = false;
+  const refresh = h.refresh({ seamless: true }).then(() => (finished = true));
+  await flushRefresh();
+  assert.equal(finished, true, 'refresh 不能等待分轨解析或附加');
+  await refresh;
+  assert.deepEqual(h.calls, [
+    ['source', { url: 'new' }, { force: true, startPosition: 20 }],
+    ['play'],
   ]);
-  assert.deepEqual(calls.slice(1), [['play']]);
-  assert.equal(state.currentTime, 20);
-  assert.equal(state.stemMixStream?.trackId, '1');
-  assert.equal(state.currentResolvedAudioEffect, 'none');
-  assert.equal(state.currentAudioUrl, 'https://audio.test/original.flac');
+  assert.deepEqual(h.order, [
+    'cancel-stems',
+    'resolve-stems',
+    'resolve-original',
+    'source',
+    'play',
+    'prepare-stems',
+  ]);
+  assert.deepEqual(h.resolutions[0], { forceReload: true, reuseRelateGoods: true, effect: 'none' });
+  assert.equal(h.stemRequests.length, 1);
+  assert.deepEqual(h.stemRequests[0].options, { reuseRelateGoods: true });
+  assert.equal(h.preparations.length, 1);
+  assert.equal(h.preparations[0].track, h.track);
+  assert.equal(h.preparations[0].seq, 1);
+  assert.equal(h.preparations[0].ready, true);
+  assert.equal(h.state.playbackIntent.phase, 'ready');
+  assert.equal(h.state.enginePlayback.status, 'playing');
+  assert.equal(h.state.audioSourceRefreshRequestSeq, null);
+  assert.equal(h.state.currentTime, 20);
+  assert.equal(h.state.stemMixStream, null, '只有真实 helper 附加成功后才能标记');
+  stems.resolve({
+    vocal: { url: 'stems.mkv', audioTrackId: 2 },
+    accompaniment: { url: 'stems.mkv', audioTrackId: 1 },
+  });
+  assert.deepEqual(await h.preparations[0].prepared, await stems.promise);
+  attachment.resolve(true);
+  await flushRefresh();
+  assert.equal(h.calls.length, 2, '后台任务结束也不能重载或 seek 主轨');
+  assert.deepEqual(h.notices, []);
 });
 
 const stateMachine = { exports: {} };
@@ -786,6 +735,10 @@ const flushRefresh = async () => {
 // 使用真实播放状态机，加载和定位由可控 promise 模拟，避免依赖原生或真实网络。
 function fullRefreshHarness(options = {}) {
   const calls = [];
+  const order = [];
+  const resolutions = [];
+  const stemRequests = [];
+  const preparations = [];
   const timers = [];
   const track = { id: '1', duration: options.trackDuration ?? 120, audioUrl: 'old' };
   const state = {
@@ -808,11 +761,11 @@ function fullRefreshHarness(options = {}) {
   const original = { url: 'new', effect: 'none', quality: 'flac' };
   const engine = {
     duration: options.actualDuration ?? 120,
-    async setLanes(sources, loadOptions) {
-      calls.push(['lanes', sources, loadOptions]);
-      await options.loadLanes?.(sources, loadOptions);
+    async setLanes() {
+      assert.fail('刷新不能用 setLanes 替换主轨');
     },
     async setSource(source, loadOptions) {
+      order.push('source');
       calls.push(['source', source, loadOptions]);
       await options.loadSource?.(source, loadOptions);
     },
@@ -821,6 +774,7 @@ function fullRefreshHarness(options = {}) {
       await options.seek?.(time);
     },
     async play() {
+      order.push('play');
       calls.push(['play']);
     },
     switchSource() {
@@ -830,51 +784,94 @@ function fullRefreshHarness(options = {}) {
     setPlaybackRate() {},
     setVolume() {},
   };
-  const h = refreshHarness(engine.switchSource, async () => original, {
-    state,
-    engine,
-    ...stateMachine.exports,
-    findTrackById: () => track,
-    settingStore: { defaultAudioQuality: '128', stemBalance: -0.5 },
-    getResolvedPlaybackSources: (resolved) =>
-      options.missingLaneSource && resolved.effect === 'vocal' ? [] : [{ url: resolved.url }],
-    playbackManager: {
-      clearGaplessPreparedSource() {},
-      prepareGaplessNext() {},
-      shouldLoadStemMix: () => options.stem !== false,
-      resolveStemMixSources: async () => ({
-        original,
-        vocal: options.missingStem ? null : { url: 'vocal', effect: 'vocal' },
-        accompaniment: { url: 'accompaniment', effect: 'accompaniment' },
-      }),
+  const optionsForStems = () =>
+    options.resolveStems?.(track) ??
+    Promise.resolve({
+      vocal: { url: 'vocal', effect: 'vocal' },
+      accompaniment: { url: 'accompaniment', effect: 'accompaniment' },
+    });
+  const h = refreshHarness(
+    engine.switchSource,
+    async (_track, resolveOptions) => {
+      order.push('resolve-original');
+      resolutions.push(resolveOptions);
+      return original;
     },
-    window: {
-      setTimeout(callback, delay) {
-        if (delay === 50) {
-          queueMicrotask(() => {
-            options.onDurationWait?.(engine);
-            callback();
+    {
+      state,
+      engine,
+      ...stateMachine.exports,
+      findTrackById: () => track,
+      settingStore: {
+        defaultAudioQuality: '128',
+        stemMixingEnabled: options.stem !== false,
+        stemBalance: -0.5,
+      },
+      getResolvedPlaybackSources: (resolved) => [{ url: resolved.url }],
+      playbackManager: {
+        clearGaplessPreparedSource() {},
+        prepareGaplessNext() {},
+        cancelStemMixPreparation() {
+          order.push('cancel-stems');
+        },
+        shouldLoadStemMix: () => options.stem !== false,
+        resolveStemTracksCached(track, options) {
+          order.push('resolve-stems');
+          stemRequests.push({ track, options });
+          return optionsForStems();
+        },
+        prepareStemMix(track, seq, prepared) {
+          order.push('prepare-stems');
+          preparations.push({
+            track,
+            seq,
+            prepared,
+            ready: state.playbackIntent.phase === 'ready',
           });
-        } else timers.push(callback);
-        return 0;
+          return options.prepareStemMix?.(track, seq, prepared) ?? Promise.resolve(false);
+        },
+        resolveStemMixSources() {
+          assert.fail('刷新不能等待原声与分轨组合解析');
+        },
+      },
+      window: {
+        setTimeout(callback, delay) {
+          if (delay === 50) {
+            queueMicrotask(() => {
+              options.onDurationWait?.(engine);
+              callback();
+            });
+          } else timers.push(callback);
+          return 0;
+        },
       },
     },
-  });
-  return { ...h, state, engine, track, calls, timers };
+  );
+  return {
+    ...h,
+    state,
+    engine,
+    track,
+    calls,
+    timers,
+    order,
+    resolutions,
+    stemRequests,
+    preparations,
+  };
 }
 
 for (const stem of [true, false]) {
-  test(`${stem ? '三路' : '单路'}完整刷新在加载时恢复位置，不独立 seek 或提前 play`, async () => {
+  test(`${stem ? '伴唱' : '单路'}完整刷新在原声加载时恢复位置，不独立 seek 或提前 play`, async () => {
     const load = deferred();
     const h = fullRefreshHarness({
       stem,
-      loadLanes: () => load.promise,
       loadSource: () => load.promise,
     });
     const pending = h.refresh({ seamless: stem });
     await flushRefresh();
     assert.equal(h.calls.length, 1);
-    assert.equal(h.calls[0][0], stem ? 'lanes' : 'source');
+    assert.equal(h.calls[0][0], 'source');
     assert.equal(h.calls[0][2].startPosition, 20);
     assert.equal(h.state.currentTime, 20);
     assert.equal(h.state.currentTimeUpdatedAt, 100);
@@ -884,7 +881,7 @@ for (const stem of [true, false]) {
     await pending;
     assert.deepEqual(
       h.calls.map(([name]) => name),
-      [stem ? 'lanes' : 'source', 'play'],
+      ['source', 'play'],
     );
     assert.equal(h.state.currentTime, 20);
     assert.equal(h.state.playbackIntent.phase, 'ready');
@@ -893,38 +890,35 @@ for (const stem of [true, false]) {
   });
 }
 
-test('三路定位加载失败后单路 fallback 仍携带恢复位置，完成前不播放', async () => {
-  const load = deferred();
-  const h = fullRefreshHarness({
-    loadLanes: async () => {
-      throw new Error('三路定位失败');
-    },
-    loadSource: () => load.promise,
-  });
-  const pending = h.refresh({ seamless: true });
+test('后台附加 helper 返回失败也不触发原声 fallback 或播放错误', async () => {
+  const attachment = deferred();
+  const h = fullRefreshHarness({ prepareStemMix: () => attachment.promise });
+  await h.refresh({ seamless: true });
+  assert.deepEqual(
+    h.calls.map(([name]) => name),
+    ['source', 'play'],
+  );
+  assert.deepEqual(h.calls[0][2], { force: true, startPosition: 20 });
+  assert.equal(h.preparations.length, 1);
+  attachment.resolve(false);
   await flushRefresh();
   assert.deepEqual(
     h.calls.map(([name]) => name),
-    ['lanes', 'source'],
+    ['source', 'play'],
   );
-  assert.equal(h.calls[0][2].startPosition, 20);
-  assert.deepEqual(h.calls[1][2], { force: true, startPosition: 20 });
   assert.equal(h.state.currentTime, 20);
-  assert.equal(h.state.currentTimeUpdatedAt, 100);
-  assert.equal(h.state.playbackIntent.phase, 'loading');
-  load.resolve();
-  await pending;
-  assert.deepEqual(
-    h.calls.map(([name]) => name),
-    ['lanes', 'source', 'play'],
-  );
   assert.equal(h.state.stemMixStream, null);
-  assert.deepEqual(h.notices, ['stem-mix-unavailable']);
+  assert.equal(h.state.playbackIntent.phase, 'ready');
+  assert.equal(h.state.enginePlayback.status, 'playing');
+  assert.deepEqual(h.notices, []);
 });
 
-for (const fallback of [{ missingStem: true }, { missingLaneSource: true }]) {
-  test(`分轨${fallback.missingStem ? '未解析成功' : '候选源缺失'}的单路 fallback 携带恢复位置`, async () => {
-    const h = fullRefreshHarness(fallback);
+for (const stems of [
+  { vocal: null, accompaniment: null },
+  { vocal: { url: '' }, accompaniment: { url: 'accompaniment' } },
+]) {
+  test(`分轨${stems.vocal ? '候选源缺失' : '未解析成功'}仍先原声起播，再交由 helper 处理`, async () => {
+    const h = fullRefreshHarness({ resolveStems: () => Promise.resolve(stems) });
     await h.refresh({ seamless: true });
     assert.deepEqual(
       h.calls.map(([name]) => name),
@@ -933,20 +927,22 @@ for (const fallback of [{ missingStem: true }, { missingLaneSource: true }]) {
     assert.deepEqual(h.calls[0][2], { force: true, startPosition: 20 });
     assert.equal(h.state.currentTime, 20);
     assert.equal(h.state.stemMixStream, null);
+    assert.equal(h.preparations.length, 1);
+    assert.deepEqual(await h.preparations[0].prepared, stems);
   });
 }
 
 for (const stem of [true, false]) {
-  test(`${stem ? '三路及 fallback' : '单路'}恢复位置加载错误不播放且反馈原始错误`, async () => {
+  test(`${stem ? '伴唱原声' : '单路'}恢复位置加载错误不播放且反馈原始错误`, async () => {
     const failure = new Error('恢复位置加载失败');
     const fail = async () => {
       throw failure;
     };
-    const h = fullRefreshHarness({ stem, loadLanes: fail, loadSource: fail });
+    const h = fullRefreshHarness({ stem, loadSource: fail });
     await h.refresh({ seamless: false });
     assert.deepEqual(
       h.calls.map(([name]) => name),
-      stem ? ['lanes', 'source'] : ['source'],
+      ['source'],
     );
     assert.equal(h.state.currentTime, 20);
     assert.equal(h.state.currentTimeUpdatedAt, 100);
@@ -963,7 +959,7 @@ for (const stem of [true, false]) {
 for (const duration of [120, 0]) {
   test(`已知${duration ? '播放' : '曲目'}时长近尾使用零起点，加载期间保持 UI 位置`, async () => {
     const load = deferred();
-    const h = fullRefreshHarness({ duration, previousTime: 119.5, loadLanes: () => load.promise });
+    const h = fullRefreshHarness({ duration, previousTime: 119.5, loadSource: () => load.promise });
     const pending = h.refresh({ seamless: false });
     await flushRefresh();
     assert.equal(h.calls[0][2].startPosition, 0);
@@ -973,7 +969,7 @@ for (const duration of [120, 0]) {
     assert.equal(h.state.currentTime, 0);
     assert.deepEqual(
       h.calls.map(([name]) => name),
-      ['lanes', 'play'],
+      ['source', 'play'],
     );
   });
 }
@@ -984,7 +980,7 @@ test('距末尾超过半秒仍直接恢复，暂停刷新不会自动播放', as
   assert.equal(h.calls[0][2].startPosition, 119.49);
   assert.deepEqual(
     h.calls.map(([name]) => name),
-    ['lanes'],
+    ['source'],
   );
   assert.equal(h.state.currentTime, 119.49);
   assert.equal(h.state.enginePlayback.status, 'paused');
@@ -1004,7 +1000,7 @@ test('未知曲目时长仍携带恢复位置，真实时长迟到不产生第�
     assert.equal(h.calls[0][2].startPosition, 20);
     assert.deepEqual(
       h.calls.map(([name]) => name),
-      ['lanes', 'play'],
+      ['source', 'play'],
     );
     assert.equal(h.state.currentTime, 20);
   }
@@ -1076,7 +1072,7 @@ test('越界纠正 seek reject 被捕获，不播放且反馈定位错误', asyn
   await h.refresh({ seamless: false });
   assert.deepEqual(
     h.calls.map(([name]) => name),
-    ['lanes', 'seek'],
+    ['source', 'seek'],
   );
   assert.equal(h.state.currentTime, 20);
   assert.equal(h.state.currentResolvedAudioQuality, '128');
@@ -1121,16 +1117,16 @@ for (const outcome of ['resolve', 'reject']) {
       assert.deepEqual(h.notices, []);
       assert.deepEqual(
         h.calls.map(([name]) => name),
-        ['lanes', 'seek'],
+        ['source', 'seek'],
       );
     });
   }
 }
 
 for (const outcome of ['resolve', 'reject']) {
-  test(`三路加载 ${outcome} 时请求已被替换，不 fallback 或播放`, async () => {
+  test(`伴唱原声加载 ${outcome} 时请求已被替换，不附加或播放`, async () => {
     const load = deferred();
-    const h = fullRefreshHarness({ loadLanes: () => load.promise });
+    const h = fullRefreshHarness({ loadSource: () => load.promise });
     const pending = h.refresh({ seamless: false });
     await flushRefresh();
     h.state.playbackRequestSeq++;
@@ -1146,7 +1142,7 @@ for (const outcome of ['resolve', 'reject']) {
     assert.equal(h.state.currentTime, snapshot.currentTime);
     assert.deepEqual(
       h.calls.map(([name]) => name),
-      ['lanes'],
+      ['source'],
     );
     assert.deepEqual(h.notices, []);
   });
@@ -1165,8 +1161,12 @@ function stemToggleHarness(overrides = {}) {
   const state = {
     currentTrackId: '1',
     currentAudioUrl: 'https://audio.test/a.flac',
+    currentPlaylist: [{ id: '1', hash: 'hash' }],
+    currentTime: 41,
+    nativeTrackSeq: 10,
     audioEffect: 'none',
     currentResolvedAudioEffect: 'none',
+    currentResolvedSourceKind: 'catalog',
     stemMixStream: { trackId: '1' },
     nativeSeekActive: false,
     seekTargetTime: null,
@@ -1184,6 +1184,17 @@ function stemToggleHarness(overrides = {}) {
     ...overrides.engine,
   };
   let refreshes = 0;
+  let cancellations = 0;
+  const preparations = [];
+  const playbackManager = {
+    cancelStemMixPreparation() {
+      cancellations++;
+    },
+    prepareStemMix(track) {
+      preparations.push(track);
+      return overrides.prepareStemMix?.(track) ?? Promise.resolve(true);
+    },
+  };
   const api = new Function(
     'state',
     'settingStore',
@@ -1191,6 +1202,9 @@ function stemToggleHarness(overrides = {}) {
     'refreshCurrentTrack',
     'getPlaybackIsLoading',
     'logger',
+    'playbackManager',
+    'findTrackById',
+    'playlistStore',
     `${code}; return { setStemMixingEnabled, setStemBalance, previewStemBalance };`,
   )(
     state,
@@ -1199,10 +1213,21 @@ function stemToggleHarness(overrides = {}) {
     async () => {
       refreshes++;
     },
-    () => false,
+    () => Boolean(overrides.loading),
     { info() {}, warn() {}, error() {} },
+    playbackManager,
+    (id, list) => list.find((track) => String(track.id) === String(id)),
+    {},
   );
-  return { api, state, settings, calls, refreshes: () => refreshes };
+  return {
+    api,
+    state,
+    settings,
+    calls,
+    preparations,
+    refreshes: () => refreshes,
+    cancellations: () => cancellations,
+  };
 }
 
 test('关闭伴唱混音不重载音频只切回原声，本歌内重新开启也无需加载', async () => {
@@ -1212,6 +1237,8 @@ test('关闭伴唱混音不重载音频只切回原声，本歌内重新开启�
   assert.equal(h.settings.stemMixingEnabled, false);
   assert.equal(h.refreshes(), 0);
   assert.deepEqual(h.calls, [['balance', 0]]);
+  assert.equal(h.cancellations(), 1);
+  assert.equal(h.preparations.length, 0);
   assert.equal(h.state.stemMixStream?.trackId, '1');
 
   h.api.setStemMixingEnabled(true);
@@ -1222,20 +1249,63 @@ test('关闭伴唱混音不重载音频只切回原声，本歌内重新开启�
   assert.equal(h.state.stemMixStream?.trackId, '1');
 });
 
-test('下一首没有三路会话时开启伴唱混音才加载分轨；无会话时关闭不触发重载', async () => {
+test('已有原声无三路会话时开启伴唱直接后台附加；关闭取消准备且不重载', async () => {
+  const attachment = deferred();
   const enable = stemToggleHarness({
     state: { stemMixStream: null },
     settings: { stemMixingEnabled: false },
+    prepareStemMix: () => attachment.promise,
   });
   enable.api.setStemMixingEnabled(true);
   await flushStemToggle();
-  assert.equal(enable.refreshes(), 1);
+  assert.equal(enable.refreshes(), 0);
+  assert.deepEqual(enable.preparations, [{ id: '1', hash: 'hash' }]);
   assert.equal(enable.calls.length, 0);
+  assert.equal(enable.state.currentTime, 41);
+  assert.equal(enable.state.nativeTrackSeq, 10);
+  assert.equal(enable.state.stemMixStream, null);
+  enable.api.setStemMixingEnabled(true);
+  assert.equal(enable.preparations.length, 1);
+  enable.api.setStemMixingEnabled(false);
+  assert.equal(enable.cancellations(), 1);
+  assert.equal(enable.refreshes(), 0);
+  attachment.resolve(false);
 
   const disable = stemToggleHarness({ state: { stemMixStream: null } });
   disable.api.setStemMixingEnabled(false);
   await flushStemToggle();
   assert.equal(disable.settings.stemMixingEnabled, false);
   assert.equal(disable.refreshes(), 0);
-  assert.equal(disable.calls.length, 0);
+  assert.deepEqual(disable.calls, [['balance', 0]]);
+  assert.equal(disable.cancellations(), 1);
 });
+
+for (const effect of ['vocal', 'accompaniment']) {
+  test(`已有 ${effect} 音效时开启伴唱仍完整刷新，不误认成原声直附加`, async () => {
+    const h = stemToggleHarness({
+      state: { stemMixStream: null, audioEffect: effect, currentResolvedAudioEffect: effect },
+      settings: { stemMixingEnabled: false },
+    });
+    h.api.setStemMixingEnabled(true);
+    await flushStemToggle();
+    assert.equal(h.state.audioEffect, 'none');
+    assert.equal(h.refreshes(), 1);
+    assert.equal(h.preparations.length, 0);
+    assert.equal(h.state.currentTime, 41);
+  });
+}
+
+for (const pending of [{ nativeSeekActive: true }, { seekTargetTime: 50 }, { loading: true }]) {
+  test(`开启伴唱遇到 ${Object.keys(pending)[0]} 时只排队刷新，不提前附加`, async () => {
+    const h = stemToggleHarness({
+      state: { stemMixStream: null, ...pending },
+      loading: pending.loading,
+      settings: { stemMixingEnabled: false },
+    });
+    h.api.setStemMixingEnabled(true);
+    await flushStemToggle();
+    assert.equal(h.state.pendingSettingRefresh, true);
+    assert.equal(h.preparations.length, 0);
+    assert.equal(h.refreshes(), 0);
+  });
+}

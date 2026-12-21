@@ -329,6 +329,14 @@ interface PlayerAddon {
   registerEventHandler(callback: (err: Error | null, event: PlayerAddonEvent) => void): void;
   loadFile(url: string, seq?: number, startPosition?: number): Promise<void>;
   loadLanes(urls: string[], seq: number, startPosition?: number, tracks?: number[]): Promise<void>;
+  /** 旧原生模块缺少附加接口时由调用方保留原声，不允许回退重载。 */
+  attachLanes?(
+    urls: string[],
+    sequence: number,
+    tracks?: number[],
+    balance?: number,
+  ): Promise<boolean>;
+  cancelLaneAttachment?(sequence?: number): void;
   setStemBalance(position: number): void;
   replaceLane(slot: number, url: string, seq: number): Promise<void>;
   getLaneState(slot: number): AudioLaneState | null;
@@ -470,6 +478,14 @@ export class PlayerController extends EventEmitter {
   private sourceRequestSeq = 0;
   private sourceSwitchSeq = 0;
   private activeLanes: string[] = [];
+  /** 对象身份是独立附加令牌，不占用主轨的请求序号或命令队列。 */
+  private laneAttachment: {
+    requestId: number;
+    nativeTrackSeq: number;
+    addon: PlayerAddon;
+    started: boolean;
+    balance?: number;
+  } | null = null;
   private activeTrackSeq = 0;
   private activeGeneration = 0;
   private seekSeq = 0;
@@ -601,6 +617,7 @@ export class PlayerController extends EventEmitter {
   }
 
   destroy(): void {
+    this.cancelLaneAttachment();
     ++this.sourceRequestSeq;
     this.pendingLoadSeq = ++this.loadSeq;
     this.addon?.destroy();
@@ -613,6 +630,7 @@ export class PlayerController extends EventEmitter {
   }
 
   beginSourceChange(): number {
+    this.cancelLaneAttachment();
     const requestId = ++this.sourceRequestSeq;
     // Reserve an event barrier before URL resolution starts in the renderer.
     this.pendingLoadSeq = ++this.loadSeq;
@@ -638,7 +656,105 @@ export class PlayerController extends EventEmitter {
 
   setStemBalance(position: number) {
     if (!Number.isFinite(position) || Math.abs(position) > 1) throw new Error('伴唱平衡位置无效');
+    if (this.laneAttachment) this.laneAttachment.balance = position;
     this.getAddonOrThrow().setStemBalance(position);
+  }
+
+  /** 在已加载原声上附加两路分轨；失败不触碰主轨、时长或播放事件。 */
+  async attachLanes(
+    urls: string[],
+    requestId = this.sourceRequestSeq,
+    options?: AudioLaneOptions,
+  ): Promise<boolean> {
+    if (
+      !Array.isArray(urls) ||
+      urls.length !== 2 ||
+      urls.some((url) => typeof url !== 'string' || !url.trim())
+    )
+      throw new Error('附加需要人声和伴奏两路音源');
+    const tracks = options?.trackIds;
+    if (
+      tracks !== undefined &&
+      (!Array.isArray(tracks) ||
+        tracks.length !== 2 ||
+        tracks.some((id) => !Number.isInteger(id) || id < 0 || id > 256))
+    )
+      throw new Error('音源与音轨编号不匹配');
+    if (
+      options?.balance !== undefined &&
+      (!Number.isFinite(options.balance) || Math.abs(options.balance) > 1)
+    )
+      throw new Error('伴唱平衡位置无效');
+    const addon = this.getAddonOrThrow();
+    const nativeTrackSeq = this.activeTrackSeq;
+    const originalUrl = this.state.path;
+    if (
+      requestId !== this.sourceRequestSeq ||
+      this.pendingLoadSeq !== null ||
+      nativeTrackSeq <= 0 ||
+      this.state.idle ||
+      !originalUrl
+    )
+      return false;
+    if (!addon.attachLanes || !addon.cancelLaneAttachment)
+      throw new Error('当前播放器不支持后台附加分轨，请保留原声播放');
+    this.cancelLaneAttachment(requestId);
+    const attachment = {
+      requestId,
+      nativeTrackSeq,
+      addon,
+      started: false,
+      balance: options?.balance,
+    };
+    this.laneAttachment = attachment;
+    const seekSeq = this.seekSeq;
+    const switchSeq = this.sourceSwitchSeq;
+    const auxUrls = [...urls];
+    const trackIds = tracks ? [...tracks] : undefined;
+    const lanes = [originalUrl, ...auxUrls];
+    const isCurrent = () =>
+      this.laneAttachment === attachment &&
+      addon === this.addon &&
+      requestId === this.sourceRequestSeq &&
+      nativeTrackSeq === this.activeTrackSeq &&
+      originalUrl === this.state.path &&
+      this.pendingLoadSeq === null &&
+      seekSeq === this.seekSeq &&
+      switchSeq === this.sourceSwitchSeq;
+    try {
+      if (!isCurrent()) return false;
+      // 代理配置属于整个原生传输，必须连同正在播放的原声检查，且保留同地址分轨。
+      const proxies = await this.laneProxies(lanes);
+      if (!isCurrent()) return false;
+      this.syncNativeDohUrls(addon);
+      addon.setHttpProxies(proxies);
+      attachment.started = true;
+      // 初始比例由原生附加成功时应用；准备期间不能先调用 balance 把原声静音。
+      const attached = await addon.attachLanes(
+        auxUrls,
+        nativeTrackSeq,
+        trackIds,
+        attachment.balance,
+      );
+      if (!isCurrent() || attached !== true) return false;
+      this.activeLanes = lanes;
+      return true;
+    } catch (error) {
+      if (!isCurrent()) return false;
+      throw error;
+    } finally {
+      if (this.laneAttachment === attachment) this.laneAttachment = null;
+    }
+  }
+
+  /** 即时取消独立附加；旧渲染请求绝不能取消新歌曲，原生参数使用捕获的主轨 seq。 */
+  cancelLaneAttachment(requestId = this.sourceRequestSeq): void {
+    if (requestId !== this.sourceRequestSeq) return;
+    const attachment = this.laneAttachment;
+    if (!attachment || attachment.requestId !== requestId) return;
+    this.laneAttachment = null;
+    if (attachment.started && attachment.addon === this.addon)
+      attachment.addon.cancelLaneAttachment?.(attachment.nativeTrackSeq);
   }
 
   async loadLanes(
@@ -755,6 +871,7 @@ export class PlayerController extends EventEmitter {
     url: string,
     trackId?: number | null,
   ): Promise<[number, number, number] | null> {
+    this.cancelLaneAttachment();
     // A quality switch keeps the same song/timeline. Changing its event identity
     // makes ticks disappear if the renderer supersedes the refresh before its ack.
     const seq = this.activeTrackSeq || ++this.loadSeq;
@@ -875,6 +992,7 @@ export class PlayerController extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    this.cancelLaneAttachment();
     ++this.sourceRequestSeq;
     this.pendingLoadSeq = ++this.loadSeq;
     this.activeLanes = [];
@@ -882,6 +1000,7 @@ export class PlayerController extends EventEmitter {
   }
 
   async seek(time: number): Promise<void> {
+    this.cancelLaneAttachment();
     const seq = ++this.seekSeq;
     try {
       // SeekTask has its own latest-request sequence and cancellation checkpoints.
@@ -1194,7 +1313,15 @@ export class PlayerController extends EventEmitter {
   private handleAddonEvent(event: PlayerAddonEvent): void {
     this.observeNativeEventDelivery(event);
     if (!this.shouldAcceptAddonEvent(event)) return;
+    const previousTrackSeq = this.activeTrackSeq;
+    const previousGeneration = this.activeGeneration;
     this.rememberAcceptedAddonEventContext(event);
+    // 自动过渡/原生 seek 也能绕过 JS 命令入口；取消仍指向旧附加捕获的 seq。
+    if (
+      previousTrackSeq !== this.activeTrackSeq ||
+      (previousGeneration > 0 && previousGeneration !== this.activeGeneration)
+    )
+      this.cancelLaneAttachment();
 
     switch (event.event) {
       case 'time-update':
@@ -1208,6 +1335,7 @@ export class PlayerController extends EventEmitter {
         }
         break;
       case 'seek':
+        this.cancelLaneAttachment();
         this.emit('seek-state-change', {
           active: true,
           time: event.time,
@@ -1255,6 +1383,8 @@ export class PlayerController extends EventEmitter {
         }
         break;
       case 'file-loaded':
+        // 原生自动过渡的原声地址用于后续附加的整组代理校验，不能沿用上一首。
+        if (typeof event.path === 'string' && event.path.trim()) this.state.path = event.path;
         this.emit('seek-state-change', {
           active: false,
           trackSeq: event.trackSeq,

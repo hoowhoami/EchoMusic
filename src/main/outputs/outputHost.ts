@@ -453,7 +453,7 @@ export class OutputHost {
   }
 
   /** 只校验当前路由，立即取消旧解码；不等待装载或连接队列。 */
-  beginLocalSourceChange(task: () => number): number {
+  beginLocalSourceChange<T>(task: () => T): T {
     this.assertLocalPlayback();
     return task();
   }

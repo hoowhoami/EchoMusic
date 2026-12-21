@@ -992,6 +992,13 @@ export interface IElectronAPI {
       startPosition?: number,
       options?: AudioLaneOptions,
     ) => Promise<{ seq: number; duration: number } | null>;
+    /** 仅附加两路分轨；旧 bridge 可能没有接口，调用方必须保留原声降级。 */
+    attachLanes?: (
+      urls: string[],
+      requestId?: number,
+      options?: AudioLaneOptions,
+    ) => Promise<boolean>;
+    cancelLaneAttachment?: (requestId?: number) => Promise<void>;
     replaceLane: (slot: number, url: string) => Promise<void>;
     setStemBalance: (position: number) => Promise<void>;
     setLaneVolume: (slot: number, volume: number) => Promise<void>;

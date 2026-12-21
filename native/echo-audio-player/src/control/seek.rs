@@ -516,6 +516,7 @@ pub fn seek(time: f64) -> AsyncTask<SeekTask> {
     if RUNTIME_READY.load(Ordering::Acquire) {
         let _ = call_core_command("prioritize-user-seek", move |runtime| {
             if is_latest_seek_request_seq(request_seq) {
+                runtime.cancel_pending_lane_attachment();
                 runtime.cancel_pending_gapless_prepare();
                 retire_prepared_next_background(runtime.prepared_next.take(), "seek-request");
                 runtime.armed_transition_request = None;

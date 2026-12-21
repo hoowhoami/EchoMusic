@@ -81,6 +81,320 @@ pub fn load_lanes(
     }))
 }
 
+/// 每次请求独立分配 token。cancelled 不交给 reader，seek 不能将其复活。
+pub(crate) struct LaneAttachmentRequest {
+    sequence: u64,
+    main: Arc<SharedAudio>,
+    generation: u64,
+    cancelled: AtomicBool,
+    interrupts: Mutex<Vec<Arc<AtomicBool>>>,
+}
+
+impl LaneAttachmentRequest {
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        for io in self
+            .interrupts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            io.store(true, Ordering::Release);
+        }
+    }
+
+    fn valid(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && self.main.current_track_seq() == self.sequence
+            && self.main.is_decode_generation_current(self.generation)
+            && !self.main.should_stop_decoding()
+    }
+
+    fn current(&self, runtime: &PlayerRuntime) -> bool {
+        self.valid()
+            && runtime
+                .session
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.shared, &self.main))
+            && runtime
+                .lane_attachment
+                .as_ref()
+                .is_some_and(|r| std::ptr::eq(r.as_ref(), self))
+    }
+}
+
+/// 确认请求正是当前已驻留的两条分轨。关闭/重新开启或迟到确认不能要求重载主轨。
+fn matches_attached_sources(main: &SharedAudio, sources: &[LaneSource]) -> bool {
+    let lanes = main.auxiliaries();
+    lanes.len() == sources.len()
+        && lanes.iter().zip(sources).all(|(lane, source)| {
+            let decoder = lane.decoder.lock().unwrap_or_else(|e| e.into_inner());
+            decoder.url.url == source.url && decoder.url.ordinal == source.ordinal
+        })
+}
+
+pub struct AttachLanesTask {
+    sources: Result<Vec<LaneSource>, String>,
+    request: Option<Arc<LaneAttachmentRequest>>,
+    config: PlayerConfig,
+    balance: Option<f64>,
+}
+
+/// 不改变主队列、generation、设备或播放意图；失败/过期均解析为 false。
+#[napi(ts_return_type = "Promise<boolean>")]
+pub fn attach_lanes(
+    urls: Vec<String>,
+    sequence: f64,
+    tracks: Option<Vec<u32>>,
+    balance: Option<f64>,
+) -> AsyncTask<AttachLanesTask> {
+    let sources = transition_lane_sources(&urls, tracks.as_deref()).and_then(|sources| {
+        if sources.len() != 2
+            || !sequence.is_finite()
+            || sequence < 0.
+            || balance.is_some_and(|b| !(-1.0..=1.0).contains(&b))
+        {
+            return Err("invalid lane attachment".into());
+        }
+        Ok(sources)
+    });
+    let expected_sources = sources.as_ref().ok().cloned().unwrap_or_default();
+    let registration = if sources.is_ok() && !output::airplay_tap::is_enabled() {
+        call_core_command("begin-lane-attachment", move |runtime| {
+            let main = runtime
+                .session
+                .as_ref()
+                .map(|s| s.shared.clone())
+                .filter(|s| {
+                    s.current_track_seq() == sequence as u64
+                        && !s.lane_transition_active()
+                        && (s.lanes.get().is_none()
+                            || matches_attached_sources(s, &expected_sources))
+                        && !s.should_stop_decoding()
+                        && runtime.seek_restore_paused.is_none()
+                });
+            let Some(main) = main else {
+                return Ok(None);
+            };
+            runtime.cancel_pending_lane_attachment();
+            let request = Arc::new(LaneAttachmentRequest {
+                sequence: sequence as u64,
+                generation: main.current_decode_generation(),
+                main,
+                cancelled: AtomicBool::new(false),
+                interrupts: Mutex::new(Vec::new()),
+            });
+            runtime.lane_attachment = Some(request.clone());
+            Ok(Some((request, runtime.config.clone())))
+        })
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let (request, config) =
+        registration.map_or((None, PlayerConfig::default()), |(r, c)| (Some(r), c));
+    AsyncTask::new(AttachLanesTask {
+        sources,
+        request,
+        config,
+        balance,
+    })
+}
+
+#[napi]
+pub fn cancel_lane_attachment(sequence: Option<f64>) -> napi::Result<()> {
+    if sequence.is_some_and(|s| !s.is_finite() || s < 0.) {
+        return Err(napi::Error::from_reason("invalid lane attachment sequence"));
+    }
+    call_core_command("cancel-lane-attachment", move |runtime| {
+        if runtime
+            .lane_attachment
+            .as_ref()
+            .is_some_and(|r| sequence.is_none_or(|s| s as u64 == r.sequence))
+        {
+            runtime.cancel_pending_lane_attachment();
+        }
+        Ok(())
+    })
+}
+
+impl AttachLanesTask {
+    fn prepare_attachment(
+        &self,
+        request: &Arc<LaneAttachmentRequest>,
+    ) -> Result<Vec<Auxiliary>, String> {
+        let main = &request.main;
+        let settings = main.dsp_settings();
+        let mut lanes = Vec::with_capacity(2);
+        for source in self.sources.as_ref().map_err(Clone::clone)? {
+            if !request.valid() {
+                return Err("lane attachment cancelled".into());
+            }
+            let io = Arc::new(AtomicBool::new(false));
+            {
+                let mut interrupts = request.interrupts.lock().unwrap_or_else(|e| e.into_inner());
+                if !request.valid() {
+                    return Err("lane attachment cancelled".into());
+                }
+                interrupts.push(io.clone());
+            }
+            let mut data = open(source, &self.config, request.sequence, io)?;
+            let frame = main.played_sample_count();
+            let position = frame as f64 / f64::from(main.mix_format.sample_rate);
+            if position > 0. {
+                data.prepare_cancellable_seek(position, || !request.valid())?;
+                data.set_discard_before_secs(Some(position));
+            }
+            if !request.valid() {
+                return Err("lane attachment cancelled".into());
+            }
+            let shared = Arc::new(SharedAudio::with_output_buffer(
+                main.mix_format,
+                self.config.audio_buffer_secs,
+                self.config.playback_stall_timeout_secs,
+                &settings,
+            ));
+            shared.set_secondary();
+            shared.set_track_seq(request.sequence);
+            shared.set_lane_position(position);
+            shared.set_lane_duration(data.duration_secs());
+            shared.set_normalization_gain_db(20. * main.normalization_gain().max(0.000001).log10());
+            shared.bind_interrupt(data.interrupt_handle());
+            let graph = audio_graph::AudioFilterGraph::new(main.mix_format, &settings)?;
+            let filter = filter::spawn_filter_thread_with_graph(shared.clone(), Some(graph))?;
+            let mut lane = Auxiliary {
+                shared,
+                filter: Some(filter),
+                decoder: Mutex::new(LaneDecoder {
+                    url: source.clone(),
+                    thread: None,
+                    commands: None,
+                }),
+            };
+            let (worker, commands) = decoder::spawn_decode_worker(
+                data,
+                lane.shared.clone(),
+                lane.shared.current_decode_generation(),
+            )?;
+            let decoder = lane.decoder.get_mut().unwrap_or_else(|e| e.into_inner());
+            decoder.thread = Some(worker);
+            decoder.commands = Some(commands);
+            lanes.push(lane);
+        }
+        // 后台持续丢弃已播放 PCM，保持有限缓冲可追上主轨；实时线程不等待解码。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // 不能要求超过用户的输出缓冲目标，否则低延迟会话永远无法达到 ready。
+        let preroll = (f64::from(main.mix_format.sample_rate)
+            * self.config.audio_buffer_secs.clamp(0.05, 0.1)) as usize;
+        loop {
+            if !request.valid() {
+                return Err("lane attachment cancelled".into());
+            }
+            let cursor = main.played_sample_count();
+            let mut ready = true;
+            for lane in &lanes {
+                lane.shared.discard_lane_before(cursor);
+                if lane.shared.lane_decode_failed() {
+                    return Err("audio lane decode failed".into());
+                }
+                ready &= lane.shared.lane_input_frame() >= cursor
+                    && lane.shared.buffered_output_samples() >= preroll * main.mix_format.channels;
+                if lane.shared.is_drained_for_output() {
+                    return Err("audio lane ended before attachment".into());
+                }
+            }
+            if ready {
+                return Ok(lanes);
+            }
+            if Instant::now() >= deadline {
+                return Err("audio lane attachment timed out".into());
+            }
+            thread::park_timeout(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Task for AttachLanesTask {
+    type Output = bool;
+    type JsValue = bool;
+    fn compute(&mut self) -> napi::Result<bool> {
+        let Some(request) = self.request.clone() else {
+            return Ok(false);
+        };
+        if request.main.lanes.get().is_some() {
+            let sources = self.sources.as_ref().ok().cloned().unwrap_or_default();
+            let balance = self.balance;
+            return Ok(call_core_command("reuse-lane-attachment", move |runtime| {
+                if !request.current(runtime)
+                    || request.main.lane_transition_active()
+                    || !matches_attached_sources(&request.main, &sources)
+                {
+                    if runtime
+                        .lane_attachment
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &request))
+                    {
+                        runtime.cancel_pending_lane_attachment();
+                    }
+                    return Ok(false);
+                }
+                runtime.lane_attachment = None;
+                shared::lanes::set_stem_balance(balance.unwrap_or(0.))?;
+                Ok(true)
+            })
+            .unwrap_or(false));
+        }
+        let candidate = self.prepare_attachment(&request);
+        let balance = self.balance;
+        let current = request.clone();
+        let result = call_core_command("commit-lane-attachment", move |runtime| {
+            if !current.current(runtime) {
+                if runtime
+                    .lane_attachment
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(r, &current))
+                {
+                    runtime.cancel_pending_lane_attachment();
+                }
+                return Ok(false);
+            }
+            let Ok(lanes) = candidate else {
+                runtime.cancel_pending_lane_attachment();
+                return Ok(false);
+            };
+            let main = &current.main;
+            // 为 dispatcher 与回调的并发留接入余量；实际 PCM 在输入点才消费。
+            let start = main.played_sample_count() + main.mix_format.sample_rate as u64 / 25;
+            if lanes.iter().any(|lane| {
+                lane.shared.lane_input_frame() > start
+                    || lane.shared.buffered_output_samples()
+                        < ((start - lane.shared.lane_input_frame()) as f64
+                            / f64::from(main.speed())) as usize
+                            * main.mix_format.channels
+            }) {
+                runtime.cancel_pending_lane_attachment();
+                return Ok(false);
+            }
+            let installed = main.lanes.set(MultiBus::new_attached(lanes, start)).is_ok();
+            runtime.lane_attachment = None;
+            if installed {
+                main.set_lane_duration(runtime.state.duration);
+                main.prepare_attached_lane_clock();
+                shared::lanes::set_stem_balance(balance.unwrap_or(0.))?;
+            }
+            Ok(installed)
+        });
+        if !matches!(result, Ok(true)) {
+            request.cancel();
+        }
+        Ok(result.unwrap_or(false))
+    }
+    fn resolve(&mut self, _env: Env, output: bool) -> napi::Result<bool> {
+        Ok(output)
+    }
+}
+
 fn open(
     source: &LaneSource,
     config: &PlayerConfig,
@@ -122,18 +436,21 @@ pub(super) fn prepare(
         let lane_interrupt = Arc::new(AtomicBool::new(false));
         {
             let mut guard = runtime_guard();
-            let runtime = guard.as_mut().filter(|runtime| {
-                runtime.source_open_is_current(open_request_seq, &interrupt)
-                    && !source_open_cancelled(open_request_seq, &interrupt)
-            }).ok_or_else(|| SOURCE_OPEN_CANCELLED.to_string())?;
+            let runtime = guard
+                .as_mut()
+                .filter(|runtime| {
+                    runtime.source_open_is_current(open_request_seq, &interrupt)
+                        && !source_open_cancelled(open_request_seq, &interrupt)
+                })
+                .ok_or_else(|| SOURCE_OPEN_CANCELLED.to_string())?;
             runtime.lane_open_interrupts.push(lane_interrupt.clone());
         }
         let cancelled = || source_open_cancelled(open_request_seq, &interrupt);
         if cancelled() {
             return Err(SOURCE_OPEN_CANCELLED.to_string());
         }
-        let mut data = open(&url, config, main.current_track_seq(), lane_interrupt)
-            .map_err(|error| {
+        let mut data =
+            open(&url, config, main.current_track_seq(), lane_interrupt).map_err(|error| {
                 if cancelled() {
                     SOURCE_OPEN_CANCELLED.to_string()
                 } else {
@@ -222,8 +539,13 @@ pub(super) fn prepare_transition_aux(
             data.seek(position)?;
             data.set_discard_before_secs(Some(position));
         }
-        let graph = audio_graph::AudioFilterGraph::new(main.mix_format, &settings)
-            .map_err(|e| format!("transition audio lane {} DSP initialization failed: {e}", index + 1))?;
+        let graph =
+            audio_graph::AudioFilterGraph::new(main.mix_format, &settings).map_err(|e| {
+                format!(
+                    "transition audio lane {} DSP initialization failed: {e}",
+                    index + 1
+                )
+            })?;
         let shared = Arc::new(SharedAudio::with_output_buffer(
             main.mix_format,
             config.audio_buffer_secs,
@@ -232,6 +554,7 @@ pub(super) fn prepare_transition_aux(
         ));
         shared.set_secondary();
         shared.set_normalization_gain_db(normalization_gain_db);
+        shared.set_lane_position(position);
         shared.set_track_seq(main.current_track_seq());
         shared.set_lane_duration(data.duration_secs());
         shared.bind_interrupt(data.interrupt_handle());
@@ -334,13 +657,17 @@ pub(super) fn seek_auxiliaries(plan: &SeekPlan, position: f64) -> napi::Result<(
                 return Ok(());
             }
             let data = candidate.map_err(napi::Error::from_reason)?;
-            restart_auxiliary(
-                &plan.shared.auxiliaries()[index],
-                data,
-                url,
-                position,
-                &runtime.dsp_settings,
-            )
+            let lanes = plan.shared.auxiliaries();
+            restart_auxiliary(&lanes[index], data, url, position, &runtime.dsp_settings)?;
+            if bus.is_attached() {
+                // seek 的主时钟包含设备延迟偏移；两路 PCM 都从同一 seek 位置解码，
+                // 辅助游标必须采用同样的偏移，不能因此额外丢掉一段分轨。
+                lanes[index].shared.set_lane_position(
+                    plan.shared.played_sample_count() as f64
+                        / f64::from(plan.shared.mix_format.sample_rate),
+                );
+            }
+            Ok(())
         })?;
     }
     Ok(())
@@ -487,6 +814,255 @@ pub fn get_lane_state(slot: u32) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod transition_lane_tests {
     use super::*;
+
+    fn test_main() -> Arc<SharedAudio> {
+        initialize(None).unwrap();
+        let main = Arc::new(SharedAudio::new(
+            MixFormat::stereo_f32(48000),
+            0.5,
+            8.,
+            &DspSettings::default(),
+        ));
+        main.set_track_seq(71);
+        main.paused.store(false, Ordering::Release);
+        main.push_samples(&vec![0.1; 24000]);
+        main.mark_eof();
+        let shared = main.clone();
+        call_core_command("test-attach-session", move |runtime| {
+            runtime.session = Some(PlaybackSession {
+                shared: shared.clone(),
+                output_thread: None,
+                filter_thread: None,
+                decode_thread: None,
+                decode_commands: None,
+                position_thread: None,
+            });
+            runtime.current_seq = 71;
+            runtime.current_url = Some("original.wav".into());
+            runtime.state.playing = true;
+            runtime.state.paused = false;
+            set_current_shared(Some(shared));
+            Ok(())
+        })
+        .unwrap();
+        main
+    }
+
+    fn test_task(main: &Arc<SharedAudio>, urls: Vec<String>) -> AttachLanesTask {
+        let request = Arc::new(LaneAttachmentRequest {
+            sequence: main.current_track_seq(),
+            main: main.clone(),
+            generation: main.current_decode_generation(),
+            cancelled: AtomicBool::new(false),
+            interrupts: Mutex::new(Vec::new()),
+        });
+        let active = request.clone();
+        let config = call_core_command("test-attach-register", move |runtime| {
+            runtime.cancel_pending_lane_attachment();
+            runtime.lane_attachment = Some(active);
+            Ok(runtime.config.clone())
+        })
+        .unwrap();
+        AttachLanesTask {
+            sources: transition_lane_sources(&urls, None),
+            request: Some(request),
+            config,
+            balance: Some(-1.),
+        }
+    }
+
+    fn test_wav(rate: u32) -> std::path::PathBuf {
+        let samples = rate * 2 * 2;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(samples * 2).to_le_bytes());
+        for _ in 0..samples {
+            bytes.extend_from_slice(&3277i16.to_le_bytes());
+        }
+        let path =
+            std::env::temp_dir().join(format!("echo-attach-{}-{rate}.wav", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn attachment_real_readers_fail_safely_then_commit_without_changing_main() {
+        let _lock = TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let main = test_main();
+        let mut output = [0.; 400];
+        output::cpal_shared::fill_output_reusing(&mut output, 2, &main, &mut Vec::new());
+        let cursor = main.played_sample_count();
+        let generation = main.current_decode_generation();
+        let queued = main.buffered_output_samples();
+        let mut failure = test_task(&main, vec!["missing-attach-file.wav".into(); 2]);
+        assert!(!failure.compute().unwrap());
+        assert!(main.lanes.get().is_none());
+        let a = test_wav(44100);
+        let b = test_wav(32000);
+        let mut task = test_task(
+            &main,
+            vec![a.to_string_lossy().into(), b.to_string_lossy().into()],
+        );
+        assert!(task.compute().unwrap());
+        assert_eq!(main.current_track_seq(), 71);
+        assert_eq!(main.current_decode_generation(), generation);
+        assert_eq!(main.played_sample_count(), cursor);
+        assert_eq!(main.buffered_output_samples(), queued);
+        assert!(!main.paused.load(Ordering::Acquire));
+        assert_eq!(main.auxiliaries().len(), 2);
+        let installed = main.auxiliaries();
+        let mut repeated = test_task(
+            &main,
+            vec![a.to_string_lossy().into(), b.to_string_lossy().into()],
+        );
+        assert!(
+            repeated.compute().unwrap(),
+            "同组已安装但确认迟到时应直接认领"
+        );
+        assert!(Arc::ptr_eq(&installed, &main.auxiliaries()));
+        assert_eq!(main.current_decode_generation(), generation);
+        assert_eq!(main.played_sample_count(), cursor);
+        assert_eq!(main.buffered_output_samples(), queued);
+        drop(installed);
+        drop(repeated);
+        output::cpal_shared::fill_output_reusing(&mut output, 2, &main, &mut Vec::new());
+        assert!(
+            output.iter().all(|s| (*s - 0.1).abs() < 1e-6),
+            "future attachment cannot change original before its input point"
+        );
+        destroy().unwrap();
+        drop(task);
+        drop(failure);
+        drop(main);
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+    }
+
+    #[test]
+    fn attachment_real_readers_support_low_latency_output_buffers() {
+        let _lock = TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let main = test_main();
+        let path = test_wav(44100);
+        let mut task = test_task(&main, vec![path.to_string_lossy().into(); 2]);
+        task.config.audio_buffer_secs = 0.05;
+        assert!(
+            task.compute().unwrap(),
+            "ready threshold must fit a 50 ms output target"
+        );
+        destroy().unwrap();
+        drop(task);
+        drop(main);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn attachment_tokens_reject_late_jobs_and_stale_sequence_cancellation() {
+        let _lock = TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let main = test_main();
+        let mut old = test_task(&main, vec!["unused.wav".into(); 2]);
+        let mut newer = test_task(&main, vec!["unused.wav".into(); 2]);
+        cancel_lane_attachment(Some(70.)).unwrap();
+        assert!(newer.request.as_ref().unwrap().valid());
+        assert!(!old.compute().unwrap());
+        assert!(newer
+            .request
+            .as_ref()
+            .unwrap()
+            .current(runtime_guard().as_ref().unwrap()));
+        cancel_lane_attachment(Some(71.)).unwrap();
+        assert!(!newer.compute().unwrap());
+        let mut seek_job = test_task(&main, vec!["unused.wav".into(); 2]);
+        let _seek = seek(0.2);
+        assert!(!seek_job.compute().unwrap());
+        let mut generation_job = test_task(&main, vec!["unused.wav".into(); 2]);
+        main.reset_for_decode_resume(0.3, &DspSettings::default());
+        assert!(!generation_job.compute().unwrap());
+        let mut source_job = test_task(&main, vec!["unused.wav".into(); 2]);
+        begin_source_change().unwrap();
+        assert!(!source_job.compute().unwrap());
+        assert!(main.lanes.get().is_none());
+        let stopped_main = test_main();
+        let mut stop_job = test_task(&stopped_main, vec!["unused.wav".into(); 2]);
+        stop().unwrap();
+        assert!(stop_job
+            .request
+            .as_ref()
+            .unwrap()
+            .cancelled
+            .load(Ordering::Acquire));
+        assert!(!stop_job.compute().unwrap());
+        let destroyed_main = test_main();
+        let mut destroy_job = test_task(&destroyed_main, vec!["unused.wav".into(); 2]);
+        destroy().unwrap();
+        assert!(destroy_job
+            .request
+            .as_ref()
+            .unwrap()
+            .cancelled
+            .load(Ordering::Acquire));
+        assert!(!destroy_job.compute().unwrap());
+    }
+
+    #[test]
+    fn attachment_cancel_interrupts_blocked_http_without_stopping_original() {
+        use std::net::TcpListener;
+        let _lock = TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let main = test_main();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/lane.wav", listener.local_addr().unwrap());
+        let (accepted, connected) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            accepted.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            drop(socket);
+        });
+        let mut task = test_task(&main, vec![url; 2]);
+        let io_request = task.request.as_ref().unwrap().clone();
+        let worker = thread::spawn(move || task.compute().unwrap());
+        connected.recv_timeout(Duration::from_secs(3)).unwrap();
+        set_stem_balance(-1.).unwrap();
+        let mut preparing_pcm = [0.; 256];
+        output::cpal_shared::fill_output_reusing(&mut preparing_pcm, 2, &main, &mut Vec::new());
+        assert!(
+            preparing_pcm.iter().all(|s| (*s - 0.1).abs() < 1e-6),
+            "pending attachment must not alter the original"
+        );
+        assert_eq!(main.played_sample_count(), 128);
+        let begin = Instant::now();
+        cancel_lane_attachment(Some(71.)).unwrap();
+        assert!(io_request.cancelled.load(Ordering::Acquire));
+        assert!(io_request
+            .interrupts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|i| i.load(Ordering::Acquire)));
+        let mut pcm = [0.; 256];
+        output::cpal_shared::fill_output_reusing(&mut pcm, 2, &main, &mut Vec::new());
+        assert!(pcm.iter().all(|s| (*s - 0.1).abs() < 1e-6));
+        assert!(!worker.join().unwrap());
+        assert!(
+            begin.elapsed() < Duration::from_secs(3),
+            "cancel should interrupt HTTP before fixture release"
+        );
+        let _ = release.send(());
+        server.join().unwrap();
+        assert!(main.lanes.get().is_none());
+        assert_eq!(main.current_track_seq(), 71);
+        destroy().unwrap();
+    }
 
     #[test]
     fn same_url_stems_keep_distinct_audio_stream_ordinals() {

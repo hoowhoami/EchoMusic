@@ -12,8 +12,8 @@ mod filter;
 mod input_timing;
 mod multitrack;
 pub use multitrack::{
-    get_lane_state, lane_volume, load_lanes, replace_lane, set_lane_volume, set_stem_balance,
-    ReplaceLaneTask,
+    attach_lanes, cancel_lane_attachment, get_lane_state, lane_volume, load_lanes, replace_lane,
+    set_lane_volume, set_stem_balance, AttachLanesTask, ReplaceLaneTask,
 };
 
 #[cfg(test)]
@@ -185,6 +185,8 @@ struct PlayerRuntime {
     gapless_prepare_interrupt: Option<(u64, Arc<PreparationCancellation>)>,
     source_open_interrupt: Option<(u64, Arc<AtomicBool>)>,
     lane_open_interrupts: Vec<Arc<AtomicBool>>,
+    /// 同曲附加独立于 source 请求；持有不可复活的 token 与网络 I/O 中断。
+    lane_attachment: Option<Arc<multitrack::LaneAttachmentRequest>>,
     seek_restart_interrupt: Option<Arc<AtomicBool>>,
     seek_request_seq: u64,
     seek_restore_paused: Option<bool>,
@@ -345,6 +347,7 @@ impl PlayerRuntime {
             gapless_prepare_interrupt: None,
             source_open_interrupt: None,
             lane_open_interrupts: Vec::new(),
+            lane_attachment: None,
             seek_restart_interrupt: None,
             seek_request_seq: 0,
             seek_restore_paused: None,
@@ -398,7 +401,14 @@ impl PlayerRuntime {
         self.source_open_interrupt = Some((request_seq, interrupt));
     }
 
+    fn cancel_pending_lane_attachment(&mut self) {
+        if let Some(request) = self.lane_attachment.take() {
+            request.cancel();
+        }
+    }
+
     fn cancel_pending_source_open(&mut self) {
+        self.cancel_pending_lane_attachment();
         for interrupt in self.lane_open_interrupts.drain(..) {
             interrupt.store(true, Ordering::Release);
         }
@@ -501,6 +511,12 @@ fn next_source_open_request_seq() -> u64 {
 
 fn invalidate_source_open_requests() {
     let _ = next_source_open_request_seq();
+}
+
+fn cancel_lane_attachment_for_transport() {
+    if let Some(runtime) = runtime_guard().as_mut() {
+        runtime.cancel_pending_lane_attachment();
+    }
 }
 
 fn is_latest_source_open_request_seq(seq: u64) -> bool {
@@ -2469,6 +2485,7 @@ pub fn load_file(
     seq: Option<f64>,
     start_position: Option<f64>,
 ) -> AsyncTask<LoadFileTask> {
+    cancel_lane_attachment_for_transport();
     invalidate_seek_requests();
     cancel_runtime_fade();
     AsyncTask::new(LoadFileTask {
@@ -2489,6 +2506,7 @@ pub fn load_mkv_track(
     seq: Option<f64>,
     start_position: Option<f64>,
 ) -> AsyncTask<LoadFileTask> {
+    cancel_lane_attachment_for_transport();
     invalidate_seek_requests();
     cancel_runtime_fade();
     AsyncTask::new(LoadFileTask {
@@ -2516,6 +2534,7 @@ pub fn switch_source(
     track_id: Option<i64>,
     seq: Option<f64>,
 ) -> AsyncTask<SwitchSourceTask> {
+    cancel_lane_attachment_for_transport();
     invalidate_seek_requests();
     AsyncTask::new(SwitchSourceTask {
         url,

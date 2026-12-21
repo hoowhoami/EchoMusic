@@ -60,6 +60,9 @@ function setup({
   load,
   resolve,
   resolveEffect,
+  resolveStems,
+  attach,
+  resumePosition = () => 0,
   fm = false,
   discover = false,
   replenish,
@@ -85,6 +88,15 @@ function setup({
     appliedLoudness: [],
     loads: [],
     laneLoads: [],
+    laneAttachments: [],
+    laneCancels: 0,
+    balances: [],
+    loadOptions: [],
+    stemResolves: [],
+    audioResolves: [],
+    playbackNotices: [],
+    clearedNotices: [],
+    events: [],
     history: [],
     loops: [],
     resets: 0,
@@ -151,8 +163,10 @@ function setup({
     reset: () => calls.resets++,
     setPlaybackRate: noop,
     setVolume: noop,
-    setSource: async (source) => {
+    setSource: async (source, options) => {
       calls.loads.push(source);
+      calls.loadOptions.push(options);
+      calls.events.push('source');
       if (load) await load(source);
       stateMachine.bindNativeTrackLoad(state, 200 + calls.loads.length);
       void manager.completeEmbeddedMetadata();
@@ -163,9 +177,17 @@ function setup({
       stateMachine.bindNativeTrackLoad(state, 200 + calls.loads.length);
       void manager.completeEmbeddedMetadata();
     },
+    attachLanes: async (sources, options) => {
+      calls.laneAttachments.push({ sources, options });
+      calls.events.push('attach');
+      return attach ? attach(sources, options) : true;
+    },
+    cancelLaneAttachment: () => calls.laneCancels++,
+    setStemBalance: async (balance) => calls.balances.push(balance),
     reloadSource: (source) => engine.setSource(source),
     play: async () => {
       calls.plays++;
+      calls.events.push('play');
     },
     pause: async () => {},
     seek: (time) => {
@@ -236,7 +258,12 @@ function setup({
       toRawSongList: (list) => [...list],
     },
     '../historyStore': {
-      useHistoryStore: () => ({ recordPlay: (song) => calls.history.push(song.id) }),
+      useHistoryStore: () => ({
+        recordPlay: (song) => {
+          calls.history.push(song.id);
+          calls.events.push('history');
+        },
+      }),
     },
     '../toast': {
       useToastStore: () => ({
@@ -258,7 +285,7 @@ function setup({
       // 归属过滤：桩里没有静音卡，直接透传队列推断出的 claim。
       activeResumeClaim: (_state, fromQueues) => fromQueues ?? null,
       resolveResumeEntry: () => 'single',
-      resolveResumePosition: () => 0,
+      resolveResumePosition: resumePosition,
       resumeClaimFromQueues: () => null,
       resumeOwnership: () => ({ artistIds: [], queueId: null }),
       resumeRecordForScope: () => undefined,
@@ -293,17 +320,25 @@ function setup({
     settings,
     lyrics,
     {
-      resolveAudioUrl: resolve ?? (async (song) => ({ url: `https://audio.test/${song.id}.flac` })),
-      resolveStemTracks: async (song) => ({
-        vocal: resolveEffect ? await resolveEffect(song, 'vocal') : null,
-        accompaniment: resolveEffect ? await resolveEffect(song, 'accompaniment') : null,
-      }),
+      resolveAudioUrl: async (song, options) => {
+        calls.audioResolves.push({ trackId: song.id, options });
+        return resolve ? resolve(song, options) : { url: `https://audio.test/${song.id}.flac` };
+      },
+      resolveStemTracks: async (song, options) => {
+        calls.stemResolves.push({ trackId: song.id, options });
+        return resolveStems
+          ? resolveStems(song, options)
+          : {
+              vocal: resolveEffect ? await resolveEffect(song, 'vocal') : null,
+              accompaniment: resolveEffect ? await resolveEffect(song, 'accompaniment') : null,
+            };
+      },
       resolveEffectSource: resolveEffect ?? (async () => null),
       fetchClimaxMarks: noop,
     },
     { resetHistoryUploadState: noop },
-    noop,
-    noop,
+    (code, track, error) => calls.playbackNotices.push({ code, trackId: track?.id, error }),
+    (trackId) => calls.clearedNotices.push(trackId),
   );
   const audioModule = { exports: {} };
   new Function('require', 'module', 'exports', audioCode)(
@@ -1989,13 +2024,271 @@ const ktvAccompanimentSource = (song) => ({
   sourceKind: 'catalog',
 });
 
-test('伴唱混音开关打开后同时加载人声、原声、伴奏三路并按比例混音', async () => {
+const ktvStems = (song) => ({
+  vocal: {
+    url: `https://audio.test/${song.id}-stems.mkv`,
+    audioTrackId: 2,
+    effect: 'vocal',
+    sourceKind: 'catalog',
+  },
+  accompaniment: {
+    url: `https://audio.test/${song.id}-stems.mkv`,
+    audioTrackId: 1,
+    effect: 'accompaniment',
+    sourceKind: 'catalog',
+  },
+});
+const deferredStem = () => {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+};
+
+for (const stage of ['resolve', 'attach']) {
+  test(`冷起播从 41 秒恢复，分轨 ${stage} 挂起不阻塞原声播放、ready 或历史`, async () => {
+    const stems = deferredStem();
+    const attachment = deferredStem();
+    const e = setup({
+      resumePosition: (_state, id) => {
+        assert.equal(id, 'a');
+        return 41;
+      },
+      resolve: ktvOriginalSource,
+      resolveStems: (song) => (stage === 'resolve' ? stems.promise : ktvStems(song)),
+      attach: () => attachment.promise,
+    });
+    e.settings.stemMixingEnabled = true;
+    e.settings.stemBalance = -0.25;
+    e.state.currentTrackId = null;
+    e.state.currentTrackSnapshot = null;
+    e.state.currentTime = 0;
+    let committed = false;
+    const playback = e.manager.playTrack('a', e.queue.songs).then(() => (committed = true));
+    await flush();
+    assert.equal(committed, true, '原声起播不应等待分轨');
+    await playback;
+    assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: 41 }]);
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.state.currentTime, 41);
+    assert.equal(e.state.playbackIntent.phase, 'ready');
+    assert.equal(e.state.enginePlayback.status, 'playing');
+    assert.deepEqual(e.calls.history, ['a']);
+    assert.equal(e.state.stemMixStream, null);
+    assert.deepEqual(e.calls.seeks, []);
+    assert.equal(e.calls.stemResolves.length, 1);
+    const nativeSeq = e.state.nativeTrackSeq;
+    await e.manager.prepareGaplessNext();
+    assert.equal(e.calls.prepared.length, 0, '附加挂起期间不准备下一首过渡');
+    e.settings.stemBalance = 0.4;
+    stems.resolve(ktvStems(e.queue.songs[0]));
+    await flush();
+    assert.equal(e.calls.laneAttachments.length, 1);
+    assert.equal(e.calls.laneAttachments[0].options.balance, stage === 'resolve' ? 0.4 : -0.25);
+    e.settings.stemBalance = -0.8;
+    attachment.resolve(true);
+    await flush();
+    assert.equal(e.state.stemMixStream?.trackId, 'a');
+    assert.deepEqual(e.calls.balances, [-0.8]);
+    assert.equal(e.state.nativeTrackSeq, nativeSeq);
+    assert.equal(e.state.currentTime, 41);
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.calls.laneLoads.length, 0);
+    assert.deepEqual(e.calls.history, ['a']);
+  });
+}
+
+for (const failure of ['解析拒绝', '缺少分轨', '附加失败', '附加拒绝', '附加超时']) {
+  test(`伴唱${failure}只反馈不可用，原声不重载、不进入失败状态`, async () => {
+    const e = setup({
+      resolve: ktvOriginalSource,
+      resolveStems: async (song) => {
+        if (failure === '解析拒绝') throw new Error('stem lookup failed');
+        return failure === '缺少分轨' ? { vocal: null, accompaniment: null } : ktvStems(song);
+      },
+      attach: async (_sources, options) => {
+        assert.equal(options.timeoutMs, 15000);
+        if (failure === '附加拒绝') throw new Error('decode failed');
+        if (failure === '附加超时') throw new Error('lane attachment timed out');
+        return false;
+      },
+    });
+    e.settings.stemMixingEnabled = true;
+    e.settings.autoNext = true;
+    await e.manager.playTrack('a', e.queue.songs);
+    await flush();
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.laneLoads.length, 0);
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.state.nativeTrackSeq, 201);
+    assert.equal(e.state.stemMixStream, null);
+    assert.equal(e.state.playbackIntent.phase, 'ready');
+    assert.equal(e.state.playbackIntent.shouldPlay, true);
+    assert.equal(e.state.enginePlayback.status, 'playing');
+    assert.equal(e.state.lastError, null);
+    assert.equal(e.state.autoNextTimer, null);
+    assert.deepEqual(e.calls.history, ['a']);
+    assert.deepEqual(e.calls.balances, []);
+    assert.deepEqual(
+      e.calls.playbackNotices.map(({ code }) => code),
+      ['stem-mix-unavailable'],
+    );
+  });
+}
+
+for (const stage of ['resolve', 'attach']) {
+  for (const action of ['切歌', '关闭', 'stop', 'seek']) {
+    test(`分轨 ${stage} 挂起后${action}，迟到结果不能附加或标记旧请求`, async () => {
+      const stems = deferredStem();
+      const attachments = [];
+      const seeking = deferredStem();
+      const e = setup({
+        resolve: ktvOriginalSource,
+        resolveStems: (song) =>
+          song.id === 'a' && stage === 'resolve' ? stems.promise : ktvStems(song),
+        attach: () => {
+          const pending = deferredStem();
+          attachments.push(pending);
+          return pending.promise;
+        },
+        seek: () => seeking.promise,
+        timers: manualTimers(),
+      });
+      e.settings.stemMixingEnabled = true;
+      await e.manager.playTrack('a', e.queue.songs);
+      await flush();
+      const old = e.manager.prepareStemMix(e.queue.songs[0]);
+      const cancelled = e.calls.laneCancels;
+      let seek;
+      if (action === '切歌') await e.manager.playTrack('b', e.queue.songs);
+      if (action === '关闭') {
+        e.settings.stemMixingEnabled = false;
+        e.manager.cancelStemMixPreparation();
+      }
+      if (action === 'stop') e.manager.stop();
+      if (action === 'seek') seek = e.manager.seek(50);
+      await flush();
+      assert.ok(e.calls.laneCancels > cancelled);
+      stems.resolve(ktvStems(e.queue.songs[0]));
+      if (stage === 'attach') attachments[0].resolve(true);
+      assert.equal(await old, false);
+      await flush();
+      assert.equal(e.state.stemMixStream, null);
+      assert.deepEqual(e.calls.balances, []);
+      assert.deepEqual(e.calls.playbackNotices, []);
+      const oldAttachments = e.calls.laneAttachments.filter(({ sources }) =>
+        sources[0].url.includes('/a-stems'),
+      );
+      assert.equal(oldAttachments.length, stage === 'attach' ? 1 : 0);
+      if (action === 'seek') {
+        assert.equal(e.state.seekTargetTime, 50);
+        assert.deepEqual(e.calls.seeks, [50]);
+        seeking.resolve();
+        await seek;
+        await flush();
+        assert.equal(e.calls.laneAttachments.length, stage === 'attach' ? 2 : 1);
+        attachments.at(-1).resolve(true);
+        await flush();
+        assert.equal(e.state.stemMixStream?.trackId, 'a', 'seek 完成后独立重试附加');
+        assert.equal(e.state.currentTime, 50);
+        assert.equal(e.calls.loads.length, 1);
+        assert.equal(e.state.nativeTrackSeq, 201);
+      } else if (action === '切歌') {
+        attachments.at(-1).resolve(true);
+        await flush();
+        assert.equal(e.state.stemMixStream?.trackId, 'b');
+        assert.equal(e.state.currentTrackId, 'b');
+        assert.equal(e.calls.loads.length, 2);
+        assert.equal(e.state.nativeTrackSeq, 202);
+      } else {
+        assert.equal(e.calls.loads.length, 1);
+        if (action === 'stop') assert.equal(e.state.enginePlayback.status, 'stopped');
+        else assert.equal(e.state.enginePlayback.status, 'playing');
+      }
+    });
+  }
+}
+
+for (const stage of ['resolve', 'attach']) {
+  test(`重复 ensure 在分轨 ${stage} 阶段 singleflight，成功后不重复附加`, async () => {
+    const stems = deferredStem();
+    const attachment = deferredStem();
+    const e = setup({
+      resolve: ktvOriginalSource,
+      resolveStems: (song) => (stage === 'resolve' ? stems.promise : ktvStems(song)),
+      attach: () => attachment.promise,
+    });
+    e.settings.stemMixingEnabled = true;
+    await e.manager.playTrack('a', e.queue.songs);
+    await flush();
+    const first = e.manager.prepareStemMix(e.queue.songs[0]);
+    const second = e.manager.prepareStemMix(e.queue.songs[0]);
+    assert.equal(first, second);
+    stems.resolve(ktvStems(e.queue.songs[0]));
+    await flush();
+    assert.equal(e.calls.stemResolves.length, 1);
+    assert.equal(e.calls.laneAttachments.length, 1);
+    attachment.resolve(true);
+    assert.equal(await first, true);
+    assert.equal(await second, true);
+    assert.equal(await e.manager.prepareStemMix(e.queue.songs[0]), true);
+    assert.equal(e.calls.laneAttachments.length, 1);
+    assert.equal(e.calls.loads.length, 1);
+  });
+}
+
+for (const kind of ['cloud', 'preResolved']) {
+  test(`${kind} 起播保持单路，不解析或附加分轨`, async () => {
+    const e = setup({ resolve: ktvOriginalSource, resolveStems: ktvStems });
+    e.settings.stemMixingEnabled = true;
+    if (kind === 'cloud') e.queue.songs[0].source = 'cloud';
+    await e.manager.playTrack('a', e.queue.songs, {
+      ...(kind === 'preResolved' ? { preResolved: ktvOriginalSource(e.queue.songs[0]) } : {}),
+    });
+    await flush();
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.calls.stemResolves.length, 0);
+    assert.equal(e.calls.laneAttachments.length, 0);
+    assert.equal(e.state.stemMixStream, null);
+  });
+}
+
+for (const invalidation of [
+  { playbackRequestSeq: 99 },
+  { currentTrackId: 'b' },
+  { audioEffect: 'vocal' },
+  { currentResolvedAudioEffect: 'vocal' },
+  { currentResolvedSourceKind: 'cloud' },
+  { awaitingTrackLoad: true },
+  { nativeSeekActive: true },
+  { seekTargetTime: 50 },
+]) {
+  test(`ensure 门禁拒绝 ${Object.keys(invalidation)[0]} 不匹配的会话`, async () => {
+    const e = setup({ resolve: ktvOriginalSource, resolveStems: ktvStems });
+    await e.manager.playTrack('a', e.queue.songs);
+    const requestSeq = e.state.playbackRequestSeq;
+    e.settings.stemMixingEnabled = true;
+    Object.assign(e.state, invalidation);
+    assert.equal(await e.manager.prepareStemMix(e.queue.songs[0], requestSeq), false);
+    assert.equal(e.calls.stemResolves.length, 0);
+    assert.equal(e.calls.laneAttachments.length, 0);
+    assert.equal(e.calls.loads.length, 1);
+  });
+}
+
+test('伴唱先加载原声并提交播放，再附加同一 MKV 的人声和伴奏且不增加主轨序号', async () => {
   const e = setup({
     resolve: async (song) => ktvOriginalSource(song),
     resolveEffect: async (song, effect) =>
       effect === 'vocal' || effect === 'accompaniment'
         ? {
-            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            url: `https://audio.test/${song.id}-stems.mkv`,
             audioTrackId: effect === 'vocal' ? 2 : 1,
             effect,
             quality: 'flac',
@@ -2008,16 +2301,23 @@ test('伴唱混音开关打开后同时加载人声、原声、伴奏三路并�
   e.settings.stemBalance = 0.25;
   await e.manager.playTrack('a', e.queue.songs);
   await flush();
-  assert.equal(e.calls.laneLoads.length, 1);
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.laneAttachments.length, 1);
   assert.deepEqual(
-    e.calls.laneLoads[0].sources.map((source) => [source.url, source.audioTrackId ?? null]),
+    e.calls.laneAttachments[0].sources.map((source) => [source.url, source.audioTrackId ?? null]),
     [
-      ['https://audio.test/a.flac', null],
-      ['https://audio.test/a-vocal.mkv', 2],
-      ['https://audio.test/a-accompaniment.mkv', 1],
+      ['https://audio.test/a-stems.mkv', 2],
+      ['https://audio.test/a-stems.mkv', 1],
     ],
   );
-  assert.equal(e.calls.laneLoads[0].options.balance, 0.25);
+  assert.deepEqual(e.calls.laneAttachments[0].options, { balance: 0.25, timeoutMs: 15000 });
+  assert.deepEqual(e.calls.balances, [0.25]);
+  assert.deepEqual(e.calls.events, ['source', 'play', 'history', 'attach']);
+  assert.equal(e.state.nativeTrackSeq, 201);
+  assert.equal(e.calls.audioResolves.length, 1);
+  assert.deepEqual(e.calls.audioResolves[0].options, { effect: 'none' });
   assert.equal(e.state.stemMixStream?.trackId, 'a');
   assert.equal(e.state.currentResolvedAudioEffect, 'none');
 });
@@ -2044,7 +2344,7 @@ test('伴唱混音会话下准备过渡会携带下一首分轨并在边界激�
     resolveEffect: async (song, effect) =>
       effect === 'vocal' || effect === 'accompaniment'
         ? {
-            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            url: `https://audio.test/${song.id}-stems.mkv`,
             audioTrackId: effect === 'vocal' ? 2 : 1,
             effect,
             quality: 'flac',
@@ -2059,8 +2359,8 @@ test('伴唱混音会话下准备过渡会携带下一首分轨并在边界激�
   await flush();
   assert.equal(e.calls.prepared.length, 1);
   assert.deepEqual(e.calls.prepared[0].auxSources, [
-    { url: 'https://audio.test/b-vocal.mkv', audioTrackId: 2 },
-    { url: 'https://audio.test/b-accompaniment.mkv', audioTrackId: 1 },
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 2 },
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 1 },
   ]);
   assert.equal(e.manager.activateGaplessPreparedTransition(101), true);
   assert.equal(e.state.currentTrackId, 'b');
@@ -2112,7 +2412,7 @@ test('混音会话下下一首不支持混音或分轨缺失时不准备过渡',
     resolveEffect: async (song, effect) =>
       effect === 'vocal' || effect === 'accompaniment'
         ? {
-            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            url: `https://audio.test/${song.id}-stems.mkv`,
             effect,
             quality: 'flac',
             loudness: null,
@@ -2129,13 +2429,13 @@ test('混音会话下下一首不支持混音或分轨缺失时不准备过渡',
   assert.equal(e.calls.prepared.length, 0);
 });
 
-test('三路混音过渡提交失败时回退为完整三路重载而不是单路换源', async () => {
+test('三路混音过渡提交失败时先原声起播再后台附加，不额外重载主轨', async () => {
   const e = setup({
     resolve: async (song) => ktvOriginalSource(song),
     resolveEffect: async (song, effect) =>
       effect === 'vocal' || effect === 'accompaniment'
         ? {
-            url: `https://audio.test/${song.id}-${effect}.mkv`,
+            url: `https://audio.test/${song.id}-stems.mkv`,
             audioTrackId: effect === 'vocal' ? 2 : 1,
             effect,
             quality: 'flac',
@@ -2153,7 +2453,15 @@ test('三路混音过渡提交失败时回退为完整三路重载而不是单�
   await e.manager.next({ gaplessTransition: true });
   await flush();
   assert.equal(e.state.currentTrackId, 'b');
-  assert.equal(e.calls.laneLoads.length, 1);
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.calls.loads[0].url, 'https://audio.test/b.flac');
+  assert.equal(e.calls.laneAttachments.length, 1);
+  assert.deepEqual(e.calls.laneAttachments[0].sources, [
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 2 },
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 1 },
+  ]);
+  assert.equal(e.state.nativeTrackSeq, 201);
   assert.equal(e.state.stemMixStream?.trackId, 'b');
 });
 

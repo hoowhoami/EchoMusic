@@ -230,228 +230,301 @@ test('a delayed session update cannot undo an explicit stop or session clear', a
   }
 });
 
-test('real player-store init restores the transient queue before publishing metadata and accepts wake events', async () => {
-  const { session, transport } = fixture();
-  const calls = [];
-  const published = [];
-  let events;
-  const noop = () => {};
-  const manager = new Proxy({}, { get: () => noop });
-  class Engine {
-    setEvents(value) {
-      events = value;
-    }
-    adoptPreparedSource(source) {
-      this.source = source;
-      calls.push('adopt-source');
-    }
-    updateMediaMetadata(meta) {
-      calls.push(['metadata', meta.title]);
-    }
-    pause() {
-      return Promise.resolve();
-    }
-    getAudioGraph() {
-      return Promise.resolve(null);
-    }
-  }
-  for (const name of [
-    'setMediaSessionHandlers',
-    'updateMediaPlaybackState',
-    'updateMediaSkipIntervals',
-    'adoptPreparedTrackLoudness',
-    'setPlaybackRate',
-    'setEqualizer',
-    'setVolumeNormalization',
-    'setReferenceLufs',
-    'setLoopFile',
-    'setStallTimeout',
-    'setTransitionSettings',
-  ])
-    Engine.prototype[name] = noop;
-  for (const name of ['setSource', 'reloadSource', 'play']) {
-    Engine.prototype[name] = () => {
-      throw new Error(`Unexpected audio command: ${name}`);
-    };
-  }
-  const playlist = reactive({
-    activeQueueId: 'queue:durable',
-    activeQueue: { id: 'queue:durable', currentTrackId: 'old', songs: [{ ...song, id: 'old' }] },
-    playbackQueues: [],
-    getQueueById(id) {
-      return this.playbackQueues.find((queue) => queue.id === id) ?? null;
-    },
-    upsertPlaybackQueueInMemory(queue) {
-      this.playbackQueues.push(queue);
-      this.activeQueue = queue;
-    },
-    updateQueueCurrentTrack(id) {
-      this.activeQueue.currentTrackId = id;
-    },
-    replenishDiscoverQueue: noop,
-  });
-  const settings = {
-    dspProviderPresetJson: '',
-    getSelectedImpulseResponse: () => null,
-    reconcileSpatialAudioEffects: async () => {},
-    $subscribe: () => noop,
-    syncPreventSleep: noop,
-  };
-  const lyric = { updateCurrentIndex: noop, fetchLyrics: async () => {} };
-  const mocks = {
-    pinia: { defineStore: (_name, setup) => setup },
-    './playlist': {
-      usePlaylistStore: () => playlist,
-      DISCOVER_QUEUE_ID: session.queue.id,
-      PERSONAL_FM_QUEUE_ID: 'queue:personal-fm',
-    },
-    './lyric': { useLyricStore: () => lyric },
-    './setting': { useSettingStore: () => settings },
-    './toast': { useToastStore: () => manager },
-    './historyStore': { useHistoryStore: () => ({ addListenTime: async () => {} }) },
-    './user': { useUserStore: () => ({}) },
-    '@/utils/logger': { info: noop, warn: noop, error: noop },
-    '@/utils/player': { PlayerEngine: Engine },
-    '../../shared/playback': {
-      createPlaybackClock: () => () => ({ positionMs: 0 }),
-      matchesPendingSeekTarget: () => true,
-    },
-    '../../shared/playerSession': contract,
-    '../../shared/latestRequestQueue': { createLatestRequestQueue: () => ({ enqueue: noop }) },
-    '../../shared/playbackQueueDecision': {},
-    '../../shared/audioEffectSupport': { spatialAudioEffectOptions: () => null },
-    '../../shared/dspProviderSettings': {},
-    './player/state': defaults,
-    './player/session': renderer,
-    './player/stateMachine': stateMachine,
-    './player/sleepTimer': { createSleepTimer: () => manager },
-    './player/playback': { createPlaybackManager: () => manager },
-    './player/audio': { createAudioManager: () => manager },
-    './player/resolver': { createResolver: () => manager },
-    './songQualityAccess': { useSongQualityAccessStore: () => ({}) },
-    './player/history': { createHistoryManager: () => manager },
-    './player/listeningTime': {
-      createListeningTimeManager: () => ({ flush: async () => {}, resetPosition: noop }),
-    },
-    './player/listenHistory': {
-      createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
-    },
-    // 本地历史按账号隔离：计时/结算读取当前账号键
-    '@/utils/userSession': { resolveAccountId: () => '0' },
-    './player/device': { createDeviceManager: () => manager },
-    './player/spatialAudioSupport': { createSpatialAudioSupport: () => manager },
-    './player/progressStatus': { shouldShowPlaybackBuffering: () => false },
-    './player/noticeToast': compile('../src/renderer/stores/player/noticeToast.ts', {
-      './noticeDetails': compile('../src/renderer/stores/player/noticeDetails.ts'),
-    }),
-    './player/events': { createPlayerEventBus: () => manager },
-    './player/utils': {
-      normalizeEffect: () => 'none',
-      buildMediaState: () => ({}),
-      buildMediaMeta: (track) => ({ title: track.name }),
-    },
-    './playlist/helpers': { toRawSong: (track) => track },
-    // 续播只在这条链路上记账，恢复流程用不到，给最小空壳。
-    './player/resume': {
-      activeResumeClaim: (_state, fromQueues) => fromQueues ?? null,
-      resolveResumeEntry: () => 'single',
-      resolveResumePosition: () => 0,
-      resumeClaimFromQueues: () => null,
-      resumeRecordForScope: () => undefined,
-      resumeRecordOfTrack: () => undefined,
-      rememberResumePosition: () => {},
-      forgetResumeScope: () => {},
-      clearQueueResumeOwnership: () => 0,
-      swapResumeVaultOwner: () => {},
-      registerResumeScope: () => {},
-      adoptTrackIntoScope: () => {},
-      dedupeAlbumAudiobookScopes: () => {},
-      pruneEmptyScopes: () => {},
-      pruneResumeAgainstHistory: () => {},
-      pruneUnreferenced: () => {},
-      dropTrack: () => {},
-      upgradeLegacyPositions: () => {},
-      lineOf: () => undefined,
-      newestLineOf: () => undefined,
-      RESUME_SCOPE_LABEL: {
-        audiobook: '有声',
-        album: '专辑',
-        artist: '歌手',
-        playlist: '歌单',
+for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
+  test(`real player-store init restores ${stemState} session before publishing metadata and accepts wake events`, async () => {
+    const { session, transport } = fixture();
+    if (stemState === 'attached') session.player.stemMixStream = { trackId: song.id };
+    else if (stemState === 'legacy') delete session.player.stemMixStream;
+    const calls = [];
+    const published = [];
+    const stemPreparations = [];
+    let events;
+    const noop = () => {};
+    let finishStems;
+    const pendingStems = new Promise((resolve) => (finishStems = resolve));
+    const manager = new Proxy(
+      {},
+      {
+        get: (_target, name) =>
+          name === 'prepareStemMix'
+            ? (track) => {
+                stemPreparations.push(track);
+                return pendingStems;
+              }
+            : noop,
       },
-    },
-    '@/plugins/favorites': {
-      favoriteExtensionsRevision: { value: 0 },
-      resetPluginFavoriteExtensions: noop,
-      buildFavoriteViewEventKey: (track, view) => JSON.stringify([track ? track.id : '', view]),
-      resolveTrackFavoriteView: () => ({
-        available: true,
-        known: true,
-        favorite: false,
-        loading: false,
-        busy: false,
-        error: '',
-      }),
-      setPluginFavoriteCurrentTrack: noop,
-      setPluginFavoriteNoticeHandler: noop,
-    },
-  };
-  const { usePlayerStore } = compile('../src/renderer/stores/player.ts', mocks, {
-    electron: {
-      player: {
-        getRuntimeSession: async () => structuredClone({ session, transport }),
-        getState: async () => structuredClone(transport),
-        syncRuntimeSession: async (snapshot) => published.push(structuredClone(snapshot)),
-        setPauseOnDeviceDisconnect: noop,
+    );
+    class Engine {
+      setEvents(value) {
+        events = value;
+      }
+      adoptPreparedSource(source) {
+        this.source = source;
+        calls.push('adopt-source');
+      }
+      updateMediaMetadata(meta) {
+        calls.push(['metadata', meta.title]);
+      }
+      pause() {
+        return Promise.resolve();
+      }
+      getAudioGraph() {
+        return Promise.resolve(null);
+      }
+    }
+    for (const name of [
+      'setMediaSessionHandlers',
+      'updateMediaPlaybackState',
+      'updateMediaSkipIntervals',
+      'adoptPreparedTrackLoudness',
+      'setPlaybackRate',
+      'setEqualizer',
+      'setVolumeNormalization',
+      'setReferenceLufs',
+      'setLoopFile',
+      'setStallTimeout',
+      'setTransitionSettings',
+    ])
+      Engine.prototype[name] = noop;
+    for (const name of ['setSource', 'reloadSource', 'play']) {
+      Engine.prototype[name] = () => {
+        throw new Error(`Unexpected audio command: ${name}`);
+      };
+    }
+    const playlist = reactive({
+      activeQueueId: 'queue:durable',
+      activeQueue: { id: 'queue:durable', currentTrackId: 'old', songs: [{ ...song, id: 'old' }] },
+      playbackQueues: [],
+      getQueueById(id) {
+        return this.playbackQueues.find((queue) => queue.id === id) ?? null;
       },
-    },
-  });
-  const scope = effectScope();
-  const store = scope.run(() => reactive(usePlayerStore()));
-  try {
-    let initialized = false;
-    const ready = store.whenInitialized().then(() => {
-      initialized = true;
+      upsertPlaybackQueueInMemory(queue) {
+        this.playbackQueues.push(queue);
+        this.activeQueue = queue;
+      },
+      updateQueueCurrentTrack(id) {
+        this.activeQueue.currentTrackId = id;
+      },
+      replenishDiscoverQueue: noop,
     });
-    await Promise.resolve();
-    assert.equal(initialized, false);
-    assert.equal(await store.init(), true, 'live recovery must not trigger cold-start autoplay');
-    await ready;
-    assert.equal(initialized, true);
-    await nextTick();
-    assert.equal(store.currentTrackId, song.id);
-    assert.equal(playlist.activeQueueId, session.queue.id);
-    assert.equal(playlist.activeQueue.songs[1].id, 'next');
-    assert.equal(published[0].queue.id, session.queue.id);
-    assert.equal(published[0].player.currentTrackSnapshot.artists[0].id, 123);
-    assert.ok(calls.includes('adopt-source'));
-    assert.ok(calls.some((call) => call[0] === 'metadata' && call[1] === song.name));
-    events.play({ trackSeq: 13, time: 73 });
-    assert.equal(store.isPlaying, true);
-    assert.equal(store.currentTrackId, song.id);
-    assert.equal(store.currentTime, 73);
-    events.pause({ trackSeq: 12, time: 0 });
-    assert.equal(store.isPlaying, true);
-    assert.equal(store.currentTime, 73);
-    const count = published.length;
-    store.playbackIntent.phase = 'loading';
-    store.nativeTrackSeq = null;
-    store.currentTrackId = 'next';
-    store.currentTrackSnapshot = { ...song, id: 'next' };
-    await nextTick();
-    assert.equal(published.length, count, 'uncommitted song metadata must not be published');
-    store.nativeTrackSeq = 14;
-    store.playbackIntent.phase = 'ready';
-    await nextTick();
-    assert.equal(published.at(-1).player.nativeTrackSeq, 14);
-    assert.equal(published.at(-1).player.currentTrackSnapshot.id, 'next');
-  } finally {
-    // 本文件的 pinia 是 defineStore: (_name, setup) => setup 的空壳，store 的 setup 直接在
-    // 这个 effectScope 里跑，所以续播定时器的 onScopeDispose 归属此 scope，stop() 即可回收；
-    // 生产端由 pinia 的 store scope 持有，store.$dispose() / 组件卸载时同样会执行到。
-    scope.stop();
-  }
+    const settings = {
+      stemMixingEnabled: stemState !== 'disabled',
+      dspProviderPresetJson: '',
+      getSelectedImpulseResponse: () => null,
+      reconcileSpatialAudioEffects: async () => {},
+      $subscribe: () => noop,
+      syncPreventSleep: noop,
+    };
+    const lyric = { updateCurrentIndex: noop, fetchLyrics: async () => {} };
+    const mocks = {
+      pinia: { defineStore: (_name, setup) => setup },
+      './playlist': {
+        usePlaylistStore: () => playlist,
+        DISCOVER_QUEUE_ID: session.queue.id,
+        PERSONAL_FM_QUEUE_ID: 'queue:personal-fm',
+      },
+      './lyric': { useLyricStore: () => lyric },
+      './setting': { useSettingStore: () => settings },
+      './toast': { useToastStore: () => manager },
+      './historyStore': { useHistoryStore: () => ({ addListenTime: async () => {} }) },
+      './user': { useUserStore: () => ({}) },
+      '@/utils/logger': { info: noop, warn: noop, error: noop },
+      '@/utils/player': { PlayerEngine: Engine },
+      '../../shared/playback': {
+        createPlaybackClock: () => () => ({ positionMs: 0 }),
+        matchesPendingSeekTarget: () => true,
+      },
+      '../../shared/playerSession': contract,
+      '../../shared/latestRequestQueue': { createLatestRequestQueue: () => ({ enqueue: noop }) },
+      '../../shared/playbackQueueDecision': {},
+      '../../shared/audioEffectSupport': { spatialAudioEffectOptions: () => null },
+      '../../shared/dspProviderSettings': {},
+      './player/state': defaults,
+      './player/session': renderer,
+      './player/stateMachine': stateMachine,
+      './player/sleepTimer': { createSleepTimer: () => manager },
+      './player/playback': { createPlaybackManager: () => manager },
+      './player/audio': { createAudioManager: () => manager },
+      './player/resolver': { createResolver: () => manager },
+      './songQualityAccess': { useSongQualityAccessStore: () => ({}) },
+      './player/history': { createHistoryManager: () => manager },
+      './player/listeningTime': {
+        createListeningTimeManager: () => ({ flush: async () => {}, resetPosition: noop }),
+      },
+      './player/listenHistory': {
+        createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
+      },
+      // 本地历史按账号隔离：计时/结算读取当前账号键
+      '@/utils/userSession': { resolveAccountId: () => '0' },
+      './player/device': { createDeviceManager: () => manager },
+      './player/spatialAudioSupport': { createSpatialAudioSupport: () => manager },
+      './player/progressStatus': { shouldShowPlaybackBuffering: () => false },
+      './player/noticeToast': compile('../src/renderer/stores/player/noticeToast.ts', {
+        './noticeDetails': compile('../src/renderer/stores/player/noticeDetails.ts'),
+      }),
+      './player/events': { createPlayerEventBus: () => manager },
+      './player/utils': {
+        findTrackById: (id, list) => list.find((track) => String(track.id) === String(id)),
+        normalizeEffect: () => 'none',
+        buildMediaState: () => ({}),
+        buildMediaMeta: (track) => ({ title: track.name }),
+      },
+      './playlist/helpers': { toRawSong: (track) => track },
+      // 续播只在这条链路上记账，恢复流程用不到，给最小空壳。
+      './player/resume': {
+        activeResumeClaim: (_state, fromQueues) => fromQueues ?? null,
+        resolveResumeEntry: () => 'single',
+        resolveResumePosition: () => 0,
+        resumeClaimFromQueues: () => null,
+        resumeOwnership: () => ({ artistIds: [], queueId: null }),
+        resumeRecordForScope: () => undefined,
+        resumeRecordOfTrack: () => undefined,
+        rememberResumePosition: () => {},
+        forgetResumeScope: () => {},
+        clearQueueResumeOwnership: () => 0,
+        swapResumeVaultOwner: () => {},
+        registerResumeScope: () => {},
+        adoptTrackIntoScope: () => {},
+        dedupeAlbumAudiobookScopes: () => {},
+        pruneEmptyScopes: () => {},
+        pruneResumeAgainstHistory: () => {},
+        pruneUnreferenced: () => {},
+        dropTrack: () => {},
+        upgradeLegacyPositions: () => {},
+        lineOf: () => undefined,
+        newestLineOf: () => undefined,
+        RESUME_SCOPE_LABEL: {
+          audiobook: '有声',
+          album: '专辑',
+          artist: '歌手',
+          playlist: '歌单',
+        },
+      },
+      '@/plugins/favorites': {
+        favoriteExtensionsRevision: { value: 0 },
+        resetPluginFavoriteExtensions: noop,
+        buildFavoriteViewEventKey: (track, view) => JSON.stringify([track ? track.id : '', view]),
+        resolveTrackFavoriteView: () => ({
+          available: true,
+          known: true,
+          favorite: false,
+          loading: false,
+          busy: false,
+          error: '',
+        }),
+        setPluginFavoriteCurrentTrack: noop,
+        setPluginFavoriteNoticeHandler: noop,
+      },
+    };
+    const { usePlayerStore } = compile('../src/renderer/stores/player.ts', mocks, {
+      electron: {
+        player: {
+          getRuntimeSession: async () =>
+            stemState === 'cold' ? null : structuredClone({ session, transport }),
+          getState: async () =>
+            structuredClone(stemState === 'cold' ? { ...transport, idle: true } : transport),
+          syncRuntimeSession: async (snapshot) => published.push(structuredClone(snapshot)),
+          setPauseOnDeviceDisconnect: noop,
+        },
+      },
+    });
+    const scope = effectScope();
+    const store = scope.run(() => reactive(usePlayerStore()));
+    try {
+      let initialized = false;
+      const ready = store.whenInitialized().then(() => {
+        initialized = true;
+      });
+      await Promise.resolve();
+      assert.equal(initialized, false);
+      if (stemState === 'cold') store.stemMixStream = { trackId: 'previous-song' };
+      assert.equal(await store.init(), stemState !== 'cold', '只有 live recovery 才跳过冷起播');
+      await ready;
+      assert.equal(initialized, true);
+      await nextTick();
+      if (stemState === 'cold') {
+        assert.equal(store.currentTrackId, 'old');
+        assert.equal(store.stemMixStream, null, '冷队列恢复不能沿用旧混音标记');
+        assert.equal(store.currentAudioUrl, '');
+        assert.equal(store.nativeTrackSeq, null);
+        assert.equal(stemPreparations.length, 0);
+        assert.equal(calls.includes('adopt-source'), false);
+        return;
+      }
+      assert.equal(store.currentTrackId, song.id);
+      assert.deepEqual(store.stemMixStream, stemState === 'attached' ? { trackId: song.id } : null);
+      assert.equal(stemPreparations.length, stemState === 'legacy' ? 1 : 0);
+      if (stemState === 'legacy') assert.equal(stemPreparations[0].id, song.id);
+      assert.equal(store.nativeTrackSeq, 13);
+      assert.equal(store.currentTime, 72);
+      assert.equal(playlist.activeQueueId, session.queue.id);
+      assert.equal(playlist.activeQueue.songs[1].id, 'next');
+      assert.equal(published[0].queue.id, session.queue.id);
+      assert.equal(published[0].player.currentTrackSnapshot.artists[0].id, 123);
+      assert.deepEqual(
+        published[0].player.stemMixStream,
+        stemState === 'attached' ? { trackId: song.id } : null,
+      );
+      assert.ok(calls.includes('adopt-source'));
+      assert.ok(calls.some((call) => call[0] === 'metadata' && call[1] === song.name));
+      events.play({ trackSeq: 13, time: 73 });
+      assert.equal(store.isPlaying, true);
+      assert.equal(store.currentTrackId, song.id);
+      assert.equal(store.currentTime, 73);
+      events.pause({ trackSeq: 12, time: 0 });
+      assert.equal(store.isPlaying, true);
+      assert.equal(store.currentTime, 73);
+      const count = published.length;
+      store.playbackIntent.phase = 'loading';
+      store.nativeTrackSeq = null;
+      store.currentTrackId = 'next';
+      store.currentTrackSnapshot = { ...song, id: 'next' };
+      await nextTick();
+      assert.equal(published.length, count, 'uncommitted song metadata must not be published');
+      store.nativeTrackSeq = 14;
+      store.playbackIntent.phase = 'ready';
+      await nextTick();
+      assert.equal(published.at(-1).player.nativeTrackSeq, 14);
+      assert.equal(published.at(-1).player.currentTrackSnapshot.id, 'next');
+    } finally {
+      // 本文件的 pinia 是 defineStore: (_name, setup) => setup 的空壳，store 的 setup 直接在
+      // 这个 effectScope 里跑，所以续播定时器的 onScopeDispose 归属此 scope，stop() 即可回收；
+      // 生产端由 pinia 的 store scope 持有，store.$dispose() / 组件卸载时同样会执行到。
+      finishStems(false);
+      scope.stop();
+    }
+  });
+}
+
+test('capture 与恢复分轨状态绑定同一 live engine，不重新加载主轨', () => {
+  const { state, transport, cache, owner } = fixture();
+  state.stemMixStream = { trackId: song.id };
+  const session = structuredClone(renderer.capturePlayerSession(state, null));
+  assert.ok(contract.PLAYER_SESSION_KEYS.includes('stemMixStream'));
+  assert.deepEqual(session.player.stemMixStream, { trackId: song.id });
+  cache.sync(session, owner, transport);
+  const fresh = defaults.createPlayerState();
+  assert.equal(renderer.restorePlayerSession(fresh, cache.get(owner, transport)), true);
+  assert.deepEqual(fresh.stemMixStream, { trackId: song.id });
+  assert.equal(fresh.nativeTrackSeq, 13);
+  assert.equal(fresh.currentTime, 72);
+  assert.equal(fresh.currentPlaybackSource.url, 'https://example.com/audio.flac');
 });
+
+for (const kind of ['legacy', 'null']) {
+  test(`${kind} 会话恢复将旧分轨标记归零`, () => {
+    const { session, transport, cache, owner } = fixture();
+    if (kind === 'legacy') delete session.player.stemMixStream;
+    else session.player.stemMixStream = null;
+    cache.sync(session, owner, transport);
+    const fresh = defaults.createPlayerState();
+    fresh.stemMixStream = { trackId: 'previous-song' };
+    assert.equal(renderer.restorePlayerSession(fresh, cache.get(owner, transport)), true);
+    assert.equal(fresh.stemMixStream, null);
+    assert.equal(fresh.currentTrackId, song.id);
+    assert.equal(fresh.nativeTrackSeq, 13);
+  });
+}
 
 test('renderer reload restores the MV runtime source and badge state without changing song identity', () => {
   const { session, transport, cache, owner } = fixture();

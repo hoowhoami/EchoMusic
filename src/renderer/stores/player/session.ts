@@ -23,6 +23,8 @@ export const restorePlayerSession = (
 ): boolean => {
   if (!matchesPlayerSession(restore.session, restore.transport)) return false;
   Object.assign(state, restore.session.player);
+  // 旧桥接快照没有分轨状态时不能沿用渲染层上一首的标记。
+  state.stemMixStream = restore.session.player.stemMixStream ?? null;
   state.currentTime = Math.max(0, restore.transport.timePos);
   state.currentTimeUpdatedAt = Date.now();
   state.duration = restore.transport.duration;

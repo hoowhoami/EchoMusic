@@ -371,7 +371,7 @@ export const createPlaybackManager = (
     }
   };
 
-  // ── 伴唱混音：人声、原声、伴奏三路同时加载，滑块无级调节混音比例 ──
+  // ── 伴唱混音：原声先起播，分轨后台对齐后接入，滑块无级调节混音比例 ──
 
   const normalizeStemBalance = (value: unknown): number => {
     const parsed = Number(value);
@@ -429,6 +429,94 @@ export const createPlaybackManager = (
       }
     }
     return value;
+  };
+
+  let stemPreparationEpoch = 0;
+  let stemPreparation: { trackId: string; requestSeq: number; task: Promise<boolean> } | null =
+    null;
+
+  const cancelStemMixPreparation = () => {
+    stemPreparationEpoch++;
+    stemPreparation = null;
+    engine.cancelLaneAttachment?.();
+  };
+
+  /** 原声已经加载完成后才接入分轨；任何失败都不能重载或打断原声。 */
+  const prepareStemMix = (
+    track: Song,
+    requestSeq = state.playbackRequestSeq,
+    prepared?: ReturnType<typeof resolveStemTracksCached>,
+  ): Promise<boolean> => {
+    const trackId = String(track.id);
+    const current = () =>
+      requestSeq === state.playbackRequestSeq &&
+      String(state.currentTrackId ?? '') === trackId &&
+      shouldLoadStemMix(track) &&
+      state.currentResolvedAudioEffect === 'none' &&
+      state.currentResolvedSourceKind === 'catalog' &&
+      !state.awaitingTrackLoad &&
+      !state.nativeSeekActive &&
+      state.seekTargetTime == null &&
+      !state.playbackEnded &&
+      !getPlaybackHasFailed(state);
+    if (!current() || !state.currentAudioUrl) return Promise.resolve(false);
+    if (state.stemMixStream?.trackId === trackId) return Promise.resolve(true);
+    if (stemPreparation?.trackId === trackId && stemPreparation.requestSeq === requestSeq)
+      return stemPreparation.task;
+    const epoch = ++stemPreparationEpoch;
+    const isCurrent = () => epoch === stemPreparationEpoch && current();
+    clearGaplessPreparedSource();
+    const task = (async () => {
+      try {
+        const stems = await (prepared ??
+          resolveStemTracksCached(track, { reuseRelateGoods: true }));
+        if (!isCurrent()) return false;
+        const vocal = getPrimaryPlaybackSource(stems.vocal);
+        const accompaniment = getPrimaryPlaybackSource(stems.accompaniment);
+        if (
+          !vocal ||
+          !accompaniment ||
+          stems.vocal?.effect !== 'vocal' ||
+          stems.accompaniment?.effect !== 'accompaniment'
+        ) {
+          showPlaybackNotice('stem-mix-unavailable', track);
+          return false;
+        }
+        const attached = await engine.attachLanes([vocal, accompaniment], {
+          balance: normalizeStemBalance(settingStore.stemBalance),
+          // 后台等待不会影响首帧；仍有边界，且超时只取消附加任务，不取消主轨。
+          timeoutMs: 15000,
+        });
+        if (!isCurrent()) return false;
+        if (!attached) {
+          showPlaybackNotice('stem-mix-unavailable', track);
+          return false;
+        }
+        state.stemMixStream = { trackId };
+        // 准备期间滑块仍可修改设置，接入成功后补发最新比例。
+        await engine.setStemBalance(normalizeStemBalance(settingStore.stemBalance));
+        if (!isCurrent()) return false;
+        if (state.playbackNotice?.code === 'stem-mix-unavailable') clearPlaybackNotice(trackId);
+        logger.info('PlayerPlayback', 'Stem lanes attached without reloading original', {
+          trackId,
+          requestSeq,
+        });
+        return true;
+      } catch (error) {
+        if (isCurrent()) {
+          logger.warn('PlayerPlayback', 'Stem attachment failed; original source kept:', error);
+          showPlaybackNotice('stem-mix-unavailable', track);
+        }
+        return false;
+      } finally {
+        if (epoch === stemPreparationEpoch) {
+          stemPreparation = null;
+          if (current()) void prepareGaplessNext();
+        }
+      }
+    })();
+    stemPreparation = { trackId, requestSeq, task };
+    return task;
   };
 
   const resolveStemMixSources = async (
@@ -1348,6 +1436,7 @@ export const createPlaybackManager = (
       return Promise.resolve();
     }
     if (
+      stemPreparation ||
       state.awaitingTrackLoad ||
       state.pendingSettingRefresh ||
       (state.audioSourceRefreshRequestSeq != null &&
@@ -1678,6 +1767,7 @@ export const createPlaybackManager = (
     },
   ) => {
     const requestSeq = ++state.playbackRequestSeq;
+    cancelStemMixPreparation();
     state.mvAudioFallbackFailureReason = '';
     deferredPreResolvedFallback = null;
     fmAdvanceId++;
@@ -1857,17 +1947,14 @@ export const createPlaybackManager = (
     if (requestSeq !== state.playbackRequestSeq) return;
 
     let resolved: ResolvedAudioSource;
-    let stemMixVocal: ResolvedAudioSource | null = null;
-    let stemMixAccompaniment: ResolvedAudioSource | null = null;
-    // 听歌房间等预解析起播沿用既定单路音源，不做三路混音替换
+    // 听歌房间等预解析起播沿用既定单路音源，不做三路混音替换。
     const stemMixRequested = !options?.preResolved && shouldLoadStemMix(track);
+    // 分轨解析立即并行开始，但原声起播不等待分轨接口、音轨探测或辅助轨 seek。
+    const pendingStems = stemMixRequested ? resolveStemTracksCached(track) : undefined;
     let usedPreResolvedSource = false;
     try {
       if (stemMixRequested) {
-        const stem = await resolveStemMixSources(track);
-        resolved = stem.original;
-        stemMixVocal = stem.vocal;
-        stemMixAccompaniment = stem.accompaniment;
+        resolved = await resolver.resolveAudioUrl(track, { effect: 'none' });
       } else if (options?.preResolved && options.preResolvedStage) {
         const transformed = await resolver.transformAudioSource(
           track,
@@ -1946,19 +2033,6 @@ export const createPlaybackManager = (
     }
 
     applyResolvedAudioSource(track, resolved);
-    const stemMixVocalSource = getPrimaryPlaybackSource(stemMixVocal);
-    const stemMixAccompanimentSource = getPrimaryPlaybackSource(stemMixAccompaniment);
-    const stemMixSources =
-      stemMixRequested &&
-      state.currentPlaybackSource &&
-      stemMixVocalSource &&
-      stemMixAccompanimentSource
-        ? [state.currentPlaybackSource, stemMixVocalSource, stemMixAccompanimentSource]
-        : null;
-    if (stemMixRequested && !stemMixSources) {
-      state.currentResolvedAudioEffect = 'none';
-      showPlaybackNotice('stem-mix-unavailable', track);
-    }
     if (usedPreResolvedSource && options?.fallbackOnPreResolvedFailure) {
       deferredPreResolvedFallback = {
         requestSeq,
@@ -1974,39 +2048,11 @@ export const createPlaybackManager = (
       // 0.5 秒只是「没必要为这点偏差再定位」的门槛；回倒的 3 秒是
       // RESUME_REWIND_SEC 在 resolveResumePosition 里已经算完的结果，这里不再减。
       const resumeStartPosition = state.currentTime > 0.5 ? state.currentTime : undefined;
-      if (stemMixSources) {
-        const balance = normalizeStemBalance(settingStore.stemBalance);
-        try {
-          await engine.setLanes(stemMixSources, {
-            force: true,
-            startPosition: resumeStartPosition,
-            balance,
-            timeoutMs: STEM_MIX_LANE_LOAD_TIMEOUT_MS,
-          });
-          if (requestSeq !== state.playbackRequestSeq) return;
-          state.stemMixStream = { trackId: resolvedId };
-        } catch (error) {
-          if (requestSeq !== state.playbackRequestSeq) return;
-          // 三路加载失败回退单路原声，并提示伴唱混音未生效
-          logger.warn(
-            'PlayerPlayback',
-            'Stem mix lane load failed, falling back to single source:',
-            error,
-          );
-          showPlaybackNotice('stem-mix-unavailable', track);
-          await engine.setSource(state.currentPlaybackSource ?? resolved.url, {
-            force: true,
-            startPosition: resumeStartPosition,
-          });
-          if (requestSeq !== state.playbackRequestSeq) return;
-        }
-      } else {
-        await engine.setSource(state.currentPlaybackSource ?? resolved.url, {
-          force: true,
-          startPosition: resumeStartPosition,
-        });
-        if (requestSeq !== state.playbackRequestSeq) return;
-      }
+      await engine.setSource(state.currentPlaybackSource ?? resolved.url, {
+        force: true,
+        startPosition: resumeStartPosition,
+      });
+      if (requestSeq !== state.playbackRequestSeq) return;
       if (
         options?.fmCandidate &&
         options.fmCandidate.sessionEpoch !== playlistStore.personalFmSessionEpoch
@@ -2051,6 +2097,7 @@ export const createPlaybackManager = (
         nativeTrackSeq: state.nativeTrackSeq,
         autoPlay,
       });
+      if (stemMixRequested) void prepareStemMix(track, requestSeq, pendingStems);
       void resolver.fetchClimaxMarks(track);
     } catch (error) {
       logger.error('PlayerPlayback', 'Play track failed:', error);
@@ -2204,6 +2251,8 @@ export const createPlaybackManager = (
     if (!Number.isFinite(time)) return Promise.resolve();
     // 直播流时间轴不可 seek，直接忽略（引擎层同样有门禁）
     if (state.isLiveStream) return Promise.resolve();
+    const reattachStems = Boolean(stemPreparation);
+    cancelStemMixPreparation();
     fmAdvanceId++;
     const effectiveDuration = engine.duration > 0 ? engine.duration : state.duration;
     const targetTime = Math.max(0, Math.min(effectiveDuration, time));
@@ -2254,7 +2303,11 @@ export const createPlaybackManager = (
           state.nativeSeekActive = false;
           state.nativeSeekGeneration = null;
           if (shouldPrepare) {
-            void prepareGaplessNext({ position: targetTime, requirePlaying: false });
+            if (reattachStems && state.currentTrackSnapshot) {
+              void prepareStemMix(state.currentTrackSnapshot, seekRequestSeq);
+            } else {
+              void prepareGaplessNext({ position: targetTime, requirePlaying: false });
+            }
           }
         }
       });
@@ -2557,6 +2610,7 @@ export const createPlaybackManager = (
   };
 
   const stop = () => {
+    cancelStemMixPreparation();
     // 停止前结算本地收听时长（currentTrackSnapshot 随后会被清空）
     onPlaybackStopped?.();
     state.mvAudioFallbackFailureReason = '';
@@ -2833,6 +2887,9 @@ export const createPlaybackManager = (
     buildShuffleQueue,
     // 伴唱人声/原声/伴奏三路混音
     shouldLoadStemMix,
+    prepareStemMix,
+    cancelStemMixPreparation,
+    resolveStemTracksCached,
     resolveStemMixSources,
     normalizeStemBalance,
     STEM_MIX_LANE_LOAD_TIMEOUT_MS,

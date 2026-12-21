@@ -138,6 +138,8 @@ pub(crate) struct LaneGroups {
 }
 
 pub(crate) struct MultiBus {
+    /// 同曲动态接入使用 unity 总线；旧 loadLanes 保留 -6 dB 行为。
+    attachment: Option<Attachment>,
     pub replacing: AtomicBool,
     pub rendering: AtomicBool,
     /// 已进入输出渲染的回调数量，用于切换分组时等待旧快照的读者退出。
@@ -145,9 +147,56 @@ pub(crate) struct MultiBus {
     groups: Mutex<Arc<LaneGroups>>,
 }
 
+struct Attachment {
+    start: AtomicU64,
+    engaged: AtomicBool,
+    elapsed: AtomicUsize,
+}
+
+#[derive(Clone, Copy)]
+struct AttachmentRamp {
+    elapsed: usize,
+    offset: usize,
+    span: usize,
+    original: bool,
+}
+
 impl MultiBus {
+    pub(crate) fn new_attached(aux: Vec<Auxiliary>, start: u64) -> Self {
+        let mut bus = Self::new(aux);
+        bus.attachment = Some(Attachment {
+            start: AtomicU64::new(start),
+            engaged: AtomicBool::new(false),
+            elapsed: AtomicUsize::new(0),
+        });
+        bus
+    }
+
+    pub(crate) fn is_attached(&self) -> bool {
+        self.attachment.is_some()
+    }
+
+    /// 输入消费游标，不是减掉设备延迟后的 UI 时间；输出跨点另行登记。
+    pub(crate) fn attachment_input_offset(&self, cursor: u64, frames: usize, speed: f32) -> usize {
+        self.attachment.as_ref().map_or(0, |a| {
+            if a.engaged.load(Ordering::Acquire) {
+                return 0;
+            }
+            ((a.start.load(Ordering::Acquire).saturating_sub(cursor) as f64 / f64::from(speed))
+                .ceil() as usize)
+                .min(frames)
+        })
+    }
+
+    pub(crate) fn attachment_engaged(&self) -> bool {
+        self.attachment
+            .as_ref()
+            .is_some_and(|a| a.engaged.load(Ordering::Acquire))
+    }
+
     pub(crate) fn new(aux: Vec<Auxiliary>) -> Self {
         Self {
+            attachment: None,
             replacing: AtomicBool::new(false),
             rendering: AtomicBool::new(false),
             active_renders: AtomicUsize::new(0),
@@ -288,6 +337,49 @@ pub(crate) struct PrimaryLanePull {
 }
 
 impl SharedAudio {
+    pub(crate) fn prepare_attached_lane_clock(&self) {
+        // 只初始化 lanes 的输出权重；不触碰主 PCM、播放时钟或解码 generation。
+        self.lane.started.store(true, Ordering::Release);
+        self.lane.applied.store(u64::MAX, Ordering::Release);
+    }
+
+    pub(crate) fn lane_decode_failed(&self) -> bool {
+        self.decode_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn buffered_output_samples(&self) -> usize {
+        self.realtime_output.buffered_samples()
+    }
+
+    pub(crate) fn lane_input_frame(&self) -> u64 {
+        self.lane.cursor.load(Ordering::Acquire)
+    }
+
+    /// 辅助输出只由准备线程或发布后的唯一设备回调消费，二者不会同时执行。
+    pub(crate) fn discard_lane_before(&self, frame: u64) {
+        let cursor = self.lane_input_frame();
+        let samples = ((frame.saturating_sub(cursor) as f64 / f64::from(self.speed())).round()
+            as usize)
+            .saturating_mul(self.mix_format.channels);
+        let discarded = self.realtime_output.discard(samples);
+        self.lane
+            .cursor
+            .fetch_add(self.source_frames_for_output(discarded), Ordering::AcqRel);
+        if discarded > 0 {
+            self.wake_output_producer();
+        }
+    }
+
+    pub(crate) fn pull_attached_aux(&self, output: &mut [f32], frame: u64) {
+        self.discard_lane_before(frame);
+        if self.lane_input_frame() < frame {
+            // 解码尚未追上时只输出静音，不重放过期辅助 PCM。
+            output.fill(0.);
+            return;
+        }
+        self.pull_aux_lane(output);
+    }
+
     pub(crate) fn is_secondary(&self) -> bool {
         self.lane.secondary.load(Ordering::Acquire)
     }
@@ -348,6 +440,12 @@ impl SharedAudio {
 
     pub(super) fn reset_lane_clock(&self, position: f64) {
         self.set_lane_position(position);
+        if let Some(a) = self.lanes.get().and_then(|bus| bus.attachment.as_ref()) {
+            a.start.store(self.lane_input_frame(), Ordering::Release);
+            a.engaged.store(true, Ordering::Release);
+            a.elapsed
+                .store(self.mix_format.sample_rate as usize, Ordering::Release);
+        }
         self.lane.late_samples.store(0, Ordering::Release);
         self.lane.started.store(false, Ordering::Release);
         self.lane.resampler_backlog.store(0, Ordering::Release);
@@ -402,6 +500,22 @@ impl SharedAudio {
     }
 
     fn pull_primary_lane_inner(&self, output: &mut [f32], deferred: bool) -> PrimaryLanePull {
+        if self.lanes.get().is_some_and(|bus| bus.is_attached()) && !self.lane_transition_active() {
+            // 同曲接入沿用单流消费契约，不能凭空引入 lanes 欠载时钟或再做一次 preroll。
+            let frames = self.pop_into(output);
+            if deferred {
+                self.lane
+                    .resampler_backlog
+                    .fetch_add(frames * self.mix_format.channels, Ordering::AcqRel);
+            }
+            self.lane
+                .cursor
+                .store(self.played_sample_count(), Ordering::Release);
+            return PrimaryLanePull {
+                frames,
+                boundary_frame: None,
+            };
+        }
         self.lane.deferred_output.store(deferred, Ordering::Release);
         output.fill(0.);
         let channels = self.mix_format.channels;
@@ -534,11 +648,41 @@ impl SharedAudio {
         self.lane
             .late_samples
             .store((late - skipped).saturating_add(missing), Ordering::Relaxed);
+        // 持续维护辅助输入游标，下一首分轨转正后不能再次丢弃过渡期间已经消费的 PCM。
+        self.lane.cursor.fetch_add(
+            self.source_frames_for_output(read + missing),
+            Ordering::AcqRel,
+        );
         (read + missing) / channels
     }
 
-    pub(crate) fn lane_ramps(&self, frames: usize, boundary_frame: Option<usize>) -> LaneRamps {
+    pub(crate) fn lane_ramps(
+        &self,
+        frames: usize,
+        boundary_frame: Option<usize>,
+        attachment_boundary: Option<usize>,
+        device_rate: u32,
+    ) -> LaneRamps {
         let frames = frames.max(1);
+        let bus = self.lanes.get();
+        let attachment = bus.and_then(|b| b.attachment.as_ref()).map(|a| {
+            let offset = if a.engaged.load(Ordering::Acquire) {
+                0
+            } else {
+                attachment_boundary.unwrap_or(frames).min(frames)
+            };
+            if attachment_boundary.is_some() {
+                a.engaged.store(true, Ordering::Release);
+            }
+            let elapsed = a.elapsed.fetch_add(frames - offset, Ordering::AcqRel);
+            AttachmentRamp {
+                elapsed,
+                offset,
+                span: (device_rate as usize * 30 / 1000).max(1),
+                original: false,
+            }
+        });
+        let headroom = if attachment.is_some() { 1. } else { HEADROOM };
         let next = TARGETS.load(Ordering::Acquire);
         let last = self.lane.applied.swap(next, Ordering::Relaxed);
         let last = if last == u64::MAX { next } else { last };
@@ -621,6 +765,11 @@ impl SharedAudio {
                 env_from,
                 env_step,
                 env_offset: offset,
+                headroom,
+                attachment: attachment.map(|mut ramp| {
+                    ramp.original = slot == 0;
+                    ramp
+                }),
             }
         });
         let transition_ramps = engaged.then(|| {
@@ -639,6 +788,11 @@ impl SharedAudio {
                     env_from,
                     env_step,
                     env_offset: offset,
+                    headroom,
+                    attachment: attachment.map(|mut ramp| {
+                        ramp.original = slot == 0;
+                        ramp
+                    }),
                 }
             })
         });
@@ -651,13 +805,23 @@ impl SharedAudio {
 
     pub(crate) fn mix_lanes(&self, output: &mut [f32], bus: &MultiBus) {
         let channels = self.mix_format.channels;
+        let cursor = self.played_sample_count();
         let pull = self.pull_primary_lane(output);
         let frames = pull.frames;
         if frames == 0 {
             return;
         }
         let active = &mut output[..frames * channels];
-        let ramps = self.lane_ramps(frames, pull.boundary_frame);
+        let attach_offset = bus.attachment_input_offset(cursor, frames, self.speed());
+        let attach_boundary =
+            (bus.is_attached() && !bus.attachment_engaged() && attach_offset < frames)
+                .then_some(attach_offset);
+        let ramps = self.lane_ramps(
+            frames,
+            pull.boundary_frame,
+            attach_boundary,
+            self.mix_format.sample_rate,
+        );
         ramps.primary[0].scale(active, channels);
         let Some(groups) = bus.groups_snapshot() else {
             // 分组切换的纳秒级临界区：仅输出主轨，避免读取不一致的分轨列表。
@@ -673,7 +837,20 @@ impl SharedAudio {
             let mut offset = 0;
             for out in active.chunks_mut(chunk) {
                 let input = &mut scratch[..out.len()];
-                aux.shared.pull_aux_lane(input);
+                if bus.is_attached() {
+                    input.fill(0.);
+                    let prefix = attach_offset
+                        .saturating_sub(offset)
+                        .min(out.len() / channels);
+                    if prefix < out.len() / channels {
+                        let frame = cursor
+                            + ((offset + prefix) as f64 * f64::from(self.speed())).round() as u64;
+                        aux.shared
+                            .pull_attached_aux(&mut input[prefix * channels..], frame);
+                    }
+                } else {
+                    aux.shared.pull_aux_lane(input);
+                }
                 ramp.add(out, input, channels, offset);
                 offset += out.len() / channels;
             }
@@ -776,6 +953,8 @@ pub(crate) struct LaneRamp {
     env_step: f32,
     /// 包络开始过渡的帧偏移（过渡边界在本块内的位置）。
     env_offset: usize,
+    headroom: f32,
+    attachment: Option<AttachmentRamp>,
 }
 
 impl LaneRamp {
@@ -795,7 +974,17 @@ impl LaneRamp {
             Some(_) => value.max(0.),
             None => value,
         };
-        HEADROOM * base * self.envelope(index)
+        let base = if let Some(ramp) = self.attachment {
+            let alpha = if index < ramp.offset {
+                0.
+            } else {
+                ((ramp.elapsed + index - ramp.offset + 1) as f32 / ramp.span as f32).min(1.)
+            };
+            base * alpha + if ramp.original { 1. - alpha } else { 0. }
+        } else {
+            base
+        };
+        self.headroom * base * self.envelope(index)
     }
 
     pub fn scale(&self, output: &mut [f32], channels: usize) {
@@ -867,6 +1056,208 @@ mod tests {
         let mut out = vec![0.; frames * 2];
         fill_output_reusing(&mut out, 2, main, &mut Vec::new());
         out
+    }
+
+    fn single_fixture() -> Arc<SharedAudio> {
+        let main = Arc::new(SharedAudio::new(
+            MixFormat::stereo_f32(48000),
+            0.5,
+            8.,
+            &DspSettings::default(),
+        ));
+        main.set_volume(1.);
+        main.set_track_seq(71);
+        main.paused.store(false, Ordering::Release);
+        main
+    }
+
+    #[test]
+    fn dynamic_attachment_preserves_single_pcm_clock_and_aligns_before_ramping() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_volumes();
+        let main = single_fixture();
+        let sample = |i: usize| (1 + i % 29) as f32 * 0.001;
+        let pcm: Vec<_> = (0..6000).flat_map(|i| [sample(i); 2]).collect();
+        main.push_samples(&pcm);
+        main.mark_eof();
+        let generation = main.current_decode_generation();
+        for next in [-1., 1.] {
+            set_stem_balance(next).unwrap();
+            let before = main.played_sample_count() as usize;
+            assert_eq!(render(&main, 200), pcm[before * 2..(before + 200) * 2]);
+        }
+        let vocal = aux_with_samples(0., 0);
+        vocal.shared.push_samples(
+            &pcm.iter()
+                .enumerate()
+                .map(|(i, s)| if i % 2 == 0 { *s } else { 0. })
+                .collect::<Vec<_>>(),
+        );
+        let backing = aux_with_samples(0., 6000);
+        let buffered = main.buffered_output_samples();
+        assert!(main
+            .lanes
+            .set(MultiBus::new_attached(vec![vocal, backing], 600))
+            .is_ok());
+        main.prepare_attached_lane_clock();
+        set_stem_balance(-1.).unwrap();
+        assert_eq!(main.buffered_output_samples(), buffered);
+        assert_eq!(main.played_sample_count(), 400);
+        let output = render(&main, 2200);
+        for (i, frame) in output.chunks_exact(2).enumerate() {
+            let alpha = if i < 200 {
+                0.
+            } else {
+                ((i - 200 + 1) as f32 / 1440.).min(1.)
+            };
+            assert!(
+                (frame[0] - sample(400 + i)).abs() < 1e-6,
+                "unaligned frame {i}"
+            );
+            assert!((frame[1] - sample(400 + i) * (1. - alpha)).abs() < 1e-6);
+        }
+        assert_eq!(main.current_track_seq(), 71);
+        assert_eq!(main.current_decode_generation(), generation);
+        assert_eq!(main.played_sample_count(), 2600);
+        reset_volumes();
+    }
+
+    #[test]
+    fn dynamic_attachment_keeps_pending_main_pcm_and_swr_phase_at_device_boundary() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for rate in [44100, 96000] {
+            reset_volumes();
+            let main = single_fixture();
+            let reference = single_fixture();
+            for shared in [&main, &reference] {
+                shared.push_samples(&vec![0.1; 32000]);
+                shared.mark_eof();
+            }
+            let mut converter = OutputResampler::new(48000, rate, 2, 2).unwrap();
+            let mut baseline = OutputResampler::new(48000, rate, 2, 2).unwrap();
+            converter.reserve_for_session(128, &main).unwrap();
+            baseline.reserve_for_session(128, &reference).unwrap();
+            let mut output = [0.; 256];
+            let mut expected = [0.; 256];
+            for _ in 0..3 {
+                converter.fill_output(&mut output, 2, &main);
+                baseline.fill_output(&mut expected, 2, &reference);
+                assert_eq!(output, expected);
+            }
+            let cursor = main.played_sample_count();
+            let start = cursor + 400;
+            let generation = main.current_decode_generation();
+            let buffered = main.buffered_output_samples();
+            let vocal = aux_with_samples(-0.1, 16000);
+            let backing = aux_with_samples(0., 16000);
+            assert!(main
+                .lanes
+                .set(MultiBus::new_attached(vec![vocal, backing], start))
+                .is_ok());
+            main.prepare_attached_lane_clock();
+            set_stem_balance(-1.).unwrap();
+            assert_eq!(main.buffered_output_samples(), buffered);
+            assert_eq!(main.played_sample_count(), cursor);
+            let boundary = (start * u64::from(rate)).div_ceil(48000) as usize;
+            let mut first_change = None;
+            for callback in 3..80 {
+                converter.fill_output(&mut output, 2, &main);
+                baseline.fill_output(&mut expected, 2, &reference);
+                for i in 0..128 {
+                    let at = callback * 128 + i;
+                    if at < boundary {
+                        assert!(
+                            (output[i * 2] - expected[i * 2]).abs() < 1e-6,
+                            "rate {rate}, early frame {at}"
+                        );
+                    }
+                    if (output[i * 2] - expected[i * 2]).abs() > 0.001 && first_change.is_none() {
+                        first_change = Some(at);
+                    }
+                }
+            }
+            assert!(
+                first_change.is_some_and(|at| at >= boundary && at < boundary + 100),
+                "rate {rate}: {first_change:?}, boundary {boundary}"
+            );
+            assert!((output[255] + 0.1).abs() < 1e-5);
+            assert_eq!(main.current_track_seq(), 71);
+            assert_eq!(main.current_decode_generation(), generation);
+        }
+        reset_volumes();
+    }
+
+    #[test]
+    fn dynamic_attachment_keeps_promoted_auxiliary_at_its_consumed_cursor() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_volumes();
+        let main = single_fixture();
+        main.push_samples(&vec![0.; 4000]);
+        assert!(main
+            .lanes
+            .set(MultiBus::new_attached(
+                vec![aux_with_samples(0.1, 4000)],
+                100
+            ))
+            .is_ok());
+        main.prepare_attached_lane_clock();
+        set_stem_balance(-1.).unwrap();
+        render(&main, 2000);
+        let incoming = aux_with_samples(0.2, 4000);
+        let b = incoming.shared.clone();
+        install_lane_transition(&main, vec![incoming], true);
+        main.mark_track_boundary_continuous(TrackSwitchInfo::new("b".into(), None, 72, 2.));
+        main.push_samples(&vec![0.; 8000]);
+        main.mark_eof();
+        render(&main, 400);
+        assert!(main.lane_transition_engaged());
+        let cursor = b.lane_input_frame();
+        assert_eq!(cursor, 400);
+        promote_lane_transition(&main);
+        assert_eq!(
+            main.lanes
+                .get()
+                .unwrap()
+                .attachment_input_offset(0, 128, 1.),
+            0
+        );
+        let output = render(&main, 128);
+        assert!(output.iter().all(|s| (*s - 0.2).abs() < 1e-6));
+        assert_eq!(b.lane_input_frame(), cursor + 128);
+        reset_volumes();
+    }
+
+    #[test]
+    fn dynamic_attachment_seek_restarts_at_new_common_input_point() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_volumes();
+        let main = single_fixture();
+        assert!(main
+            .lanes
+            .set(MultiBus::new_attached(
+                vec![aux_with_samples(0.2, 1000)],
+                800
+            ))
+            .is_ok());
+        main.reset_for_decode_resume(0.001, &DspSettings::default());
+        let auxiliary = main.auxiliaries()[0].shared.clone();
+        auxiliary.reset_for_decode_resume(0.001, &DspSettings::default());
+        auxiliary.push_samples(&vec![0.2; 2000]);
+        auxiliary.mark_eof();
+        main.push_samples(&vec![0.1; 2000]);
+        main.mark_eof();
+        main.paused.store(false, Ordering::Release);
+        set_stem_balance(-1.).unwrap();
+        assert!((render(&main, 128)[255] - 0.2).abs() < 1e-6);
+        reset_volumes();
     }
 
     #[test]

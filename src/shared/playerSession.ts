@@ -17,6 +17,7 @@ export const PLAYER_SESSION_KEYS = [
   'currentResolvedAudioEffect',
   'currentResolvedAudioLoudness',
   'currentResolvedSourceKind',
+  'stemMixStream',
   'currentAudioQualityOverride',
   'currentCatalogSourceOverrideTrackId',
   'currentCloudSourceOverrideTrackId',

@@ -233,6 +233,20 @@ export class PlayerEngine {
   private sourcePending = false;
   // 在飞行中的换源加载 promise（loadSource 结算后置空），用于恢复播放等命令等待其落地
   private sourceLoadPromise: Promise<void> | null = null;
+  /** 独立于换源 revision，防止同曲旧附加的 timeout 取消更新的附加。 */
+  private laneAttachmentSerial = 0;
+  private loadedSourceIdentity: { seq?: number } | null = null;
+  private laneAttachment: {
+    serial: number;
+    revision: number;
+    sourceRequest: Promise<number> | null;
+    identity: { seq?: number };
+    requestId?: number;
+    dispatched: boolean;
+    balance?: number;
+    timer?: number;
+    cancel: () => void;
+  } | null = null;
 
   constructor() {
     if (player) {
@@ -325,6 +339,8 @@ export class PlayerEngine {
           if (payload?.capabilities) this.pendingSourceCapabilities = payload.capabilities;
           return;
         }
+        this.cancelLaneAttachment();
+        this.loadedSourceIdentity = { seq: payload?.seq ?? payload?.trackSeq };
         this.clearSeekPending();
         this.lastTimeValue = -1;
         this.lastTimeUpdateMs = 0;
@@ -452,6 +468,8 @@ export class PlayerEngine {
 
   /** Invalidate transport work immediately, including the URL-resolution window. */
   beginSourceChange(lanes = false): void {
+    this.cancelLaneAttachment();
+    this.loadedSourceIdentity = null;
     ++this.sourceRevision;
     this.sourcePending = true;
     this.sourceUrl = '';
@@ -492,6 +510,8 @@ export class PlayerEngine {
 
   async setStemBalance(position: number) {
     if (!player) throw new Error('player API not available');
+    if (!Number.isFinite(position) || Math.abs(position) > 1) throw new Error('伴唱平衡位置无效');
+    if (this.laneAttachment) this.laneAttachment.balance = position;
     await player.setStemBalance(position);
   }
 
@@ -569,6 +589,121 @@ export class PlayerEngine {
     }
   }
 
+  /** 原声已起播后后台附加人声、伴奏；不重新加载或发送媒体/文件加载事件。 */
+  async attachLanes(
+    sources: Array<string | PlaybackSource>,
+    options?: { balance?: number; timeoutMs?: number },
+  ): Promise<boolean> {
+    if (!Array.isArray(sources) || sources.length !== 2)
+      throw new Error('附加需要人声和伴奏两路音源');
+    const normalized = sources.map((source) => normalizePlaybackSource(source));
+    if (
+      normalized.some(
+        (source) =>
+          !source.url.trim() ||
+          (source.audioTrackId != null &&
+            (!Number.isInteger(source.audioTrackId) ||
+              source.audioTrackId < 0 ||
+              source.audioTrackId > 256)),
+      )
+    )
+      throw new Error('附加分轨音源或音轨编号无效');
+    if (
+      options?.balance !== undefined &&
+      (!Number.isFinite(options.balance) || Math.abs(options.balance) > 1)
+    )
+      throw new Error('伴唱平衡位置无效');
+    if (!player?.attachLanes || !player.cancelLaneAttachment)
+      throw new Error('当前播放器不支持后台附加分轨，请保留原声播放');
+    const revision = this.sourceRevision;
+    const sourceRequest = this.sourceRequest;
+    const identity = this.loadedSourceIdentity;
+    const sourceUrl = this.sourceUrl;
+    if (this.sourcePending || !identity || !sourceUrl) return false;
+    this.cancelLaneAttachment();
+    let cancel!: () => void;
+    const canceled = new Promise<boolean>((resolve) => {
+      cancel = () => resolve(false);
+    });
+    const attachment = {
+      serial: ++this.laneAttachmentSerial,
+      revision,
+      sourceRequest,
+      identity,
+      requestId: undefined as number | undefined,
+      dispatched: false,
+      balance: options?.balance,
+      timer: undefined as number | undefined,
+      cancel,
+    };
+    this.laneAttachment = attachment;
+    const isCurrent = () =>
+      this.laneAttachment === attachment &&
+      attachment.serial === this.laneAttachmentSerial &&
+      revision === this.sourceRevision &&
+      sourceRequest === this.sourceRequest &&
+      identity === this.loadedSourceIdentity &&
+      sourceUrl === this.sourceUrl &&
+      !this.sourcePending;
+    const attach = async () => {
+      // live session/原生预准备接管没有渲染层换源请求，由 controller 使用当前已绑定身份。
+      const requestId = sourceRequest ? await sourceRequest : undefined;
+      if (!isCurrent()) return false;
+      if (requestId !== undefined && (!Number.isSafeInteger(requestId) || requestId <= 0))
+        return false;
+      attachment.requestId = requestId;
+      attachment.dispatched = true;
+      const timeoutMs = Number(options?.timeoutMs);
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        attachment.timer = window.setTimeout(() => {
+          // 旧任务即使 timer 已进入事件队列，也不能取消新歌或同曲的新附加。
+          if (!isCurrent()) return;
+          logger.warn('PlayerEngine', '分轨附加超时，继续播放原声');
+          this.cancelLaneAttachment();
+        }, timeoutMs);
+      }
+      const result = await player.attachLanes!(
+        normalized.map((source) => source.url),
+        requestId,
+        {
+          trackIds: normalized.map((source) => source.audioTrackId ?? 0),
+          ...(attachment.balance !== undefined ? { balance: attachment.balance } : {}),
+        },
+      );
+      return isCurrent() && result === true;
+    };
+    try {
+      return await Promise.race([attach(), canceled]);
+    } catch (error) {
+      if (!isCurrent()) return false;
+      throw error;
+    } finally {
+      if (attachment.timer !== undefined) window.clearTimeout(attachment.timer);
+      if (this.laneAttachment === attachment) this.laneAttachment = null;
+    }
+  }
+
+  /** 供切歌/关闭伴唱调用；即时取消本附加，不改 sourceRequest 或主轨加载门禁。 */
+  cancelLaneAttachment(): void {
+    const attachment = this.laneAttachment;
+    if (!attachment) return;
+    this.laneAttachment = null;
+    ++this.laneAttachmentSerial;
+    if (attachment.timer !== undefined) window.clearTimeout(attachment.timer);
+    attachment.cancel();
+    if (
+      attachment.dispatched &&
+      attachment.revision === this.sourceRevision &&
+      attachment.sourceRequest === this.sourceRequest &&
+      attachment.identity === this.loadedSourceIdentity &&
+      !this.sourcePending
+    ) {
+      void player?.cancelLaneAttachment?.(attachment.requestId)?.catch((error: unknown) => {
+        logger.warn('PlayerEngine', '取消分轨附加失败，保留原声', error);
+      });
+    }
+  }
+
   async replaceLane(slot: number, url: string) {
     if (!player) throw new Error('player API not available');
     await player.replaceLane(slot, url);
@@ -611,6 +746,7 @@ export class PlayerEngine {
       if (revision !== this.sourceRevision) return;
       if (!result) throw new Error('Audio source load was superseded');
       this.sourcePending = false;
+      this.loadedSourceIdentity = { seq: result.seq };
       this.clearSeekPending();
       this.lastTimeValue = -1;
       this.lastTimeUpdateMs = 0;
@@ -630,6 +766,7 @@ export class PlayerEngine {
   }
 
   async switchSource(source: string | PlaybackSource): Promise<number | null | undefined> {
+    this.cancelLaneAttachment();
     const revision = this.sourceRevision;
     const switchRevision = ++this.sourceSwitchRevision;
     const playbackSource = normalizePlaybackSource(source);
@@ -644,6 +781,7 @@ export class PlayerEngine {
     if (!result) throw new Error('Audio source switch did not complete');
     this.clearSeekPending();
     this.sourceUrl = getPlaybackSourceKey(playbackSource);
+    this.loadedSourceIdentity = { seq: result[2] };
     this.lastTimeValue = -1;
     return result?.[2];
   }
@@ -715,10 +853,15 @@ export class PlayerEngine {
   }
 
   adoptPreparedSource(source: string | PlaybackSource): void {
+    this.cancelLaneAttachment();
     const playbackSource = normalizePlaybackSource(source);
     if (!playbackSource.url) return;
     this.clearSeekPending();
     this.sourceUrl = getPlaybackSourceKey(playbackSource);
+    this.sourcePending = false;
+    this.loadedSourceIdentity = {};
+    // 接管原生存活会话不发布 beginSourceChange，后续附加由主进程验证实际当前 seq。
+    this.sourceRequest = null;
     this.lastTimeValue = -1;
   }
 
@@ -798,6 +941,7 @@ export class PlayerEngine {
     if (!Number.isFinite(time)) return;
     // 直播流时间轴不可 seek（引擎会直接报错），静默忽略避免噪声告警。
     if (this.isLive) return;
+    this.cancelLaneAttachment();
     const request = { target: Math.max(0, time) };
     this.pendingSeek = request;
     this.lastTimeValue = -1;
@@ -900,6 +1044,8 @@ export class PlayerEngine {
   }
 
   reset(): void {
+    this.cancelLaneAttachment();
+    this.loadedSourceIdentity = null;
     ++this.sourceRevision;
     this.sourcePending = true;
     this.sourceRequest = null;

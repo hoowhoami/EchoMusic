@@ -71,7 +71,7 @@ import {
   setPluginFavoriteCurrentTrack,
   setPluginFavoriteNoticeHandler,
 } from '@/plugins/favorites';
-import type { PlaybackSource, ResolvedAudioSource, StemMixStreamState } from './player/types';
+import type { PlaybackSource, ResolvedAudioSource } from './player/types';
 import {
   buildMediaMeta,
   buildMediaState,
@@ -364,6 +364,7 @@ export const usePlayerStore = defineStore(
         return;
       }
       const requestSeq = ++state.playbackRequestSeq;
+      playbackManager.cancelStemMixPreparation?.();
       const refreshTrackId = String(state.currentTrackId);
       state.mvAudioFallbackFailureReason = '';
       const isRefreshCurrent = () =>
@@ -417,38 +418,16 @@ export const usePlayerStore = defineStore(
         }
 
         let resolved: ResolvedAudioSource;
-        let stemMixResolved: {
-          original: ResolvedAudioSource;
-          vocal: ResolvedAudioSource;
-          accompaniment: ResolvedAudioSource;
-        } | null = null;
+        const pendingStems = wantStemMix
+          ? playbackManager.resolveStemTracksCached(track, { reuseRelateGoods: true })
+          : undefined;
         try {
-          if (wantStemMix) {
-            const stem = await playbackManager.resolveStemMixSources(track, {
-              forceReload: true,
-              reuseRelateGoods: true,
-            });
-            if (!isRefreshCurrent()) return;
-            if (stem.vocal && stem.accompaniment) {
-              resolved = stem.original;
-              stemMixResolved = {
-                original: stem.original,
-                vocal: stem.vocal,
-                accompaniment: stem.accompaniment,
-              };
-            } else {
-              resolved = {
-                ...stem.original,
-                effect: 'none',
-                noticeCode: stem.original.noticeCode ?? 'stem-mix-unavailable',
-              };
-            }
-          } else {
-            resolved = await resolver.resolveAudioUrl(track, {
-              forceReload: true,
-              reuseRelateGoods: true,
-            });
-          }
+          // 音质/音效刷新先恢复原声，分轨解析与加载不能占用主轨的起播等待。
+          resolved = await resolver.resolveAudioUrl(track, {
+            forceReload: true,
+            reuseRelateGoods: true,
+            ...(wantStemMix ? { effect: 'none' as const } : {}),
+          });
         } catch (error) {
           if (!isRefreshCurrent()) return;
           if (seamless) {
@@ -526,7 +505,6 @@ export const usePlayerStore = defineStore(
         const playbackSources = getResolvedPlaybackSources(resolved);
         let playbackSource = playbackSources[0] ?? { url: resolved.url };
         let playbackSourceIndex = 0;
-        let pendingStemMixStream: StemMixStreamState | null = null;
         try {
           if (!seamless) state.stemMixStream = null;
           if (seamless) {
@@ -572,44 +550,6 @@ export const usePlayerStore = defineStore(
               }
             }
             if (!switched) throw lastError ?? new Error('No playable source candidate');
-          } else if (stemMixResolved) {
-            const originalSource = getResolvedPlaybackSources(stemMixResolved.original)[0];
-            const vocalSource = getResolvedPlaybackSources(stemMixResolved.vocal)[0];
-            const accompanimentSource = getResolvedPlaybackSources(
-              stemMixResolved.accompaniment,
-            )[0];
-            if (originalSource && vocalSource && accompanimentSource) {
-              const balance = Math.max(-1, Math.min(1, Number(settingStore.stemBalance) || 0));
-              let lanesLoaded = false;
-              try {
-                // file-loaded 按主路（原声）路径绑定本次加载
-                state.currentPlaybackSource = originalSource;
-                state.currentAudioUrl = originalSource.url;
-                await engine.setLanes([originalSource, vocalSource, accompanimentSource], {
-                  force: true,
-                  startPosition,
-                  balance,
-                  timeoutMs: playbackManager?.STEM_MIX_LANE_LOAD_TIMEOUT_MS ?? 4000,
-                });
-                lanesLoaded = true;
-              } catch (error) {
-                logger.warn(
-                  'PlayerStore',
-                  'Stem mix lane reload failed, falling back to single source:',
-                  error,
-                );
-              }
-              if (!isRefreshCurrent()) return;
-              if (lanesLoaded) {
-                pendingStemMixStream = { trackId: refreshTrackId };
-              } else {
-                state.currentPlaybackSource = playbackSource;
-                state.currentAudioUrl = playbackSource.url;
-                if (!resolved.noticeCode)
-                  resolved = { ...resolved, noticeCode: 'stem-mix-unavailable' };
-                await engine.setSource(playbackSource, { force: true, startPosition });
-              }
-            } else await engine.setSource(playbackSource, { force: true, startPosition });
           } else await engine.setSource(playbackSource, { force: true, startPosition });
           if (!isRefreshCurrent()) return;
           if (!seamless && startPosition > 0) {
@@ -670,7 +610,7 @@ export const usePlayerStore = defineStore(
         state.currentAudioCandidateUrls = playbackSources.map((source) => source.url);
         state.currentAudioCandidateSources = playbackSources;
         state.currentAudioCandidateIndex = playbackSourceIndex;
-        state.stemMixStream = pendingStemMixStream;
+        if (!seamless) state.stemMixStream = null;
         state.currentResolvedAudioQuality = resolved.quality;
         state.currentResolvedAudioEffect = resolved.effect;
         if (resolved.noticeCode) {
@@ -713,6 +653,7 @@ export const usePlayerStore = defineStore(
           setEnginePlaybackStatus(state, wasPlaying && resumed ? 'playing' : 'paused');
         }
         if (wasPlaying && resumed) historyManager.observeCloudHistory();
+        if (wantStemMix) void playbackManager.prepareStemMix(track, requestSeq, pendingStems);
       } finally {
         if (state.audioSourceRefreshRequestSeq === requestSeq) {
           state.audioSourceRefreshRequestSeq = null;
@@ -937,6 +878,7 @@ export const usePlayerStore = defineStore(
       },
       () => localListenHistory.stop(),
     );
+    onScopeDispose(() => playbackManager.cancelStemMixPreparation());
     // ── 伴唱混音：三路分轨混音开关与滑块 ──
     const normalizeStemMixBalance = (value: unknown) => {
       const parsed = Number(value);
@@ -966,6 +908,14 @@ export const usePlayerStore = defineStore(
         String(state.stemMixStream?.trackId ?? '') === String(state.currentTrackId) &&
         state.audioEffect === 'none';
       settingStore.stemMixingEnabled = next;
+      if (!next) {
+        playbackManager.cancelStemMixPreparation?.();
+        // 附加可能已在原生提交、但渲染层尚未收到确认，关闭也必须把输出退回原声。
+        if (state.currentAudioUrl && !reusableStemSession)
+          void engine.setStemBalance(0).catch((error: unknown) => {
+            logger.warn('PlayerStore', 'Cancel pending stem balance failed:', error);
+          });
+      }
       if (next) {
         state.audioEffect = 'none';
         state.audioEffectError = '';
@@ -991,7 +941,21 @@ export const usePlayerStore = defineStore(
         return;
       }
       if (!state.currentAudioUrl) return;
-      if (next) void refreshCurrentTrack({ seamless: false });
+      if (next) {
+        const track =
+          findTrackById(state.currentTrackId, state.currentPlaylist, playlistStore) ??
+          state.currentTrackSnapshot;
+        if (
+          track &&
+          state.currentResolvedAudioEffect === 'none' &&
+          state.currentResolvedSourceKind === 'catalog'
+        ) {
+          // 现有原声继续播放，后台附加分轨；不为打开伴唱重载或重新定位主轨。
+          void playbackManager.prepareStemMix(track);
+        } else {
+          void refreshCurrentTrack({ seamless: false });
+        }
+      }
     };
     let audioDeviceListListenerRegistered = false;
 
@@ -1408,6 +1372,7 @@ export const usePlayerStore = defineStore(
       state.currentResolvedAudioEffect = 'none';
       state.currentResolvedAudioLoudness = null;
       state.currentResolvedSourceKind = 'catalog';
+      state.stemMixStream = null;
       state.currentAudioQualityOverride = null;
       state.currentCatalogSourceOverrideTrackId = null;
       state.currentCloudSourceOverrideTrackId = null;
@@ -1985,6 +1950,14 @@ export const usePlayerStore = defineStore(
           state.currentTimeUpdatedAt = Date.now();
         }
       });
+      if (
+        recoveredLiveSession &&
+        settingStore.stemMixingEnabled &&
+        !state.stemMixStream &&
+        state.currentTrackSnapshot
+      ) {
+        void playbackManager.prepareStemMix(state.currentTrackSnapshot);
+      }
       resolveInitialization();
       return recoveredLiveSession;
     };

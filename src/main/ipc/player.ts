@@ -102,6 +102,40 @@ export function registerPlayerIpc(ref: PlayerRef): void {
       return getOutputHost()?.runLocalPlayback(load) ?? load();
     },
   );
+  const laneAttachments = new Map<
+    number | undefined,
+    { controller: PlayerController | null; requestId?: number }
+  >();
+  ipcRegistry.registerHandler(
+    'player:attach-lanes',
+    (_e, urls: string[], requestId?: number, options?: AudioLaneOptions) => {
+      const controller = ref.current;
+      const attachment = { controller, requestId };
+      laneAttachments.set(requestId, attachment);
+      const attach = async () => {
+        // 按换源请求隔离排队令牌，旧歌曲请求不能覆盖新歌曲；同曲取消仍即时生效。
+        if (laneAttachments.get(requestId) !== attachment || ref.current !== controller)
+          return false;
+        return (await controller?.attachLanes(urls, requestId, options)) ?? false;
+      };
+      return (getOutputHost()?.runLocalPlayback(attach) ?? attach()).finally(() => {
+        if (laneAttachments.get(requestId) === attachment) laneAttachments.delete(requestId);
+      });
+    },
+  );
+  ipcRegistry.registerHandler('player:cancel-lane-attachment', (_e, requestId?: number) => {
+    const cancel = () => {
+      for (const [id, attachment] of laneAttachments) {
+        if (attachment.controller === ref.current && (requestId === undefined || id === requestId))
+          laneAttachments.delete(id);
+      }
+      ref.current?.cancelLaneAttachment(requestId);
+    };
+    // 只做本地门禁，取消不排在网络附加或路由连接之后。
+    const output = getOutputHost();
+    if (output) return output.beginLocalSourceChange(cancel);
+    return cancel();
+  });
   ipcRegistry.registerHandler('player:replace-lane', (_e, slot: number, url: string) =>
     ref.current?.replaceLane(slot, url),
   );

@@ -933,6 +933,10 @@ contextBridge.exposeInMainWorld('electron', {
       startPosition?: number,
       options?: AudioLaneOptions,
     ) => ipcRenderer.invoke('player:load-lanes', urls, requestId, startPosition, options),
+    attachLanes: (urls: string[], requestId?: number, options?: AudioLaneOptions) =>
+      ipcRenderer.invoke('player:attach-lanes', urls, requestId, options) as Promise<boolean>,
+    cancelLaneAttachment: (requestId?: number) =>
+      ipcRenderer.invoke('player:cancel-lane-attachment', requestId) as Promise<void>,
     setStemBalance: (position: number) => ipcRenderer.invoke('player:set-stem-balance', position),
     replaceLane: (slot: number, url: string) =>
       ipcRenderer.invoke('player:replace-lane', slot, url),
