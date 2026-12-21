@@ -20,9 +20,9 @@ use decoded_queue::{DecodedAudioQueue, DecodedQueueItem};
 use gapless::{GaplessBoundary, GaplessPrepareState};
 use lane_transition::LaneEnvPoint;
 use realtime_ring::RealtimeAudioRing;
-use std::collections::VecDeque;
 pub use session::PlaybackSession;
 use startup_probe::OutputStartupProbe;
+use std::collections::VecDeque;
 pub use types::{
     AudioOutputStats, AudioSampleFormat, DecodedAudioChunk, DecodedAudioData, DecodedAudioFormat,
     FilterInput, MixFormat, PacketCacheSeekableRange, PacketCacheStats, PlaybackSignal,
@@ -65,6 +65,8 @@ struct OutputMarkerGuards<'a> {
 struct OutputMarkerOutcome {
     /// 本次消费跨过轨道边界时，边界后第一个样本在本次消费区间内的样本偏移。
     boundary_sample_offset: Option<usize>,
+    /// 边界已落在欠载追赶的丢弃区间时，B 分轨也须跳过同样的样本。
+    boundary_skipped_samples: usize,
 }
 
 pub(crate) struct FilterGraphUpdate {
@@ -1005,6 +1007,7 @@ impl SharedAudio {
         consumed_samples: usize,
         consumed_source_frames: u64,
         advance_clock: bool,
+        skipped_samples: usize,
     ) -> OutputMarkerOutcome {
         let OutputMarkerGuards {
             mut dsp_boundary,
@@ -1015,18 +1018,30 @@ impl SharedAudio {
         if consumed_samples == 0 {
             return OutputMarkerOutcome::default();
         }
+        // 欠载追赶丢弃的样本同样经过标记，但不需要临时 PCM 缓冲或实时分配。
+        let audible_samples = consumed_samples.saturating_sub(skipped_samples);
         if let Some(active) = boundary.as_ref() {
             apply_track_boundary_fade(
-                &mut output[..consumed_samples],
-                active.remaining_samples,
+                &mut output[..audible_samples],
+                active.remaining_samples.saturating_sub(skipped_samples),
                 active.fade_samples,
                 self.mix_format.channels,
             );
         }
         if let Some(active) = dsp_boundary.as_ref() {
+            let shifted = DspGraphBoundary {
+                remaining_samples: active.remaining_samples.saturating_sub(skipped_samples),
+                fade_samples: active.fade_samples,
+                crossed: active.crossed || skipped_samples >= active.remaining_samples,
+                post_samples: active.post_samples.saturating_add(if active.crossed {
+                    skipped_samples
+                } else {
+                    skipped_samples.saturating_sub(active.remaining_samples)
+                }),
+            };
             apply_dsp_graph_boundary_fade(
-                &mut output[..consumed_samples],
-                active,
+                &mut output[..audible_samples],
+                &shifted,
                 self.mix_format.channels,
             );
         }
@@ -1044,7 +1059,14 @@ impl SharedAudio {
             .as_ref()
             .map(|marker| (marker.remaining_samples, marker.gain_db))
             .filter(|(offset, _)| *offset <= consumed_samples);
-        self.normalize_output(&mut output[..consumed_samples], boundary_gain, end_gain);
+        let audible_event = |event: Option<(usize, f32)>| {
+            event.map(|(offset, db)| (offset.saturating_sub(skipped_samples), db))
+        };
+        self.normalize_output(
+            &mut output[..audible_samples],
+            audible_event(boundary_gain),
+            audible_event(end_gain),
+        );
         let mut boundary_signal = None;
         let post_boundary_samples = if let Some(active) = boundary.as_mut() {
             if consumed_samples >= active.remaining_samples {
@@ -1058,34 +1080,34 @@ impl SharedAudio {
         } else {
             consumed_samples
         };
-        let boundary_sample_offset =
-            boundary_signal.as_ref().map(|_| consumed_samples - post_boundary_samples);
+        let boundary_sample_offset = boundary_signal
+            .as_ref()
+            .map(|_| consumed_samples - post_boundary_samples);
         drop(boundary);
         let mut end_telemetry = None;
         if let Some(marker) = gain_marker.as_mut() {
             if consumed_samples >= marker.remaining_samples {
                 let gain_db = marker.gain_db;
                 let offset = marker.remaining_samples;
-                let (track_seq, output_position_secs) =
-                    if let Some(info) = boundary_signal.as_ref() {
-                        let boundary_offset = consumed_samples - post_boundary_samples;
-                        (
-                            info.seq,
-                            info.start_position_secs
-                                + self.source_frames_for_output(
-                                    offset.saturating_sub(boundary_offset),
-                                ) as f64
-                                    / f64::from(self.mix_format.sample_rate.max(1)),
-                        )
-                    } else {
-                        (
-                            self.current_track_seq(),
-                            (self.played_sample_count() as f64
-                                + consumed_source_frames as f64 * offset as f64
-                                    / consumed_samples as f64)
+                let (track_seq, output_position_secs) = if let Some(info) = boundary_signal.as_ref()
+                {
+                    let boundary_offset = consumed_samples - post_boundary_samples;
+                    (
+                        info.seq,
+                        info.start_position_secs
+                            + self.source_frames_for_output(offset.saturating_sub(boundary_offset))
+                                as f64
                                 / f64::from(self.mix_format.sample_rate.max(1)),
-                        )
-                    };
+                    )
+                } else {
+                    (
+                        self.current_track_seq(),
+                        (self.played_sample_count() as f64
+                            + consumed_source_frames as f64 * offset as f64
+                                / consumed_samples as f64)
+                            / f64::from(self.mix_format.sample_rate.max(1)),
+                    )
+                };
                 *gain_marker = None;
                 self.store_normalization_gain_db(gain_db);
                 end_telemetry = Some(PlaybackSignal::NormalizationGainApplied {
@@ -1132,12 +1154,13 @@ impl SharedAudio {
                 Ordering::Release,
             );
             self.set_track_seq(info.seq);
+            if self.lanes.get().is_some() {
+                self.set_lane_duration(info.duration);
+            }
             if let Some(gain_db) = info.normalization_gain_db {
                 // Both markers may occur inside one callback. Keep chronological state.
                 let final_gain = end_gain
-                    .filter(|(offset, _)| {
-                        boundary_gain.is_some_and(|(start, _)| *offset >= start)
-                    })
+                    .filter(|(offset, _)| boundary_gain.is_some_and(|(start, _)| *offset >= start))
                     .map_or(gain_db, |(_, db)| db);
                 self.store_normalization_gain_db(final_gain);
             }
@@ -1171,7 +1194,10 @@ impl SharedAudio {
             self.wake_control_signal();
         }
         OutputMarkerOutcome {
-            boundary_sample_offset,
+            boundary_sample_offset: boundary_sample_offset
+                .map(|offset| offset.saturating_sub(skipped_samples)),
+            boundary_skipped_samples: boundary_sample_offset
+                .map_or(0, |offset| skipped_samples.saturating_sub(offset)),
         }
     }
 
@@ -1198,6 +1224,7 @@ impl SharedAudio {
                 consumed_samples,
                 consumed_source_frames,
                 true,
+                0,
             );
             // Handle a short read after a possible gapless-boundary reset so the
             // new track keeps its underrun hold instead of immediately clearing it.
@@ -1424,8 +1451,14 @@ impl SharedAudio {
         if let Some(bus) = self.lanes.get() {
             bus.wait_for_callback();
         }
-        // 解码重置意味着当前播放被中断：清理尚未转正的三路过渡分组并复位包络。
-        crate::shared::lanes::clear_lane_transition(self);
+        // seek 必须跟随主解码目标：重采样可能已预读到 B、但设备尚未跨界，
+        // 此时 current_track_seq 已是 B，不能只按设备包络 engaged 丢掉 B 分轨。
+        // 调用方已暂停输出；分轨交换及旧线程的 join 始终在非实时线程执行。
+        if self.lane_transition_engaged() || self.lane_transition_targets_current_track() {
+            crate::shared::lanes::promote_lane_transition(self);
+        } else {
+            crate::shared::lanes::clear_lane_transition(self);
+        }
         self.reset_lane_clock(position_secs);
         let _queue = self.output_queue_wait.lock();
         self.realtime_output.clear();
@@ -1459,7 +1492,7 @@ impl SharedAudio {
         self.set_position_secs(position_secs);
         self.set_speed(dsp_settings.speed);
         self.spectrum_ring.clear();
-        self.update_dsp_settings(dsp_settings);
+        self.update_dsp_settings_preserving_normalization(dsp_settings);
         self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
         self.gapless_prepare_changed.notify_all();
@@ -1482,7 +1515,7 @@ impl SharedAudio {
         self.eof.store(false, Ordering::Release);
         self.end_reported.store(false, Ordering::Release);
         self.set_speed(dsp_settings.speed);
-        self.update_dsp_settings(dsp_settings);
+        self.update_dsp_settings_preserving_normalization(dsp_settings);
         self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
     }
@@ -1507,7 +1540,7 @@ impl SharedAudio {
         self.eof.store(false, Ordering::Release);
         self.end_reported.store(false, Ordering::Release);
         self.set_speed(dsp_settings.speed);
-        self.update_dsp_settings(dsp_settings);
+        self.update_dsp_settings_preserving_normalization(dsp_settings);
         self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
     }

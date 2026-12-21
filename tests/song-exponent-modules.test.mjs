@@ -15,14 +15,8 @@ for (const [name, url, method, encryption] of [
   ['song_exponent_rank', '/ocean/v6/song/rank_data', 'POST', 'web'],
   ['song_exponent_trend', '/count/v1/audio/exponent', 'GET', 'web'],
 ]) {
-  test(`${name} 覆盖模块经宿主目录加载，兼容两种歌曲参数`, async (t) => {
-    const previous = process.env.ECHO_KUGOU_API_DIR;
-    process.env.ECHO_KUGOU_API_DIR = serverDir;
-    t.after(() => {
-      if (previous === undefined) delete process.env.ECHO_KUGOU_API_DIR;
-      else process.env.ECHO_KUGOU_API_DIR = previous;
-    });
-    const module = require(path.join(root, 'server-upstream-modules', `${name}.js`));
+  test(`${name} 加载 server/module 真实实现，兼容两种歌曲参数`, async () => {
+    const module = require(path.join(serverDir, 'module', `${name}.js`));
     for (const input of [{ mixsongid: '312274678' }, { album_audio_id: '312274678' }]) {
       const result = await module(input, async (options) => options);
       assert.equal(result.url, url);

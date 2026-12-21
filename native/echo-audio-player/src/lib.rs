@@ -2153,7 +2153,12 @@ impl Task for LoadFileTask {
                 .and_then(|mut decoder| {
                     // 恢复位置在首段 PCM 之前定位，使首次定位的网络等待同样受启动预算约束。
                     if start_position > 0.0 {
-                        seek_source_open(&mut decoder, start_position, open_request_seq, &interrupt)?;
+                        seek_source_open(
+                            &mut decoder,
+                            start_position,
+                            open_request_seq,
+                            &interrupt,
+                        )?;
                     }
                     if source_open_cancelled(open_request_seq, &interrupt) {
                         return Err(SOURCE_OPEN_CANCELLED.to_string());
@@ -3032,9 +3037,19 @@ impl Task for CommitPreparedNextSourceTask {
                 (transition_ms.ceil() as u64).max(TRANSPORT_FADE_OUT_MS),
             ));
         }
+        if !shared.is_decode_generation_current(generation) {
+            return Err(napi::Error::from_reason(
+                "prepared track switch superseded".to_string(),
+            ));
+        }
+        // 暂停时旧解码器可能阻塞在满队列，必须先发布新代次并清空积压，
+        // 让它退出旧 push 等待后接收 SwitchTrack；不能把唯一的重置放在命令处理器里。
+        shared.paused.store(true, Ordering::Release);
+        let generation = shared.reset_for_decode_resume(0.0, &shared.dsp_settings());
         let send_result = commands.send(decoder::DecodeCommand::SwitchTrack {
             decoder: Box::new(next.decoder),
             predecoded: next.predecoded,
+            lane_aux: next.lane_aux,
             info,
             preferred_output_sample_format: next.preferred_output_sample_format,
             normalization_gain_db: next.normalization_gain_db,
@@ -3053,7 +3068,8 @@ impl Task for CommitPreparedNextSourceTask {
         switch_result
             .map_err(|_| napi::Error::from_reason("prepared track switch timed out".to_string()))?
             .map_err(napi::Error::from_reason)?;
-        if !was_playing {
+        {
+            // 装载期间暂停过输出；成功后统一恢复，并校验会话未被新请求替换。
             let resume_shared = shared.clone();
             call_core_command_blocking("resume-prepared-track-switch", move |runtime| {
                 runtime.cancel_idle_output_release();

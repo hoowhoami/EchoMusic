@@ -121,11 +121,12 @@ export function registerPlayerIpc(ref: PlayerRef): void {
   );
   ipcRegistry.registerHandler('player:begin-source-change', (_e, lanes = false) => {
     if (lanes) {
-      const begin = async () => {
+      const begin = () => {
         if (!ref.current) throw new Error('播放器未初始化');
         return ref.current.beginSourceChange();
       };
-      return getOutputHost()?.runLocalPlayback(begin) ?? begin();
+      // 取消必须即时送达原生层，不能排在被取消的慢装载之后。
+      return getOutputHost()?.beginLocalSourceChange(begin) ?? begin();
     }
     const output = getOutputHost();
     if (output?.ownsTransport) return output.beginSourceChange();

@@ -1271,6 +1271,99 @@ test('re-enabling casting during an old AirPlay scan starts one new scan after i
   assert.equal(box.host.searching, false);
 });
 
+test('慢三路装载不阻塞即时取消与新装载，期间仍禁止远程接管', async () => {
+  const gate = deferred();
+  const box = harness();
+  let canceled = 0;
+  let started = 0;
+  const opening = box.host.runLocalPlayback(async () => {
+    started += 1;
+    return gate.promise;
+  });
+  await tick();
+  assert.equal(started, 1);
+  assert.equal(
+    box.host.beginLocalSourceChange(() => ++canceled),
+    1,
+  );
+  const newest = box.host.runLocalPlayback(async () => 'new');
+  const result = await newest;
+  assert.equal(result, 'new', '不应等待旧装载完成');
+  assert.match((await box.host.connect('speaker')).error, /多路播放/);
+  gate.resolve('old');
+  assert.equal(await opening, 'old');
+  assert.equal((await box.host.connect('speaker')).ok, true);
+  assert.throws(() => box.host.beginLocalSourceChange(() => ++canceled), /本地输出/);
+  assert.equal(canceled, 1, '非本地路由不应取消本机播放');
+  await box.host.shutdown();
+  await assert.rejects(
+    box.host.runLocalPlayback(async () => 'late'),
+    /本地输出/,
+  );
+});
+
+test('三路 IPC 取消绕过慢装载队列且旧完成不能覆盖新歌', async () => {
+  const box = harness();
+  const gate = deferred();
+  const source = readFileSync(join(root, 'src/main/ipc/player.ts'), 'utf8');
+  const start = source.lastIndexOf(
+    '  ipcRegistry.registerHandler(',
+    source.indexOf("'player:load-lanes'"),
+  );
+  const end = source.indexOf("    'player:load',", start);
+  const cut = source.lastIndexOf('  ipcRegistry.registerHandler(', end);
+  const code = transformSync(source.slice(start, cut), { loader: 'ts' }).code;
+  const handlers = new Map();
+  let request = 0;
+  let active = '';
+  let opens = 0;
+  const ref = {
+    current: {
+      beginSourceChange: () => ++request,
+      loadLanes: async (urls, id) => {
+        opens += 1;
+        if (urls[0] === 'old') await gate.promise;
+        if (id !== request) return null;
+        active = urls[0];
+        return { seq: id, duration: 90 };
+      },
+    },
+  };
+  new Function('ipcRegistry', 'ref', 'getOutputHost', code)(
+    { registerHandler: (name, handler) => handlers.set(name, handler) },
+    ref,
+    () => box.host,
+  );
+  const begin = handlers.get('player:begin-source-change');
+  const load = handlers.get('player:load-lanes');
+  const oldId = await begin(null, true);
+  const old = load(null, ['old', 'vocals'], oldId);
+  await tick();
+  assert.equal(opens, 1);
+  const newId = await begin(null, true);
+  assert.equal(newId, oldId + 1, 'IPC 取消必须在旧装载结束前送达');
+  const fresh = await load(null, ['new', 'backing'], newId);
+  assert.equal(fresh.seq, newId);
+  assert.equal(opens, 2);
+  gate.resolve();
+  assert.equal(await old, null);
+  assert.equal(active, 'new');
+  await box.host.shutdown();
+});
+
+test('多路装载失败会释放在途路由门禁且不阻塞下一次装载', async () => {
+  const box = harness();
+  await assert.rejects(
+    box.host.runLocalPlayback(async () => {
+      throw new Error('open failed');
+    }),
+    /open failed/,
+  );
+  assert.equal(await box.host.runLocalPlayback(async () => 'next'), 'next');
+  assert.equal((await box.host.connect('speaker')).ok, true);
+  await box.host.shutdown();
+});
+
 test('multi-source playback and remote handoff are mutually exclusive in either request order', async () => {
   let active = false;
   const { host } = harness({ local: { multiSource: () => active } });

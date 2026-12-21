@@ -44,6 +44,7 @@ fn clamp_env(value: f32) -> f32 {
 impl SharedAudio {
     /// 过渡开始前调用：包络从 A=1、B=0 起步。
     pub(crate) fn begin_lane_transition(&self) {
+        self.set_lane_transition_track_seq(0);
         self.lane_env_a_target_bits
             .store(1.0f32.to_bits(), Ordering::Release);
         self.lane_env_b_target_bits
@@ -82,7 +83,7 @@ impl SharedAudio {
             return;
         }
         let point = LaneEnvPoint {
-            remaining_samples: self.output_backlog_samples(),
+            remaining_samples: self.lane_output_backlog_samples(),
             a: clamp_env(a),
             b: clamp_env(b),
         };
@@ -121,12 +122,10 @@ impl SharedAudio {
 
     /// 过渡结束或中止：恢复常规 lanes 混音。
     pub(crate) fn end_lane_transition(&self) {
-        self.lane_transition_active
-            .store(false, Ordering::Release);
-        self.lane_transition_engaged
-            .store(false, Ordering::Release);
-        self.lane_transition_direct
-            .store(false, Ordering::Release);
+        self.set_lane_transition_track_seq(0);
+        self.lane_transition_active.store(false, Ordering::Release);
+        self.lane_transition_engaged.store(false, Ordering::Release);
+        self.lane_transition_direct.store(false, Ordering::Release);
         self.lane_env_a_target_bits
             .store(1.0f32.to_bits(), Ordering::Release);
         self.lane_env_b_target_bits
@@ -185,7 +184,7 @@ impl SharedAudio {
         if !self.lane_transition_active() {
             return;
         }
-        let remaining = self.output_backlog_samples();
+        let remaining = self.lane_output_backlog_samples();
         if let Ok(mut marker) = self.lane_transition_promote_marker.lock() {
             *marker = Some(remaining);
         }

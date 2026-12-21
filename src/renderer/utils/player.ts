@@ -531,6 +531,7 @@ export class PlayerEngine {
     this.durationValue = 0;
     this.lastTimeValue = -1;
     this.events.durationChange?.(0);
+    const revision = this.sourceRevision;
     const loadTask = this.loadSource(
       normalized[0],
       options?.startPosition,
@@ -556,7 +557,10 @@ export class PlayerEngine {
     } catch (error) {
       // 超时后取消仍在进行的原生多路打开，让调用方立刻回退单路原声
       void loadTask.catch(() => {});
-      if (String(error instanceof Error ? error.message : error).includes('多路音源加载超时')) {
+      if (
+        revision === this.sourceRevision &&
+        String(error instanceof Error ? error.message : error).includes('多路音源加载超时')
+      ) {
         this.beginSourceChange();
       }
       throw error;

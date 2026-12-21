@@ -142,10 +142,15 @@ const selectEffect = (effect: 'none' | 'accompaniment') => {
   playerStore.setStemBalance(0);
 };
 
-// ── 卡拉 OK 逐字进度：当前句左侧用裁剪层铺出已唱部分 ──
+// ── 卡拉 OK 逐字进度：每个时间片独立填充，不把不同宽度的片段等分为整行比例 ──
 const timeline = createLyricTimeline();
-const currentOverlayRef = ref<HTMLElement | null>(null);
-let latestProgress = 0;
+const currentLayoutRef = ref<HTMLElement | null>(null);
+const textSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+let layoutObserver: ResizeObserver | null = null;
+let segmentLayouts: Array<{
+  width: number;
+  fragments: Array<{ width: number; box: HTMLElement; fill: HTMLElement }>;
+}> = [];
 
 const getTimelineMs = () =>
   timeline.getTimelineMs({ clock: playerStore.playbackClock }, lyricStore.currentTimeOffset, 0);
@@ -157,9 +162,10 @@ const lineEndMs = (line: LyricLine, lines: LyricLine[], index: number) => {
   const start = lineStartMs(line);
   const chars = line.characters ?? [];
   const lastEnd = Number(chars[chars.length - 1]?.endTime) || 0;
-  if (lastEnd > start) return lastEnd;
-  const next = lines[index + 1];
-  return next ? lineStartMs(next) : start;
+  // 普通 LRC 的固定三秒只是占位值，不能作为真实句尾推导间奏或着色时长。
+  if (!line.charactersEstimated && lastEnd > start) return lastEnd;
+  const nextStart = lines[index + 1] ? lineStartMs(lines[index + 1]) : 0;
+  return nextStart > start ? nextStart : start + 4000;
 };
 
 /** 推导当前时间是否处于前奏或句间长空白（间奏），返回锚定的等待区间。 */
@@ -190,53 +196,63 @@ const resolveInterludeSpan = (lines: LyricLine[], index: number, timelineMs: num
   return { active: false, startMs: 0, endMs: 0, nextIndex: -1 };
 };
 
-const computeLineProgress = (
-  line: LyricLine | undefined,
-  lines: LyricLine[],
-  index: number,
-  timelineMs: number,
-) => {
-  if (!line) return 0;
+const currentSegments = computed(() => {
+  const line = currentLine.value;
+  if (!line) return [];
   const chars = line.characters ?? [];
-  // 有真实逐字时间戳：按字符时间累计已唱比例（兼容中英文混排与句内停顿）
   const hasWordTiming =
     !line.charactersEstimated && chars.some((char) => char.endTime > char.startTime);
-  if (hasWordTiming && chars.length > 0) {
-    let advanced = 0;
-    for (const char of chars) {
-      const start = Number(char.startTime) || 0;
-      const end = Number(char.endTime) || start;
-      if (timelineMs >= end) {
-        advanced += 1;
-      } else if (timelineMs > start) {
-        const duration = end - start;
-        advanced += duration > 0 ? (timelineMs - start) / duration : 1;
-        break;
-      } else {
-        break;
-      }
-    }
-    return Math.min(1, Math.max(0, advanced / chars.length));
-  }
-  // 无真实逐字时间戳（普通 LRC）：按整行时长匀速铺满，保持 KTV 观感
-  const start = lineStartMs(line);
-  let end = Number(chars[chars.length - 1]?.endTime) || 0;
-  if (!(end > start)) {
-    const next = lines[index + 1];
-    end = next ? lineStartMs(next) : start + 4000;
-  }
-  if (!(end > start)) end = start + 4000;
-  if (timelineMs <= start) return 0;
-  if (timelineMs >= end) return 1;
-  return (timelineMs - start) / (end - start);
+  const slices = hasWordTiming
+    ? chars
+    : [
+        {
+          text: lineText(line),
+          startTime: lineStartMs(line),
+          endTime: lineEndMs(line, visibleLines.value, currentIndex.value),
+        },
+      ];
+  return slices.map((slice) => ({
+    startTime: Number(slice.startTime) || 0,
+    endTime: Number(slice.endTime) || Number(slice.startTime) || 0,
+    // 不 trim 空白；换行保留为独立 br，字素可自然折行，不能让覆盖层横跨多行裁剪。
+    fragments: Array.from(textSegmenter.segment(slice.text), ({ segment }) => ({
+      text: segment,
+      breakLine: /^(?:\r\n|\r|\n)$/.test(segment),
+    })),
+  }));
+});
+
+const measureSegments = () => {
+  segmentLayouts = Array.from(
+    currentLayoutRef.value?.querySelectorAll<HTMLElement>('.ktv-segment') ?? [],
+    (segment) => {
+      const fragments = Array.from(segment.querySelectorAll<HTMLElement>('.ktv-fragment')).map(
+        (fragment) => ({
+          width: fragment.getBoundingClientRect().width,
+          box: fragment,
+          fill: fragment.querySelector<HTMLElement>('.ktv-line-fill')!,
+        }),
+      );
+      return { width: fragments.reduce((sum, fragment) => sum + fragment.width, 0), fragments };
+    },
+  );
 };
 
-const applyProgress = (progress: number) => {
-  latestProgress = Math.min(1, Math.max(0, progress));
-  currentOverlayRef.value?.style.setProperty(
-    '--ktv-progress',
-    `${(latestProgress * 100).toFixed(2)}%`,
-  );
+const applyProgress = (timelineMs: number) => {
+  currentSegments.value.forEach((segment, index) => {
+    const layout = segmentLayouts[index];
+    if (!layout) return;
+    const { startTime: start, endTime: end } = segment;
+    const progress =
+      timelineMs >= end ? 1 : timelineMs <= start ? 0 : (timelineMs - start) / (end - start);
+    let remaining = layout.width * progress;
+    for (const fragment of layout.fragments) {
+      // 一个时间片可能包含多字、多空格或跨行：按真实排版宽度填充，而非按字数估宽。
+      const filled = fragment.width > 0 ? Math.min(1, Math.max(0, remaining / fragment.width)) : 0;
+      fragment.fill.style.setProperty('--ktv-progress', `${(filled * 100).toFixed(2)}%`);
+      remaining -= fragment.width;
+    }
+  });
 };
 
 // ── 间奏三点：参考 AMLL 间奏点，三颗圆点按等待时长依次点亮，容器呼吸式缩放 ──
@@ -298,19 +314,23 @@ const refresh = () => {
     }
     applyInterludeDots(timelineMs);
   } else {
-    applyProgress(computeLineProgress(lines[index], lines, index, timelineMs));
+    applyProgress(timelineMs);
   }
 };
 
-// 当前行切换后覆盖层是新节点，等模板更新完再补写一次进度（暂停 seek 时不跑 rAF）
+// 只在换行/布局变化时读尺寸，33ms 刷新仅写 DOM 样式；暂停 seek 也要补写新节点。
 watch(
-  [currentIndex, isInterlude],
+  [currentSegments, currentLayoutRef],
   async () => {
     await nextTick();
-    currentOverlayRef.value?.style.setProperty(
-      '--ktv-progress',
-      `${(latestProgress * 100).toFixed(2)}%`,
-    );
+    layoutObserver?.disconnect();
+    measureSegments();
+    if (currentLayoutRef.value) layoutObserver?.observe(currentLayoutRef.value);
+    // 容器被最大宽度约束时换字体可能不改变容器尺寸，仍需观察字素盒的实际宽度。
+    for (const layout of segmentLayouts) {
+      for (const fragment of layout.fragments) layoutObserver?.observe(fragment.box);
+    }
+    applyProgress(getTimelineMs());
   },
   { flush: 'post' },
 );
@@ -402,6 +422,11 @@ watch(
 );
 
 onMounted(() => {
+  layoutObserver = new ResizeObserver(() => {
+    measureSegments();
+    applyProgress(getTimelineMs());
+  });
+  if (currentLayoutRef.value) layoutObserver.observe(currentLayoutRef.value);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   disposePageFreeze = onPageFreezeChange(handlePageFreeze);
   refresh();
@@ -409,6 +434,9 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  layoutObserver?.disconnect();
+  layoutObserver = null;
+  segmentLayouts = [];
   stopRaf();
   disposePageFreeze?.();
   disposePageFreeze = null;
@@ -444,11 +472,18 @@ onUnmounted(() => {
 
       <!-- 当前句：按桌面歌词左右对唱规则交替靠左/靠右，已唱部分蓝色白描边，未唱白色 -->
       <div v-else-if="currentLine" class="ktv-line-current" :class="currentSideClass">
-        <div class="ktv-line-stack">
-          <div class="ktv-line-layer ktv-line-base">{{ currentLineText }}</div>
-          <div ref="currentOverlayRef" class="ktv-line-layer ktv-line-fill" aria-hidden="true">
-            {{ currentLineText }}
-          </div>
+        <div ref="currentLayoutRef" class="ktv-line-stack" :aria-label="currentLineText">
+          <span v-for="(segment, index) in currentSegments" :key="index" class="ktv-segment">
+            <template v-for="(fragment, fragmentIndex) in segment.fragments" :key="fragmentIndex">
+              <br v-if="fragment.breakLine" />
+              <span v-else class="ktv-fragment">
+                <span class="ktv-line-layer ktv-line-base">{{ fragment.text }}</span>
+                <span class="ktv-line-layer ktv-line-fill" aria-hidden="true">
+                  {{ fragment.text }}
+                </span>
+              </span>
+            </template>
+          </span>
         </div>
         <div v-if="secondaryLines.length" class="ktv-line-secondary">
           <p v-for="(text, index) in secondaryLines" :key="index">{{ text }}</p>
@@ -559,16 +594,26 @@ onUnmounted(() => {
   position: relative;
   display: inline-block;
   max-width: 100%;
-}
-
-.ktv-line-layer {
-  display: block;
   font-size: calc(clamp(34px, 4vw, 84px) * var(--ktv-font-scale, 1));
   font-weight: 900;
   line-height: 1.18;
   letter-spacing: 0.02em;
   white-space: pre-wrap;
-  word-break: break-word;
+}
+
+.ktv-segment {
+  display: inline;
+}
+
+/* 字素盒的宽度来自真实字体排版；底字决定尺寸，覆盖层不参与换行，空格也保留宽度。 */
+.ktv-fragment {
+  position: relative;
+  display: inline-block;
+  white-space: pre;
+}
+
+.ktv-line-layer {
+  display: block;
 }
 
 /* 未唱文字：白字 + 深色描边与投影 */

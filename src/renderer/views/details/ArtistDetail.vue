@@ -331,16 +331,21 @@ const selectedHotword = ref('');
 const hotwordSongs = shallowRef<Song[]>([]);
 const hotwordSongsTotal = ref(0);
 const hotwordSongsLoading = ref(false);
+const hotwordSongsPlaying = ref(false);
 const hotwordSongsPage = ref(1);
 const hotwordSongsHasMore = ref(false);
 const hotwordSortField = ref<SortField | null>(null);
 const hotwordSortOrder = ref<SortOrder>(null);
 let hotwordsFetchToken = 0;
 let hotwordSongsFetchToken = 0;
+// 播放代次独立于分页请求，切词后即使切回原词也不能续播旧任务。
+let hotwordPlayToken = 0;
 
 const resetArtistHotwords = () => {
   hotwordsFetchToken += 1;
   hotwordSongsFetchToken += 1;
+  hotwordPlayToken += 1;
+  hotwordSongsPlaying.value = false;
   hotwords.value = [];
   hotwordMeta.value = null;
   hotwordsLoading.value = false;
@@ -356,6 +361,21 @@ const resetArtistHotwords = () => {
   hotwordCloudReady.value = false;
   hotwordCloudPositions.value = {};
 };
+
+// KeepAlive 离开路由不会卸载；取消批量加载，返回同一路由也不能恢复旧播放任务。
+watch(
+  isActive,
+  (active) => {
+    if (active) return;
+    hotwordPlayToken += 1;
+    if (hotwordSongsPlaying.value) {
+      hotwordSongsFetchToken += 1;
+      hotwordSongsLoading.value = false;
+    }
+    hotwordSongsPlaying.value = false;
+  },
+  { flush: 'sync' },
+);
 
 const hotwordSingerName = computed(() => hotwordMeta.value?.singerName || artist.value?.name || '');
 const hotwordCover = computed(() => hotwordMeta.value?.cover || artist.value?.pic || '');
@@ -375,7 +395,10 @@ const hotwordBubbleStyle = (freq: number) => {
   const ratio = max === min ? 1 : Math.max(0, Math.min(1, (freq - min) / (max - min)));
   const fontSize = 15 + Math.round(ratio * 10);
   const paddingY = 6 + Math.round(ratio * 5);
-  const paddingX = 14 + Math.round(ratio * 10);
+  const paddingX = Math.min(
+    14 + Math.round(ratio * 10),
+    hotwordCloudMaxWidth.value > 0 ? hotwordCloudMaxWidth.value / 4 : Infinity,
+  );
   return {
     fontSize: `${fontSize}px`,
     padding: `${paddingY}px ${paddingX}px`,
@@ -436,12 +459,13 @@ const hotwordDisplayList = computed(() => {
 
 const hotwordCloudRef = ref<HTMLElement | null>(null);
 const hotwordCloudHeight = ref(190);
+const hotwordCloudMaxWidth = ref(0);
 const hotwordCloudPositions = ref<Record<string, { left: number; top: number }>>({});
 const hotwordCloudReady = ref(false);
 let hotwordCloudObserver: ResizeObserver | null = null;
 let hotwordCloudLastWidth = 0;
 
-// 先测量每个气泡的实际尺寸，再从中心向外随机寻找空位，形成不超过 4 行的散落分布
+// 在实际宽度内从中心向外找位；拥挤时扩展高度，不能只压缩中心坐标破坏碰撞检测。
 const layoutHotwordCloud = () => {
   const container = hotwordCloudRef.value;
   if (!container) return;
@@ -450,120 +474,76 @@ const layoutHotwordCloud = () => {
   if (width <= 0 || buttons.length === 0) return;
   hotwordCloudLastWidth = width;
 
-  const seed = `${artist.value?.id ?? getArtistId()}:${hotwords.value.map((item) => item.word).join('|')}`;
-  const hottestWord = hottestHotword.value?.word ?? '';
-  const gap = 10;
-
+  const horizontalPadding = Math.min(8, width / 4);
+  const availableWidth = Math.max(1, Math.floor(width - horizontalPadding * 2));
+  hotwordCloudMaxWidth.value = availableWidth;
+  // 先同步实际 DOM 的宽度约束及内边距，再重新读取尺寸，超长词截断而不溢出。
+  for (const button of buttons) {
+    const freq = hotwords.value.find((item) => item.word === button.dataset.hotword)?.freq ?? 0;
+    Object.assign(button.style, hotwordBubbleStyle(freq), { maxWidth: `${availableWidth}px` });
+  }
   const measured = buttons.map((button) => ({
     word: button.dataset.hotword ?? '',
     width: button.offsetWidth,
     height: button.offsetHeight,
   }));
+  const hottestWord = hottestHotword.value?.word ?? '';
   const hottestSize = measured.find((item) => item.word === hottestWord) ?? measured[0];
-
-  // 大词优先靠近中心，小词向外围填补空隙
   const rest = measured
     .filter((item) => item.word !== hottestSize.word)
     .sort((a, b) => b.width * b.height - a.width * a.height);
+  const seed = `${artist.value?.id ?? getArtistId()}:${hotwords.value.map((item) => item.word).join('|')}`;
+  const random = createHotwordRandom(seed);
+  const gap = 10;
+  const placed = [{ ...hottestSize, cx: 0, cy: 0 }];
+  const overlaps = (candidate: (typeof placed)[number]) =>
+    placed.some(
+      (item) =>
+        Math.abs(candidate.cx - item.cx) < (candidate.width + item.width) / 2 + gap &&
+        Math.abs(candidate.cy - item.cy) < (candidate.height + item.height) / 2 + gap,
+    );
 
-  // 按给定的纵向扁平系数排布所有气泡
-  const placeAll = (verticalFactor: number) => {
-    const random = createHotwordRandom(seed);
-    const placed = [
-      {
-        word: hottestSize.word,
-        cx: 0,
-        cy: 0,
-        width: hottestSize.width,
-        height: hottestSize.height,
-      },
-    ];
-    const overlaps = (candidate: { cx: number; cy: number; width: number; height: number }) =>
-      placed.some(
-        (item) =>
-          Math.abs(candidate.cx - item.cx) < (candidate.width + item.width) / 2 + gap &&
-          Math.abs(candidate.cy - item.cy) < (candidate.height + item.height) / 2 + gap,
-      );
-
-    for (const item of rest) {
-      let chosen: { word: string; cx: number; cy: number; width: number; height: number } | null =
-        null;
-      // 按半径由内向外扫描，角度带随机起点
-      for (let radius = 0; radius <= 1200 && !chosen; radius += 5) {
-        const circumference = Math.max(1, 2 * Math.PI * Math.max(radius, item.height));
-        const steps = Math.max(4, Math.round(circumference / (item.width * 0.55 + gap)));
-        const baseAngle = random() * Math.PI * 2;
-        for (let step = 0; step < steps; step += 1) {
-          const angle = baseAngle + (step / steps) * Math.PI * 2;
-          const candidate = {
-            word: item.word,
-            cx: Math.cos(angle) * radius,
-            cy: Math.sin(angle) * radius * verticalFactor,
-            width: item.width,
-            height: item.height,
-          };
-          if (!overlaps(candidate)) {
-            chosen = candidate;
-            break;
-          }
+  for (const item of rest) {
+    let chosen: (typeof placed)[number] | null = null;
+    const maxCenterX = (availableWidth - item.width) / 2;
+    // 环形候选保留稳定随机风格，横向边界与碰撞在同一坐标系中检查。
+    for (let radius = 0; radius <= 1200 && !chosen; radius += 5) {
+      const circumference = 2 * Math.PI * Math.max(radius, item.height);
+      const steps = Math.max(8, Math.round(circumference / (item.width * 0.55 + gap)));
+      const baseAngle = random() * Math.PI * 2;
+      for (let step = 0; step < steps; step += 1) {
+        const angle = baseAngle + (step / steps) * Math.PI * 2;
+        const candidate = {
+          ...item,
+          cx: Math.cos(angle) * radius,
+          cy: Math.sin(angle) * radius * 0.78,
+        };
+        if (Math.abs(candidate.cx) <= maxCenterX && !overlaps(candidate)) {
+          chosen = candidate;
+          break;
         }
       }
-      if (!chosen) {
-        const angle = random() * Math.PI * 2;
-        chosen = {
-          word: item.word,
-          cx: Math.cos(angle) * 1200,
-          cy: Math.sin(angle) * 1200 * verticalFactor,
-          width: item.width,
-          height: item.height,
-        };
-      }
-      placed.push(chosen);
     }
-    return placed;
-  };
-
-  const measureBounds = (placed: ReturnType<typeof placeAll>) => {
-    const minX = Math.min(...placed.map((item) => item.cx - item.width / 2));
-    const maxX = Math.max(...placed.map((item) => item.cx + item.width / 2));
-    const minY = Math.min(...placed.map((item) => item.cy - item.height / 2));
-    const maxY = Math.max(...placed.map((item) => item.cy + item.height / 2));
-    return {
-      minX,
-      maxX,
-      minY,
-      maxY,
-      contentWidth: maxX - minX,
-      contentHeight: maxY - minY,
-    };
-  };
-
-  // 以平均气泡高度估算最多 4 行的纵向空间，逐步压扁纵向分布直到满足
-  const averageHeight = measured.reduce((sum, item) => sum + item.height, 0) / measured.length;
-  const maxContentHeight = 4 * (averageHeight + gap) - gap;
-  let verticalFactor = 0.78;
-  let placed = placeAll(verticalFactor);
-  let bounds = measureBounds(placed);
-  while (bounds.contentHeight > maxContentHeight && verticalFactor > 0.25) {
-    verticalFactor = Math.max(0.25, verticalFactor - 0.05);
-    placed = placeAll(verticalFactor);
-    bounds = measureBounds(placed);
+    // 极窄容器或超长词无法命中环形候选时，追加到已放置边界外，保证终止且无碰撞。
+    if (!chosen) {
+      const bottom = Math.max(...placed.map((entry) => entry.cy + entry.height / 2));
+      chosen = {
+        ...item,
+        cx: (random() * 2 - 1) * Math.max(0, maxCenterX),
+        cy: bottom + gap + item.height / 2,
+      };
+    }
+    placed.push(chosen);
   }
 
-  const { minX, maxX, minY, maxY, contentWidth, contentHeight } = bounds;
-  const horizontalPadding = 8;
-  const verticalPadding = 12;
-  const availableWidth = Math.max(0, width - horizontalPadding * 2);
-  const scaleX = contentWidth > availableWidth ? availableWidth / contentWidth : 1;
-  const height = Math.max(170, Math.ceil(contentHeight + verticalPadding * 2));
-  const midX = (minX + maxX) / 2;
-  const midY = (minY + maxY) / 2;
-
+  // 对称扩展上下边界，使最热词始终处于容器中心；最后只做整体平移。
+  const halfHeight = Math.max(...placed.map((item) => Math.abs(item.cy) + item.height / 2));
+  const height = Math.max(170, Math.ceil(halfHeight * 2 + 24));
   const nextPositions: Record<string, { left: number; top: number }> = {};
   for (const item of placed) {
     nextPositions[item.word] = {
-      left: Math.round(width / 2 + (item.cx - midX) * scaleX - item.width / 2),
-      top: Math.round(height / 2 + (item.cy - midY) - item.height / 2),
+      left: Math.round(width / 2 + item.cx - item.width / 2),
+      top: Math.round(height / 2 + item.cy - item.height / 2),
     };
   }
   hotwordCloudPositions.value = nextPositions;
@@ -575,6 +555,7 @@ const hotwordBubbleItemStyle = (item: ArtistHotwordItem) => {
   const position = hotwordCloudPositions.value[item.word];
   return {
     ...hotwordBubbleStyle(item.freq),
+    maxWidth: hotwordCloudMaxWidth.value > 0 ? `${hotwordCloudMaxWidth.value}px` : undefined,
     position: 'absolute' as const,
     left: `${position?.left ?? 0}px`,
     top: `${position?.top ?? 0}px`,
@@ -1785,17 +1766,29 @@ onActivated(() => {
 const mapHotwordSongs = (rawList: unknown[]) => rawList.map((item) => mapArtistHotwordSong(item));
 
 // 热词接口只返回 album_id/album_audio_id，专辑名与封面由 completeSongMetadata 补齐；
-// 补齐后再用歌手头像补缺省封面与歌手信息
+// 补齐后用歌手头像补缺省封面；合唱身份只在姓名明确匹配时补齐
 const finalizeHotwordSongs = (songs: Song[]): Song[] => {
   const cover = hotwordCover.value;
   const artistId = artist.value?.id;
   const fallbackArtist = hotwordSingerName.value || '未知歌手';
   return songs.map((song) => {
-    const artists = song.artists?.map((entry) => ({
-      ...entry,
-      ...(entry.id || !artistId ? {} : { id: artistId }),
-      ...(entry.pic || !cover ? {} : { pic: cover }),
-    }));
+    const artists = (song.artists ?? song.singers)?.map((entry) => {
+      const name = entry.name?.trim();
+      const matchesSinger = !!name && name === hotwordSingerName.value.trim();
+      const matchesArtist = !!name && name === artist.value?.name?.trim();
+      if (
+        (!matchesSinger && !matchesArtist) ||
+        (entry.id && String(entry.id) !== String(artistId))
+      ) {
+        return entry;
+      }
+      const matchingCover = matchesArtist ? artist.value?.pic || cover : cover;
+      return {
+        ...entry,
+        ...(entry.id || !artistId ? {} : { id: artistId }),
+        ...(entry.pic || !matchingCover ? {} : { pic: matchingCover }),
+      };
+    });
     return {
       ...song,
       coverUrl: song.coverUrl || cover,
@@ -1809,7 +1802,9 @@ const finalizeHotwordSongs = (songs: Song[]): Song[] => {
 const selectHotword = async (word: string) => {
   const targetWord = word.trim();
   if (!targetWord) return;
-  if (selectedHotword.value === targetWord && hotwordSongs.value.length > 0) return;
+  if (disposed || (selectedHotword.value === targetWord && hotwordSongs.value.length > 0)) return;
+  hotwordPlayToken += 1;
+  hotwordSongsPlaying.value = false;
   selectedHotword.value = targetWord;
   const artistId = getArtistId();
   const token = ++hotwordSongsFetchToken;
@@ -1836,8 +1831,7 @@ const selectHotword = async (word: string) => {
     if (!isCurrent()) return;
     hotwordSongs.value = finalizeHotwordSongs(mapped);
     hotwordSongsTotal.value = total > 0 ? total : mapped.length;
-    hotwordSongsHasMore.value =
-      mapped.length >= HOTWORD_SONGS_PAGE_SIZE && mapped.length < hotwordSongsTotal.value;
+    hotwordSongsHasMore.value = hotwordSongs.value.length < hotwordSongsTotal.value;
   } catch {
     if (isCurrent()) toastStore.loadFailed('热词歌曲');
   } finally {
@@ -1845,10 +1839,11 @@ const selectHotword = async (word: string) => {
   }
 };
 
-const loadMoreHotwordSongs = async () => {
-  if (disposed || hotwordSongsLoading.value || !hotwordSongsHasMore.value) return;
+// 返回是否成功推进一页，播放全部据此中止失败/重复页，不能把未加载完整的列表当作全部。
+const loadMoreHotwordSongs = async (): Promise<boolean> => {
+  if (disposed || hotwordSongsLoading.value || !hotwordSongsHasMore.value) return false;
   const word = selectedHotword.value;
-  if (!word) return;
+  if (!word) return false;
   const artistId = getArtistId();
   const nextPage = hotwordSongsPage.value + 1;
   const token = ++hotwordSongsFetchToken;
@@ -1860,27 +1855,33 @@ const loadMoreHotwordSongs = async () => {
   hotwordSongsLoading.value = true;
   try {
     const res = await getArtistHotwordSongs(artistId, word, nextPage, HOTWORD_SONGS_PAGE_SIZE);
-    if (!isCurrent()) return;
+    if (!isCurrent()) return false;
     if (!isRequestSuccessful(res)) {
       toastStore.loadFailed('热词歌曲');
-      return;
+      return false;
     }
     const mapped = await completeSongMetadata(mapHotwordSongs(extractList(res)), isCurrent);
-    if (!isCurrent()) return;
-    if (mapped.length === 0) {
-      hotwordSongsHasMore.value = false;
-      return;
-    }
+    if (!isCurrent()) return false;
     const finalized = finalizeHotwordSongs(mapped);
     const existingKeys = new Set(hotwordSongs.value.map((song) => String(song.id || song.hash)));
-    const appended = finalized.filter((song) => !existingKeys.has(String(song.id || song.hash)));
+    const appended = finalized.filter((song) => {
+      const key = String(song.id || song.hash);
+      if (existingKeys.has(key)) return false;
+      existingKeys.add(key);
+      return true;
+    });
+    if (appended.length === 0) {
+      // 空页或接口重复返回上一页时保留页码以便重试，不继续循环也不播放不全的队列。
+      toastStore.loadFailed('热词歌曲');
+      return false;
+    }
     hotwordSongs.value = [...hotwordSongs.value, ...appended];
     hotwordSongsPage.value = nextPage;
-    hotwordSongsHasMore.value =
-      mapped.length >= HOTWORD_SONGS_PAGE_SIZE &&
-      hotwordSongs.value.length < hotwordSongsTotal.value;
+    hotwordSongsHasMore.value = hotwordSongs.value.length < hotwordSongsTotal.value;
+    return true;
   } catch {
     if (isCurrent()) toastStore.loadFailed('热词歌曲');
+    return false;
   } finally {
     if (isCurrent()) hotwordSongsLoading.value = false;
   }
@@ -1927,9 +1928,41 @@ const fetchHotwords = async () => {
 };
 
 const playAllHotwordSongs = async () => {
-  const songs = sortedHotwordSongs.value.slice();
-  if (songs.length === 0) return;
+  if (
+    disposed ||
+    hotwordSongsPlaying.value ||
+    hotwordSongsLoading.value ||
+    !selectedHotword.value
+  ) {
+    return;
+  }
+  const artistId = getArtistId();
+  const word = selectedHotword.value;
+  const token = ++hotwordPlayToken;
+  const isCurrent = () =>
+    !disposed &&
+    token === hotwordPlayToken &&
+    artistId === getArtistId() &&
+    selectedHotword.value === word;
+  hotwordSongsPlaying.value = true;
   try {
+    while (isCurrent() && hotwordSongsHasMore.value) {
+      const previousCount = hotwordSongs.value.length;
+      const previousPage = hotwordSongsPage.value;
+      const advanced = await loadMoreHotwordSongs();
+      if (!isCurrent() || !advanced) return;
+      if (hotwordSongsPage.value <= previousPage || hotwordSongs.value.length <= previousCount) {
+        toastStore.loadFailed('热词歌曲');
+        return;
+      }
+    }
+    if (!isCurrent()) return;
+    const songs = sortedHotwordSongs.value.slice();
+    if (songs.length < hotwordSongsTotal.value) {
+      toastStore.loadFailed('热词歌曲');
+      return;
+    }
+    if (songs.length === 0) return;
     const played = await replaceQueueAndPlay(
       playlistStore,
       playerStore,
@@ -1938,9 +1971,11 @@ const playAllHotwordSongs = async () => {
       songs[0],
       hotwordQueueOptions.value,
     );
-    if (!played) toastStore.unavailable('热词歌曲');
+    if (isCurrent() && !played) toastStore.unavailable('热词歌曲');
   } catch {
-    toastStore.actionFailed('播放');
+    if (isCurrent()) toastStore.actionFailed('播放');
+  } finally {
+    if (isCurrent()) hotwordSongsPlaying.value = false;
   }
 };
 
@@ -1963,6 +1998,7 @@ onUnmounted(() => {
   memoryMoreToken++;
   hotwordsFetchToken++;
   hotwordSongsFetchToken++;
+  hotwordPlayToken++;
   hotwordCloudObserver?.disconnect();
   hotwordCloudObserver = null;
   songLoader?.abort();
@@ -2326,7 +2362,9 @@ onUnmounted(() => {
                     <Button
                       variant="soft-primary"
                       size="default"
-                      :disabled="hotwordSongs.length === 0 || hotwordSongsLoading"
+                      :disabled="
+                        hotwordSongs.length === 0 || hotwordSongsLoading || hotwordSongsPlaying
+                      "
                       @click="playAllHotwordSongs"
                     >
                       <Icon :icon="iconPlay" width="15" height="15" />
@@ -2357,7 +2395,7 @@ onUnmounted(() => {
                     <Button
                       variant="soft-secondary"
                       size="small"
-                      :disabled="hotwordSongsLoading"
+                      :disabled="hotwordSongsLoading || hotwordSongsPlaying"
                       @click="loadMoreHotwordSongs"
                     >
                       {{ hotwordSongsLoading ? '加载中...' : '加载更多' }}
@@ -2607,6 +2645,9 @@ onUnmounted(() => {
   align-items: baseline;
   gap: 6px;
   flex-shrink: 0;
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: hidden;
   border: none;
   border-radius: 999px;
   background: color-mix(in srgb, var(--color-text-main) 8%, transparent);
@@ -2646,11 +2687,15 @@ onUnmounted(() => {
 }
 
 .artist-hotword-bubble-word {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 700;
   white-space: nowrap;
 }
 
 .artist-hotword-bubble-freq {
+  flex-shrink: 0;
   font-size: clamp(12px, 0.62em, 17px);
   font-weight: 600;
   opacity: 0.55;

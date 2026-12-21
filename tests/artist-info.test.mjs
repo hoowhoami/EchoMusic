@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import ts from 'typescript';
 import * as object from '../src/shared/object.ts';
 
 function compile(path, dependencies = {}) {
@@ -335,4 +336,434 @@ test('热词歌曲映射出可播放歌曲字段与音质哈希', () => {
     { hash: '88366370E0628796F87EF30F5C383299', quality: '320', level: 4 },
     { hash: '935FBFF0BB6708AA9C0EAB8315694DC6', quality: 'flac', level: 5 },
   ]);
+});
+
+// 提取页面实际声明执行，不复制布局/分页算法，确保回归能覆盖模板使用的同一实现。
+const artistDetailSource = readFileSync(
+  new URL('../src/renderer/views/details/ArtistDetail.vue', import.meta.url),
+  'utf8',
+).replace(/\r\n/g, '\n');
+const artistDetailScript = ts.createSourceFile(
+  'ArtistDetail.ts',
+  artistDetailSource.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1],
+  ts.ScriptTarget.Latest,
+  true,
+);
+
+function createHotwordHarness(overrides = {}) {
+  const names = [
+    'HOTWORD_SONGS_PAGE_SIZE',
+    'hotwords',
+    'hotwordMeta',
+    'hotwordsLoading',
+    'hotwordsFetched',
+    'selectedHotword',
+    'hotwordSongs',
+    'hotwordSongsTotal',
+    'hotwordSongsLoading',
+    'hotwordSongsPlaying',
+    'hotwordSongsPage',
+    'hotwordSongsHasMore',
+    'hotwordSortField',
+    'hotwordSortOrder',
+    'hotwordsFetchToken',
+    'hotwordSongsFetchToken',
+    'hotwordPlayToken',
+    'resetArtistHotwords',
+    'hotwordSingerName',
+    'hotwordCover',
+    'hotwordMaxFreq',
+    'hotwordMinFreq',
+    'hotwordBubbleStyle',
+    'hashHotwordText',
+    'createHotwordRandom',
+    'hottestHotword',
+    'hotwordCloudRef',
+    'hotwordCloudHeight',
+    'hotwordCloudMaxWidth',
+    'hotwordCloudPositions',
+    'hotwordCloudReady',
+    'hotwordCloudObserver',
+    'hotwordCloudLastWidth',
+    'layoutHotwordCloud',
+    'hotwordBubbleItemStyle',
+    'hotwordQueueOptions',
+    'sortedHotwordSongs',
+    'isRequestSuccessful',
+    'mapHotwordSongs',
+    'finalizeHotwordSongs',
+    'selectHotword',
+    'loadMoreHotwordSongs',
+    'playAllHotwordSongs',
+  ];
+  const declarations = artistDetailScript.statements.filter(
+    (node) =>
+      ts.isVariableStatement(node) &&
+      node.declarationList.declarations.some((declaration) =>
+        names.includes(declaration.name.getText()),
+      ),
+  );
+  assert.equal(declarations.length, names.length, '所有测试入口都应来自页面实际声明');
+  const unmount = artistDetailScript.statements.find((node) =>
+    node.getText().startsWith('onUnmounted(() => {\n  disposed = true;'),
+  );
+  assert.ok(unmount, '执行实际卸载清理');
+  let artistId = '5826';
+  let cleanup;
+  const requests = [];
+  const queues = [];
+  const failures = [];
+  const ref = (value) => ({ value });
+  const bindings = {
+    ref,
+    shallowRef: ref,
+    computed: (getter) => ({
+      get value() {
+        return getter();
+      },
+    }),
+    artist: ref({ id: 5826, name: '孙燕姿', pic: 'artist.jpg' }),
+    getArtistId: () => artistId,
+    disposed: false,
+    detailFetchToken: 0,
+    songFetchToken: 0,
+    albumFetchToken: 0,
+    mvFetchToken: 0,
+    memoryFetchToken: 0,
+    memoryMoreToken: 0,
+    songLoader: null,
+    loadMoreObserver: null,
+    onUnmounted: (callback) => {
+      cleanup = callback;
+    },
+    playlistStore: {},
+    playerStore: {},
+    toastStore: {
+      loadFailed: (message) => failures.push(message),
+      actionFailed: (message) => failures.push(message),
+      unavailable: (message) => failures.push(message),
+    },
+    extractList: (response) => response.list,
+    extractObject: (response) => response,
+    mapArtistHotwordSong: (raw) => ({ ...raw }),
+    completeSongMetadata: async (songs) => songs,
+    sortSongs: (songs, field, order) =>
+      field && order === 'desc' ? songs.slice().reverse() : songs,
+    replaceQueueAndPlay: async (_playlist, _player, songs, _count, _first, options) => {
+      queues.push({ songs, options });
+      return true;
+    },
+    getArtistHotwordSongs: async (id, word, page, size) => {
+      requests.push({ id, word, page, size });
+      return overrides.fetch
+        ? overrides.fetch(id, word, page, size)
+        : { status: 1, total: 0, list: [] };
+    },
+    ...overrides.bindings,
+  };
+  const code = transformSync(
+    declarations.map((node) => node.getText()).join('\n') + '\n' + unmount.getText(),
+    { loader: 'ts' },
+  ).code;
+  const state = new Function(...Object.keys(bindings), `${code}\nreturn { ${names.join(', ')} };`)(
+    ...Object.values(bindings),
+  );
+  return {
+    ...state,
+    requests,
+    queues,
+    failures,
+    unmount: () => cleanup(),
+    changeArtist: (id) => {
+      artistId = id;
+      state.resetArtistHotwords();
+    },
+  };
+}
+
+function hotwordCloud(width, count = 24, oversized = false) {
+  const state = createHotwordHarness();
+  const items = Array.from({ length: count }, (_, index) => ({
+    word: `词${index}`,
+    freq: count - index,
+  }));
+  const buttons = items.map((item, index) => ({
+    dataset: { hotword: item.word },
+    style: {},
+    measurements: [],
+    get offsetWidth() {
+      const naturalWidth = oversized && index < 2 ? 950 : 96 + (index % 5) * 27;
+      const maxWidth = Number.parseFloat(this.style.maxWidth);
+      this.measurements.push(maxWidth);
+      return Math.min(naturalWidth, maxWidth || naturalWidth);
+    },
+    get offsetHeight() {
+      return 32 + (index % 4) * 8;
+    },
+  }));
+  const container = { clientWidth: width, querySelectorAll: () => buttons };
+  state.hotwords.value = items;
+  state.hotwordCloudRef.value = container;
+  return { state, buttons, container };
+}
+
+function assertHotwordCloud(state, buttons, width) {
+  assert.equal(state.hotwordCloudReady.value, true);
+  const boxes = buttons.map((button) => ({
+    ...state.hotwordCloudPositions.value[button.dataset.hotword],
+    width: button.offsetWidth,
+    height: button.offsetHeight,
+    word: button.dataset.hotword,
+  }));
+  for (const box of boxes) {
+    assert.ok(box.left >= 0 && box.left + box.width <= width, `${box.word} 在横向边界内`);
+    assert.ok(
+      box.top >= 0 && box.top + box.height <= state.hotwordCloudHeight.value,
+      `${box.word} 在纵向边界内`,
+    );
+  }
+  for (let i = 0; i < boxes.length; i += 1) {
+    for (let j = i + 1; j < boxes.length; j += 1) {
+      const a = boxes[i];
+      const b = boxes[j];
+      assert.ok(
+        a.left + a.width <= b.left ||
+          b.left + b.width <= a.left ||
+          a.top + a.height <= b.top ||
+          b.top + b.height <= a.top,
+        `${a.word} 与 ${b.word} 不能重叠`,
+      );
+    }
+  }
+  const hottest = boxes[0];
+  assert.ok(Math.abs(hottest.left + hottest.width / 2 - width / 2) <= 0.5);
+  assert.ok(Math.abs(hottest.top + hottest.height / 2 - state.hotwordCloudHeight.value / 2) <= 0.5);
+}
+
+for (const width of [600, 300, 80]) {
+  test(`热词云实际执行 ${width}px、24 个按钮，两两无重叠且保留中心热词`, () => {
+    const { state, buttons } = hotwordCloud(width);
+    state.layoutHotwordCloud();
+    assertHotwordCloud(state, buttons, width);
+    if (width === 600) assert.ok(state.hotwordCloudHeight.value > 190, '允许增加行数与高度');
+    const positions = structuredClone(state.hotwordCloudPositions.value);
+    state.layoutHotwordCloud();
+    assert.deepEqual(state.hotwordCloudPositions.value, positions, '同组热词保持稳定随机位置');
+  });
+}
+
+test('超宽热词先限制实际 maxWidth 再测量，容器缩放后重新无碰撞排布', () => {
+  const { state, buttons, container } = hotwordCloud(600, 24, true);
+  state.layoutHotwordCloud();
+  assert.equal(buttons[0].style.maxWidth, '584px');
+  assert.equal(buttons[0].measurements[0], 584, '尺寸读取前已约束 DOM');
+  assertHotwordCloud(state, buttons, 600);
+  container.clientWidth = 240;
+  state.layoutHotwordCloud();
+  assert.equal(buttons[0].style.maxWidth, '224px');
+  assert.equal(state.hotwordBubbleItemStyle(state.hotwords.value[0]).maxWidth, '224px');
+  assertHotwordCloud(state, buttons, 240);
+  container.clientWidth = 900;
+  state.layoutHotwordCloud();
+  assertHotwordCloud(state, buttons, 900);
+});
+
+test('热词合唱只为明确匹配的姓名补 ID 与对应头像，不污染其他歌手', () => {
+  const state = createHotwordHarness();
+  state.hotwordMeta.value = { singerName: 'Stefanie Sun', cover: 'hotword.jpg' };
+  const entries = [
+    { name: '孙燕姿' },
+    { name: ' Stefanie Sun ' },
+    { name: '陈奕迅' },
+    { name: '孙燕姿合唱团' },
+    { name: '' },
+    { id: 99, name: '陈奕迅', pic: 'eason.jpg' },
+    { id: 99, name: '孙燕姿' },
+    { id: 5826, name: '孙燕姿', pic: 'existing.jpg' },
+  ];
+  const [result] = state.finalizeHotwordSongs([{ id: 'song', artists: entries }]);
+  assert.deepEqual(result.artists, [
+    { id: 5826, name: '孙燕姿', pic: 'artist.jpg' },
+    { id: 5826, name: ' Stefanie Sun ', pic: 'hotword.jpg' },
+    ...entries.slice(2),
+  ]);
+  assert.equal(result.singers, result.artists);
+  assert.equal(result.coverUrl, 'hotword.jpg');
+  assert.equal(entries[0].id, undefined, '不修改原始映射数据');
+  const [singersOnly] = state.finalizeHotwordSongs([{ id: 'song', singers: [{ name: '陈奕迅' }] }]);
+  assert.deepEqual(singersOnly.singers, [{ name: '陈奕迅' }]);
+});
+
+function pageSongs(start, count) {
+  return Array.from({ length: count }, (_, index) => ({
+    id: String(start + index),
+    hash: `H${start + index}`,
+  }));
+}
+
+function deferredHotwordPage() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test('播放全部加载超过 100 首的全部分页后按当前排序建队列，防止连点重复请求', async () => {
+  const gate = deferredHotwordPage();
+  const state = createHotwordHarness({
+    fetch: (_id, _word, page) => {
+      if (page === 2) return gate.promise;
+      return { status: 1, total: 237, list: page === 1 ? pageSongs(1, 100) : pageSongs(201, 37) };
+    },
+  });
+  await state.selectHotword('世界');
+  state.hotwordSortField.value = 'title';
+  state.hotwordSortOrder.value = 'desc';
+  const playing = state.playAllHotwordSongs();
+  assert.equal(state.hotwordSongsPlaying.value, true);
+  assert.equal(state.queues.length, 0, '分页完成前不能播放');
+  await state.playAllHotwordSongs();
+  gate.resolve({ status: 1, total: 237, list: pageSongs(101, 100) });
+  await playing;
+  assert.deepEqual(
+    state.requests.map(({ page, size }) => [page, size]),
+    [
+      [1, 100],
+      [2, 100],
+      [3, 100],
+    ],
+  );
+  assert.equal(state.queues.length, 1);
+  assert.equal(state.queues[0].songs.length, 237);
+  assert.equal(state.queues[0].songs[0].id, '237');
+  assert.equal(state.queues[0].options.queueId, 'queue:artist:hotword:5826:世界');
+  assert.equal(state.hotwordSongsHasMore.value, false);
+  assert.equal(state.hotwordSongsPlaying.value, false);
+  assert.deepEqual(state.failures, []);
+});
+
+for (const failure of ['重复页', '空页', '接口错误', '请求抛错', '元数据补齐抛错']) {
+  test(`播放全部遇到${failure}立即停止并提示，不静默播放已加载页`, async () => {
+    let metadataCalls = 0;
+    const state = createHotwordHarness({
+      fetch: (_id, _word, page) => {
+        if (page === 1) return { status: 1, total: 250, list: pageSongs(1, 100) };
+        if (failure === '请求抛错') throw new Error('network');
+        if (failure === '接口错误') return { status: 0, list: [] };
+        return { status: 1, total: 250, list: failure === '空页' ? [] : pageSongs(1, 100) };
+      },
+      bindings: {
+        completeSongMetadata: async (songs) => {
+          metadataCalls += 1;
+          if (failure === '元数据补齐抛错' && metadataCalls === 2) throw new Error('metadata');
+          return songs;
+        },
+      },
+    });
+    await state.selectHotword('世界');
+    await state.playAllHotwordSongs();
+    assert.equal(state.requests.length, 2, '不能对重复页无限循环');
+    assert.equal(state.queues.length, 0);
+    assert.deepEqual(state.failures, ['热词歌曲']);
+    assert.equal(state.hotwordSongsPage.value, 1, '失败页可重试');
+    assert.equal(state.hotwordSongsLoading.value, false);
+    assert.equal(state.hotwordSongsPlaying.value, false);
+  });
+}
+
+test('热词追加页内部重复歌曲只计一次，短页仍继续加载直到总数完整', async () => {
+  const state = createHotwordHarness({
+    fetch: (_id, _word, page) => ({
+      status: 1,
+      total: 103,
+      list:
+        page === 1
+          ? pageSongs(1, 100)
+          : page === 2
+            ? [...pageSongs(101, 1), ...pageSongs(101, 1)]
+            : pageSongs(102, 2),
+    }),
+  });
+  await state.selectHotword('世界');
+  await state.playAllHotwordSongs();
+  assert.equal(state.requests.length, 3);
+  assert.equal(state.queues[0].songs.length, 103);
+  assert.equal(new Set(state.queues[0].songs.map(({ id }) => id)).size, 103);
+});
+
+for (const interruption of ['切词', '切词再切回', '切歌手路由', '卸载']) {
+  test(`播放全部等待分页时${interruption}中止旧任务，不覆盖新词也不播放`, async () => {
+    const gate = deferredHotwordPage();
+    const state = createHotwordHarness({
+      fetch: (_id, word, page) => {
+        if (page === 2) return gate.promise;
+        return {
+          status: 1,
+          total: word === '世界' ? 150 : 1,
+          list: word === '世界' ? pageSongs(1, 100) : pageSongs(999, 1),
+        };
+      },
+    });
+    await state.selectHotword('世界');
+    const playing = state.playAllHotwordSongs();
+    if (interruption === '卸载') state.unmount();
+    else if (interruption === '切歌手路由') {
+      state.changeArtist('99');
+      await state.selectHotword('时间');
+    } else {
+      await state.selectHotword('时间');
+      if (interruption === '切词再切回') await state.selectHotword('世界');
+    }
+    const expected = state.hotwordSongs.value.slice();
+    gate.resolve({ status: 1, total: 150, list: pageSongs(101, 50) });
+    await playing;
+    assert.equal(state.queues.length, 0);
+    assert.deepEqual(state.hotwordSongs.value, expected);
+    assert.equal(state.requests.filter(({ page }) => page > 1).length, 1);
+    assert.deepEqual(state.failures, []);
+    if (interruption !== '卸载') {
+      assert.equal(state.hotwordSongsLoading.value, false);
+      assert.equal(state.hotwordSongsPlaying.value, false);
+    }
+  });
+}
+
+test('切词发生在分页元数据补齐期间仍中止播放全部', async () => {
+  const gate = deferredHotwordPage();
+  let calls = 0;
+  const state = createHotwordHarness({
+    fetch: (_id, word, page) => ({
+      status: 1,
+      total: word === '世界' ? 150 : 1,
+      list:
+        word !== '世界'
+          ? pageSongs(999, 1)
+          : pageSongs(page === 1 ? 1 : 101, page === 1 ? 100 : 50),
+    }),
+    bindings: {
+      completeSongMetadata: async (songs) => {
+        calls += 1;
+        return calls === 2 ? gate.promise : songs;
+      },
+    },
+  });
+  await state.selectHotword('世界');
+  const playing = state.playAllHotwordSongs();
+  await Promise.resolve();
+  await state.selectHotword('时间');
+  gate.resolve(pageSongs(101, 50));
+  await playing;
+  assert.equal(state.queues.length, 0);
+  assert.equal(state.hotwordSongs.value[0].id, '999');
+  assert.deepEqual(state.failures, []);
+});
+
+test('播放全部按钮保持全部 N 的文案并在批量加载期间禁用两个加载入口', () => {
+  assert.match(artistDetailSource, /播放全部 \{\{ hotwordSongsTotal \|\| hotwordSongs.length \}\}/);
+  assert.match(
+    artistDetailSource,
+    /:disabled="\s*hotwordSongs.length === 0 \|\| hotwordSongsLoading \|\| hotwordSongsPlaying\s*"/,
+  );
+  assert.match(artistDetailSource, /:disabled="hotwordSongsLoading \|\| hotwordSongsPlaying"/);
 });

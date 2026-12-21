@@ -77,11 +77,65 @@ function engineFixture() {
           updateTimeline: (payload) => mediaCalls.timelines.push(payload),
         },
       },
+      setTimeout,
+      clearTimeout,
     },
   );
   const engine = new PlayerEngine();
   return { engine, bridge, calls, loads, plays, mediaCalls };
 }
+
+test('旧三路超时不能取消已成功加载并播放的新歌曲', async () => {
+  const { engine, bridge, loads, plays } = engineFixture();
+  const oldLoad = defer();
+  let changes = 0;
+  bridge.beginSourceChange = async () => ++changes;
+  bridge.loadLanes = () => oldLoad.promise;
+  const files = [];
+  engine.setEvents({ fileLoaded: (event) => files.push(event.seq) });
+  const obsolete = assert.rejects(
+    engine.setLanes(['old', 'vocals', 'backing'], { timeoutMs: 30 }),
+    /多路音源加载超时/,
+  );
+  await flush();
+  const current = engine.setSource('new');
+  await flush();
+  loads[0].resolve({ duration: 90, seq: 2 });
+  await current;
+  await engine.play();
+  await obsolete;
+  assert.equal(changes, 2);
+  assert.equal(engine.source, 'new');
+  assert.equal(engine.duration, 90);
+  assert.deepEqual(files, [2]);
+  oldLoad.resolve({ duration: 100, seq: 1 });
+  await flush();
+  await engine.play();
+  assert.deepEqual(plays, [2, 2], '旧超时不应开启新歌加载护栏');
+  assert.deepEqual(files, [2], '旧装载迟到响应不能重新绑定');
+});
+
+test('当前三路超时会即时取消且允许单路回退', async () => {
+  const { engine, bridge, loads } = engineFixture();
+  const pending = defer();
+  let changes = 0;
+  bridge.beginSourceChange = async () => ++changes;
+  bridge.loadLanes = () => pending.promise;
+  await assert.rejects(
+    engine.setLanes(['old', 'vocals', 'backing'], { timeoutMs: 10 }),
+    /多路音源加载超时/,
+  );
+  assert.equal(changes, 2);
+  assert.equal(engine.source, '');
+  const fallback = engine.setSource('original');
+  await flush();
+  loads[0].resolve({ duration: 90, seq: 3 });
+  await fallback;
+  pending.reject(new Error('旧装载已取消'));
+  await flush();
+  assert.equal(engine.source, 'original');
+  await engine.play();
+});
 
 test('an adopted live source resumes without issuing another audio load', async () => {
   const { engine, calls, loads, plays } = engineFixture();

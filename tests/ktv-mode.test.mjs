@@ -15,10 +15,21 @@ const stubs = {
   '@/stores/player': 'export const usePlayerStore = () => fixture.player;',
   '@/stores/setting': 'export const useSettingStore = () => fixture.settings;',
   '@/composables/usePlayerControls': 'export const usePlayerControls = () => fixture.controls;',
-  '@/utils/pageFreeze':
-    'export const isPageFrozen = () => false; export const onPageFreezeChange = () => () => {};',
-  '@/utils/frameBudget':
-    'export const scheduleDrawFrame = () => ({ raf: null, timer: null }); export const cancelScheduledFrame = () => {};',
+  '@/utils/pageFreeze': `
+    export const isPageFrozen = () => fixture.frozen;
+    export const onPageFreezeChange = (callback) => {
+      fixture.freezeCallback = callback;
+      return () => { fixture.freezeCallback = null; };
+    };
+  `,
+  '@/utils/frameBudget': `
+    export const scheduleDrawFrame = (_key, callback) => {
+      const handle = {};
+      fixture.frames.set(handle, callback);
+      return handle;
+    };
+    export const cancelScheduledFrame = (handle) => fixture.frames.delete(handle);
+  `,
   '@/utils/lyricFilter': 'export const isLyricLineFiltered = () => false;',
   '@/composables/useLyricTimeline': `
     export const createLyricTimeline = () => ({
@@ -97,6 +108,16 @@ const node = (type, text = '') => ({
   children: [],
   props: {},
   parent: null,
+  querySelectorAll(selector) {
+    return flatten(this).filter((item) => hasClass(item, selector.slice(1)));
+  },
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  },
+  getBoundingClientRect() {
+    fixture.measurements += 1;
+    return { width: fixture.glyphWidths[textOf(this)] ?? 10 };
+  },
   style: {
     props: {},
     setProperty(name, value) {
@@ -118,6 +139,7 @@ const renderer = createRenderer({
   parentNode: (el) => el.parent,
   nextSibling: (el) => el.parent?.children[el.parent.children.indexOf(el) + 1] ?? null,
   patchProp: (el, name, old, value) => {
+    fixture.patches += 1;
     el.props[name] = value;
   },
   insert(el, parent, anchor = null) {
@@ -132,11 +154,12 @@ const renderer = createRenderer({
   },
 });
 const flatten = (tree) => [tree, ...tree.children.flatMap(flatten)];
-const textOf = (tree) =>
-  flatten(tree)
-    .filter((item) => item.type !== '#comment')
-    .map((item) => item.text || '')
-    .join('');
+const textOf = (tree) => {
+  if (tree.type === '#comment' || tree.props['aria-hidden']) return '';
+  return (tree.text || '') + tree.children.map(textOf).join('');
+};
+const fillsOf = (tree) => flatten(tree).filter((item) => hasClass(item, 'ktv-line-fill'));
+const progressOf = (tree) => fillsOf(tree).map((fill) => fill.style.props['--ktv-progress']);
 const hasClass = (item, name) =>
   String(item.props.class ?? '')
     .split(/\s+/)
@@ -145,6 +168,12 @@ const findButton = (tree, label) =>
   flatten(tree).find((item) => item.type === 'button' && textOf(item).trim() === label);
 const flush = async () => {
   for (let i = 0; i < 6; i += 1) await nextTick();
+};
+
+const seek = async (ms) => {
+  fixture.timelineMs = ms;
+  fixture.player.playbackClock = { positionMs: ms };
+  await flush();
 };
 
 const makeCharLine = (time, text) => {
@@ -159,10 +188,31 @@ const makeCharLine = (time, text) => {
 function setup(t, { interactive = true } = {}) {
   const calls = [];
   const oldDocument = globalThis.document;
+  const oldResizeObserver = globalThis.ResizeObserver;
+  const listeners = new Map();
   globalThis.document = {
     visibilityState: 'visible',
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener: (name, callback) => listeners.set(name, callback),
+    removeEventListener: (name) => listeners.delete(name),
+  };
+  fixture.frames = new Map();
+  fixture.frozen = false;
+  fixture.glyphWidths = {};
+  fixture.measurements = 0;
+  fixture.patches = 0;
+  fixture.resizeObservers = [];
+  globalThis.ResizeObserver = class {
+    constructor(callback) {
+      this.callback = callback;
+      this.targets = new Set();
+      fixture.resizeObservers.push(this);
+    }
+    observe(target) {
+      this.targets.add(target);
+    }
+    disconnect() {
+      this.targets.clear();
+    }
   };
   fixture.skinSettings = reactive({ backgroundVideo: true, videoQuality: 2, fontScale: 1 });
   fixture.timelineMs = 1000;
@@ -225,8 +275,9 @@ function setup(t, { interactive = true } = {}) {
   t.after(() => {
     app.unmount();
     globalThis.document = oldDocument;
+    globalThis.ResizeObserver = oldResizeObserver;
   });
-  return { tree, calls, effectDisabled };
+  return { tree, calls, effectDisabled, app, listeners };
 }
 
 test('渲染当前句、下一句与划词进度，原声/伴奏快捷设置伴唱混音开关与滑块', async (t) => {
@@ -235,8 +286,14 @@ test('渲染当前句、下一句与划词进度，原声/伴奏快捷设置伴�
 
   assert.match(textOf(tree), /你炸了我的山/);
   assert.match(textOf(tree), /推我过忘川/);
-  const fill = flatten(tree).find((item) => hasClass(item, 'ktv-line-fill'));
-  assert.equal(fill.style.props['--ktv-progress'], '83.33%');
+  assert.deepEqual(progressOf(tree), [
+    '100.00%',
+    '100.00%',
+    '100.00%',
+    '100.00%',
+    '100.00%',
+    '0.00%',
+  ]);
 
   const original = findButton(tree, '原声');
   const accompaniment = findButton(tree, '伴奏');
@@ -297,13 +354,132 @@ test('纯文本歌词按整行匀速推进进度，切歌后更新两行内容',
   ];
   fixture.timelineMs = 2000;
   await flush();
-  const fill = flatten(tree).find((item) => hasClass(item, 'ktv-line-fill'));
-  assert.equal(fill.style.props['--ktv-progress'], '50.00%');
+  assert.deepEqual(progressOf(tree), ['100.00%', '100.00%', '100.00%', '0.00%', '0.00%', '0.00%']);
 
   fixture.timelineMs = 4500;
   fixture.player.playbackClock = { positionMs: 4500 };
   await flush();
   assert.match(textOf(tree), /下一句歌词/);
+});
+
+test('不同宽度的真实时间片独立填色，空格与换行不被整行 50% 裁剪', async (t) => {
+  const { tree } = setup(t);
+  fixture.glyphWidths = { I: 2, ' ': 5, w: 20, l: 2, W: 20 };
+  fixture.lyric.displayLines = [
+    {
+      time: 0,
+      text: 'I wonderful\nW',
+      characters: [
+        { text: 'I ', startTime: 0, endTime: 1000 },
+        { text: 'wonderful', startTime: 1000, endTime: 3000 },
+        { text: '\nW', startTime: 3000, endTime: 4000 },
+      ],
+    },
+  ];
+  await seek(1000);
+  const segments = flatten(tree).filter((item) => hasClass(item, 'ktv-segment'));
+  assert.equal(segments.length, 3, '模板必须按真实时间片分组，而不是一层整行覆盖');
+  assert.equal(textOf(segments[0]), 'I ', '保留带时长的尾随空格');
+  assert.equal(textOf(segments[1]), 'wonderful');
+  assert.equal(flatten(segments[2]).filter((item) => item.type === 'br').length, 1);
+  assert.deepEqual(progressOf(segments[0]), ['100.00%', '100.00%']);
+  assert.ok(progressOf(segments[1]).every((value) => value === '0.00%'));
+  assert.deepEqual(progressOf(segments[2]), ['0.00%']);
+
+  await seek(2000);
+  assert.deepEqual(
+    progressOf(segments[1]),
+    ['100.00%', '100.00%', '100.00%', '60.00%', '0.00%', '0.00%', '0.00%', '0.00%', '0.00%'],
+    'wonderful 自己的半程按字素真实宽度分配，不按字符数或整句宽度估算',
+  );
+  await seek(3500);
+  assert.deepEqual(progressOf(segments[2]), ['50.00%'], '换行后的片段拥有独立覆盖盒');
+  await seek(500);
+  assert.ok(
+    progressOf(segments[1]).every((value) => value === '0.00%'),
+    '暂停向后 seek 清除已唱样式',
+  );
+});
+
+test('同一个时间片跨行时按实际宽度顺序填充，字体布局变化后重新测量', async (t) => {
+  const { tree } = setup(t);
+  fixture.glyphWidths = { I: 2, W: 20 };
+  fixture.lyric.displayLines = [
+    {
+      time: 0,
+      text: 'I\nW',
+      characters: [{ text: 'I\nW', startTime: 0, endTime: 1000 }],
+    },
+  ];
+  await seek(500);
+  assert.deepEqual(progressOf(tree), ['100.00%', '45.00%']);
+  fixture.glyphWidths.I = 20;
+  fixture.resizeObservers[0].callback();
+  assert.deepEqual(progressOf(tree), ['100.00%', '0.00%']);
+});
+
+test('估算 LRC 忽略固定三秒句尾，长句间隔不是间奏，末句回落为四秒', async (t) => {
+  const { tree } = setup(t);
+  const estimated = (time, text) => ({
+    time: time / 1000,
+    text,
+    charactersEstimated: true,
+    characters: [{ text, startTime: time, endTime: time + 3000 }],
+  });
+  fixture.lyric.displayLines = [estimated(0, '长句歌词'), estimated(20000, '末句')];
+  await seek(5000);
+  assert.equal(
+    flatten(tree).find((item) => hasClass(item, 'ktv-interlude')),
+    undefined,
+  );
+  assert.deepEqual(progressOf(tree), ['100.00%', '0.00%', '0.00%', '0.00%']);
+  await seek(10000);
+  assert.deepEqual(progressOf(tree), ['100.00%', '100.00%', '0.00%', '0.00%']);
+  await seek(22000);
+  assert.deepEqual(progressOf(tree), ['100.00%', '0.00%']);
+  await seek(24000);
+  assert.deepEqual(progressOf(tree), ['100.00%', '100.00%']);
+});
+
+test('33ms 刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且卸载清理', async (t) => {
+  const { tree, app, listeners } = setup(t);
+  await flush();
+  fixture.player.isPlaying = true;
+  await flush();
+  assert.equal(fixture.frames.size, 1);
+  const patches = fixture.patches;
+  const measurements = fixture.measurements;
+  const [handle, frame] = fixture.frames.entries().next().value;
+  fixture.frames.delete(handle);
+  fixture.timelineMs = 1100;
+  frame(performance.now() + 40);
+  await flush();
+  assert.deepEqual(progressOf(tree).slice(-1), ['50.00%']);
+  assert.equal(fixture.patches, patches, '同一句不触发 Vue 模板逐帧更新');
+  assert.equal(fixture.measurements, measurements, '逐帧不读布局尺寸');
+
+  globalThis.document.visibilityState = 'hidden';
+  listeners.get('visibilitychange')();
+  assert.equal(fixture.frames.size, 0);
+  fixture.timelineMs = 500;
+  globalThis.document.visibilityState = 'visible';
+  listeners.get('visibilitychange')();
+  assert.equal(fixture.frames.size, 1);
+  assert.deepEqual(progressOf(tree).slice(0, 3), ['100.00%', '100.00%', '50.00%']);
+  fixture.frozen = true;
+  fixture.freezeCallback(true);
+  assert.equal(fixture.frames.size, 0);
+  fixture.frozen = false;
+  fixture.freezeCallback(false);
+  assert.equal(fixture.frames.size, 1);
+  fixture.player.isPlaying = false;
+  await seek(100);
+  assert.equal(fixture.frames.size, 0);
+  assert.equal(progressOf(tree)[0], '50.00%');
+  app.unmount();
+  assert.equal(listeners.size, 0);
+  assert.equal(fixture.freezeCallback, null);
+  assert.equal(fixture.resizeObservers[0].targets.size, 0);
 });
 
 test('壁纸等非交互模式不展示原声/伴奏切换', async (t) => {

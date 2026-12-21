@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { getPlayPageRelated } from '@/api/music';
+import { useUserStore } from '@/stores/user';
 import { parseSongInteraction, type SongInteraction } from '@/utils/songInteraction';
 
 /** 互动标签页独立加载，离开页面或切换歌曲后拒绝迟到响应。 */
@@ -8,12 +9,15 @@ export function useSongInteraction(options: {
   singerId: () => string;
   enabled: () => boolean;
 }) {
+  const userStore = useUserStore();
   const songId = computed(() => (/^[1-9]\d*$/.test(options.songId()) ? options.songId() : ''));
   const singerId = computed(() =>
     /^[1-9]\d*$/.test(options.singerId()) ? options.singerId() : '',
   );
   const key = computed(() =>
-    songId.value && singerId.value ? `${songId.value}:${singerId.value}` : '',
+    songId.value && singerId.value
+      ? `${userStore.accountRevision}:${songId.value}:${singerId.value}`
+      : '',
   );
   const data = ref<SongInteraction | null>(null);
   const loading = ref(false);
@@ -28,7 +32,7 @@ export function useSongInteraction(options: {
   const load = async (force = false) => {
     const target = key.value;
     if (!target || !options.enabled() || disposed) return;
-    // 同一首歌与歌手组合成功加载后不重复请求，重试或强制刷新时重新拉取。
+    // 仅在同一账号会话、歌曲与歌手组合内复用成功数据，重试时重新拉取。
     if (!force && loadedKey === target && data.value) return;
     const generation = epoch;
     loading.value = true;
@@ -44,6 +48,19 @@ export function useSongInteraction(options: {
       if (current(generation, target)) loading.value = false;
     }
   };
+
+  // 个人回忆不能跨账号显示：同步清空并使旧请求失效，加载仍交给下方合并调度且尊重 enabled。
+  watch(
+    () => userStore.accountRevision,
+    () => {
+      epoch++;
+      data.value = null;
+      loadedKey = '';
+      loading.value = false;
+      error.value = false;
+    },
+    { flush: 'sync' },
+  );
 
   let previousKey = '';
   watch(

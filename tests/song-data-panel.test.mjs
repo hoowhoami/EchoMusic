@@ -218,6 +218,44 @@ test('单点和零值可以悬停，空数据或隐藏尺寸不产生提示', as
   assert.equal(f.view.activeChartPoint.value, null);
 });
 
+test('单点趋势在未悬停时也绘制可见标记，零值与非零值都不遗漏', async (t) => {
+  const f = fixture(t);
+  for (const exponent of [0, 25454.05]) {
+    f.state.trend.value = [{ date: '2026-12-18', exponent }];
+    const point = f.view.chart.value.dots[0];
+    assert.equal(f.view.activeChartPoint.value, null);
+    assert.match(f.view.chart.value.line, /^M [\d.]+ [\d.]+$/);
+    const html = await f.html();
+    const marker = html.match(/<circle\b[^>]*class="chart-point"[^>]*>/)?.[0];
+    assert.ok(marker, html);
+    assert.ok(marker.includes(`cx="${point.x}"`));
+    assert.ok(marker.includes(`cy="${point.y}"`));
+    assert.ok(Number(marker.match(/\br="([\d.]+)"/)?.[1]) > 0);
+    assert.ok(!html.includes('role="tooltip"'));
+    assert.ok(html.includes('共1个数据点'));
+    f.view.onChartFocus();
+    assert.equal(f.view.activeChartPoint.value.exponent, exponent);
+    assert.ok((await f.html()).includes('role="tooltip"'));
+    f.view.clearChartHover();
+  }
+  const styles = descriptor.styles.map((style) => style.content).join('\n');
+  assert.match(styles, /\.chart-point\s*\{[^}]*fill:\s*var\(--color-primary\)/);
+  f.state.trend.value = [];
+  assert.ok(!(await f.html()).includes('<circle'));
+});
+
+test('多点趋势保留真实日期折线路径，不额外绘制单点标记', async (t) => {
+  const f = fixture(t);
+  const points = f.view.chart.value.dots;
+  const expected = points
+    .map((point, index) => `${index ? 'L' : 'M'} ${point.x} ${point.y}`)
+    .join(' ');
+  assert.equal(f.view.chart.value.line, expected);
+  const html = await f.html();
+  assert.ok(html.includes(`d="${expected}"`));
+  assert.ok(!html.includes('<circle'));
+});
+
 test('九十日趋势保留全部数据点、采样日期刻度并支持悬停', async (t) => {
   const f = fixture(t);
   f.view.selectDays(90);

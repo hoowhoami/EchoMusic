@@ -97,6 +97,12 @@ pub(super) struct LaneClock {
     underruns: AtomicU64,
     started: AtomicBool,
     applied: AtomicU64,
+    /// 已预读到设备转换器、尚未实际输出的引擎样本数；只用于分组包络/转正时钟。
+    resampler_backlog: AtomicUsize,
+    /// 重采样输出已按设备消费推进过静音时钟，欠载补偿区间不能再次计入待输出标记。
+    deferred_output: AtomicBool,
+    /// 已登记主轨边界的 B 身份；重采样预读与设备消费之间 seek 必须与主解码目标一致。
+    transition_track_seq: AtomicU64,
 }
 
 pub(crate) struct Auxiliary {
@@ -344,10 +350,59 @@ impl SharedAudio {
         self.set_lane_position(position);
         self.lane.late_samples.store(0, Ordering::Release);
         self.lane.started.store(false, Ordering::Release);
+        self.lane.resampler_backlog.store(0, Ordering::Release);
+        self.lane.deferred_output.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_lane_transition_track_seq(&self, seq: u64) {
+        self.lane.transition_track_seq.store(seq, Ordering::Release);
+    }
+
+    pub(crate) fn lane_transition_targets_current_track(&self) -> bool {
+        let seq = self.lane.transition_track_seq.load(Ordering::Acquire);
+        seq != 0 && self.current_track_seq() == seq
+    }
+
+    pub(crate) fn lane_output_backlog_samples(&self) -> usize {
+        let catchup = if self.lane.deferred_output.load(Ordering::Acquire) {
+            self.lane.late_samples.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        // 欠载补偿的 PCM 已由设备以静音消费，不属于未来输出；保留尚在 SWR 中的静音积压。
+        self.output_backlog_samples()
+            .saturating_sub(catchup)
+            .saturating_add(self.lane.resampler_backlog.load(Ordering::Acquire))
+    }
+
+    /// 设备已实际消费的转换后帧按有理数映射回引擎样本，不能在预读时推进包络。
+    pub(crate) fn consume_resampled_lane_timeline(&self, samples: usize) {
+        let mut backlog = self.lane.resampler_backlog.load(Ordering::Acquire);
+        loop {
+            match self.lane.resampler_backlog.compare_exchange_weak(
+                backlog,
+                backlog.saturating_sub(samples),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => backlog = current,
+            }
+        }
+        self.advance_lane_envelope(samples);
+    }
+
+    pub(crate) fn pull_primary_lane_deferred(&self, output: &mut [f32]) -> PrimaryLanePull {
+        self.pull_primary_lane_inner(output, true)
     }
 
     /// 拉取主轨输出并推进边界/增益标记。输出回调跨过过渡边界时同时激活过渡分轨组。
     pub(crate) fn pull_primary_lane(&self, output: &mut [f32]) -> PrimaryLanePull {
+        self.pull_primary_lane_inner(output, false)
+    }
+
+    fn pull_primary_lane_inner(&self, output: &mut [f32], deferred: bool) -> PrimaryLanePull {
+        self.lane.deferred_output.store(deferred, Ordering::Release);
         output.fill(0.);
         let channels = self.mix_format.channels;
         let ring = &self.realtime_output;
@@ -382,12 +437,23 @@ impl SharedAudio {
         let mut crossed = false;
         if skipped + read > 0 {
             // 主轨时钟由本函数统一推进（含静音缺失帧），标记处理只负责跨界重置。
-            let outcome = self.finish_output_markers(guards, output, read, credit, false);
+            let outcome =
+                self.finish_output_markers(guards, output, skipped + read, credit, false, skipped);
             if let Some(offset) = outcome.boundary_sample_offset {
                 crossed = true;
                 boundary_frame = Some(offset / channels);
+                if outcome.boundary_skipped_samples > 0 {
+                    if let Some(group) = self.transition_auxiliaries() {
+                        for lane in group.iter() {
+                            lane.shared
+                                .lane
+                                .late_samples
+                                .fetch_add(outcome.boundary_skipped_samples, Ordering::Relaxed);
+                        }
+                    }
+                }
                 // 过渡边界即混合流起始帧：从这一帧开始 B 组分轨参与输出。
-                if self.lane_transition_active() {
+                if !deferred && self.lane_transition_active() {
                     self.engage_lane_transition();
                     let snapshot = self.lane_transition_snapshot();
                     if snapshot.direct {
@@ -396,8 +462,10 @@ impl SharedAudio {
                 }
             }
             // 按输出消费时间线推进包络断点与转正标记（解码线程会超前渲染）。
-            self.advance_lane_envelope(read);
-            self.advance_lane_transition_promote(read);
+            if !deferred {
+                self.advance_lane_envelope(skipped + read);
+                self.advance_lane_transition_promote(skipped + read);
+            }
             self.wake_output_producer();
         } else {
             drop(guards);
@@ -414,16 +482,25 @@ impl SharedAudio {
             .late_samples
             .store((late - skipped).saturating_add(missing), Ordering::Relaxed);
         let advance = credit + self.source_frames_for_output(missing);
-        self.lane.cursor.fetch_add(advance, Ordering::AcqRel);
+        if deferred {
+            self.lane
+                .resampler_backlog
+                .fetch_add(read + missing, Ordering::AcqRel);
+        }
         if crossed {
             // 跨边界时由标记处理按边界重置了播放时钟，这里只补静音缺失帧的推进。
             let missing_advance = self.source_frames_for_output(missing);
             if missing_advance > 0 {
-                self.played_samples.fetch_add(missing_advance, Ordering::AcqRel);
+                self.played_samples
+                    .fetch_add(missing_advance, Ordering::AcqRel);
             }
         } else {
             self.played_samples.fetch_add(advance, Ordering::AcqRel);
         }
+        // lane_position 必须与当前曲播放时钟一致，不能累计 A+B；replaceLane 使用它定位。
+        self.lane
+            .cursor
+            .store(self.played_sample_count(), Ordering::Release);
         PrimaryLanePull {
             frames: (read + missing) / channels,
             boundary_frame,
@@ -505,7 +582,7 @@ impl SharedAudio {
         let a_applied = if transition.a_applied.is_finite() {
             transition.a_applied
         } else {
-            a_target
+            1.0
         };
         let b_applied = if transition.b_applied.is_finite() {
             transition.b_applied
@@ -523,13 +600,7 @@ impl SharedAudio {
             let a_step = (a_target - a_applied) / env_span;
             let b_step = (b_target - b_applied) / env_span;
             (
-                a_applied,
-                a_applied,
-                a_step,
-                b_applied,
-                b_applied,
-                b_step,
-                env_offset,
+                a_applied, a_applied, a_step, b_applied, b_applied, b_step, env_offset,
             )
         };
         if active {
@@ -668,15 +739,19 @@ pub(crate) fn promote_lane_transition(shared: &SharedAudio) {
     if !shared.lane_transition_active() {
         return;
     }
-    shared.end_lane_transition();
     let Some(bus) = shared.lanes.get() else {
+        shared.end_lane_transition();
         return;
     };
-    if let Some(old_aux) = bus.promote_transition() {
-        // 等切换前已进入渲染的回调退出，旧分轨回到本线程释放，不在实时回调里 join。
-        bus.wait_for_readers_public();
-        drop(old_aux);
-    }
+    // 禁止新回调进入后再等待当前回调退出，包络结束与分组交换必须一起对读者可见。
+    // 旧快照的最后一个所有者始终留在本线程，绝不在实时线程析构并 join。
+    let replacing = bus.replacing.swap(true, Ordering::SeqCst);
+    bus.wait_for_callback();
+    shared.end_lane_transition();
+    let old_aux = bus.promote_transition();
+    bus.wait_for_readers_public();
+    bus.replacing.store(replacing, Ordering::SeqCst);
+    drop(old_aux);
 }
 
 /// 中止过渡：清理尚未转正的下一首分轨组并复位分组包络。必须在非实时线程调用。
@@ -1026,7 +1101,10 @@ mod tests {
                 None => break,
             }
         }
-        assert!(got_promote, "promote request should be published after the marker");
+        assert!(
+            got_promote,
+            "promote request should be published after the marker"
+        );
         promote_lane_transition(&main);
         assert!(!main.lane_transition_active());
         assert!(main.transition_auxiliaries().is_none());
@@ -1039,6 +1117,260 @@ mod tests {
             if i > 4 {
                 assert!((frame[0] - 0.2 * HEADROOM).abs() < 1e-5);
             }
+        }
+        reset_volumes();
+    }
+
+    #[test]
+    fn overlap_seek_retains_the_audible_group_before_signal_thread_promotion() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for crossed in [false, true] {
+            let main = fixture(2);
+            main.set_track_seq(1);
+            let a = main.auxiliaries();
+            let b = aux_with_samples(0.2, 1000);
+            let b_shared = b.shared.clone();
+            install_lane_transition(&main, vec![b], false);
+            if crossed {
+                let mut info = TrackSwitchInfo::new("b".into(), None, 2, 7.0);
+                info.start_position_secs = 0.25;
+                main.mark_track_boundary_continuous(info);
+                main.push_samples(&[0.; 16]);
+                main.mark_eof();
+                render(&main, 8);
+                assert!(main.lane_transition_engaged());
+                assert_eq!(main.lane_position(), main.position_secs());
+                assert_eq!(
+                    f64::from_bits(main.lane.duration.load(Ordering::Acquire)),
+                    7.0
+                );
+            }
+            main.paused.store(true, Ordering::Release);
+            main.reset_for_decode_resume(0.5, &DspSettings::default());
+            assert!(!main.lane_transition_active());
+            assert!(main.transition_auxiliaries().is_none());
+            let kept = main.auxiliaries();
+            assert!(Arc::ptr_eq(
+                &kept[0].shared,
+                if crossed { &b_shared } else { &a[0].shared }
+            ));
+            assert_eq!(main.lane_position(), 0.5);
+            // 不只是保留地址：实际输出必须仍是当前曲的分轨，不能重新混入 A。
+            if crossed {
+                set_lane_volume(0, 0.).unwrap();
+                main.push_samples(&[0.; 128]);
+                main.mark_eof();
+                main.paused.store(false, Ordering::Release);
+                let out = render(&main, 64);
+                assert!((out[127] - 0.2 * HEADROOM).abs() < 1e-6);
+            }
+        }
+        reset_volumes();
+    }
+
+    #[test]
+    fn seek_after_resampler_prefetch_keeps_the_same_b_group_as_the_main_decoder() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let main = fixture(2);
+        main.set_track_seq(1);
+        main.push_samples(&vec![0.; 2000]);
+        main.auxiliaries()[0].shared.push_samples(&vec![0.1; 12000]);
+        let b = aux_with_samples(0.2, 6000);
+        let incoming = b.shared.clone();
+        install_lane_transition(&main, vec![b], false);
+        main.mark_track_boundary_continuous(TrackSwitchInfo::new("b".into(), None, 2, 7.));
+        main.push_samples(&vec![0.; 12000]);
+        main.mark_eof();
+        let mut converter = OutputResampler::new(48000, 44100, 2, 2).unwrap();
+        converter.reserve_for_session(128, &main).unwrap();
+        converter.fill_output(&mut [0.; 256], 2, &main);
+        assert_eq!(main.current_track_seq(), 2, "主轨预读已切换到 B");
+        assert!(!main.lane_transition_engaged(), "设备尚在消费 A 的缓存");
+        main.paused.store(true, Ordering::Release);
+        main.reset_for_decode_resume(0.5, &DspSettings::default());
+        assert!(Arc::ptr_eq(&main.auxiliaries()[0].shared, &incoming));
+        assert!(!main.lane_transition_active());
+        assert_eq!(main.lane_position(), 0.5);
+        reset_volumes();
+    }
+
+    #[test]
+    fn underrun_catchup_advances_discarded_boundaries_gains_envelopes_and_clock() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let main = fixture(2);
+        main.set_track_seq(1);
+        main.push_samples(&[0.; 2]);
+        render(&main, 5);
+        assert_eq!(main.lane.late_samples.load(Ordering::Relaxed), 8);
+        let b = aux_with_samples(0.2, 10);
+        let b_shared = b.shared.clone();
+        install_lane_transition(&main, vec![b], false);
+        main.push_samples(&[0.25; 4]);
+        let mut info = TrackSwitchInfo::new("b".into(), None, 2, 7.0);
+        info.start_position_secs = 2.0;
+        info.normalization_gain_db = Some(6.0);
+        main.mark_track_boundary_continuous(info);
+        main.schedule_lane_envelope_point(0., 1.);
+        main.push_samples(&[0.25; 4]);
+        main.mark_gain_marker(-6.0);
+        main.mark_lane_transition_promote();
+        main.push_samples(&[0.25; 4]);
+        main.mark_eof();
+        let mut output = [0.; 4];
+        let pull = main.pull_primary_lane(&mut output);
+        assert_eq!(pull.boundary_frame, Some(0));
+        assert_eq!(pull.frames, 2);
+        let gain = 10.0f32.powf(-6.0 / 20.0);
+        assert!(output
+            .iter()
+            .all(|sample| (*sample - 0.25 * gain).abs() < 1e-6));
+        assert_eq!(main.current_track_seq(), 2);
+        assert_eq!(main.played_sample_count(), 96004);
+        assert_eq!(main.lane_position(), 96004.0 / 48000.0);
+        assert_eq!(
+            f64::from_bits(main.lane.duration.load(Ordering::Acquire)),
+            7.0
+        );
+        assert!(main.lane_transition_engaged());
+        assert_eq!(main.lane_transition_snapshot().b_target, 1.0);
+        assert!(main.take_lane_transition_promote_request());
+        // 丢弃区间内边界后的 2 帧也从 B 跳过，避免欠载恢复后重放 B 入点。
+        assert_eq!(b_shared.lane.late_samples.load(Ordering::Relaxed), 4);
+        b_shared.pull_aux_lane(&mut output);
+        assert_eq!(b_shared.realtime_output.buffered_samples(), 12);
+        reset_volumes();
+    }
+
+    #[test]
+    fn resampled_catchup_does_not_count_already_played_silence_twice() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let main = fixture(2);
+        main.set_track_seq(1);
+        main.push_samples(&[0.; 2]);
+        let mut output = [0.; 10];
+        assert_eq!(main.pull_primary_lane_deferred(&mut output).frames, 5);
+        main.consume_resampled_lane_timeline(10);
+        assert_eq!(main.lane.late_samples.load(Ordering::Relaxed), 8);
+        install_lane_transition(&main, vec![aux_with_samples(0.2, 10)], false);
+        main.push_samples(&[0.; 4]);
+        main.mark_track_boundary_continuous(TrackSwitchInfo::new("b".into(), None, 2, 7.));
+        main.schedule_lane_envelope_point(0., 1.);
+        main.push_samples(&[0.; 4]);
+        main.mark_lane_transition_promote();
+        main.push_samples(&[0.; 4]);
+        main.mark_eof();
+        let pull = main.pull_primary_lane_deferred(&mut output[..4]);
+        assert_eq!(pull.boundary_frame, Some(0));
+        main.engage_lane_transition();
+        main.consume_resampled_lane_timeline(4);
+        main.advance_lane_transition_promote(4);
+        assert_eq!(main.lane_transition_snapshot().b_target, 1.);
+        assert!(
+            main.take_lane_transition_promote_request(),
+            "欠载期间已输出的静音不能让转正再次等待被丢弃 PCM"
+        );
+        reset_volumes();
+    }
+
+    #[test]
+    fn resampled_overlap_waits_for_device_boundary_and_promote_across_callbacks() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let main = fixture(2);
+        set_lane_volume(0, 0.).unwrap();
+        let a = main.auxiliaries();
+        a[0].shared.push_samples(&vec![0.1; 12000]);
+        a[0].shared.mark_eof();
+        main.push_samples(&vec![0.; 2000]);
+        install_lane_transition(&main, vec![aux_with_samples(0.2, 6000)], false);
+        main.mark_track_boundary_continuous(TrackSwitchInfo::new("b".into(), None, 2, 7.));
+        main.schedule_lane_envelope_point(0., 1.);
+        main.push_samples(&vec![0.; 1200]);
+        main.mark_lane_transition_promote();
+        main.push_samples(&vec![0.; 8800]);
+        main.mark_eof();
+        let mut converter = OutputResampler::new(48000, 44100, 2, 2).unwrap();
+        converter.reserve_for_session(128, &main).unwrap();
+        let mut output = [0.; 256];
+        for callback in 0..6 {
+            converter.fill_output(&mut output, 2, &main);
+            assert!(
+                !main.lane_transition_engaged(),
+                "pre-read engaged at callback {callback}"
+            );
+            assert_eq!(main.lane_transition_snapshot().b_target, 0.);
+            assert!(!main.take_lane_transition_promote_request());
+            if callback > 0 {
+                assert!(output
+                    .iter()
+                    .all(|sample| (*sample - 0.1 * HEADROOM).abs() < 1e-5));
+            }
+        }
+        let mut promoted_at = None;
+        let mut first_b = None;
+        for callback in 6..18 {
+            converter.fill_output(&mut output, 2, &main);
+            for (index, frame) in output.chunks_exact(2).enumerate() {
+                let absolute = callback * 128 + index;
+                if absolute < 918 {
+                    assert!((frame[0] - 0.1 * HEADROOM).abs() < 1e-5);
+                }
+                if frame[0] > 0.15 * HEADROOM && first_b.is_none() {
+                    first_b = Some(absolute);
+                }
+            }
+            if main.take_lane_transition_promote_request() {
+                promoted_at = Some((callback + 1) * 128);
+                break;
+            }
+        }
+        assert!(
+            first_b.is_some_and(|at| (918..1100).contains(&at)),
+            "B onset: {first_b:?}"
+        );
+        assert!(
+            promoted_at.is_some_and(|at| (1470..1664).contains(&at)),
+            "promotion: {promoted_at:?}"
+        );
+        promote_lane_transition(&main);
+        converter.fill_output(&mut output, 2, &main);
+        assert!(output
+            .iter()
+            .all(|sample| (*sample - 0.2 * HEADROOM).abs() < 1e-5));
+        reset_volumes();
+    }
+
+    #[test]
+    fn resampled_envelope_scheduled_after_prefetch_includes_pending_pcm() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let main = fixture(2);
+        main.push_samples(&vec![0.; 12000]);
+        main.auxiliaries()[0].shared.push_samples(&vec![0.1; 12000]);
+        install_lane_transition(&main, vec![aux_with_samples(0.2, 6000)], false);
+        main.mark_eof();
+        let mut converter = OutputResampler::new(48000, 44100, 2, 2).unwrap();
+        converter.reserve_for_session(128, &main).unwrap();
+        let mut output = [0.; 256];
+        converter.fill_output(&mut output, 2, &main);
+        // 模拟滤镜刚好在 ring 为空、转换器仍有预读 PCM 时登记断点。
+        main.realtime_output.clear();
+        main.schedule_lane_envelope_point(0., 1.);
+        main.mark_lane_transition_promote();
+        for _ in 0..8 {
+            converter.fill_output(&mut output, 2, &main);
+            assert_eq!(main.lane_transition_snapshot().b_target, 0.);
+            assert!(!main.take_lane_transition_promote_request());
         }
         reset_volumes();
     }

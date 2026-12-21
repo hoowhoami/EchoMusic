@@ -117,6 +117,101 @@ const payload = {
   },
 };
 
+test('专辑歌曲 API 透传调用级验证配置，默认专辑页仍正常验证', async () => {
+  const calls = [];
+  const api = compile('../src/renderer/api/album.ts', {
+    '@/utils/request': {
+      get: async (...args) => calls.push(args),
+    },
+  });
+  await api.getAlbumAudios('979601');
+  await api.getAlbumAudios('979601', 1, 1, { skipKugouVerification: true });
+  await api.getAlbumAudios('979601', 2, 30);
+  await api.getAlbumAudios('979601', 3, 20, { skipKugouVerification: false });
+  assert.deepEqual(calls, [
+    ['/album/audios', { params: { album_id: '979601', page: 1, pagesize: 30 } }],
+    [
+      '/album/audios',
+      { params: { album_id: '979601', page: 1, pagesize: 1 }, skipKugouVerification: true },
+    ],
+    ['/album/audios', { params: { album_id: '979601', page: 2, pagesize: 30 } }],
+    [
+      '/album/audios',
+      { params: { album_id: '979601', page: 3, pagesize: 20 }, skipKugouVerification: false },
+    ],
+  ]);
+});
+
+function coverServiceFixture(reply) {
+  const calls = [];
+  const api = compile('../src/renderer/api/album.ts', {
+    '@/utils/request': {
+      get: async (...args) => {
+        calls.push(args);
+        return reply(...args);
+      },
+    },
+  });
+  const service = compile('../src/renderer/services/albumDynamicCover.ts', {
+    '@/api/album': api,
+    '@/utils/albumAudios': albumAudios,
+    '@/utils/albumDynamicCover': albumDynamicCover,
+  });
+  return { ...service, calls, api };
+}
+
+const optionalAudiosCall = [
+  '/album/audios',
+  { params: { album_id: '979601', page: 1, pagesize: 1 }, skipKugouVerification: true },
+];
+const optionalLegacyCall = [
+  '/album/dycover',
+  {
+    params: { album_audio_id: '32215696', album_id: '979601' },
+    skipKugouVerification: true,
+  },
+];
+
+test('动态封面优先聚合接口并跳过验证，不改变后续默认专辑请求', async () => {
+  const f = coverServiceFixture(() => payload);
+  assert.deepEqual(await f.loadAlbumDynamicCover('32215696', '979601'), {
+    albumId: '979601',
+    urls: [albumInfo.dycover.h264_url, ...albumInfo.dycover.h264_backup_url],
+  });
+  assert.deepEqual(f.calls, [optionalAudiosCall]);
+  await f.api.getAlbumAudios('979601');
+  assert.deepEqual(f.calls[1], [
+    '/album/audios',
+    { params: { album_id: '979601', page: 1, pagesize: 30 } },
+  ]);
+});
+
+for (const reason of ['网络失败', '验证失败', '不支持的响应']) {
+  test(`动态封面聚合接口${reason}时回退旧接口，两条路径均跳过验证`, async () => {
+    const f = coverServiceFixture((url) => {
+      if (url === '/album/audios') {
+        if (reason === '网络失败') throw new Error('offline');
+        return reason === '验证失败' ? { status: 0, errcode: 20028 } : { status: 1, data: {} };
+      }
+      return {
+        status: 1,
+        data: [{ base: { album_id: '979601' }, dycover: albumInfo.dycover }],
+      };
+    });
+    assert.ok(await f.loadAlbumDynamicCover('32215696', '979601'));
+    assert.deepEqual(f.calls, [optionalAudiosCall, optionalLegacyCall]);
+  });
+}
+
+test('聚合接口确认无动态封面时静默使用静态封面，不再请求旧接口', async () => {
+  const f = coverServiceFixture(() => ({
+    ...payload,
+    data: { ...payload.data, album_info: { ...albumInfo, dycover: undefined } },
+  }));
+  assert.equal(await f.loadAlbumDynamicCover('32215696', '979601'), null);
+  assert.deepEqual(f.calls, [optionalAudiosCall]);
+});
+
 test('parses new album audios payload and maps album meta fields', () => {
   const parsed = albumAudios.parseAlbumAudiosResponse(payload);
   assert.ok(parsed);

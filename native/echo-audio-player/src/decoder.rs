@@ -3,9 +3,7 @@ use crate::shared::{
     AudioSampleFormat, DecodedAudioChunk, DecodedAudioData, DecodedAudioFormat,
     PacketCacheSeekableRange, PacketCacheStats, SharedAudio,
 };
-use crate::stream::{
-    is_network_url, open_decoder_input, open_stream, ReadSeek, StreamOptions,
-};
+use crate::stream::{is_network_url, open_decoder_input, open_stream, ReadSeek, StreamOptions};
 use crate::transition_runner::{
     split_chunk_at, AbortedTransition, ArmedTransition, RunnerStep, TransitionRunner,
 };
@@ -48,6 +46,7 @@ pub enum DecodeCommand {
     SwitchTrack {
         decoder: Box<DecoderData>,
         predecoded: Vec<DecodedAudioChunk>,
+        lane_aux: Option<Vec<crate::shared::lanes::Auxiliary>>,
         info: crate::shared::TrackSwitchInfo,
         preferred_output_sample_format: AudioSampleFormat,
         normalization_gain_db: f32,
@@ -1864,6 +1863,7 @@ fn handle_decode_command(
         DecodeCommand::SwitchTrack {
             mut decoder,
             mut predecoded,
+            lane_aux,
             info,
             preferred_output_sample_format,
             normalization_gain_db,
@@ -1896,6 +1896,16 @@ fn handle_decode_command(
             shared.set_source_sample_format(decoder.source_sample_format());
             shared.set_preferred_output_sample_format(preferred_output_sample_format);
             shared.set_normalization_gain_db(normalization_gain_db);
+            // 无 transition plan 的手动提交也必须交接 B 分轨。此处旧 PCM 已清空，
+            // 不存在待输出的 A 尾巴，可直接转正；释放 A 的线程只发生在解码线程。
+            if shared.lanes.get().is_some() {
+                crate::shared::lanes::install_lane_transition(
+                    shared,
+                    lane_aux.unwrap_or_default(),
+                    true,
+                );
+                crate::shared::lanes::promote_lane_transition(shared);
+            }
             let switched_seq = info.seq;
             shared.mark_track_boundary(info, transition_fade_frames);
             shared.bind_interrupt(decoder.interrupt.clone());
@@ -2436,6 +2446,94 @@ mod tests {
             &StreamOptions::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn manual_track_switch_installs_incoming_lanes_without_a_transition_plan() {
+        use crate::shared::lanes::{Auxiliary, LaneDecoder, MultiBus};
+        use crate::shared::{MixFormat, TrackSwitchInfo};
+        use std::sync::Mutex;
+        let _guard = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for has_incoming_lane in [true, false] {
+            let main = Arc::new(SharedAudio::new(
+                MixFormat::stereo_f32(48_000),
+                1.0,
+                8.0,
+                &crate::dsp::DspSettings::default(),
+            ));
+            main.set_track_seq(7);
+            let make_lane = |value| {
+                let shared = Arc::new(SharedAudio::new(
+                    MixFormat::stereo_f32(48_000),
+                    1.0,
+                    8.0,
+                    &crate::dsp::DspSettings::default(),
+                ));
+                shared.set_secondary();
+                shared.push_samples(&[value; 256]);
+                shared.mark_eof();
+                Auxiliary {
+                    shared,
+                    filter: None,
+                    decoder: Mutex::new(LaneDecoder {
+                        url: Default::default(),
+                        thread: None,
+                        commands: None,
+                    }),
+                }
+            };
+            assert!(main.lanes.set(MultiBus::new(vec![make_lane(0.1)])).is_ok());
+            let incoming = has_incoming_lane.then(|| vec![make_lane(0.2)]);
+            let incoming_shared = incoming.as_ref().map(|group| group[0].shared.clone());
+            let generation = main.current_decode_generation();
+            let mut data = source_switch_decoder();
+            let mut state = WorkerState::new(3.0, 7);
+            let (reply, received) = sync_channel(1);
+            let outcome = handle_decode_command(
+                &mut data,
+                &main,
+                DecodeCommand::SwitchTrack {
+                    decoder: Box::new(source_switch_decoder()),
+                    predecoded: Vec::new(),
+                    lane_aux: incoming,
+                    info: TrackSwitchInfo::new("incoming".into(), None, 8, 12.0),
+                    preferred_output_sample_format: AudioSampleFormat::F32,
+                    normalization_gain_db: 0.0,
+                    transition_fade_frames: 0,
+                    generation,
+                    reply,
+                },
+                &mut state,
+            );
+            assert!(matches!(outcome, DecodeCommandResult::Continue(next) if next > generation));
+            assert_eq!(received.try_recv().unwrap(), Ok(()));
+            assert_eq!(state.live_seq, 8);
+            assert!(!main.lane_transition_active());
+            assert!(main.transition_auxiliaries().is_none());
+            let group = main.auxiliaries();
+            if let Some(incoming_shared) = incoming_shared {
+                assert!(Arc::ptr_eq(&group[0].shared, &incoming_shared));
+            } else {
+                assert!(group.is_empty(), "没有 B 分轨时也不能残留 A 分轨");
+            }
+            main.push_samples(&[0.0; 256]);
+            main.mark_eof();
+            let mut output = [0.0; 128];
+            main.mix_lanes(&mut output, main.lanes.get().unwrap());
+            assert_eq!(main.current_track_seq(), 8);
+            assert_eq!(main.lane_position(), main.position_secs());
+            let expected = if has_incoming_lane {
+                0.2 * 0.501_187_2
+            } else {
+                0.0
+            };
+            assert!(output
+                .iter()
+                .all(|sample| (*sample - expected).abs() < 1e-6));
+        }
+        crate::shared::lanes::reset_volumes();
     }
 
     #[test]

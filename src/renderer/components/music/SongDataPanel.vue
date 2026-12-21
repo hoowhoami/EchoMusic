@@ -82,7 +82,7 @@ const onChartPointerMove = (event: PointerEvent) => {
   );
   activeChartDate.value = closest.date;
 };
-// 不再绘制圆点，键盘直接在折线图上按自然日切换数据提示。
+// 多点趋势只绘制折线，键盘直接在图表上按自然日切换数据提示。
 const onChartFocus = () => {
   if (!activeChartPoint.value) activeChartDate.value = chart.value.dots[0]?.date ?? null;
 };
@@ -274,6 +274,15 @@ watch(
                 class="chart-line"
                 :d="chart.line"
                 vector-effect="non-scaling-stroke"
+                aria-hidden="true"
+              />
+              <!-- 单点路径只有 M 命令，不会产生笔画；仅此时补可见标记，避免误判为无数据。 -->
+              <circle
+                v-if="chart.dots.length === 1"
+                class="chart-point"
+                :cx="chart.dots[0].x"
+                :cy="chart.dots[0].y"
+                r="4"
                 aria-hidden="true"
               />
               <line
@@ -602,6 +611,11 @@ watch(
   stroke-width: 2.5;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+.chart-point {
+  fill: var(--color-primary);
+  pointer-events: none;
 }
 
 .trend-chart:focus-visible {

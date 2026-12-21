@@ -138,6 +138,36 @@ test('a slow native load does not block newer loads and only the latest completi
   assert.deepEqual(events, [1]);
 });
 
+test('慢三路原生装载被快速切歌取代，新歌成功后旧成功或失败都不能改会话', async () => {
+  for (const oldFails of [false, true]) {
+    const { controller, addon, loads, calls } = controllerFixture();
+    addon.loadLanes = (urls, seq) => addon.loadFile(urls[0], seq);
+    const oldId = controller.beginSourceChange();
+    const old = controller.loadLanes(['old', 'old-vocals', 'old-backing'], oldId);
+    const obsolete = oldFails ? assert.rejects(old, /old canceled/) : old;
+    await flush();
+    const currentId = controller.beginSourceChange();
+    const current = controller.loadLanes(['new', 'new-vocals', 'new-backing'], currentId);
+    await flush();
+    assert.deepEqual(
+      loads.map((load) => load.url),
+      ['old', 'new'],
+    );
+    loads[1].resolve();
+    const result = await current;
+    await controller.play(currentId);
+    if (oldFails) loads[0].reject(new Error('old canceled'));
+    else loads[0].resolve();
+    assert.equal(await obsolete, oldFails ? undefined : null);
+    assert.equal(controller.pendingLoadSeq, null);
+    assert.equal(controller.activeTrackSeq, result.seq);
+    assert.equal(controller.getState().path, 'new');
+    assert.deepEqual(controller.activeLanes, ['new', 'new-vocals', 'new-backing']);
+    await controller.play(oldId);
+    assert.deepEqual(calls, ['invalidate', 'invalidate', 'play']);
+  }
+});
+
 test('12 rapid requests coalesce even when proxy resolution completes out of order', async () => {
   const proxies = new Map();
   const { controller, loads } = controllerFixture((url) => {

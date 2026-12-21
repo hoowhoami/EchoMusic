@@ -387,6 +387,8 @@ export class OutputHost {
   private readonly log: (level: 'info' | 'warn' | 'error', message: string) => void;
   private readonly commands = new CommandGate();
   private routeTail: Promise<void> = Promise.resolve();
+  /** 装载只串行校验路由，不占用交接队列；装载期间仍禁止投放接管。 */
+  private localPlaybackFlights = 0;
   private shuttingDown = false;
   private shutdownFlight: Promise<void> | null = null;
   private readonly volumes = new Map<string, number>();
@@ -445,12 +447,30 @@ export class OutputHost {
     this.log = deps.log ?? (() => {});
   }
 
+  private assertLocalPlayback(): void {
+    if (this.shuttingDown || this.mode !== 'local')
+      throw new Error('多路播放仅支持本地输出，请先断开投放');
+  }
+
+  /** 只校验当前路由，立即取消旧解码；不等待装载或连接队列。 */
+  beginLocalSourceChange(task: () => number): number {
+    this.assertLocalPlayback();
+    return task();
+  }
+
   runLocalPlayback<T>(task: () => Promise<T>): Promise<T> {
     return this.runRoute(async () => {
-      if (this.shuttingDown || this.mode !== 'local')
-        throw new Error('多路播放仅支持本地输出，请先断开投放');
-      return task();
-    });
+      this.assertLocalPlayback();
+      this.localPlaybackFlights += 1;
+      // 用对象包裹装载 Promise，路由队列只等待启动校验，不等待网络打开。
+      // 保留在途计数，避免慢装载未结束时投放接管原生输出。
+      const flight = Promise.resolve()
+        .then(task)
+        .finally(() => {
+          this.localPlaybackFlights -= 1;
+        });
+      return { flight };
+    }).then(({ flight }) => flight);
   }
 
   get ownsTransport(): boolean {
@@ -926,7 +946,7 @@ export class OutputHost {
       this.publish();
       return { ok: true };
     }
-    if (this.deps.local.multiSource?.())
+    if (this.localPlaybackFlights > 0 || this.deps.local.multiSource?.())
       return { ok: false, error: '多路播放仅支持本地输出，请先停止多路播放' };
     const dlna = this.dlnaTargets.get(targetId);
     if (dlna) return this.connectDlna(dlna);

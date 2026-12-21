@@ -7,7 +7,8 @@ export const loadAlbumDynamicCover = createAlbumDynamicCoverLoader(
     if (albumId) {
       try {
         // 新版聚合接口已包含 album_info.dycover，优先用它替代旧 /album/dycover 请求
-        const res = await getAlbumAudios(albumId, 1, 1);
+        // 动态封面是可选资源，验证失败时静默回退，不能打断播放或弹出验证窗口。
+        const res = await getAlbumAudios(albumId, 1, 1, { skipKugouVerification: true });
         const parsed = parseAlbumAudiosResponse(res);
         if (parsed) {
           return {

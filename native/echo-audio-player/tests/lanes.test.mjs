@@ -62,7 +62,10 @@ test('one output clock controls all lanes, including short and long stems', asyn
     assert.equal(audio.getState().duration, 3);
     assert.equal(audio.getLaneState(1).duration, 1);
     assert.equal(audio.getLaneState(2).duration, 5);
-    assert.equal(audio.beginNextSourcePreparation(), 0);
+    // 多路会话现已支持歌曲过渡；仅探测准备入口，随即取消，避免挂起后续 EOF/seek。
+    const preparation = audio.beginNextSourcePreparation();
+    assert.ok(preparation > 0);
+    assert.equal(audio.cancelNextSourcePreparation(preparation), true);
     assert.throws(() => audio.setAirplayTap(1, true), /AirPlay/);
     assert.throws(() => audio.setStemBalance(1.1));
     for (const [position, expected] of [
@@ -106,9 +109,20 @@ test('one output clock controls all lanes, including short and long stems', asyn
     });
     assert.equal(audio.getLaneState(1).ended, false);
     audio.setLoopFile(false);
+    audio.pause();
+    // mode=none 强制走无 transition plan 的 prepared 提交，主轨与 B 分轨必须一起交接。
+    audio.setTransitionSettings({ mode: 'none' });
+    const next = audio.beginNextSourcePreparation();
+    assert.ok(next > 0);
+    await audio.prepareNextSource(a, null, 3, next, 0, [b, c], [0, 0]);
+    assert.equal(await audio.commitPreparedNextSource(0), true);
+    await until(() => audio.getState().duration === 3 && audio.getState().timePos > 0.05);
+    assert.equal(audio.getLaneState(1).duration, 1, '辅助轨不能保留上一首的五秒音源');
+    assert.equal(audio.getLaneState(2).duration, 5);
+    audio.pause();
     if (process.env.ECHO_STEM_MKV) {
       const mkv = process.env.ECHO_STEM_MKV;
-      await audio.loadLanes([a, mkv, mkv], 3, 0, [0, 2, 1]);
+      await audio.loadLanes([a, mkv, mkv], 4, 0, [0, 2, 1]);
       await audio.seek(0.25);
       await until(() => [1, 2].every((slot) => audio.getLaneState(slot).bufferedFrames > 0));
       await audio.play();
@@ -132,9 +146,9 @@ test('one output clock controls all lanes, including short and long stems', asyn
       }
       audio.pause();
     }
-    await audio.loadLanes([a, b], 4);
+    await audio.loadLanes([a, b], 5);
     assert.equal(audio.getLaneState(2), null);
-    await audio.loadFile(c, 5);
+    await audio.loadFile(c, 6);
     assert.equal(audio.getLaneState(0), null);
     assert.ok(audio.beginNextSourcePreparation() > 0);
     audio.stop();

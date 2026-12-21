@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { usePlayerStore } from '@/stores/player';
 import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useLyricSkin } from './composables/useLyricSkin';
@@ -41,12 +41,24 @@ const resourceKey = computed(() =>
 );
 const videoUrl = computed(() => urls.value[sourceIndex.value] ?? '');
 
+// keyed video 替换和卸载都可能触发清理；只释放传入的旧节点，且每个节点仅释放一次。
+const releasedVideos = new WeakSet<HTMLVideoElement>();
 const releaseVideo = (video: HTMLVideoElement | null) => {
-  if (!video) return;
+  if (!video || releasedVideos.has(video)) return;
+  releasedVideos.add(video);
   video.pause();
   video.removeAttribute('src');
   video.load();
 };
+
+watch(
+  videoRef,
+  (_video, previous) => {
+    releaseVideo(previous);
+    ready.value = false;
+  },
+  { flush: 'sync' },
+);
 
 watch(
   resourceKey,
@@ -76,11 +88,14 @@ watch(
 );
 
 const shouldPlay = () =>
-  playerStore.isPlaying && document.visibilityState !== 'hidden' && !isPageFrozen();
+  playerStore.isPlaying &&
+  (playerStore.playbackClock?.isAdvancing ?? true) &&
+  document.visibilityState !== 'hidden' &&
+  !isPageFrozen();
 
 const syncVideo = () => {
   const video = videoRef.value;
-  if (!video || !ready.value) return;
+  if (!video || !ready.value || releasedVideos.has(video)) return;
   const positionMs = Number(
     playerStore.playbackClock?.positionMs ?? playerStore.currentTime * 1000,
   );
@@ -109,7 +124,7 @@ const syncVideo = () => {
 
 const handleReady = (event: Event) => {
   const video = event.currentTarget as HTMLVideoElement;
-  if (video !== videoRef.value) return;
+  if (video !== videoRef.value || releasedVideos.has(video)) return;
   // 背景视频只负责画面，声音统一来自播放器
   video.muted = true;
   video.volume = 0;
@@ -119,7 +134,7 @@ const handleReady = (event: Event) => {
 
 const handleError = (event: Event) => {
   const video = event.currentTarget as HTMLVideoElement;
-  if (video !== videoRef.value) return;
+  if (video !== videoRef.value || releasedVideos.has(video)) return;
   ready.value = false;
   // 主地址失败时切换到备用地址；全部失败则退回普通背景
   if (sourceIndex.value + 1 < urls.value.length) {
@@ -133,8 +148,16 @@ const handleError = (event: Event) => {
 const handleVisibilityChange = () => syncVideo();
 const handlePageFreeze = () => syncVideo();
 
-watch([() => playerStore.isPlaying, () => playerStore.playbackClock, ready, videoUrl], () =>
-  syncVideo(),
+watch(
+  [
+    () => playerStore.isPlaying,
+    () => playerStore.playbackClock,
+    () => playerStore.playbackClock?.isAdvancing,
+    () => playerStore.playbackRate,
+    ready,
+    videoUrl,
+  ],
+  () => syncVideo(),
 );
 
 onMounted(() => {
@@ -144,7 +167,7 @@ onMounted(() => {
   syncTimer = window.setInterval(syncVideo, 1000);
 });
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
   loadSeq += 1;
   if (syncTimer !== null) {
     window.clearInterval(syncTimer);

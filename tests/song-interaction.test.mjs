@@ -194,7 +194,13 @@ test('未登录空数据返回空回忆，业务错误抛出异常', () => {
   assert.deepEqual(hidden, { songMemory: null, singerMemory: null, listeningCount: null });
 });
 
-test('互动数据按歌曲与歌手身份请求，离开或切换后拒绝迟到响应', async (t) => {
+const flushInteraction = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await vue.nextTick();
+};
+
+function interactionFixture(t, initiallyEnabled = true) {
   const scope = vue.effectScope();
   const unmounts = [];
   t.after(() => {
@@ -203,7 +209,8 @@ test('互动数据按歌曲与歌手身份请求，离开或切换后拒绝迟�
   });
   const songId = vue.ref('442394162');
   const singerId = vue.ref('637509');
-  const enabled = vue.ref(true);
+  const enabled = vue.ref(initiallyEnabled);
+  const userStore = vue.reactive({ accountRevision: 0 });
   const calls = [];
   const request = (...args) => {
     let resolve;
@@ -219,6 +226,7 @@ test('互动数据按歌曲与歌手身份请求，离开或切换后拒绝迟�
   const { useSongInteraction } = evaluate(read('src/renderer/composables/useSongInteraction.ts'), {
     vue: { ...vue, onBeforeUnmount: (fn) => unmounts.push(fn) },
     '@/api/music': { getPlayPageRelated: request },
+    '@/stores/user': { useUserStore: () => userStore },
     '@/utils/songInteraction': utils,
   });
   const view = scope.run(() =>
@@ -228,6 +236,11 @@ test('互动数据按歌曲与歌手身份请求，离开或切换后拒绝迟�
       enabled: () => enabled.value,
     }),
   );
+  return { view, calls, songId, singerId, enabled, userStore, unmounts };
+}
+
+test('互动数据按歌曲与歌手身份请求，离开或切换后拒绝迟到响应', async (t) => {
+  const { view, calls, songId, singerId, enabled, unmounts } = interactionFixture(t);
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].args, ['442394162', '637509']);
   assert.equal(view.loading.value, true);
@@ -276,6 +289,123 @@ test('互动数据按歌曲与歌手身份请求，离开或切换后拒绝迟�
   assert.equal(view.error.value, false);
   assert.equal(view.data.value.songMemory.name, '恋爱频率');
   unmounts.forEach((fn) => fn());
+});
+
+test('同一歌曲切换账号立即清空数据与成功缓存，切回原账号也重新请求', async (t) => {
+  const { view, calls, userStore } = interactionFixture(t);
+  calls[0].resolve(fullPayload);
+  await flushInteraction();
+  assert.equal(view.data.value.songMemory.name, '吾');
+
+  userStore.accountRevision++;
+  assert.equal(view.data.value, null, '切账号不能等到下一次渲染才清空个人回忆');
+  assert.equal(view.loading.value, false);
+  assert.equal(view.error.value, false);
+  await vue.nextTick();
+  assert.equal(calls.length, 2, '同一歌曲在新账号下不能命中旧账号缓存');
+  assert.deepEqual(calls[1].args, calls[0].args);
+  calls[1].resolve(partialPayload);
+  await flushInteraction();
+  assert.equal(view.data.value.songMemory.name, '恋爱频率');
+
+  userStore.accountRevision++;
+  assert.equal(view.data.value, null);
+  await vue.nextTick();
+  assert.equal(calls.length, 3, '重新登录原账号也属于新会话');
+  calls[2].resolve(guestPayload);
+  await flushInteraction();
+  assert.deepEqual(view.data.value, utils.parseSongInteraction(guestPayload));
+});
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`旧账号请求迟到${outcome === 'resolve' ? '成功' : '失败'}不覆盖新账号数据或加载状态`, async (t) => {
+    const { view, calls, userStore } = interactionFixture(t);
+    userStore.accountRevision++;
+    await vue.nextTick();
+    assert.equal(calls.length, 2);
+    assert.equal(view.loading.value, true);
+
+    calls[0][outcome](outcome === 'resolve' ? fullPayload : new Error('旧账号请求失败'));
+    await flushInteraction();
+    assert.equal(view.data.value, null);
+    assert.equal(view.error.value, false);
+    assert.equal(view.loading.value, true, '旧请求 finally 不能结束新请求的加载状态');
+    calls[1].resolve(partialPayload);
+    await flushInteraction();
+    assert.equal(view.data.value.songMemory.name, '恋爱频率');
+    assert.equal(view.loading.value, false);
+    assert.equal(view.error.value, false);
+
+    // 已显示的数据刷新途中切账号，旧响应晚于新响应也不能回写。
+    const retry = view.retry();
+    userStore.accountRevision++;
+    assert.equal(view.data.value, null);
+    await vue.nextTick();
+    calls[3].resolve(guestPayload);
+    await flushInteraction();
+    calls[2][outcome](outcome === 'resolve' ? fullPayload : new Error('迟到的刷新失败'));
+    await retry;
+    assert.deepEqual(view.data.value, utils.parseSongInteraction(guestPayload));
+    assert.equal(view.loading.value, false);
+    assert.equal(view.error.value, false);
+  });
+}
+
+test('旧账号响应先入微任务队列再切账号，也不能恢复旧数据', async (t) => {
+  const { view, calls, userStore } = interactionFixture(t);
+  calls[0].resolve(fullPayload);
+  userStore.accountRevision++;
+  assert.equal(view.data.value, null);
+  await flushInteraction();
+  assert.equal(calls.length, 2);
+  assert.equal(view.data.value, null);
+  assert.equal(view.loading.value, true);
+  calls[1].resolve(guestPayload);
+  await flushInteraction();
+  assert.deepEqual(view.data.value, utils.parseSongInteraction(guestPayload));
+});
+
+test('未启用时切账号只清空数据和错误，不请求；启用后按最新账号加载', async (t) => {
+  const { view, calls, userStore, enabled } = interactionFixture(t, false);
+  userStore.accountRevision++;
+  await vue.nextTick();
+  await view.retry();
+  assert.equal(calls.length, 0);
+
+  enabled.value = true;
+  await vue.nextTick();
+  calls[0].resolve(fullPayload);
+  await flushInteraction();
+  assert.ok(view.data.value);
+  const retry = view.retry();
+  calls[1].reject(new Error('当前账号刷新失败'));
+  await retry;
+  assert.equal(view.error.value, true);
+
+  enabled.value = false;
+  await vue.nextTick();
+  userStore.accountRevision++;
+  assert.equal(view.data.value, null);
+  assert.equal(view.error.value, false);
+  assert.equal(view.loading.value, false);
+  await vue.nextTick();
+  await view.retry();
+  assert.equal(calls.length, 2);
+  enabled.value = true;
+  await vue.nextTick();
+  assert.equal(calls.length, 3);
+
+  enabled.value = false;
+  calls[2].resolve(partialPayload);
+  await flushInteraction();
+  assert.equal(view.data.value, null, '隐藏标签页后不能写入进行中的响应');
+  assert.equal(view.loading.value, false);
+  enabled.value = true;
+  await vue.nextTick();
+  assert.equal(calls.length, 4);
+  calls[3].resolve(guestPayload);
+  await flushInteraction();
+  assert.deepEqual(view.data.value, utils.parseSongInteraction(guestPayload));
 });
 
 const descriptor = parse(read('src/renderer/components/music/SongInteractionPanel.vue')).descriptor;
@@ -476,7 +606,7 @@ test('单曲详情页注册互动标签页并在激活时按歌曲与歌手身�
   );
 });
 
-test('互动接口封装与覆盖模块使用正确的路由、歌曲与歌手参数', async (t) => {
+test('互动接口封装与 server/module 真实实现使用正确的路由、歌曲与歌手参数', async () => {
   const calls = [];
   const module = { exports: {} };
   new Function(
@@ -504,13 +634,7 @@ test('互动接口封装与覆盖模块使用正确的路由、歌曲与歌手�
     { params: { mixsongid: '442394162', singerid: '637509' } },
   ]);
 
-  const previous = process.env.ECHO_KUGOU_API_DIR;
-  process.env.ECHO_KUGOU_API_DIR = path.join(root, 'server');
-  t.after(() => {
-    if (previous === undefined) delete process.env.ECHO_KUGOU_API_DIR;
-    else process.env.ECHO_KUGOU_API_DIR = previous;
-  });
-  const upstream = require(path.join(root, 'server-upstream-modules', 'play_page_related.js'));
+  const upstream = require(path.join(root, 'server', 'module', 'play_page_related.js'));
   const options = await upstream(
     { mixsongid: '442394162', singerid: '637509' },
     async (value) => value,

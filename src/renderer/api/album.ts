@@ -18,10 +18,17 @@ export function getAlbumDynamicCover(albumAudioId: string, albumId?: string) {
 /**
  * 获取专辑详情与歌曲列表（新版聚合接口）
  * 一次返回 album_info（含 album_tags、short_intro_v2、style_tag 等新字段）与 song_data
+ * 默认保留验证流程；可选资源调用方可通过 config 单独跳过验证，不影响专辑页。
  */
-export function getAlbumAudios(id: string | number, page = 1, pagesize = 30) {
+export function getAlbumAudios(
+  id: string | number,
+  page = 1,
+  pagesize = 30,
+  config: { skipKugouVerification?: boolean } = {},
+) {
   return request.get('/album/audios', {
     params: { album_id: id, page, pagesize },
+    ...config,
   });
 }
 
