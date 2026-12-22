@@ -420,9 +420,7 @@ const volumeNormalizationStatus = computed(() => {
       <div class="space-y-1">
         <h3 class="font-semibold">域名亲和性</h3>
         <p class="text-sm text-text-secondary">
-          按当前网络累计 CDN 成功播放分数，超过 100 分后优先使用高分域名；不同 Wi-Fi
-          单独统计，仅对酷狗非云盘音乐生效。首次连续失败只记录，后续每次失败扣 1 分，最低 0
-          分；成功后重置失败标记。开关只控制排序，关闭或分数不足时仍正常计分
+          优先使用可用性高的域名，仅对酷狗非云盘音乐生效。开关只控制排序，关闭或分数不足时仍正常计分
         </p>
         <p
           v-if="showMacDomainAffinityPermissionWarning"

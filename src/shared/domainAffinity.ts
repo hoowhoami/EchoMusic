@@ -154,11 +154,18 @@ export const parseDomainAffinityUrl = (value: string) => {
 const readScore = (value: unknown): number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
 
+/** 同一网络下所有域名累计分数严格超过该阈值后才按高分域名重排，避免少量样本影响起播。 */
+export const DOMAIN_AFFINITY_RANK_THRESHOLD = 20;
+
 export const rankDomainAffinityUrls = (
   urls: string[],
   scores: Record<string, number> | undefined,
 ): string[] => {
-  if (!scores || Object.values(scores).reduce((sum, value) => sum + readScore(value), 0) <= 100)
+  if (
+    !scores ||
+    Object.values(scores).reduce((sum, value) => sum + readScore(value), 0) <=
+      DOMAIN_AFFINITY_RANK_THRESHOLD
+  )
     return [...urls];
   const parsed = urls.map(parseDomainAffinityUrl);
   const suffix = parsed[0]?.suffix;

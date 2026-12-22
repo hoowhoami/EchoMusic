@@ -6,6 +6,7 @@ import {
   applyDomainAffinityFailure,
   createDomainAffinityFailureRecorder,
   createDomainAffinitySuccessRecorder,
+  DOMAIN_AFFINITY_RANK_THRESHOLD,
   getDomainAffinityScoreEntries,
   rankDomainAffinityUrls,
   type DomainAffinityContextUpdater,
@@ -48,7 +49,7 @@ const hasEligibleRankingNetwork = (networks: DomainAffinityScores): boolean =>
         (sum, value) =>
           sum + (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0),
         0,
-      ) > 100,
+      ) > DOMAIN_AFFINITY_RANK_THRESHOLD,
   );
 
 const waitForNetworkKeyWithBudget = async (

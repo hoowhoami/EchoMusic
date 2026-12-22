@@ -131,28 +131,28 @@ test('切网、云盘、插件地址和取消不记失败，网络匹配后正�
   assert.equal(counts, 1);
 });
 
-test('总分严格超过100才启用，高分优先，同分保留API顺序', () => {
-  for (const score of [0, 99, 100]) {
+test('总分严格超过20才启用，高分优先，同分保留API顺序', () => {
+  for (const score of [0, 19, 20]) {
     assert.deepEqual(rankDomainAffinityUrls(urls, { 'second.cdn.test': score }), urls);
   }
-  assert.deepEqual(rankDomainAffinityUrls(urls, { 'second.cdn.test': 101 }), [
+  assert.deepEqual(rankDomainAffinityUrls(urls, { 'second.cdn.test': 21 }), [
     urls[1],
     urls[0],
     urls[2],
   ]);
   assert.deepEqual(
     rankDomainAffinityUrls(urls, {
-      'first.cdn.test': 51,
-      'second.cdn.test': 52,
-      'third.cdn.test': 51,
+      'first.cdn.test': 4,
+      'second.cdn.test': 13,
+      'third.cdn.test': 4,
     }),
     [urls[1], urls[0], urls[2]],
   );
-  assert.deepEqual(rankDomainAffinityUrls(urls, { 'unused.cdn.test': 101 }), urls);
+  assert.deepEqual(rankDomainAffinityUrls(urls, { 'unused.cdn.test': 21 }), urls);
 });
 
 test('域名之后完整后缀必须完全一致，不同路径参数签名不改序', () => {
-  const scores = { 'second.cdn.test': 101 };
+  const scores = { 'second.cdn.test': 21 };
   for (const suffix of [
     '/other.mp3?key=ABC',
     '/song.flac?key=ABC',
@@ -375,11 +375,11 @@ test('重置前已经在途的成功和失败不能在重置完成后重新填�
 test('关闭排序或总分不足时真实计分入口仍加扣分、重置失败标记并持久化', async () => {
   const shared = await import('../src/shared/domainAffinity.ts');
   for (const [initialEnabled, total] of [
-    [false, 104],
+    [false, 34],
     [false, 3],
     [true, 3],
-    [true, 99],
-    [true, 100],
+    [true, 19],
+    [true, 20],
   ]) {
     let enabled = initialEnabled;
     let options;
@@ -441,7 +441,7 @@ test('关闭排序或总分不足时真实计分入口仍加扣分、重置失�
   }
 });
 
-test('连续失败次数按网络和域名持久化，成功重置失败标记，扣分跌至100停止排序', async () => {
+test('连续失败次数按网络和域名持久化，成功重置失败标记，扣分跌至20停止排序', async () => {
   let options;
   compile('../src/renderer/stores/domainAffinity.ts', {
     pinia: {
@@ -456,21 +456,21 @@ test('连续失败次数按网络和域名持久化，成功重置失败标记�
   });
   const store = { ...options.state(), ...options.actions };
   const domain = 'second.cdn.test';
-  store.networks['wifi-a'] = { [domain]: 101 };
+  store.networks['wifi-a'] = { [domain]: 21 };
   store.recordFailure('wifi-a', domain);
-  assert.equal(store.networks['wifi-a'][domain], 101);
+  assert.equal(store.networks['wifi-a'][domain], 21);
   assert.equal(store.failureCounts['wifi-a'][domain], 1);
   store.recordFailure('wifi-a', domain);
-  assert.equal(store.networks['wifi-a'][domain], 100);
+  assert.equal(store.networks['wifi-a'][domain], 20);
   assert.deepEqual(rankDomainAffinityUrls(urls, store.networks['wifi-a']), urls);
   store.addSuccess('wifi-a', domain);
-  assert.equal(store.networks['wifi-a'][domain], 101);
+  assert.equal(store.networks['wifi-a'][domain], 21);
   assert.equal(store.failureCounts['wifi-a'][domain], 0, '成功后重置连续失败标记');
   store.recordFailure('wifi-a', domain);
-  assert.equal(store.networks['wifi-a'][domain], 101, '成功后的首次失败重新豁免扣分');
+  assert.equal(store.networks['wifi-a'][domain], 21, '成功后的首次失败重新豁免扣分');
   assert.equal(store.failureCounts['wifi-a'][domain], 1);
   store.recordFailure('wifi-a', domain);
-  assert.equal(store.networks['wifi-a'][domain], 100, '第二次连续失败才扣分');
+  assert.equal(store.networks['wifi-a'][domain], 20, '第二次连续失败才扣分');
   assert.equal(store.failureCounts['wifi-a'][domain], 2);
   store.networks['wifi-b'] = { [domain]: 5 };
   store.recordFailure('wifi-b', domain);
