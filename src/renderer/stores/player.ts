@@ -3,7 +3,11 @@ import { computed, onScopeDispose, reactive, toRefs, watch } from 'vue';
 import { DISCOVER_QUEUE_ID, PERSONAL_FM_QUEUE_ID, usePlaylistStore } from './playlist';
 import { useLyricStore } from './lyric';
 import { useSettingStore } from './setting';
-import { createPlayerDomainAffinityRecorder, useDomainAffinityStore } from './domainAffinity';
+import {
+  createPlayerDomainAffinityFailureRecorder,
+  createPlayerDomainAffinityRecorder,
+  useDomainAffinityStore,
+} from './domainAffinity';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
 import logger from '@/utils/logger';
@@ -126,6 +130,7 @@ export const usePlayerStore = defineStore(
 
     const domainAffinityStore = useDomainAffinityStore();
     const recordDomainAffinitySuccess = createPlayerDomainAffinityRecorder();
+    const recordDomainAffinityFailure = createPlayerDomainAffinityFailureRecorder();
     const resolver = createResolver(
       state,
       playlistStore,
@@ -544,6 +549,12 @@ export const usePlayerStore = defineStore(
                   index,
                   error: String(error),
                 });
+                void recordDomainAffinityFailure(
+                  resolved.sourceKind === 'catalog' ? resolved.domainAffinity : null,
+                  candidate.url,
+                  `refresh:${requestSeq}:${index}`,
+                  error,
+                );
                 // A different URL cannot repair a cancelled transport operation.
                 if (
                   /source switch (?:cancelled|was superseded|timed out|preparation (?:timed out|unavailable))|stale source switch|active decoder stopped/i.test(
@@ -554,7 +565,20 @@ export const usePlayerStore = defineStore(
               }
             }
             if (!switched) throw lastError ?? new Error('No playable source candidate');
-          } else await engine.setSource(playbackSource, { force: true, startPosition });
+          } else {
+            try {
+              await engine.setSource(playbackSource, { force: true, startPosition });
+            } catch (error) {
+              if (!isRefreshCurrent()) return;
+              void recordDomainAffinityFailure(
+                resolved.sourceKind === 'catalog' ? resolved.domainAffinity : null,
+                playbackSource.url,
+                `load:${state.domainAffinityAttemptSeq}`,
+                error,
+              );
+              throw error;
+            }
+          }
           if (!isRefreshCurrent()) return;
           if (!seamless && startPosition > 0) {
             let actualDuration = engine.duration;
@@ -609,6 +633,9 @@ export const usePlayerStore = defineStore(
           return;
         }
         if (!isRefreshCurrent()) return;
+        // 无缝换源不经过加载状态机，提交后仍是一次独立播放地址尝试。
+        if (seamless)
+          state.domainAffinityAttemptSeq = (Number(state.domainAffinityAttemptSeq) || 0) + 1;
         state.currentAudioUrl = playbackSource.url;
         state.currentPlaybackSource = playbackSource;
         state.currentAudioCandidateUrls = playbackSources.map((source) => source.url);
@@ -648,6 +675,14 @@ export const usePlayerStore = defineStore(
             resumed = true;
           } catch (error) {
             logger.error('PlayerStore', 'Reload track failed:', error);
+            if (isRefreshCurrent()) {
+              void recordDomainAffinityFailure(
+                state.currentDomainAffinity,
+                state.currentAudioUrl,
+                `load:${state.domainAffinityAttemptSeq}`,
+                error,
+              );
+            }
             resumed = false;
           }
         }
@@ -883,6 +918,12 @@ export const usePlayerStore = defineStore(
         void listeningTimeManager.flush('完整播放');
       },
       () => localListenHistory.stop(),
+      (context, url, key, error) => {
+        // 刷新未提交时当前快照仍指向旧源，新候选的失败由刷新流程独立记录。
+        if (state.audioSourceRefreshRequestSeq === state.playbackRequestSeq)
+          return Promise.resolve();
+        return recordDomainAffinityFailure(context, url, key, error);
+      },
     );
     onScopeDispose(() => playbackManager.cancelStemMixPreparation());
     // ── 伴唱混音：三路分轨混音开关与滑块 ──
@@ -1862,6 +1903,8 @@ export const usePlayerStore = defineStore(
           }
           const requestSeq = state.playbackRequestSeq;
           const trackId = String(state.currentTrackId ?? '');
+          // 在首次 await 前捕获刷新状态，不能在刷新结束后把新源的旧错误扣到原音源。
+          const isRefreshSourceError = state.audioSourceRefreshRequestSeq === requestSeq;
           const isCurrentRequest = () =>
             requestSeq === state.playbackRequestSeq &&
             String(state.currentTrackId ?? '') === trackId;
@@ -1883,6 +1926,7 @@ export const usePlayerStore = defineStore(
               error: detail,
               reason: 'player-error',
               position: state.currentTime,
+              ...(isRefreshSourceError ? { skipDomainAffinityFailure: true } : {}),
             });
             if (triedFallback) return;
             if (!isCurrentRequest()) return;

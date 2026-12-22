@@ -1,5 +1,6 @@
 import logger from '@/utils/logger';
 import type { Song } from '@/models/song';
+import type { DomainAffinityFailureRecorder } from '../../../shared/domainAffinity';
 import { createEmbeddedMetadataCompleter } from './embeddedMetadata';
 import {
   buildNextTrackDecisionKey,
@@ -127,7 +128,29 @@ export const createPlaybackManager = (
   handleOutputDeviceError?: (error: unknown) => Promise<boolean>,
   onGaplessTrackEnded?: () => void,
   onPlaybackStopped?: () => void,
+  onDomainAffinityFailure?: DomainAffinityFailureRecorder,
 ) => {
+  const recordCurrentDomainAffinityFailure = (error: unknown) => {
+    if (
+      !onDomainAffinityFailure ||
+      state.currentResolvedSourceKind !== 'catalog' ||
+      !state.currentDomainAffinity
+    )
+      return;
+    // 在换候选前同步捕获地址与代次；记录失败不能阻塞播放或音源回退。
+    try {
+      void onDomainAffinityFailure(
+        state.currentDomainAffinity,
+        state.currentAudioUrl,
+        `load:${state.domainAffinityAttemptSeq}`,
+        error,
+      ).catch((recordError) => {
+        logger.warn('PlayerPlayback', 'Domain affinity failure recording failed:', recordError);
+      });
+    } catch (recordError) {
+      logger.warn('PlayerPlayback', 'Domain affinity failure recording failed:', recordError);
+    }
+  };
   // 仅在确认真实起播的节点上报云端播放历史，避免切歌时快照先变更导致提前上传
   const notifyCloudHistoryStarted = () => {
     historyManager.observeCloudHistory?.();
@@ -653,6 +676,7 @@ export const createPlaybackManager = (
           /superseded|cancelled|stale|output|device|dsp|filter|seek/i.test(normalized.message)
         )
           throw error;
+        recordCurrentDomainAffinityFailure(error);
         logger.warn('PlayerPlayback', 'Fallback audio url failed:', error);
         shouldAutoPlay = state.playbackIntent.shouldPlay;
         nextIndex += 1;
@@ -682,6 +706,8 @@ export const createPlaybackManager = (
       logger.warn('PlayerPlayback', 'Pre-resolved failure callback failed:', error);
     }
 
+    // 解析 API 失败不属于域名失败，仅记录真正提交到引擎的加载拒绝。
+    let reloadingSource = false;
     try {
       const fallbackResolved = await resolver.resolveAudioUrl(track, { forceReload: true });
       if (!isCurrentRequest()) return false;
@@ -723,6 +749,7 @@ export const createPlaybackManager = (
         reason,
         sourceKind: normalizedFallback.sourceKind ?? 'catalog',
       });
+      reloadingSource = true;
       await engine.reloadSource(primary, {
         startPosition: targetPosition > 0 ? targetPosition : undefined,
       });
@@ -743,6 +770,13 @@ export const createPlaybackManager = (
       return true;
     } catch (error) {
       if (!isCurrentRequest()) return false;
+      const normalized = normalizePlayerErrorPayload(error);
+      if (
+        reloadingSource &&
+        canFallbackToMvAudio(normalized) &&
+        !/superseded|cancelled|stale|output|device|dsp|filter|seek/i.test(normalized.message)
+      )
+        recordCurrentDomainAffinityFailure(error);
       logger.warn('PlayerPlayback', 'Fully resolved audio fallback failed:', error);
     }
 
@@ -858,6 +892,8 @@ export const createPlaybackManager = (
     trackId?: string;
     autoPlay?: boolean;
     audioUrlUnavailable?: boolean;
+    /** 刷新尚未提交时，事件中的新源失败不能归因到当前旧源快照。 */
+    skipDomainAffinityFailure?: boolean;
   }): Promise<boolean> => {
     const requestSeq = state.playbackRequestSeq;
     const isCurrentSession =
@@ -870,6 +906,14 @@ export const createPlaybackManager = (
       return Promise.resolve(false);
     }
     if (sourceRecovery?.requestSeq === requestSeq) return sourceRecovery.promise;
+    // 共享恢复检查必须早于记录，避免旧错误误记到正在加载的备用地址。
+    if (
+      !options.audioUrlUnavailable &&
+      !options.skipDomainAffinityFailure &&
+      canFallbackToMvAudio(normalized) &&
+      !/superseded|cancelled|stale|output|device|dsp|filter|seek/i.test(normalized.message)
+    )
+      recordCurrentDomainAffinityFailure(options.error);
     const promise = Promise.resolve().then(async () => {
       if (!isCurrentRequest()) return true;
       if (!options.audioUrlUnavailable) {
@@ -1340,6 +1384,8 @@ export const createPlaybackManager = (
       shouldPlay: true,
     });
     state.nativeTrackSeq = prepared.nativeSeq;
+    // 预加载转正不经过 beginNativeTrackLoad，同曲循环也须开启新的失败计分代次。
+    state.domainAffinityAttemptSeq = (Number(state.domainAffinityAttemptSeq) || 0) + 1;
     state.supersededNativeTrackSeq = null;
     state.currentPlaylist = prepared.list;
     state.currentTrackSnapshot = snapshot;
@@ -2726,9 +2772,12 @@ export const createPlaybackManager = (
       return;
     }
     state.stallRecoverAttempts += 1;
+    // 只有通过恢复护栏的本次真实卡死才记录，达到重试上限不重复计分。
+    recordCurrentDomainAffinityFailure(new Error('playback-stall'));
 
     const targetPosition = isMvAudio ? 0 : Math.max(0, Number(position) || state.currentTime || 0);
     let nativeLoadCompleted = false;
+    let nativeLoadStarted = false;
 
     // 开启进度防跳护栏：UI 停在断点位置
     state.stallRecovering = true;
@@ -2774,6 +2823,7 @@ export const createPlaybackManager = (
       applyResolvedAudioSource(track, resolved);
       beginNativeTrackLoad(state);
       // 从断点完成加载定位后才允许播放，避免先播放 0 秒再异步 seek 触发第二轮恢复。
+      nativeLoadStarted = true;
       await engine.reloadSource(state.currentPlaybackSource ?? resolved.url, {
         startPosition: targetPosition > 0 ? targetPosition : undefined,
       });
@@ -2795,6 +2845,13 @@ export const createPlaybackManager = (
     } catch (error) {
       logger.error('PlayerPlayback', 'Recover from stall failed:', error);
       if (isCurrentRequest()) {
+        const normalized = normalizePlayerErrorPayload(error);
+        if (
+          nativeLoadStarted &&
+          canFallbackToMvAudio(normalized) &&
+          !/superseded|cancelled|stale|output|device|dsp|filter|seek/i.test(normalized.message)
+        )
+          recordCurrentDomainAffinityFailure(error);
         if (!nativeLoadCompleted) {
           abortNativeTrackLoad(state);
         }

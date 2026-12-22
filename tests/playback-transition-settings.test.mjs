@@ -7,6 +7,10 @@ import { constants, createFmStore, queuePolicy } from './helpers/personal-fm.mjs
 import * as decisions from '../src/shared/playbackQueueDecision.ts';
 import * as execution from '../src/shared/playbackQueueExecution.ts';
 import * as transitions from '../src/shared/trackTransition.ts';
+import {
+  applyDomainAffinityFailure,
+  createDomainAffinityFailureRecorder,
+} from '../src/shared/domainAffinity.ts';
 import * as stateMachine from '../src/renderer/stores/player/stateMachine.ts';
 import * as embeddedMetadata from '../src/renderer/stores/player/embeddedMetadata.ts';
 import { loadMvAudio } from './helpers/mv-audio.mjs';
@@ -73,6 +77,8 @@ function setup({
   resolveMv = async () => null,
   captureMvSession = () => () => true,
   metadata = async () => null,
+  onDomainAffinityFailure,
+  handleOutputDeviceError,
   lyrics = { clear: noop, setLyric: noop, fetchLyrics: noop },
 } = {}) {
   const calls = {
@@ -340,6 +346,10 @@ function setup({
     { resetHistoryUploadState: noop },
     (code, track, error) => calls.playbackNotices.push({ code, trackId: track?.id, error }),
     (trackId) => calls.clearedNotices.push(trackId),
+    handleOutputDeviceError,
+    undefined,
+    undefined,
+    onDomainAffinityFailure,
   );
   const audioModule = { exports: {} };
   new Function('require', 'module', 'exports', audioCode)(
@@ -366,6 +376,314 @@ function setup({
     fmStore,
   };
 }
+
+function affinitySource(urls = ['https://primary.test/audio']) {
+  return {
+    url: urls[0],
+    urls,
+    sourceKind: 'catalog',
+    domainAffinity: { networkKey: 'network-a', urls },
+  };
+}
+
+function affinityProbe() {
+  const failures = [];
+  return {
+    failures,
+    onDomainAffinityFailure: async (context, url, playbackKey, error) => {
+      failures.push({ context, url, playbackKey, error });
+    },
+  };
+}
+
+const affinityFailureKeys = (probe) =>
+  probe.failures.map(({ url, playbackKey }) => [url, playbackKey]);
+
+test('首源及多个备用失败逐个记录，成功候选不记录且加载代次独立', async () => {
+  const probe = affinityProbe();
+  const urls = ['primary', 'backup-one', 'backup-two', 'working'].map(
+    (domain) => `https://${domain}.test/audio`,
+  );
+  const error = { errorCode: 'decode', message: 'decode failed' };
+  const e = setup({
+    ...probe,
+    resolve: async () => affinitySource(urls),
+    load: async (source) => {
+      if (source.url !== urls[3]) throw error;
+    },
+  });
+  await e.manager.playTrack('a', e.queue.songs);
+  assert.deepEqual(
+    affinityFailureKeys(probe),
+    urls.slice(0, 3).map((url, i) => [url, `load:${i + 1}`]),
+  );
+  assert.equal(probe.failures[0].context, e.state.currentDomainAffinity);
+  assert.ok(probe.failures.every((failure) => failure.error === error));
+  assert.equal(e.state.domainAffinityAttemptSeq, 4);
+  assert.equal(e.state.currentAudioUrl, urls[3]);
+  assert.equal(e.state.enginePlayback.status, 'playing');
+});
+
+test('主备回退使用真实扣分器，同域名两个失败首次豁免、第二次扣1分', async () => {
+  let score = 5;
+  let failures = 0;
+  const urls = ['https://cdn.test/first', 'https://cdn.test/second', 'https://good.test/audio'];
+  const recorder = createDomainAffinityFailureRecorder(
+    async () => 'network-a',
+    (_network, domain) => {
+      assert.equal(domain, 'cdn.test');
+      const next = applyDomainAffinityFailure(score, failures);
+      score = next.score;
+      failures = next.failures;
+    },
+    () => true,
+  );
+  const e = setup({
+    onDomainAffinityFailure: recorder,
+    resolve: async () => affinitySource(urls),
+    load: async (source) => {
+      if (source.url !== urls[2]) throw new Error('HTTP 403');
+    },
+  });
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.equal(failures, 2);
+  assert.equal(score, 4);
+  assert.equal(e.state.currentAudioUrl, urls[2]);
+});
+
+test('原生 error 与首源 Promise 拒绝共享恢复，备用加载期间不把旧错记到新地址', async () => {
+  const probe = affinityProbe();
+  const primary = deferMv();
+  const backup = deferMv();
+  const urls = ['https://primary.test/audio', 'https://backup.test/audio'];
+  const error = { errorCode: 'network', message: 'HTTP failed' };
+  const e = setup({
+    ...probe,
+    resolve: async () => affinitySource(urls),
+    load: (source) => (source.url === urls[0] ? primary.promise : backup.promise),
+  });
+  const playing = e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  const recovery = e.manager.recoverAudioSource({ error });
+  // 回调在换候选前同步捕获首源。
+  assert.deepEqual(affinityFailureKeys(probe), [[urls[0], 'load:1']]);
+  await flush();
+  assert.equal(e.state.currentAudioUrl, urls[1]);
+  assert.equal(e.manager.recoverAudioSource({ error }), recovery);
+  primary.reject(error);
+  await flush();
+  assert.deepEqual(affinityFailureKeys(probe), [[urls[0], 'load:1']]);
+  backup.resolve();
+  assert.equal(await recovery, true);
+  await playing;
+  assert.equal(e.calls.loads.length, 2);
+  assert.equal(e.state.enginePlayback.status, 'playing');
+});
+
+test('刷新未提交的新源错误不误扣当前旧源，真实备用失败仍独立记录', async () => {
+  const probe = affinityProbe();
+  const urls = ['https://old.test/audio', 'https://backup.test/audio'];
+  const e = setup({
+    ...probe,
+    resolve: async () => affinitySource(urls),
+    load: async (source) => {
+      if (source.url === urls[1]) throw new Error('decode failed');
+    },
+  });
+  await e.manager.playTrack('a', e.queue.songs);
+  await e.manager.recoverAudioSource({
+    error: new Error('decode failed'),
+    skipDomainAffinityFailure: true,
+  });
+  assert.deepEqual(affinityFailureKeys(probe), [[urls[1], 'load:2']]);
+});
+
+test('取消、输出设备、DSP 与 seek 错误不触发域名失败回调', async () => {
+  const probe = affinityProbe();
+  const e = setup({ ...probe, resolve: async () => affinitySource() });
+  await e.manager.playTrack('a', e.queue.songs);
+  for (const error of [
+    { errorCode: 'output-stream', message: 'decode failed' },
+    { errorCode: 'dsp', message: 'decode failed' },
+    { errorCode: 'seek', message: 'network failed' },
+    new Error('load audio source cancelled'),
+    new Error('load audio source superseded'),
+    new Error('output device timed out'),
+    new Error('DSP filter timed out'),
+    new Error('failed to seek decoder: network failed'),
+  ]) {
+    await e.manager.recoverAudioSource({ error });
+  }
+  assert.deepEqual(probe.failures, []);
+});
+
+test('备用候选非媒体错误及已处理的输出错误不记录该候选失败', async () => {
+  for (const handled of [false, true]) {
+    const probe = affinityProbe();
+    const urls = ['https://primary.test/audio', 'https://backup.test/audio'];
+    const e = setup({
+      ...probe,
+      resolve: async () => affinitySource(urls),
+      handleOutputDeviceError: handled ? async () => true : undefined,
+      load: async (source) => {
+        if (source.url === urls[1]) throw { errorCode: 'output-stream', message: 'output failed' };
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs);
+    await e.manager.recoverAudioSource({
+      error: { errorCode: 'decode', message: 'decode failed' },
+    });
+    assert.deepEqual(affinityFailureKeys(probe), [[urls[0], 'load:1']]);
+  }
+});
+
+test('云盘、插件、MV、缺失上下文及未获取音源均不参与失败记录', async () => {
+  for (const sourceKind of ['cloud', 'plugin', 'mv', 'catalog']) {
+    const probe = affinityProbe();
+    const e = setup({ ...probe, resolve: async () => affinitySource() });
+    await e.manager.playTrack('a', e.queue.songs);
+    e.state.currentResolvedSourceKind = sourceKind;
+    if (sourceKind === 'catalog') e.state.currentDomainAffinity = null;
+    await e.manager.recoverAudioSource({
+      error: { errorCode: 'decode', message: 'decode failed' },
+    });
+    assert.deepEqual(probe.failures, []);
+  }
+  const probe = affinityProbe();
+  const e = setup({ ...probe, resolve: async () => affinitySource() });
+  await e.manager.playTrack('a', e.queue.songs);
+  await e.manager.recoverAudioSource({
+    audioUrlUnavailable: true,
+    error: { errorCode: 'network', message: 'API timed out' },
+  });
+  assert.deepEqual(probe.failures, []);
+});
+
+test('预解析完整兜底只记录实际 reload 失败，不记录解析 API 或非媒体失败', async () => {
+  for (const failureStage of ['api', 'reload', 'seek']) {
+    const probe = affinityProbe();
+    const initial = affinitySource();
+    const refreshed = affinitySource(['https://refreshed.test/audio']);
+    const e = setup({
+      ...probe,
+      resolve: async () => {
+        if (failureStage === 'api') throw new Error('network API timed out');
+        return refreshed;
+      },
+      load: async (source) => {
+        if (source.url === refreshed.url && failureStage === 'seek')
+          throw new Error('failed to seek decoder: network timed out');
+        throw new Error('decode failed');
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs, {
+      preResolved: initial,
+      fallbackOnPreResolvedFailure: true,
+    });
+    assert.deepEqual(affinityFailureKeys(probe), [
+      [initial.url, 'load:1'],
+      ...(failureStage === 'reload' ? [[refreshed.url, 'load:2']] : []),
+    ]);
+    assert.equal(e.calls.loads.length, failureStage === 'api' ? 1 : 2);
+    assert.equal(e.calls.audioResolves.length, 1);
+  }
+});
+
+test('卡死重开同一地址开启独立加载代次，重复卡死及达到上限不再记录', async () => {
+  const probe = affinityProbe();
+  const source = affinitySource();
+  const e = setup({ ...probe, resolve: async () => source });
+  e.settings.playbackStallMaxAttempts = 2;
+  await e.manager.playTrack('a', e.queue.songs);
+  for (let i = 0; i < 2; i++) {
+    await e.manager.recoverFromStall(60);
+    await e.manager.recoverFromStall(60);
+    assert.equal(probe.failures.length, i + 1);
+    // 模拟原生进度恢复解除护栏；下一次真实卡死属于重新加载后的代次。
+    e.state.stallRecovering = false;
+  }
+  await e.manager.recoverFromStall(60);
+  assert.deepEqual(affinityFailureKeys(probe), [
+    [source.url, 'load:1'],
+    [source.url, 'load:2'],
+  ]);
+  assert.equal(e.state.domainAffinityAttemptSeq, 3);
+  assert.equal(e.calls.loads.length, 3);
+});
+
+test('卡死刷新只在新源实际 reload 失败时额外记录，不误扣 API 或 seek 错误', async () => {
+  for (const failureStage of ['api', 'reload', 'seek']) {
+    const probe = affinityProbe();
+    const initial = affinitySource();
+    const refreshed = affinitySource(['https://refreshed.test/audio']);
+    const e = setup({
+      ...probe,
+      resolve: async (_song, options) => {
+        if (!options?.forceReload) return initial;
+        if (failureStage === 'api') throw new Error('network API timed out');
+        return refreshed;
+      },
+      load: async (source) => {
+        if (source.url !== refreshed.url) return;
+        throw new Error(
+          failureStage === 'seek' ? 'failed to seek decoder: network timed out' : 'decode failed',
+        );
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs);
+    await e.manager.recoverFromStall(60);
+    assert.deepEqual(affinityFailureKeys(probe), [
+      [initial.url, 'load:1'],
+      ...(failureStage === 'reload' ? [[refreshed.url, 'load:2']] : []),
+    ]);
+    assert.equal(e.calls.loads.length, failureStage === 'api' ? 1 : 2);
+  }
+});
+
+test('定位、音质刷新或暂停期间的卡死事件不记录域名失败', async () => {
+  for (const pending of [
+    { nativeSeekActive: true },
+    { seekTargetTime: 60 },
+    { audioSourceRefreshRequestSeq: 2 },
+    {
+      playbackIntent: { seq: 1, phase: 'ready', shouldPlay: false },
+      enginePlayback: { status: 'paused' },
+    },
+  ]) {
+    const probe = affinityProbe();
+    const e = setup({ ...probe, resolve: async () => affinitySource() });
+    await e.manager.playTrack('a', e.queue.songs);
+    Object.assign(e.state, pending);
+    await e.manager.recoverFromStall(60);
+    assert.deepEqual(probe.failures, []);
+    assert.equal(e.calls.loads.length, 1);
+  }
+});
+
+test('失败记录悬而未决、拒绝或同步抛错均不阻塞备用起播', async () => {
+  for (const mode of ['pending', 'reject', 'throw']) {
+    const pending = deferMv();
+    const urls = ['https://primary.test/audio', 'https://backup.test/audio'];
+    let recorded = 0;
+    const e = setup({
+      resolve: async () => affinitySource(urls),
+      load: async (source) => {
+        if (source.url === urls[0]) throw new Error('decode failed');
+      },
+      onDomainAffinityFailure: () => {
+        recorded++;
+        if (mode === 'throw') throw new Error('record failed');
+        return mode === 'pending' ? pending.promise : Promise.reject(new Error('record failed'));
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs);
+    assert.equal(recorded, 1);
+    assert.equal(e.calls.loads.length, 2);
+    assert.equal(e.state.enginePlayback.status, 'playing');
+    pending.resolve();
+  }
+});
 
 test('single repeat applies every transition mode to the same track across consecutive rounds', async () => {
   for (const mode of ['gapless', 'fade', 'automix-basic', 'automix-pro']) {
@@ -421,13 +739,16 @@ test('random playback prepares a stable next song without consuming the shuffle 
     assert.deepEqual([...e.state.shuffleQueue], originalQueue, mode);
     assert.deepEqual([...e.state.shufflePlayed], [0], mode);
     assert.deepEqual([...e.state.shuffleHistory], [], mode);
+    const attemptBefore = Number(e.state.domainAffinityAttemptSeq) || 0;
     assert.equal(e.manager.activateGaplessPreparedTransition(101), true, mode);
+    assert.equal(e.state.domainAffinityAttemptSeq, attemptBefore + 1, '预加载转正开启独立失败代次');
     assert.equal(e.state.currentTrackId, targetId, mode);
     assert.deepEqual([...e.state.shuffleQueue], originalQueue.slice(1), mode);
     assert.deepEqual([...e.state.shufflePlayed], [0, targetIndex], mode);
     assert.deepEqual([...e.state.shuffleHistory], ['a'], mode);
     assert.equal(e.calls.loads.length, 0, mode);
     assert.equal(e.manager.activateGaplessPreparedTransition(101), true, mode);
+    assert.equal(e.state.domainAffinityAttemptSeq, attemptBefore + 1, '重复转正事件不重复开启代次');
     assert.deepEqual([...e.state.shuffleHistory], ['a'], mode);
   }
 });
@@ -1656,11 +1977,12 @@ const resolvedMv = (urls = ['https://mv.test/official.mp4']) => ({
   loudness: null,
 });
 const deferMv = () => {
-  let resolve;
-  const promise = new Promise((done) => {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 };
 
 test('MV fallback is off by default and URL unavailability keeps the existing failure state', async () => {

@@ -127,14 +127,52 @@ test('主窗口刷新恢复域名亲和性上下文，旧桥接快照缺失字�
     networkKey: 'wifi-a',
     urls: [state.currentAudioUrl],
     successfulPlaybackKeys: ['13'],
+    failedPlaybackKeys: ['load:7'],
   };
+  state.domainAffinityAttemptSeq = 7;
   const captured = renderer.capturePlayerSession(state, null);
   const fresh = defaults.createPlayerState();
   assert.equal(renderer.restorePlayerSession(fresh, { session: captured, transport }), true);
   assert.deepEqual(fresh.currentDomainAffinity, state.currentDomainAffinity);
+  assert.equal(fresh.domainAffinityAttemptSeq, 7, '刷新主窗口保留失败去重的加载代次');
   delete session.player.currentDomainAffinity;
+  delete session.player.domainAffinityAttemptSeq;
   assert.equal(renderer.restorePlayerSession(fresh, { session, transport }), true);
   assert.equal(fresh.currentDomainAffinity, null);
+  assert.equal(fresh.domainAffinityAttemptSeq, 0, '旧快照缺少加载代次时安全归零');
+});
+
+test('加载代次初值为零，嵌套加载和取消后重开都继续递增，兼容缺失字段的测试桩', () => {
+  const state = defaults.createPlayerState();
+  assert.equal(state.domainAffinityAttemptSeq, 0);
+  state.nativeTrackSeq = 13;
+  stateMachine.beginNativeTrackLoad(state);
+  stateMachine.beginNativeTrackLoad(state);
+  assert.equal(state.domainAffinityAttemptSeq, 2);
+  stateMachine.abortNativeTrackLoad(state);
+  assert.equal(state.nativeTrackSeq, 13);
+  stateMachine.beginNativeTrackLoad(state);
+  assert.equal(state.domainAffinityAttemptSeq, 3);
+  delete state.domainAffinityAttemptSeq;
+  stateMachine.beginNativeTrackLoad(state);
+  assert.equal(state.domainAffinityAttemptSeq, 1);
+});
+
+test('主窗口刷新恢复加载代次，旧快照缺失字段时归零而非继承旧曲目', () => {
+  const { state, session, transport, cache, owner } = fixture();
+  state.domainAffinityAttemptSeq = 7;
+  const captured = structuredClone(renderer.capturePlayerSession(state, null));
+  assert.ok(contract.PLAYER_SESSION_KEYS.includes('domainAffinityAttemptSeq'));
+  assert.equal(captured.player.domainAffinityAttemptSeq, 7);
+  cache.sync(captured, owner, transport);
+  const fresh = defaults.createPlayerState();
+  assert.equal(renderer.restorePlayerSession(fresh, cache.get(owner, transport)), true);
+  assert.equal(fresh.domainAffinityAttemptSeq, 7);
+  stateMachine.beginNativeTrackLoad(fresh);
+  assert.equal(fresh.domainAffinityAttemptSeq, 8);
+  delete session.player.domainAffinityAttemptSeq;
+  assert.equal(renderer.restorePlayerSession(fresh, { session, transport }), true);
+  assert.equal(fresh.domainAffinityAttemptSeq, 0);
 });
 
 test('cold startup, stopped playback and replacement engines do not restore transient sessions', () => {
@@ -344,6 +382,7 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
       './domainAffinity': {
         useDomainAffinityStore: () => ({ rankSource: async (source) => source }),
         createPlayerDomainAffinityRecorder: () => async () => {},
+        createPlayerDomainAffinityFailureRecorder: () => async () => {},
       },
       './toast': { useToastStore: () => manager },
       './historyStore': { useHistoryStore: () => ({ addListenTime: async () => {} }) },

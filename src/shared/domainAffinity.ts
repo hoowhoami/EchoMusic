@@ -4,9 +4,28 @@ export interface DomainAffinityContext {
   urls: string[];
   /** 随引擎运行时会话恢复，刷新主窗口不能为同一次起播重复计分。 */
   successfulPlaybackKeys?: string[];
+  /** 同一次加载的错误事件与 Promise 拒绝只能记录一次失败。 */
+  failedPlaybackKeys?: string[];
 }
 
 export type DomainAffinityScores = Record<string, Record<string, number>>;
+
+export type DomainAffinityFailureRecorder = (
+  context: DomainAffinityContext | null | undefined,
+  url: string,
+  playbackKey: string,
+  error: unknown,
+) => Promise<void>;
+
+/** 网络与域名首次连续失败只登记，后续失败逐次扣一分，成功后重新开始计数。 */
+export const applyDomainAffinityFailure = (score: unknown, failures: unknown) => {
+  const currentScore = readScore(score);
+  const currentFailures = readScore(failures);
+  return {
+    score: Math.max(0, currentScore - (currentFailures > 0 ? 1 : 0)),
+    failures: Math.min(Number.MAX_SAFE_INTEGER, currentFailures + 1),
+  };
+};
 
 export const parseDomainAffinityUrl = (value: string) => {
   try {
@@ -41,6 +60,21 @@ export const rankDomainAffinityUrls = (
     .map((item) => item.url);
 };
 
+/** 只归因真正的音源失败，取消、设备、DSP 与定位操作不应惩罚 CDN。 */
+export const isDomainAffinityPlaybackFailure = (error: unknown): boolean => {
+  const value = error && typeof error === 'object' ? (error as Record<string, unknown>) : {};
+  const code = typeof value.errorCode === 'string' ? value.errorCode : '';
+  const message = typeof error === 'string' ? error : String(value.message ?? '');
+  if (code && !['network', 'decode', 'cache'].includes(code)) return false;
+  if (
+    /abort|supersed|cancel|stale|output|device|dsp|filter|seek|source switch (?:timed out|preparation unavailable|preparation timed out)|active decoder stopped/i.test(
+      message,
+    )
+  )
+    return false;
+  return !!code || !!message.trim();
+};
+
 /** 每次实际加载的地址只计一次；暂停、恢复、重复进度事件不能刷分。 */
 export const createDomainAffinitySuccessRecorder = (
   getNetworkKey: () => Promise<string | null>,
@@ -68,6 +102,39 @@ export const createDomainAffinitySuccessRecorder = (
       context.successfulPlaybackKeys = [...(context.successfulPlaybackKeys ?? []), key];
     } catch {
       // 无法确认当前网络时跳过计分，不影响播放。
+    }
+  };
+};
+
+/** 失败去重在首个 await 前登记，避免原生错误与加载拒绝并发重复扣分。 */
+export const createDomainAffinityFailureRecorder = (
+  getNetworkKey: () => Promise<string | null>,
+  recordFailure: (networkKey: string, domain: string) => void,
+  isEnabled: () => boolean,
+): DomainAffinityFailureRecorder => {
+  const observed = new Set<string>();
+  return async (context, url, playbackKey, error) => {
+    if (
+      !context ||
+      !playbackKey ||
+      !isEnabled() ||
+      !context.urls.includes(url) ||
+      !isDomainAffinityPlaybackFailure(error)
+    )
+      return;
+    const parsed = parseDomainAffinityUrl(url);
+    if (!parsed) return;
+    const key = JSON.stringify([context.networkKey, playbackKey, url]);
+    if (observed.has(key) || context.failedPlaybackKeys?.includes(key)) return;
+    observed.add(key);
+    if (observed.size > 512) observed.delete(observed.values().next().value!);
+    try {
+      if ((await getNetworkKey()) !== context.networkKey || !isEnabled()) return;
+      if (context.failedPlaybackKeys?.includes(key)) return;
+      recordFailure(context.networkKey, parsed.domain);
+      context.failedPlaybackKeys = [...(context.failedPlaybackKeys ?? []), key];
+    } catch {
+      // 网络无法确认或存储不可用时不扣分，也不阻塞备用地址恢复。
     }
   };
 };

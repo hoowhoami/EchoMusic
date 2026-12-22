@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import {
+  applyDomainAffinityFailure,
+  createDomainAffinityFailureRecorder,
   createDomainAffinitySuccessRecorder,
+  isDomainAffinityPlaybackFailure,
   parseDomainAffinityUrl,
   rankDomainAffinityUrls,
 } from '../src/shared/domainAffinity.ts';
@@ -13,6 +16,91 @@ const urls = [
   'https://second.cdn.test/song.mp3?key=ABC',
   'https://third.cdn.test/song.mp3?key=ABC',
 ];
+
+test('域名首次失败只记录，之后每次扣1分，最低0分且非法旧分数安全归零', () => {
+  assert.deepEqual(applyDomainAffinityFailure(5, undefined), { score: 5, failures: 1 });
+  assert.deepEqual(applyDomainAffinityFailure(5, 1), { score: 4, failures: 2 });
+  assert.deepEqual(applyDomainAffinityFailure(1, 2), { score: 0, failures: 3 });
+  assert.deepEqual(applyDomainAffinityFailure(0, 3), { score: 0, failures: 4 });
+  assert.deepEqual(applyDomainAffinityFailure(-5, NaN), { score: 0, failures: 1 });
+});
+
+test('仅音源失败参与扣分，取消输出设备DSP定位和过期操作排除', () => {
+  for (const error of [
+    { errorCode: 'network', message: 'HTTP 403' },
+    { errorCode: 'decode', message: '音频解码失败' },
+    new Error('音源加载超时'),
+  ])
+    assert.equal(isDomainAffinityPlaybackFailure(error), true);
+  for (const error of [
+    undefined,
+    '',
+    new Error('AbortError'),
+    new Error('load cancelled'),
+    new Error('source switch preparation timed out'),
+    new Error('stale source switch'),
+    { errorCode: 'output-runtime', message: '发生错误' },
+    { errorCode: 'dsp', message: '发生错误' },
+    { errorCode: 'seek', message: '发生错误' },
+    { errorCode: 'network', message: 'seek cancelled' },
+  ])
+    assert.equal(isDomainAffinityPlaybackFailure(error), false);
+});
+
+test('并发错误及Promise拒绝仅记一次失败，主窗口刷新不会再次扣分', async () => {
+  let counts = 0;
+  const context = { networkKey: 'wifi-a', urls };
+  const recorder = createDomainAffinityFailureRecorder(
+    async () => 'wifi-a',
+    () => {
+      counts += 1;
+    },
+    () => true,
+  );
+  await Promise.all([
+    recorder(context, urls[0], 'load:1', new Error('HTTP 403')),
+    recorder(context, urls[0], 'load:1', new Error('HTTP 403')),
+  ]);
+  assert.equal(counts, 1);
+  const restored = createDomainAffinityFailureRecorder(
+    async () => 'wifi-a',
+    () => {
+      counts += 1;
+    },
+    () => true,
+  );
+  await restored(structuredClone(context), urls[0], 'load:1', new Error('HTTP 403'));
+  assert.equal(counts, 1);
+  await recorder(context, urls[0], 'load:2', new Error('HTTP 403'));
+  assert.equal(counts, 2);
+});
+
+test('切网、关闭开关、云盘、插件地址和取消均不记失败', async () => {
+  let enabled = true;
+  let network = 'wifi-b';
+  let counts = 0;
+  const record = createDomainAffinityFailureRecorder(
+    async () => network,
+    () => {
+      counts += 1;
+    },
+    () => enabled,
+  );
+  const context = { networkKey: 'wifi-a', urls };
+  await record(context, urls[0], 'load:1', new Error('HTTP 403'));
+  network = 'wifi-a';
+  await record(null, urls[0], 'load:2', new Error('HTTP 403'));
+  await record(context, 'https://plugin.cdn.test/song.mp3', 'load:3', new Error('HTTP 403'));
+  await record(context, urls[0], 'load:4', new Error('load cancelled'));
+  enabled = false;
+  await record(context, urls[0], 'load:5', new Error('HTTP 403'));
+  assert.equal(counts, 0);
+  enabled = true;
+  const pending = record(context, urls[0], 'load:6', new Error('HTTP 403'));
+  enabled = false;
+  await pending;
+  assert.equal(counts, 0);
+});
 
 test('总分严格超过100才启用，高分优先，同分保留API顺序', () => {
   for (const score of [0, 99, 100]) {
@@ -126,6 +214,73 @@ const compile = (path, mocks = {}, window = {}) => {
   );
   return module.exports;
 };
+
+test('连续失败次数按网络和域名持久化，成功重置失败标记，扣分跌至100停止排序', async () => {
+  let options;
+  compile('../src/renderer/stores/domainAffinity.ts', {
+    pinia: {
+      defineStore: (_id, value) => {
+        options = value;
+        return () => ({});
+      },
+    },
+    './setting': { useSettingStore: () => ({ domainAffinityEnabled: true }) },
+    './sqlitePersist': { waitForSqlitePersistHydration: async () => {} },
+    '../../shared/domainAffinity': await import('../src/shared/domainAffinity.ts'),
+  });
+  const store = { ...options.state(), ...options.actions };
+  const domain = 'second.cdn.test';
+  store.networks['wifi-a'] = { [domain]: 101 };
+  store.recordFailure('wifi-a', domain);
+  assert.equal(store.networks['wifi-a'][domain], 101);
+  assert.equal(store.failureCounts['wifi-a'][domain], 1);
+  store.recordFailure('wifi-a', domain);
+  assert.equal(store.networks['wifi-a'][domain], 100);
+  assert.deepEqual(rankDomainAffinityUrls(urls, store.networks['wifi-a']), urls);
+  store.addSuccess('wifi-a', domain);
+  assert.equal(store.networks['wifi-a'][domain], 101);
+  assert.equal(store.failureCounts['wifi-a'][domain], 0, '成功后重置连续失败标记');
+  store.recordFailure('wifi-a', domain);
+  assert.equal(store.networks['wifi-a'][domain], 101, '成功后的首次失败重新豁免扣分');
+  assert.equal(store.failureCounts['wifi-a'][domain], 1);
+  store.recordFailure('wifi-a', domain);
+  assert.equal(store.networks['wifi-a'][domain], 100, '第二次连续失败才扣分');
+  assert.equal(store.failureCounts['wifi-a'][domain], 2);
+  store.networks['wifi-b'] = { [domain]: 5 };
+  store.recordFailure('wifi-b', domain);
+  assert.equal(store.networks['wifi-b'][domain], 5, '另一个Wi-Fi首次失败不扣分');
+  store.recordFailure('wifi-a', 'third.cdn.test');
+  assert.equal(store.networks['wifi-a']['third.cdn.test'], 0);
+  const restored = {
+    ...options.state(),
+    ...JSON.parse(JSON.stringify({ networks: store.networks, failureCounts: store.failureCounts })),
+    ...options.actions,
+  };
+  restored.recordFailure('wifi-b', domain);
+  assert.equal(restored.networks['wifi-b'][domain], 4, '重启后不再次豁免首次失败');
+  restored.recordFailure('wifi-a', 'third.cdn.test');
+  assert.equal(restored.networks['wifi-a']['third.cdn.test'], 0, '零分仍记录失败但不扣成负数');
+  restored.addSuccess('wifi-a', domain);
+  assert.equal(restored.failureCounts['wifi-a'][domain], 0);
+  assert.equal(restored.failureCounts['wifi-b'][domain], 2, '不重置其他网络的失败标记');
+  assert.equal(restored.failureCounts['wifi-a']['third.cdn.test'], 2, '不重置其他域名的失败标记');
+  const afterSuccess = {
+    ...options.state(),
+    ...JSON.parse(
+      JSON.stringify({ networks: restored.networks, failureCounts: restored.failureCounts }),
+    ),
+    ...options.actions,
+  };
+  const scoreAfterSuccess = afterSuccess.networks['wifi-a'][domain];
+  afterSuccess.recordFailure('wifi-a', domain);
+  assert.equal(
+    afterSuccess.networks['wifi-a'][domain],
+    scoreAfterSuccess,
+    '成功后的重置状态重启后仍然生效',
+  );
+  assert.equal(afterSuccess.failureCounts['wifi-a'][domain], 1);
+  assert.equal(options.persist, true);
+});
 
 test('计分store持久化，排序同步更新主备源和MKV音轨且关闭不识别网络', async () => {
   let enabled = true;

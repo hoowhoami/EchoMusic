@@ -27,6 +27,8 @@ export const restorePlayerSession = (
   state.stemMixStream = restore.session.player.stemMixStream ?? null;
   // 旧会话没有域名亲和性上下文时清空，不能继承上一首或旧网络。
   state.currentDomainAffinity = restore.session.player.currentDomainAffinity ?? null;
+  // 旧快照缺失加载代次时归零，不能沿用恢复前曲目的计数。
+  state.domainAffinityAttemptSeq = restore.session.player.domainAffinityAttemptSeq ?? 0;
   state.currentTime = Math.max(0, restore.transport.timePos);
   state.currentTimeUpdatedAt = Date.now();
   state.duration = restore.transport.duration;

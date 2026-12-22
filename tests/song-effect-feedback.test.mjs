@@ -195,6 +195,7 @@ function refreshHarness(
   const dependencies = {
     state,
     historyManager: { observeCloudHistory() {} },
+    recordDomainAffinityFailure: async () => {},
     getPlaybackIsLoading: () => false,
     getPlaybackIsPlaying: () => true,
     findTrackById: (id) => ({ id }),
@@ -269,9 +270,31 @@ test('seamless switch binds the new native sequence so progress ticks are accept
   const { state, refresh } = refreshHarness(async () => 11);
   await refresh({ seamless: true });
   assert.equal(state.nativeTrackSeq, 11);
+  assert.equal(state.domainAffinityAttemptSeq, 1, '无缝换源成功提交后开启独立失败计分代次');
   assert.equal(state.currentAudioUrl, 'new');
   assert.equal(state.currentTime, 20);
 });
+test('音质无缝切换逐个报告失败候选，各自使用独立扣分代次', async () => {
+  const context = { networkKey: 'wifi-a', urls: ['new', 'backup'] };
+  const failures = [];
+  const { refresh } = refreshHarness(
+    async () => {
+      throw new Error('音源解码失败');
+    },
+    async () => ({ url: 'new', effect: 'vocal', sourceKind: 'catalog', domainAffinity: context }),
+    {
+      recordDomainAffinityFailure: async (source, url, key) => failures.push({ source, url, key }),
+    },
+  );
+  await refresh({ seamless: true });
+  assert.deepEqual(
+    failures.map((item) => item.url),
+    ['new', 'backup'],
+  );
+  assert.ok(failures.every((item) => item.source === context));
+  assert.notEqual(failures[0].key, failures[1].key);
+});
+
 test('音质换源同步域名亲和性上下文，失败保留旧上下文，云盘清空', async () => {
   const oldContext = { networkKey: 'old-wifi', urls: ['old'] };
   const context = { networkKey: 'wifi-a', urls: ['new', 'backup'] };

@@ -18,6 +18,7 @@ export const PLAYER_SESSION_KEYS = [
   'currentResolvedAudioLoudness',
   'currentResolvedSourceKind',
   'currentDomainAffinity',
+  'domainAffinityAttemptSeq',
   'stemMixStream',
   'currentAudioQualityOverride',
   'currentCatalogSourceOverrideTrackId',

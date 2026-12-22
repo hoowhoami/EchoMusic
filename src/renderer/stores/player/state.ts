@@ -131,6 +131,8 @@ export const createPlayerState = () => ({
   currentResolvedAudioLoudness: null as TrackLoudness | null,
   currentResolvedSourceKind: 'catalog' as PlaybackSourceKind,
   currentDomainAffinity: null as DomainAffinityContext | null,
+  // 每次原生加载独立计数，错误事件与加载拒绝共享本次代次。
+  domainAffinityAttemptSeq: 0,
   nativeTrackSeq: null as number | null,
   supersededNativeTrackSeq: null as number | null,
   audioEffect: 'none' as AudioEffectValue,
