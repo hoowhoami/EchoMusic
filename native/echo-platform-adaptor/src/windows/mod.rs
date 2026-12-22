@@ -1,4 +1,5 @@
 mod double_click;
+mod network_identity;
 pub(crate) mod taskbar;
 mod touchpad;
 mod wallpaper;

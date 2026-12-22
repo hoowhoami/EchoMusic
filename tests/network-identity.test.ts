@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { promisify } from 'node:util';
 import { test } from 'node:test';
 import {
   createNetworkIdentityGetter,
   hashNetworkIdentity,
   parseMacDefaultInterface,
+  registerWindowsNetworkIdentityReader,
   selectLinuxDefaultInterface,
   splitNmcliFields,
-  WINDOWS_NETWORK_IDENTITY_SCRIPT,
+  type NetworkIdentitySnapshot,
 } from '../src/main/networkIdentity.ts';
 
 const adapterId = '11111111-2222-3333-4444-555555555555';
 const networkId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-const windowsSnapshot = { adapterId, networkId, networkKind: 'guid', connected: true };
+const windowsSnapshot: NetworkIdentitySnapshot = {
+  adapterId,
+  networkId,
+  networkKind: 'guid',
+  connected: true,
+};
 const wifiSnapshot = {
   mac: '02:11:22:33:44:55',
   networkId: '家中 Wi-Fi',
@@ -93,20 +97,21 @@ test('不可靠、断网、空签名、隐去 SSID 均为 null，绝不只用 MA
   }
 });
 
-test('Windows 执行固定 pwsh 参数，权限失败或损坏输出返回 null，不调用 MAC 降级', async () => {
+test('Windows 仅走系统原生读取器，不启动子进程，权限失败或无效快照返回 null', async () => {
   for (const output of [
-    'null',
-    'not json',
-    JSON.stringify({ mac: wifiSnapshot.mac, connected: true }),
+    null,
+    { mac: wifiSnapshot.mac, connected: true } as unknown as NetworkIdentitySnapshot,
+    { ...windowsSnapshot, connected: false },
+    { ...windowsSnapshot, networkId: '00000000-0000-0000-0000-000000000000' },
   ]) {
     let calls = 0;
     const get = createNetworkIdentityGetter({
       platform: 'win32',
-      runCommand: async (file, args) => {
+      runCommand: async () => {
+        assert.fail('Windows 不得回退到外部命令或 PowerShell');
+      },
+      readWindowsIdentity: async () => {
         calls++;
-        assert.equal(file, 'pwsh');
-        assert.deepEqual(args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command']);
-        assert.equal(args[3], WINDOWS_NETWORK_IDENTITY_SCRIPT);
         return output;
       },
     });
@@ -116,40 +121,63 @@ test('Windows 执行固定 pwsh 参数，权限失败或损坏输出返回 null�
   const denied = createNetworkIdentityGetter({
     platform: 'win32',
     runCommand: async () => {
-      throw new Error('WLAN Location access denied');
+      assert.fail('Windows 不得回退到外部命令或 PowerShell');
+    },
+    readWindowsIdentity: async () => {
+      throw new Error('COM access denied');
     },
   });
   assert.equal(await denied(), null);
 });
 
+test('Windows 原生读取器可被主进程统一注册并即时生效', async () => {
+  try {
+    let calls = 0;
+    registerWindowsNetworkIdentityReader(async () => {
+      calls++;
+      return windowsSnapshot;
+    });
+    const get = createNetworkIdentityGetter({
+      platform: 'win32',
+      runCommand: async () => {
+        assert.fail('不应执行子进程命令');
+      },
+    });
+    assert.equal(await get(), hashNetworkIdentity('win32', windowsSnapshot));
+    assert.equal(calls, 1);
+  } finally {
+    registerWindowsNetworkIdentityReader(null);
+  }
+});
+
 test('只合并并发请求，完成后立即重新查询，切换 Wi-Fi 无秒级缓存', async () => {
   let calls = 0;
-  let finish!: (value: string) => void;
+  let finish!: (value: NetworkIdentitySnapshot | null) => void;
   const get = createNetworkIdentityGetter({
     platform: 'win32',
-    runCommand: async () => {
+    readWindowsIdentity: async () => {
       calls++;
       if (calls === 1)
-        return new Promise<string>((resolve) => {
+        return new Promise<NetworkIdentitySnapshot | null>((resolve) => {
           finish = resolve;
         });
-      return JSON.stringify({
+      return {
         ...windowsSnapshot,
         networkId: 'ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee',
-      });
+      };
     },
   });
   const first = get();
   assert.equal(get(), first);
   assert.equal(calls, 1);
-  finish(JSON.stringify(windowsSnapshot));
+  finish(windowsSnapshot);
   const identity = await first;
   assert.notEqual(await get(), identity);
   assert.equal(calls, 2);
 });
 
 test(
-  'Windows 默认查询复用空闲进程且每次完成后重新读取网络',
+  'Windows 默认原生接口无需 pwsh/PowerShell，并发合并且每次完成后重新读取网络',
   { skip: process.platform !== 'win32' },
   async () => {
     const get = createNetworkIdentityGetter();
@@ -169,10 +197,10 @@ test('超时请求返回 null，失败后可再查，未知平台不运行命令
   const get = createNetworkIdentityGetter({
     platform: 'win32',
     timeoutMs: 15,
-    runCommand: async () => {
+    readWindowsIdentity: async () => {
       calls++;
-      if (calls === 1) return new Promise<string>(() => {});
-      return JSON.stringify(windowsSnapshot);
+      if (calls === 1) return new Promise<NetworkIdentitySnapshot | null>(() => {});
+      return windowsSnapshot;
     },
   });
   assert.equal(await get(), null);
@@ -331,134 +359,15 @@ test('macOS 以内核默认路由绑定 Wi-Fi，跨地址族出口不一致或�
   }
 });
 
-// 仅替换 COM 实例来源，执行生产脚本的全部路由、网卡关联与连续快照逻辑。
-const mockedWindowsScript = WINDOWS_NETWORK_IDENTITY_SCRIPT.replace(
-  /\$manager = \[Activator\][^\n]+/,
-  '$manager = New-Object -ComObject NetworkListManager',
-)
-  .replace(
-    '[EchoNetworkIds]::AdapterId($connection)',
-    '([guid]$connection.GetAdapterId()).ToString()',
-  )
-  .replace('[EchoNetworkIds]::NetworkId($network)', '([guid]$network.GetNetworkId()).ToString()');
-const windowsMocks = String.raw`
-function Get-NetRoute {
-  @(
-    [PSCustomObject]@{ DestinationPrefix='0.0.0.0/0'; InterfaceIndex=9; AddressFamily='IPv4'; RouteMetric=1 },
-    [PSCustomObject]@{ DestinationPrefix='0.0.0.0/0'; InterfaceIndex=4; AddressFamily='IPv4'; RouteMetric=1 },
-    [PSCustomObject]@{ DestinationPrefix='::/0'; InterfaceIndex=7; AddressFamily='IPv6'; RouteMetric=10 }
-  )
-}
-function Get-NetIPInterface($InterfaceIndex, $AddressFamily) {
-  [PSCustomObject]@{ ConnectionState=$(if ($InterfaceIndex -eq 9) { 'Disconnected' } else { 'Connected' }); InterfaceMetric=$(if ($InterfaceIndex -eq 4) { 100 } else { 5 }) }
-}
-function Get-NetAdapter($InterfaceIndex, [switch]$IncludeHidden) {
-  [PSCustomObject]@{ ifIndex=$InterfaceIndex; Status='Up'; HardwareInterface=$true; InterfaceGuid='11111111-2222-3333-4444-555555555555' }
-}
-function Get-NetConnectionProfile($InterfaceIndex) {
-  if ($InterfaceIndex -ne 7) { throw 'wrong default interface' }
-  [PSCustomObject]@{ Name='Current Wi-Fi' }
-}
-function New-Object($ComObject) {
-  $network = [PSCustomObject]@{ IsConnected=$true }
-  $network | Add-Member ScriptMethod GetName { 'Current Wi-Fi' }
-  $network | Add-Member ScriptMethod GetNetworkId { 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
-  $connection = [PSCustomObject]@{ IsConnected=$true; Network=$network }
-  $connection | Add-Member ScriptMethod GetAdapterId { '11111111-2222-3333-4444-555555555555' }
-  $connection | Add-Member ScriptMethod GetNetwork { $this.Network }
-  $manager = [PSCustomObject]@{ Connection=$connection }
-  $manager | Add-Member ScriptMethod GetNetworkConnections { @($this.Connection) }
-  return $manager
-}
-`;
-
-test(
-  'Windows 使用生产 .NET 接口读取真实 COM GUID，避免 IDispatch GUID 返回异常',
-  { skip: process.platform !== 'win32' },
-  async () => {
-    const prelude = WINDOWS_NETWORK_IDENTITY_SCRIPT.split('function Read-NetworkIdentity')[0];
-    const activation = WINDOWS_NETWORK_IDENTITY_SCRIPT.match(
-      /\$manager = \[Activator\][^\n]+/,
-    )?.[0];
-    assert.ok(activation);
-    const script =
-      prelude +
-      activation +
-      String.raw`
-foreach ($connection in $manager.GetNetworkConnections()) {
-  $adapter = [guid][EchoNetworkIds]::AdapterId($connection)
-  $network = [guid][EchoNetworkIds]::NetworkId($connection.GetNetwork())
-}
-'ok'
-`;
-    const { stdout } = await promisify(execFile)(
-      'pwsh',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { timeout: 10_000, windowsHide: true },
-    );
-    assert.equal(stdout.trim(), 'ok');
-  },
-);
-
-test(
-  'Windows 生产脚本选择综合最低 IPv6 路由，忽略闲置网卡并匹配 NLM GUID',
-  { skip: process.platform !== 'win32' },
-  async () => {
-    const { stdout } = await promisify(execFile)(
-      'pwsh',
-      ['-NoProfile', '-NonInteractive', '-Command', windowsMocks + mockedWindowsScript],
-      { timeout: 10_000, windowsHide: true },
-    );
-    assert.deepEqual(JSON.parse(stdout.trim()), windowsSnapshot);
-  },
-);
-
-test(
-  'Windows 生产脚本拒绝权限失败、虚拟出口、等 metric 多出口、Wi-Fi 签名切换',
-  { skip: process.platform !== 'win32' },
-  async () => {
-    const cases = [
-      windowsMocks + "\nfunction Get-NetConnectionProfile { throw 'Location access denied' }\n",
-      windowsMocks + "\nfunction New-Object { throw 'COM access denied' }\n",
-      windowsMocks.replace('return $manager', 'return $null'),
-      windowsMocks.replace(
-        "$network | Add-Member ScriptMethod GetName { 'Current Wi-Fi' }",
-        "$network | Add-Member ScriptMethod GetName { 'Stale Wi-Fi' }",
-      ),
-      windowsMocks.replace('HardwareInterface=$true', 'HardwareInterface=$false'),
-      windowsMocks.replace('{ 100 } else { 5 }', '{ 14 } else { 5 }'),
-      windowsMocks +
-        String.raw`
-$script:reads = 0
-function New-Object($ComObject) {
-  $script:reads++
-  $network = [PSCustomObject]@{ IsConnected=$true; Id=$(if ($script:reads -eq 1) { 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' } else { 'ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee' }) }
-  $network | Add-Member ScriptMethod GetName { 'Current Wi-Fi' }
-  $network | Add-Member ScriptMethod GetNetworkId { $this.Id }
-  $connection = [PSCustomObject]@{ IsConnected=$true; Network=$network }
-  $connection | Add-Member ScriptMethod GetAdapterId { '11111111-2222-3333-4444-555555555555' }
-  $connection | Add-Member ScriptMethod GetNetwork { $this.Network }
-  $manager = [PSCustomObject]@{ Connection=$connection }
-  $manager | Add-Member ScriptMethod GetNetworkConnections { @($this.Connection) }
-  $manager
-}
-`,
-    ];
-    for (const mocks of cases) {
-      const { stdout } = await promisify(execFile)(
-        'pwsh',
-        ['-NoProfile', '-NonInteractive', '-Command', mocks + mockedWindowsScript],
-        { timeout: 10_000, windowsHide: true },
-      );
-      assert.equal(JSON.parse(stdout.trim()), null);
-    }
-  },
-);
-
-test('IPC、preload 与 renderer 类型接入相同只读通道', () => {
+test('Windows 网络识别源码不依赖 pwsh/PowerShell，IPC 接入原生平台模块', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const networkSource = read('../src/main/networkIdentity.ts');
+  assert.doesNotMatch(networkSource, /\bpwsh\b|powershell/i);
+  const settingsSource = read('../src/main/ipc/settings.ts');
+  assert.match(settingsSource, /registerWindowsNetworkIdentityReader\(/);
+  assert.match(settingsSource, /getNativeNetworkIdentity\(\)/);
   assert.match(
-    read('../src/main/ipc/settings.ts'),
+    settingsSource,
     /registerHandler\('network:get-identity', \(\) => getCurrentNetworkIdentity\(\)\)/,
   );
   assert.match(

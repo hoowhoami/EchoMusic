@@ -408,7 +408,11 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
       './songQualityAccess': { useSongQualityAccessStore: () => ({}) },
       './player/history': { createHistoryManager: () => manager },
       './player/listeningTime': {
-        createListeningTimeManager: () => ({ flush: async () => {}, resetPosition: noop }),
+        createListeningTimeManager: () => ({
+          tick: noop,
+          flush: async () => {},
+          resetPosition: noop,
+        }),
       },
       './player/listenHistory': {
         createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
@@ -599,4 +603,252 @@ test('renderer reload restores the MV runtime source and badge state without cha
   assert.equal(fresh.currentResolvedAudioQuality, null);
   assert.equal(fresh.currentTrackId, song.id);
   assert.equal(fresh.currentPlaybackSource.url, 'https://mv.test/official.mp4');
+});
+
+test('计分成功后真实会话监听自动同步去重标记，刷新主窗口恢复后同一次播放不再重复计分', async () => {
+  const sharedDomainAffinity = await import('../src/shared/domainAffinity.ts');
+  const { session, transport, cache, owner } = fixture();
+  const audioUrl = 'https://first.cdn.test/song.flac?key=ABC';
+  session.player.currentAudioUrl = audioUrl;
+  session.player.currentPlaybackSource = { url: audioUrl, audioTrackId: null };
+  session.player.currentResolvedSourceKind = 'catalog';
+  session.player.domainAffinityAttemptSeq = 3;
+  session.player.currentDomainAffinity = {
+    networkKey: 'wifi-a',
+    urls: [audioUrl],
+  };
+  transport.playing = true;
+  transport.paused = false;
+
+  const scores = { 'wifi-a': { 'first.cdn.test': 0 } };
+  const noop = () => {};
+
+  const mountPlayerStore = (initialSession) => {
+    let events;
+    const syncedSnapshots = [];
+    const manager = new Proxy({}, { get: () => noop });
+    class Engine {
+      setEvents(value) {
+        events = value;
+      }
+      adoptPreparedSource() {}
+      updateMediaMetadata() {}
+      pause() {
+        return Promise.resolve();
+      }
+      getAudioGraph() {
+        return Promise.resolve(null);
+      }
+    }
+    for (const name of [
+      'setMediaSessionHandlers',
+      'updateMediaPlaybackState',
+      'updateMediaSkipIntervals',
+      'adoptPreparedTrackLoudness',
+      'setPlaybackRate',
+      'setEqualizer',
+      'setVolumeNormalization',
+      'setReferenceLufs',
+      'setLoopFile',
+      'setStallTimeout',
+      'setTransitionSettings',
+    ])
+      Engine.prototype[name] = noop;
+
+    const playlist = reactive({
+      activeQueueId: 'queue:durable',
+      activeQueue: { id: 'queue:durable', currentTrackId: 'old', songs: [{ ...song, id: 'old' }] },
+      playbackQueues: [],
+      getQueueById(id) {
+        return this.playbackQueues.find((queue) => queue.id === id) ?? null;
+      },
+      upsertPlaybackQueueInMemory(queue) {
+        this.playbackQueues.push(queue);
+        this.activeQueue = queue;
+      },
+      updateQueueCurrentTrack(id) {
+        this.activeQueue.currentTrackId = id;
+      },
+      replenishDiscoverQueue: noop,
+    });
+    const settings = {
+      stemMixingEnabled: false,
+      dspProviderPresetJson: '',
+      getSelectedImpulseResponse: () => null,
+      reconcileSpatialAudioEffects: async () => {},
+      $subscribe: () => noop,
+      syncPreventSleep: noop,
+    };
+    const lyric = { updateCurrentIndex: noop, fetchLyrics: async () => {} };
+    const mocks = {
+      pinia: { defineStore: (_name, setup) => setup },
+      './playlist': {
+        usePlaylistStore: () => playlist,
+        DISCOVER_QUEUE_ID: session.queue.id,
+        PERSONAL_FM_QUEUE_ID: 'queue:personal-fm',
+      },
+      './lyric': { useLyricStore: () => lyric },
+      './setting': { useSettingStore: () => settings },
+      './domainAffinity': {
+        useDomainAffinityStore: () => ({ rankSource: async (source) => source }),
+        createPlayerDomainAffinityRecorder: (onContextChange) =>
+          sharedDomainAffinity.createDomainAffinitySuccessRecorder(
+            async () => 'wifi-a',
+            (network, domain) => {
+              scores[network][domain] = (scores[network][domain] ?? 0) + 1;
+            },
+            { onContextChange },
+          ),
+        createPlayerDomainAffinityFailureRecorder: (onContextChange) =>
+          sharedDomainAffinity.createDomainAffinityFailureRecorder(async () => 'wifi-a', noop, {
+            onContextChange,
+          }),
+      },
+      './toast': { useToastStore: () => manager },
+      './historyStore': { useHistoryStore: () => ({ addListenTime: async () => {} }) },
+      './user': { useUserStore: () => ({}) },
+      '@/utils/logger': { info: noop, warn: noop, error: noop },
+      '@/utils/player': { PlayerEngine: Engine },
+      '../../shared/playback': {
+        createPlaybackClock: () => () => ({ positionMs: 0 }),
+        matchesPendingSeekTarget: () => true,
+      },
+      '../../shared/playerSession': contract,
+      '../../shared/latestRequestQueue': { createLatestRequestQueue: () => ({ enqueue: noop }) },
+      '../../shared/playbackQueueDecision': {},
+      '../../shared/audioEffectSupport': { spatialAudioEffectOptions: () => null },
+      '../../shared/dspProviderSettings': {},
+      './player/state': defaults,
+      './player/session': renderer,
+      './player/stateMachine': stateMachine,
+      './player/sleepTimer': { createSleepTimer: () => manager },
+      './player/playback': { createPlaybackManager: () => manager },
+      './player/audio': { createAudioManager: () => manager },
+      './player/resolver': { createResolver: () => manager },
+      './songQualityAccess': { useSongQualityAccessStore: () => ({}) },
+      './player/history': { createHistoryManager: () => manager },
+      './player/listeningTime': {
+        createListeningTimeManager: () => ({
+          tick: noop,
+          flush: async () => {},
+          resetPosition: noop,
+        }),
+      },
+      './player/listenHistory': {
+        createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
+      },
+      '@/utils/userSession': { resolveAccountId: () => '0' },
+      './player/device': { createDeviceManager: () => manager },
+      './player/spatialAudioSupport': { createSpatialAudioSupport: () => manager },
+      './player/progressStatus': { shouldShowPlaybackBuffering: () => false },
+      './player/noticeToast': compile('../src/renderer/stores/player/noticeToast.ts', {
+        './noticeDetails': compile('../src/renderer/stores/player/noticeDetails.ts'),
+      }),
+      './player/events': { createPlayerEventBus: () => manager },
+      './player/utils': {
+        findTrackById: (id, list) => list.find((track) => String(track.id) === String(id)),
+        normalizeEffect: () => 'none',
+        buildMediaState: () => ({}),
+        buildMediaMeta: (track) => ({ title: track.name }),
+      },
+      './playlist/helpers': { toRawSong: (track) => track },
+      './player/resume': {
+        activeResumeClaim: (_state, fromQueues) => fromQueues ?? null,
+        resolveResumeEntry: () => 'single',
+        resolveResumePosition: () => 0,
+        resumeClaimFromQueues: () => null,
+        resumeOwnership: () => ({ artistIds: [], queueId: null }),
+        resumeRecordForScope: () => undefined,
+        resumeRecordOfTrack: () => undefined,
+        rememberResumePosition: noop,
+        forgetResumeScope: noop,
+        clearQueueResumeOwnership: () => 0,
+        swapResumeVaultOwner: noop,
+        registerResumeScope: noop,
+        adoptTrackIntoScope: noop,
+        dedupeAlbumAudiobookScopes: noop,
+        pruneEmptyScopes: noop,
+        pruneResumeAgainstHistory: noop,
+        pruneUnreferenced: noop,
+        dropTrack: noop,
+        upgradeLegacyPositions: noop,
+        lineOf: () => undefined,
+        newestLineOf: () => undefined,
+        RESUME_SCOPE_LABEL: { audiobook: '有声', album: '专辑', artist: '歌手', playlist: '歌单' },
+      },
+      '@/plugins/favorites': {
+        favoriteExtensionsRevision: { value: 0 },
+        resetPluginFavoriteExtensions: noop,
+        buildFavoriteViewEventKey: (track, view) => JSON.stringify([track ? track.id : '', view]),
+        resolveTrackFavoriteView: () => ({
+          available: true,
+          known: true,
+          favorite: false,
+          loading: false,
+          busy: false,
+          error: '',
+        }),
+        setPluginFavoriteCurrentTrack: noop,
+        setPluginFavoriteNoticeHandler: noop,
+      },
+    };
+    const { usePlayerStore } = compile('../src/renderer/stores/player.ts', mocks, {
+      electron: {
+        player: {
+          getRuntimeSession: async () => structuredClone(initialSession),
+          getState: async () => structuredClone(transport),
+          syncRuntimeSession: async (snapshot) => {
+            syncedSnapshots.push(structuredClone(snapshot));
+            if (snapshot) cache.sync(snapshot, owner, transport);
+          },
+          setPauseOnDeviceDisconnect: noop,
+        },
+      },
+    });
+    const scope = effectScope();
+    const store = scope.run(() => reactive(usePlayerStore()));
+    return { store, scope, getEvents: () => events, syncedSnapshots };
+  };
+
+  // 第一个窗口实例：初始化并推进原生时间触发计分
+  const first = mountPlayerStore({ session, transport });
+  try {
+    assert.equal(await first.store.init(), true);
+    await nextTick();
+    const countBeforeScore = first.syncedSnapshots.length;
+    first.getEvents().timeUpdate(73, { trackSeq: 13 });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    await nextTick();
+    assert.equal(scores['wifi-a']['first.cdn.test'], 1);
+    assert.ok(
+      first.syncedSnapshots.length > countBeforeScore,
+      '计分后真实会话监听必须重新同步快照到主进程缓存',
+    );
+    const cached = cache.get(owner, transport);
+    assert.ok(cached);
+    assert.equal(
+      cached.session.player.currentDomainAffinity?.successfulPlaybackKeys?.length,
+      1,
+      '主进程缓存中的快照应已包含本次起播成功去重键',
+    );
+
+    // 模拟主窗口刷新：创建全新 store 并从主进程缓存恢复会话，再次收到原生 timeUpdate
+    const second = mountPlayerStore(cached);
+    try {
+      assert.equal(await second.store.init(), true);
+      await nextTick();
+      second.getEvents().timeUpdate(74, { trackSeq: 13 });
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      await nextTick();
+      assert.equal(
+        scores['wifi-a']['first.cdn.test'],
+        1,
+        '主窗口刷新恢复后同一次播放分数必须保持为 1，不得重复计分',
+      );
+    } finally {
+      second.scope.stop();
+    }
+  } finally {
+    first.scope.stop();
+  }
 });

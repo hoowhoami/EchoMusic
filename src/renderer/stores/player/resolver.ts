@@ -208,7 +208,11 @@ export const createResolver = (
     ReturnType<typeof useSongQualityAccessStore>,
     'ensure' | 'membership' | 'captureAccessRequest'
   >,
-  rankCatalogSource?: (source: ResolvedAudioSource) => Promise<ResolvedAudioSource>,
+  rankCatalogSource?: (
+    source: ResolvedAudioSource,
+    options?: { networkKeyPromise?: Promise<string | null> },
+  ) => Promise<ResolvedAudioSource>,
+  prefetchCatalogNetworkIdentity?: () => Promise<string | null>,
 ) => {
   const getEffectiveAudioQuality = (track?: Pick<Song, 'id'>): AudioQualityValue => {
     const isCurrentTrack = !track || String(track.id) === String(state.currentTrackId);
@@ -243,7 +247,11 @@ export const createResolver = (
     track: Song,
     source: ResolvedAudioSource,
     stage: PluginAudioSourceTransformStage,
-    options?: { forceReload?: boolean; effect?: AudioEffectValue },
+    options?: {
+      forceReload?: boolean;
+      effect?: AudioEffectValue;
+      networkKeyPromise?: Promise<string | null>;
+    },
   ) => {
     const sourceKind = stage === 'catalog' || stage === 'cloud' ? stage : 'plugin';
     const candidate = { ...source, sourceKind: source.sourceKind ?? sourceKind };
@@ -253,7 +261,12 @@ export const createResolver = (
       candidate.sourceKind === 'catalog' &&
       track.source !== 'cloud' &&
       rankCatalogSource
-        ? await rankCatalogSource(candidate)
+        ? await rankCatalogSource(
+            candidate,
+            options?.networkKeyPromise
+              ? { networkKeyPromise: options.networkKeyPromise }
+              : undefined,
+          )
         : candidate;
     const transformed = await transformPluginAudioSource(
       createPluginAudioSourceContext(track, Boolean(options?.forceReload), options?.effect),
@@ -449,10 +462,12 @@ export const createResolver = (
     const finalizeResolvedSource = async (
       source: ResolvedAudioSource,
       stage: Parameters<typeof transformPluginAudioSource>[2],
+      networkKeyPromise?: Promise<string | null>,
     ) => {
       const transformed = await transformAudioSource(track, source, stage, {
         forceReload: options?.forceReload,
         effect: audioEffect,
+        ...(stage === 'catalog' && networkKeyPromise ? { networkKeyPromise } : {}),
       });
       const resolved =
         transformed && transformed.quality !== audioQuality && qualityFailureReason
@@ -651,6 +666,12 @@ export const createResolver = (
       return { url: '', quality: null, effect: 'none', loudness: null };
     }
 
+    // 曲库音源解析伊始与上游 HTTP 请求并行预取网络身份，避免拿到 URL 后再串行等待。
+    const catalogNetworkKeyPromise =
+      track.source !== 'cloud' && prefetchCatalogNetworkIdentity
+        ? prefetchCatalogNetworkIdentity()
+        : undefined;
+
     let relateGoods: SongRelateGood[] = [];
     let qualityAccess: SongQualityAccess[] | null = null;
     // 保留最近一次权益响应原文，供资源重发现判定读取 mediastore 的 _errno / relate_goods。
@@ -804,6 +825,7 @@ export const createResolver = (
                 loudness: resolveTrackLoudness(effectRes),
               },
               'catalog',
+              catalogNetworkKeyPromise,
             );
             if (transformed) return transformed;
           }
@@ -819,7 +841,11 @@ export const createResolver = (
     // 音效不可用时才用重发现拿到的标准音质地址兜底，优先尊重用户选择的音效。
     // 音效请求可能耗时数秒，返回前复查账号会话，避免旧会话结果落到新账号。
     if (rediscovery.status === 'recovered' && isCurrentQualityAccess()) {
-      const recovered = await finalizeResolvedSource(rediscovery.source, 'catalog');
+      const recovered = await finalizeResolvedSource(
+        rediscovery.source,
+        'catalog',
+        catalogNetworkKeyPromise,
+      );
       if (recovered) return recovered;
     }
 
@@ -860,6 +886,7 @@ export const createResolver = (
               loudness,
             },
             'catalog',
+            catalogNetworkKeyPromise,
           );
           if (transformed) return transformed;
         }
@@ -888,6 +915,7 @@ export const createResolver = (
               loudness,
             },
             'catalog',
+            catalogNetworkKeyPromise,
           );
           if (transformed) return transformed;
         }
@@ -911,6 +939,7 @@ export const createResolver = (
               loudness,
             },
             'catalog',
+            catalogNetworkKeyPromise,
           );
           if (transformed) return transformed;
         }
@@ -971,6 +1000,7 @@ export const createResolver = (
     const catalogHash = track.hash;
     if (!catalogHash) return null;
     const audioQuality = getEffectiveAudioQuality(track);
+    const effectNetworkKeyPromise = prefetchCatalogNetworkIdentity?.();
     let relateGoods: SongRelateGood[] = [];
     let qualityAccess: SongQualityAccess[] | null = null;
     try {
@@ -1036,7 +1066,11 @@ export const createResolver = (
             loudness: resolveTrackLoudness(effectRes),
           },
           'catalog',
-          { forceReload: options?.forceReload, effect: audioEffect },
+          {
+            forceReload: options?.forceReload,
+            effect: audioEffect,
+            ...(effectNetworkKeyPromise ? { networkKeyPromise: effectNetworkKeyPromise } : {}),
+          },
         );
         if (transformed?.url) return transformed;
       } catch (error) {
@@ -1065,6 +1099,7 @@ export const createResolver = (
     const catalogHash = track.hash;
     if (!catalogHash) return empty;
     const audioQuality = getEffectiveAudioQuality(track);
+    const stemNetworkKeyPromise = prefetchCatalogNetworkIdentity?.();
     let relateGoods: SongRelateGood[] = [];
     try {
       relateGoods = await ensureTrackRelateGoods(
@@ -1117,7 +1152,11 @@ export const createResolver = (
               loudness,
             },
             'catalog',
-            { forceReload: options?.forceReload, effect },
+            {
+              forceReload: options?.forceReload,
+              effect,
+              ...(stemNetworkKeyPromise ? { networkKeyPromise: stemNetworkKeyPromise } : {}),
+            },
           );
           return transformed?.url ? transformed : null;
         };

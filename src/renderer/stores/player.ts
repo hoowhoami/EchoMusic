@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
-import { computed, onScopeDispose, reactive, toRefs, watch } from 'vue';
+import { computed, onScopeDispose, reactive, toRaw, toRefs, watch } from 'vue';
+import type { DomainAffinityContext } from '../../shared/domainAffinity';
 import { DISCOVER_QUEUE_ID, PERSONAL_FM_QUEUE_ID, usePlaylistStore } from './playlist';
 import { useLyricStore } from './lyric';
 import { useSettingStore } from './setting';
@@ -129,14 +130,81 @@ export const usePlayerStore = defineStore(
     });
 
     const domainAffinityStore = useDomainAffinityStore();
-    const recordDomainAffinitySuccess = createPlayerDomainAffinityRecorder();
-    const recordDomainAffinityFailure = createPlayerDomainAffinityFailureRecorder();
+    const mergeDomainAffinityKeys = (left?: string[], right?: string[]) => {
+      const merged = [...new Set([...(left ?? []), ...(right ?? [])])];
+      return merged.length ? merged : undefined;
+    };
+    /** 以整体替换更新域名亲和性上下文，确保标量化会话监听能及时同步去重标记。 */
+    const replaceCurrentDomainAffinity = (
+      previous: DomainAffinityContext,
+      next: DomainAffinityContext,
+    ) => {
+      const current = state.currentDomainAffinity;
+      if (!current) return;
+      const sameReference = toRaw(current) === toRaw(previous);
+      const samePending =
+        typeof previous.pendingNetworkId === 'number' &&
+        current.pendingNetworkId === previous.pendingNetworkId;
+      if (!sameReference && !samePending) return;
+      const successfulPlaybackKeys = mergeDomainAffinityKeys(
+        current.successfulPlaybackKeys,
+        next.successfulPlaybackKeys,
+      );
+      const failedPlaybackKeys = mergeDomainAffinityKeys(
+        current.failedPlaybackKeys,
+        next.failedPlaybackKeys,
+      );
+      state.currentDomainAffinity = {
+        networkKey: next.networkKey,
+        urls: [...next.urls],
+        ...(successfulPlaybackKeys ? { successfulPlaybackKeys } : {}),
+        ...(failedPlaybackKeys ? { failedPlaybackKeys } : {}),
+      };
+    };
+    // 当起播阶段网络识别超出短预算时，后台在途查询完成后整体回填网络身份并同步会话。
+    watch(
+      () => state.currentDomainAffinity?.pendingNetworkId,
+      (pendingId) => {
+        if (typeof pendingId !== 'number') return;
+        const resolvePending = domainAffinityStore.resolvePendingNetworkKey;
+        if (typeof resolvePending !== 'function') return;
+        void resolvePending(pendingId)
+          .then((resolvedKey) => {
+            const current = state.currentDomainAffinity;
+            if (!current || current.pendingNetworkId !== pendingId) return;
+            if (!resolvedKey) {
+              state.currentDomainAffinity = null;
+              return;
+            }
+            replaceCurrentDomainAffinity(current, {
+              ...current,
+              networkKey: resolvedKey,
+              pendingNetworkId: undefined,
+            });
+          })
+          .catch(() => {
+            const current = state.currentDomainAffinity;
+            if (current && current.pendingNetworkId === pendingId) {
+              state.currentDomainAffinity = null;
+            }
+          });
+      },
+    );
+    const recordDomainAffinitySuccess = createPlayerDomainAffinityRecorder(
+      replaceCurrentDomainAffinity,
+    );
+    const recordDomainAffinityFailure = createPlayerDomainAffinityFailureRecorder(
+      replaceCurrentDomainAffinity,
+    );
     const resolver = createResolver(
       state,
       playlistStore,
       settingStore,
       useSongQualityAccessStore(),
-      (source) => domainAffinityStore.rankSource(source),
+      (source, options) => domainAffinityStore.rankSource(source, options),
+      typeof domainAffinityStore.prefetchNetworkIdentity === 'function'
+        ? () => domainAffinityStore.prefetchNetworkIdentity()
+        : undefined,
     );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
@@ -1594,6 +1662,9 @@ export const usePlayerStore = defineStore(
           return [
             // 直接派生自共享键表，避免手写副本随 PLAYER_SESSION_KEYS 演进而漂移。
             ...PLAYER_SESSION_KEYS.map((key) => state[key]),
+            state.currentDomainAffinity?.networkKey,
+            state.currentDomainAffinity?.successfulPlaybackKeys,
+            state.currentDomainAffinity?.failedPlaybackKeys,
             queue,
             queue?.playbackRevision,
             queue?.currentTrackId,
@@ -1706,17 +1777,19 @@ export const usePlayerStore = defineStore(
           ) {
             state.nativePlaybackEventRevision += 1;
             state.nativePlaybackProgressRevision = state.nativePlaybackEventRevision;
-            // 原生时间推进证明实际出声，seek 的合成进度、加载成功和暂停恢复均不计分。
+            // 原生时间推进证明实际出声，seek 的合成进度、加载成功和暂停恢复均不计分；
+            // 纳入 domainAffinityAttemptSeq 区分同 trackSeq 下的无缝换源切回，保留暂停恢复去重。
             if (
               getPlaybackIsPlaying(state) &&
               !state.nativeSeekActive &&
               state.seekTargetTime === null &&
               state.currentResolvedSourceKind === 'catalog'
             ) {
+              const attemptSeq = Number(state.domainAffinityAttemptSeq) || 0;
               void recordDomainAffinitySuccess(
                 state.currentDomainAffinity,
                 state.currentAudioUrl,
-                String(contextualTrackSeq),
+                `${contextualTrackSeq}:${attemptSeq}`,
               );
             }
           }

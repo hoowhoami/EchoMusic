@@ -70,6 +70,13 @@ const loadMain = ({ platform = 'darwin', arch = 'arm64', response = [release], e
       '../../shared/updateError': updateErrors,
       '../../shared/updateNotes': updateNotes,
       '../../shared/githubAccelerator': accelerator,
+      '../networkIdentity': {
+        getCurrentNetworkIdentity: async () => null,
+        registerWindowsNetworkIdentityReader() {},
+      },
+      '../native/platform': {
+        getNativeNetworkIdentity: () => null,
+      },
       '../networkPolicy': {
         networkFetch: async (url) => {
           calls.push(url);

@@ -1,11 +1,28 @@
 export interface DomainAffinityContext {
-  networkKey: string;
+  /** 取址时确认的网络身份；若起播预算内尚未返回则先置 null，由在途查询异步补全。 */
+  networkKey: string | null;
   /** 只允许 API 原始候选计分，插件替换的地址不参与。 */
   urls: string[];
   /** 随引擎运行时会话恢复，刷新主窗口不能为同一次起播重复计分。 */
   successfulPlaybackKeys?: string[];
   /** 同一次加载的错误事件与 Promise 拒绝只能记录一次失败。 */
   failedPlaybackKeys?: string[];
+  /** 起播预算超时后仍在途的初始网络识别标识（仅当前进程有效，刷新后不误计）。 */
+  pendingNetworkId?: number;
+}
+
+export type DomainAffinityContextUpdater = (
+  previous: DomainAffinityContext,
+  next: DomainAffinityContext,
+) => void;
+
+export type DomainAffinityPendingNetworkResolver = (
+  pendingNetworkId: number,
+) => Promise<string | null>;
+
+export interface DomainAffinityRecorderOptions {
+  resolvePendingNetworkKey?: DomainAffinityPendingNetworkResolver;
+  onContextChange?: DomainAffinityContextUpdater;
 }
 
 export type DomainAffinityScores = Record<string, Record<string, number>>;
@@ -112,10 +129,33 @@ export const isDomainAffinityPlaybackFailure = (error: unknown): boolean => {
   return !!code || !!message.trim();
 };
 
+const trackObservedKey = (observed: Set<string>, key: string) => {
+  observed.add(key);
+  if (observed.size > 512) observed.delete(observed.values().next().value!);
+};
+
+const buildNextContext = (
+  context: DomainAffinityContext,
+  networkKey: string,
+  patch: Pick<DomainAffinityContext, 'successfulPlaybackKeys' | 'failedPlaybackKeys'>,
+): DomainAffinityContext => {
+  const successfulPlaybackKeys = patch.successfulPlaybackKeys ?? context.successfulPlaybackKeys;
+  const failedPlaybackKeys = patch.failedPlaybackKeys ?? context.failedPlaybackKeys;
+  return {
+    networkKey,
+    urls: [...context.urls],
+    ...(successfulPlaybackKeys?.length
+      ? { successfulPlaybackKeys: [...successfulPlaybackKeys] }
+      : {}),
+    ...(failedPlaybackKeys?.length ? { failedPlaybackKeys: [...failedPlaybackKeys] } : {}),
+  };
+};
+
 /** 每次实际加载的地址只计一次；暂停、恢复、重复进度事件不能刷分。 */
 export const createDomainAffinitySuccessRecorder = (
   getNetworkKey: () => Promise<string | null>,
   addScore: (networkKey: string, domain: string) => void,
+  options?: DomainAffinityRecorderOptions,
 ) => {
   const observed = new Set<string>();
   return async (
@@ -126,16 +166,37 @@ export const createDomainAffinitySuccessRecorder = (
     if (!context || !playbackKey || !context.urls.includes(url)) return;
     const parsed = parseDomainAffinityUrl(url);
     if (!parsed) return;
-    const key = JSON.stringify([context.networkKey, playbackKey, url]);
+    let initialNetworkKey = context.networkKey;
+    if (!initialNetworkKey) {
+      if (typeof context.pendingNetworkId !== 'number' || !options?.resolvePendingNetworkKey) {
+        return;
+      }
+      const pendingKey = JSON.stringify(['pending', context.pendingNetworkId, playbackKey, url]);
+      if (observed.has(pendingKey)) return;
+      trackObservedKey(observed, pendingKey);
+      try {
+        initialNetworkKey = await options.resolvePendingNetworkKey(context.pendingNetworkId);
+      } catch {
+        return;
+      }
+      if (!initialNetworkKey) return;
+    }
+    const key = JSON.stringify([initialNetworkKey, playbackKey, url]);
     if (observed.has(key) || context.successfulPlaybackKeys?.includes(key)) return;
-    observed.add(key);
-    if (observed.size > 512) observed.delete(observed.values().next().value!);
+    trackObservedKey(observed, key);
     try {
       // 网络在取地址与起播之间发生变化时，不把旧源的结果写到任意一个网络。
-      if ((await getNetworkKey()) !== context.networkKey) return;
+      if ((await getNetworkKey()) !== initialNetworkKey) return;
       if (context.successfulPlaybackKeys?.includes(key)) return;
-      addScore(context.networkKey, parsed.domain);
-      context.successfulPlaybackKeys = [...(context.successfulPlaybackKeys ?? []), key];
+      addScore(initialNetworkKey, parsed.domain);
+      const nextKeys = [...(context.successfulPlaybackKeys ?? []), key];
+      context.networkKey = initialNetworkKey;
+      delete context.pendingNetworkId;
+      context.successfulPlaybackKeys = nextKeys;
+      options?.onContextChange?.(
+        context,
+        buildNextContext(context, initialNetworkKey, { successfulPlaybackKeys: nextKeys }),
+      );
     } catch {
       // 无法确认当前网络时跳过计分，不影响播放。
     }
@@ -146,6 +207,7 @@ export const createDomainAffinitySuccessRecorder = (
 export const createDomainAffinityFailureRecorder = (
   getNetworkKey: () => Promise<string | null>,
   recordFailure: (networkKey: string, domain: string) => void,
+  options?: DomainAffinityRecorderOptions,
 ): DomainAffinityFailureRecorder => {
   const observed = new Set<string>();
   return async (context, url, playbackKey, error) => {
@@ -158,15 +220,36 @@ export const createDomainAffinityFailureRecorder = (
       return;
     const parsed = parseDomainAffinityUrl(url);
     if (!parsed) return;
-    const key = JSON.stringify([context.networkKey, playbackKey, url]);
+    let initialNetworkKey = context.networkKey;
+    if (!initialNetworkKey) {
+      if (typeof context.pendingNetworkId !== 'number' || !options?.resolvePendingNetworkKey) {
+        return;
+      }
+      const pendingKey = JSON.stringify(['pending', context.pendingNetworkId, playbackKey, url]);
+      if (observed.has(pendingKey)) return;
+      trackObservedKey(observed, pendingKey);
+      try {
+        initialNetworkKey = await options.resolvePendingNetworkKey(context.pendingNetworkId);
+      } catch {
+        return;
+      }
+      if (!initialNetworkKey) return;
+    }
+    const key = JSON.stringify([initialNetworkKey, playbackKey, url]);
     if (observed.has(key) || context.failedPlaybackKeys?.includes(key)) return;
-    observed.add(key);
-    if (observed.size > 512) observed.delete(observed.values().next().value!);
+    trackObservedKey(observed, key);
     try {
-      if ((await getNetworkKey()) !== context.networkKey) return;
+      if ((await getNetworkKey()) !== initialNetworkKey) return;
       if (context.failedPlaybackKeys?.includes(key)) return;
-      recordFailure(context.networkKey, parsed.domain);
-      context.failedPlaybackKeys = [...(context.failedPlaybackKeys ?? []), key];
+      recordFailure(initialNetworkKey, parsed.domain);
+      const nextKeys = [...(context.failedPlaybackKeys ?? []), key];
+      context.networkKey = initialNetworkKey;
+      delete context.pendingNetworkId;
+      context.failedPlaybackKeys = nextKeys;
+      options?.onContextChange?.(
+        context,
+        buildNextContext(context, initialNetworkKey, { failedPlaybackKeys: nextKeys }),
+      );
     } catch {
       // 网络无法确认或存储不可用时不扣分，也不阻塞备用地址恢复。
     }

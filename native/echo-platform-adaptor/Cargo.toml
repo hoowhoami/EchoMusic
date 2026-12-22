@@ -25,4 +25,4 @@ windows-core = "0.62"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
 version = "0.62"
-features = ["Win32_Foundation", "Win32_Devices_HumanInterfaceDevice", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Input", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_System_Com", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_System_Ole"]
+features = ["Win32_Foundation", "Win32_Devices_HumanInterfaceDevice", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_NetworkListManager", "Win32_Networking_WinSock", "Win32_UI_Input", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_System_Com", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_System_Ole"]

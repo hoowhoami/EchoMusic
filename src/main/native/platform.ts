@@ -239,3 +239,33 @@ export function getNativeTouchpad(): NativeTouchpad | null {
   }
   return touchpad ?? null;
 }
+
+export interface NativeNetworkIdentitySnapshot {
+  adapterId: string;
+  networkKind: 'guid';
+  networkId: string;
+  connected: boolean;
+}
+
+export interface NativeNetworkIdentity {
+  /** 通过 Win32 IP Helper + NLM COM 异步读取活动默认出口的稳定网络快照。 */
+  getWindowsNetworkIdentity(): Promise<NativeNetworkIdentitySnapshot | null>;
+}
+
+let networkIdentity: NativeNetworkIdentity | null | undefined;
+/** Windows 原生网络身份识别，旧版原生模块缺失时返回 null，不回退到 PowerShell。 */
+export function getNativeNetworkIdentity(): NativeNetworkIdentity | null {
+  if (networkIdentity !== undefined) return networkIdentity;
+  networkIdentity = null;
+  if (process.platform !== 'win32') return null;
+  try {
+    const candidate = loadAddon();
+    if (typeof candidate.getWindowsNetworkIdentity !== 'function') {
+      throw new Error('Rebuild echo-platform-adaptor for native network identity');
+    }
+    networkIdentity = candidate as NativeNetworkIdentity;
+  } catch (error) {
+    log.warn('[NativePlatform] Native network identity unavailable:', error);
+  }
+  return networkIdentity ?? null;
+}

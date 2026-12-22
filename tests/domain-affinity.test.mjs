@@ -682,3 +682,177 @@ test('播放确认点仅接受实际原生时间推进，云盘插件MV无计分
   assert.match(resolver, /stage === 'catalog'\s*&&\s*candidate\.sourceKind === 'catalog'/);
   assert.match(resolver, /track\.source !== 'cloud'\s*&&\s*rankCatalogSource/);
 });
+
+test('关闭排序或预算超时不阻塞起播，保持API顺序且后台继续异步核验网络计分', async () => {
+  const shared = await import('../src/shared/domainAffinity.ts');
+  let enabled = false;
+  let currentNetwork = 'wifi-a';
+  let holdFirst = true;
+  let finishSlowNetwork;
+  let options;
+  let store;
+  const api = compile(
+    '../src/renderer/stores/domainAffinity.ts',
+    {
+      pinia: {
+        defineStore: (_id, value) => {
+          options = value;
+          return () => store;
+        },
+      },
+      './setting': { useSettingStore: () => ({ domainAffinityEnabled: enabled }) },
+      './sqlitePersist': { waitForSqlitePersistHydration: async () => {} },
+      '../../shared/domainAffinity': shared,
+    },
+    {
+      electron: {
+        network: {
+          getIdentity: () => {
+            if (holdFirst) {
+              holdFirst = false;
+              return new Promise((resolve) => {
+                finishSlowNetwork = resolve;
+              });
+            }
+            return Promise.resolve(currentNetwork);
+          },
+        },
+      },
+    },
+  );
+  store = { ...options.state(), ...options.actions };
+  for (let i = 0; i < 101; i++) store.addSuccess('wifi-a', 'second.cdn.test');
+
+  const rawSource = {
+    url: urls[0],
+    urls,
+    sourceKind: 'catalog',
+    quality: '128',
+    effect: 'none',
+    loudness: null,
+  };
+
+  // 1) 关闭排序时慢网络查询绝不等待，直接返回 API 原顺序并挂起 pendingNetworkId
+  const startedDisabled = performance.now();
+  const unranked = await store.rankSource(rawSource);
+  assert.ok(performance.now() - startedDisabled < 80, '关闭排序不得阻塞等待慢网络查询');
+  assert.equal(unranked.url, urls[0]);
+  assert.deepEqual(unranked.urls, urls);
+  assert.equal(unranked.domainAffinity.networkKey, null);
+  assert.equal(typeof unranked.domainAffinity.pendingNetworkId, 'number');
+
+  // 挂起期间触发计分，待后台网络识别完成后自动核验当前网络并计分
+  const contextUpdates = [];
+  const success = api.createPlayerDomainAffinityRecorder((_prev, next) =>
+    contextUpdates.push(next),
+  );
+  const failure = api.createPlayerDomainAffinityFailureRecorder((_prev, next) =>
+    contextUpdates.push(next),
+  );
+  const pendingScore = success(unranked.domainAffinity, urls[0], '1:1');
+  finishSlowNetwork('wifi-a');
+  await pendingScore;
+  assert.equal(store.networks['wifi-a']['first.cdn.test'], 1);
+  assert.equal(contextUpdates.at(-1).networkKey, 'wifi-a');
+  assert.equal(contextUpdates.at(-1).pendingNetworkId, undefined);
+
+  // 2) 开启排序且存在高分网络时，超过短预算同样保留 API 原顺序不阻塞，且切网时不误计
+  enabled = true;
+  holdFirst = true;
+  const startedEnabled = performance.now();
+  const timedOut = await store.rankSource(rawSource, { rankTimeoutMs: 15 });
+  assert.ok(performance.now() - startedEnabled < 120, '开启排序超时后应立即按预算返回');
+  assert.equal(timedOut.url, urls[0], '超时保留 API 原顺序');
+  assert.equal(timedOut.domainAffinity.networkKey, null);
+  currentNetwork = 'wifi-b';
+  const pendingFail = failure(timedOut.domainAffinity, urls[0], 'load:9', new Error('HTTP 403'));
+  finishSlowNetwork('wifi-a');
+  await pendingFail;
+  assert.equal(store.failureCounts['wifi-a']?.['first.cdn.test'] ?? 0, 0, '切网后不误扣分');
+
+  // 3) 并行预取在 rankSource 之前就绪时，直接命中高分排序
+  currentNetwork = 'wifi-a';
+  const prefetched = store.prefetchNetworkIdentity();
+  await prefetched;
+  const ranked = await store.rankSource(rawSource, {
+    networkKeyPromise: prefetched,
+    rankTimeoutMs: 15,
+  });
+  assert.equal(ranked.url, urls[1], '并行预取完成时直接按高分域名排序');
+  assert.equal(ranked.domainAffinity.networkKey, 'wifi-a');
+});
+
+test('相同 trackSeq 与 URL 在无缝换源开启新加载代次时正常加分并重置连续失败，暂停恢复仍去重', async () => {
+  const source = readFileSync(new URL('../src/renderer/stores/player.ts', import.meta.url), 'utf8');
+  const block = source.slice(
+    source.indexOf('timeUpdate: (currentTime, payload)'),
+    source.indexOf('durationChange:'),
+  );
+  const state = {
+    currentTime: 0,
+    nativeTrackSeq: 10,
+    domainAffinityAttemptSeq: 1,
+    awaitingTrackLoad: false,
+    nativeSeekActive: false,
+    seekTargetTime: null,
+    currentResolvedSourceKind: 'catalog',
+    currentDomainAffinity: { networkKey: 'wifi-a', urls },
+    currentAudioUrl: urls[0],
+    nativePlaybackEventRevision: 0,
+  };
+  const scores = { 'wifi-a': { 'first.cdn.test': 0 } };
+  const failures = { 'wifi-a': { 'first.cdn.test': 0 } };
+  let playing = true;
+  const mocks = {
+    state,
+    getPlaybackHasFailed: () => false,
+    getPlaybackIsPlaying: () => playing,
+    isCurrentNativePlaybackContext: (payload) => payload?.trackSeq === state.nativeTrackSeq,
+    matchesPendingSeekTarget: () => true,
+    recordDomainAffinitySuccess: createDomainAffinitySuccessRecorder(
+      async () => 'wifi-a',
+      (network, domain) => {
+        scores[network][domain] = (scores[network][domain] ?? 0) + 1;
+        failures[network][domain] = 0;
+      },
+    ),
+    settingStore: { domainAffinityEnabled: true },
+    listeningTimeManager: { tick() {} },
+    localListenHistory: { tick() {} },
+    playbackManager: { prepareGaplessNext() {} },
+    emitPlayerEvent() {},
+    engine: { updateMediaPlaybackState() {} },
+    buildMediaState: () => ({}),
+  };
+  const code = transformSync(
+    `
+    let lastEventTimeUpdate = 0, lastMediaSessionSync = 0;
+    const EVENT_TIMEUPDATE_MS = 1000, MEDIA_SESSION_SYNC_MS = 2000;
+    return { ${block} };
+  `,
+    { loader: 'ts' },
+  ).code;
+  const events = new Function(...Object.keys(mocks), code)(...Object.values(mocks));
+  const tick = async (time) => {
+    events.timeUpdate(time, { trackSeq: 10 });
+    await flushScoreTasks();
+  };
+
+  // 第 1 次播放成功加 1 分
+  await tick(1);
+  assert.equal(scores['wifi-a']['first.cdn.test'], 1);
+
+  // 暂停再恢复（相同 trackSeq 与 domainAffinityAttemptSeq）不得重复计分
+  playing = false;
+  await tick(2);
+  playing = true;
+  await tick(3);
+  assert.equal(scores['wifi-a']['first.cdn.test'], 1, '暂停恢复保持去重不刷分');
+
+  // 模拟中间该域名出现连续失败，随后同曲无缝换源切回同一 URL（trackSeq 仍为 10，attemptSeq 递增）
+  failures['wifi-a']['first.cdn.test'] = 2;
+  state.domainAffinityAttemptSeq = 2;
+  await tick(4);
+  assert.equal(scores['wifi-a']['first.cdn.test'], 2, '无缝换源切回同地址应计入新加载尝试');
+  assert.equal(failures['wifi-a']['first.cdn.test'], 0, '新加载尝试成功应清空连续失败标记');
+});

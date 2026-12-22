@@ -1,14 +1,18 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 
 const COMMAND_TIMEOUT_MS = 5_000;
 const IDENTITY_TIMEOUT_MS = 8_000;
 
 type CommandRunner = (file: string, args: readonly string[]) => Promise<string>;
+export type WindowsIdentityReader = () => Promise<NetworkIdentitySnapshot | null>;
 
 export interface NetworkIdentityDependencies {
   platform?: string;
   runCommand?: CommandRunner;
+  readWindowsIdentity?: WindowsIdentityReader;
   timeoutMs?: number;
 }
 
@@ -73,86 +77,58 @@ export const hashNetworkIdentity = (platform: string, value: unknown): string | 
     .digest('hex');
 };
 
-let windowsWorker: ChildProcessWithoutNullStreams | null = null;
-const windowsRequests: Array<{ resolve: (value: string) => void; reject: (error: Error) => void }> =
-  [];
-
-const stopWindowsWorker = (error: Error) => {
-  const worker = windowsWorker;
-  windowsWorker = null;
-  worker?.kill();
-  windowsRequests.splice(0).forEach((request) => request.reject(error));
+type NativeWindowsIdentityAddon = {
+  getWindowsNetworkIdentity?: () => Promise<NetworkIdentitySnapshot | null>;
 };
 
-process.once('exit', () => windowsWorker?.kill());
+let registeredWindowsIdentityReader: WindowsIdentityReader | null = null;
+let standaloneWindowsAddon: NativeWindowsIdentityAddon | null | undefined;
 
-/** 常驻空闲 pwsh 仅复用脚本与系统模块，不缓存网络结果，避免每首歌冷启动数秒。 */
-const runWindowsIdentityCommand = (): Promise<string> => {
-  if (!windowsWorker) {
-    const boundary = WINDOWS_NETWORK_IDENTITY_SCRIPT.lastIndexOf('\ntry {');
-    const initialization = WINDOWS_NETWORK_IDENTITY_SCRIPT.slice(0, boundary);
-    const query = WINDOWS_NETWORK_IDENTITY_SCRIPT.slice(boundary);
-    const script = `${initialization}
-while ($null -ne [Console]::ReadLine()) {
-  & { ${query} } | ForEach-Object { [Console]::WriteLine($_) }
-}`;
-    const worker = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      windowsHide: true,
-      stdio: 'pipe',
-    });
-    windowsWorker = worker;
-    let buffer = '';
-    worker.stdout.setEncoding('utf8');
-    worker.stdout.on('data', (chunk: string) => {
-      if (windowsWorker !== worker) return;
-      buffer += chunk;
-      if (buffer.length > 256 * 1024) {
-        stopWindowsWorker(new Error('网络识别响应过大'));
-        return;
+/** 由 Electron 主进程注册统一加载的原生模块读取器，避免本模块直接耦合 electron 包。 */
+export const registerWindowsNetworkIdentityReader = (
+  reader: WindowsIdentityReader | null,
+): void => {
+  registeredWindowsIdentityReader = reader;
+};
+
+const loadStandaloneWindowsAddon = (): NativeWindowsIdentityAddon | null => {
+  if (standaloneWindowsAddon !== undefined) return standaloneWindowsAddon;
+  standaloneWindowsAddon = null;
+  if (process.platform !== 'win32') return null;
+  const nodeRequire = createRequire(join(process.cwd(), 'package.json'));
+  const candidates = [
+    ...(typeof process.resourcesPath === 'string' && process.resourcesPath
+      ? [join(process.resourcesPath, 'native/echo-platform-adaptor.node')]
+      : []),
+    join(process.cwd(), 'native/echo-platform-adaptor/echo-platform-adaptor.node'),
+  ];
+  for (const candidatePath of candidates) {
+    try {
+      const loaded = nodeRequire(candidatePath) as NativeWindowsIdentityAddon;
+      if (typeof loaded?.getWindowsNetworkIdentity === 'function') {
+        standaloneWindowsAddon = loaded;
+        return standaloneWindowsAddon;
       }
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        if (line) windowsRequests.shift()?.resolve(line);
-      }
-    });
-    worker.stderr.resume();
-    const failed = () => {
-      if (windowsWorker === worker) stopWindowsWorker(new Error('网络识别进程已退出'));
-    };
-    worker.on('error', failed);
-    worker.on('exit', failed);
-    worker.stdin.on('error', failed);
-    // 空闲辅助进程不能阻止应用退出；查询本身的超时定时器保持在途请求存活。
-    worker.unref();
-    for (const stream of [worker.stdin, worker.stdout, worker.stderr]) {
-      (stream as unknown as { unref?: () => void }).unref?.();
+    } catch {
+      // 当前候选路径不存在或版本不匹配时继续尝试下一路径，全部失败后保守返回 null。
     }
   }
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(
-      () => stopWindowsWorker(new Error('网络识别超时')),
-      COMMAND_TIMEOUT_MS,
-    );
-    windowsRequests.push({
-      resolve: (value) => {
-        clearTimeout(timeout);
-        resolve(value);
-      },
-      reject: (error) => {
-        clearTimeout(timeout);
-        reject(error);
-      },
-    });
-    windowsWorker!.stdin.write('get\n');
-  });
+  return null;
+};
+
+/** Windows 仅走系统原生 IP Helper + NLM COM 接口，绝不启动脚本子进程。 */
+const readWindowsNativeIdentity: WindowsIdentityReader = async () => {
+  if (registeredWindowsIdentityReader) {
+    return registeredWindowsIdentityReader();
+  }
+  const addon = loadStandaloneWindowsAddon();
+  if (!addon?.getWindowsNetworkIdentity) return null;
+  return addon.getWindowsNetworkIdentity();
 };
 
 const runSystemCommand: CommandRunner = (file, args) => {
-  if (file === 'pwsh') return runWindowsIdentityCommand();
   return new Promise((resolve, reject) => {
-    // 不使用 shell；所有脚本固定，网卡名也只作为独立参数传递，不接收渲染进程输入。
+    // 不使用 shell；所有命令固定，网卡名也只作为独立参数传递，不接收渲染进程输入。
     execFile(
       file,
       [...args],
@@ -167,97 +143,6 @@ const runSystemCommand: CommandRunner = (file, args) => {
     );
   });
 };
-
-// 使用系统网络签名而非受 Location 权限影响的 netsh/WLAN 文本；任何查询失败都返回 null。
-// NLM 的网络 GUID 区分同一网卡连接的不同 Wi-Fi，且不因 DHCP 地址变化而改变。
-export const WINDOWS_NETWORK_IDENTITY_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-# GUID 不能通过 PowerShell 的 IDispatch 自动化返回，使用 .NET 类型化 COM 接口读取。
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-[ComImport, Guid("DCB00005-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
-interface EchoNetworkConnection {
-  [return: MarshalAs(UnmanagedType.Interface)] object GetNetwork();
-  bool IsConnectedToInternet { [return: MarshalAs(UnmanagedType.VariantBool)] get; }
-  bool IsConnected { [return: MarshalAs(UnmanagedType.VariantBool)] get; }
-  uint GetConnectivity();
-  Guid GetConnectionId();
-  Guid GetAdapterId();
-}
-[ComImport, Guid("DCB00002-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
-interface EchoNetwork {
-  [return: MarshalAs(UnmanagedType.BStr)] string GetName();
-  void SetName([MarshalAs(UnmanagedType.BStr)] string name);
-  [return: MarshalAs(UnmanagedType.BStr)] string GetDescription();
-  void SetDescription([MarshalAs(UnmanagedType.BStr)] string description);
-  Guid GetNetworkId();
-}
-public static class EchoNetworkIds {
-  public static string AdapterId(object connection) {
-    return ((EchoNetworkConnection)connection).GetAdapterId().ToString();
-  }
-  public static string NetworkId(object network) {
-    return ((EchoNetwork)network).GetNetworkId().ToString();
-  }
-}
-'@
-function Read-NetworkIdentity {
-  $routes = @(Get-NetRoute -PolicyStore ActiveStore | Where-Object {
-    $_.DestinationPrefix -eq '0.0.0.0/0' -or $_.DestinationPrefix -eq '::/0'
-  })
-  $candidates = @(
-    foreach ($route in $routes) {
-      $ip = Get-NetIPInterface -InterfaceIndex $route.InterfaceIndex -AddressFamily $route.AddressFamily
-      $adapter = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -IncludeHidden
-      if ($ip.ConnectionState -eq 'Connected' -and $adapter.Status -eq 'Up') {
-        [PSCustomObject]@{
-          Metric = [long]$route.RouteMetric + [long]$ip.InterfaceMetric
-          Adapter = $adapter
-        }
-      }
-    }
-  )
-  if ($candidates.Count -eq 0) { return $null }
-  $best = @($candidates | Sort-Object Metric)[0]
-  $interfaces = @($candidates | Where-Object { $_.Metric -eq $best.Metric } |
-    ForEach-Object { $_.Adapter.ifIndex } | Sort-Object -Unique)
-  if ($interfaces.Count -ne 1) { return $null }
-  $adapter = $best.Adapter
-  # 不把 VPN/虚拟网卡的默认路由错误归因到另一张物理网卡。
-  if (-not $adapter.HardwareInterface) { return $null }
-  $profiles = @(Get-NetConnectionProfile -InterfaceIndex $adapter.ifIndex)
-  if ($profiles.Count -ne 1) { return $null }
-  $adapterId = ([guid]$adapter.InterfaceGuid).ToString()
-  # NLM 没有可靠的 ProgID，使用系统固定 CLSID，避免 pwsh 创建 COM 实例失败。
-  $manager = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'DCB00C01-570F-4A9B-8D69-199FDBA5723B'))
-  $networks = @(
-    foreach ($connection in $manager.GetNetworkConnections()) {
-      if ([EchoNetworkIds]::AdapterId($connection) -eq $adapterId -and $connection.IsConnected) {
-        $network = $connection.GetNetwork()
-        if ($network.IsConnected -and $network.GetName() -ceq $profiles[0].Name) {
-          [EchoNetworkIds]::NetworkId($network)
-        }
-      }
-    }
-  ) | Sort-Object -Unique
-  if (@($networks).Count -ne 1) { return $null }
-  [PSCustomObject]@{
-    adapterId = $adapterId
-    networkKind = 'guid'
-    networkId = @($networks)[0]
-    connected = $true
-  }
-}
-try {
-  # 再读取一次签名，拒绝在路由或 Wi-Fi 切换过程中产生的混合快照。
-  $first = Read-NetworkIdentity | ConvertTo-Json -Compress
-  $second = Read-NetworkIdentity | ConvertTo-Json -Compress
-  if ($first -and $first -ceq $second) { $first } else { 'null' }
-} catch { 'null' }
-`;
 
 const safeCommand = async (
   run: CommandRunner,
@@ -412,23 +297,19 @@ const readMacIdentity = async (run: CommandRunner): Promise<NetworkIdentitySnaps
     : null;
 };
 
-/** 可注入系统命令用于测试；只合并正在执行的请求，结束后立即清除，不做时间缓存。 */
+/** 可注入原生读取器或系统命令用于测试；只合并正在执行的请求，结束后立即清除，不做时间缓存。 */
 export const createNetworkIdentityGetter = (
   dependencies: NetworkIdentityDependencies = {},
 ): (() => Promise<string | null>) => {
   const platform = dependencies.platform ?? process.platform;
   const run = dependencies.runCommand ?? runSystemCommand;
+  const readWindows = dependencies.readWindowsIdentity ?? readWindowsNativeIdentity;
   const timeoutMs = dependencies.timeoutMs ?? IDENTITY_TIMEOUT_MS;
   let inFlight: Promise<string | null> | null = null;
   const query = async (): Promise<string | null> => {
     if (platform === 'win32') {
-      const text = await run('pwsh', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        WINDOWS_NETWORK_IDENTITY_SCRIPT,
-      ]);
-      return hashNetworkIdentity(platform, JSON.parse(text.trim().replace(/^\uFEFF/, '')));
+      // Windows 原生模块内部已做连续双次快照比对，直接校验并哈希。
+      return hashNetworkIdentity(platform, await readWindows());
     }
     if (platform !== 'linux' && platform !== 'darwin') return null;
     const read = platform === 'linux' ? readLinuxIdentity : readMacIdentity;
