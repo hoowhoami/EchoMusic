@@ -119,9 +119,7 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
   const dividerIndex = content.indexOf('<div class="settings-divider"></div>', headingIndex);
   assert.ok(rowStart >= 0 && dividerIndex > headingIndex);
   const row = content.slice(rowStart, dividerIndex);
-  assert.match(row, /当前网络累计 CDN 成功播放分数/);
-  assert.match(row, /超过 20 分后优先使用高分域名/);
-  assert.match(row, /不同 Wi-Fi\s+单独统计/);
+  assert.match(row, /优先使用可用性高的域名/);
   assert.match(row, /仅对酷狗非云盘音乐生效/);
   assert.match(row, /开关只控制排序，关闭或分数不足时仍正常计分/);
   // 查看按钮与原开关包在同一个横向 flex 容器中
