@@ -72,10 +72,26 @@ const loadMain = ({ platform = 'darwin', arch = 'arm64', response = [release], e
       '../../shared/githubAccelerator': accelerator,
       '../networkIdentity': {
         getCurrentNetworkIdentity: async () => null,
+        getNetworkIdentityPermissionState: () => ({
+          status: 'not-required',
+          requiresPermission: false,
+          canRequest: false,
+          canOpenSettings: false,
+        }),
+        requestNetworkIdentityPermission: () => ({
+          status: 'not-required',
+          requiresPermission: false,
+          canRequest: false,
+          canOpenSettings: false,
+        }),
+        MAC_LOCATION_SETTINGS_URL:
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices',
         registerWindowsNetworkIdentityReader() {},
+        registerMacNetworkIdentityProvider() {},
       },
       '../native/platform': {
         getNativeNetworkIdentity: () => null,
+        getNativeMacNetworkIdentity: () => null,
       },
       '../networkPolicy': {
         networkFetch: async (url) => {

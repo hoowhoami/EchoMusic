@@ -269,3 +269,41 @@ export function getNativeNetworkIdentity(): NativeNetworkIdentity | null {
   }
   return networkIdentity ?? null;
 }
+
+export interface NativeMacNetworkIdentitySnapshot {
+  mac: string;
+  networkKind: 'ssid';
+  networkId: string;
+  connected: boolean;
+}
+
+export interface NativeMacNetworkIdentity {
+  /** 通过 SystemConfiguration + CoreWLAN 异步读取活动默认 Wi-Fi 出口的稳定快照。 */
+  getMacNetworkIdentity(): Promise<NativeMacNetworkIdentitySnapshot | null>;
+  /** 只读检查 CoreLocation 定位权限状态，不会触发系统授权弹窗。 */
+  getMacLocationPermissionStatus(): string;
+  /** 在主线程触发 CoreLocation 授权请求并将应用登记至「定位服务」列表。 */
+  requestMacLocationPermission(): string;
+}
+
+let macNetworkIdentity: NativeMacNetworkIdentity | null | undefined;
+/** macOS 原生网络身份识别与定位权限接口，旧版原生模块缺失时返回 null，不回退到子进程命令。 */
+export function getNativeMacNetworkIdentity(): NativeMacNetworkIdentity | null {
+  if (macNetworkIdentity !== undefined) return macNetworkIdentity;
+  macNetworkIdentity = null;
+  if (process.platform !== 'darwin') return null;
+  try {
+    const candidate = loadAddon();
+    if (
+      typeof candidate.getMacNetworkIdentity !== 'function' ||
+      typeof candidate.getMacLocationPermissionStatus !== 'function' ||
+      typeof candidate.requestMacLocationPermission !== 'function'
+    ) {
+      throw new Error('Rebuild echo-platform-adaptor for macOS native network identity');
+    }
+    macNetworkIdentity = candidate as NativeMacNetworkIdentity;
+  } catch (error) {
+    log.warn('[NativePlatform] macOS native network identity unavailable:', error);
+  }
+  return macNetworkIdentity ?? null;
+}

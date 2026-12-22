@@ -2,18 +2,79 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import type {
+  NetworkIdentityPermissionState,
+  NetworkIdentityPermissionStatus,
+} from '../shared/domainAffinity';
+
+const KNOWN_PERMISSION_STATUSES = new Set<NetworkIdentityPermissionStatus>([
+  'not-required',
+  'authorized',
+  'not-determined',
+  'denied',
+  'restricted',
+  'disabled',
+  'unavailable',
+]);
+
+const normalizeNetworkIdentityPermissionStatus = (
+  value: unknown,
+): NetworkIdentityPermissionStatus =>
+  typeof value === 'string' &&
+  KNOWN_PERMISSION_STATUSES.has(value as NetworkIdentityPermissionStatus)
+    ? (value as NetworkIdentityPermissionStatus)
+    : 'unavailable';
+
+const buildNetworkIdentityPermissionState = (
+  status: NetworkIdentityPermissionStatus,
+): NetworkIdentityPermissionState => {
+  if (status === 'not-required' || status === 'authorized') {
+    return { status, requiresPermission: false, canRequest: false, canOpenSettings: false };
+  }
+  if (status === 'not-determined') {
+    return { status, requiresPermission: true, canRequest: true, canOpenSettings: true };
+  }
+  if (status === 'denied' || status === 'disabled' || status === 'restricted') {
+    return { status, requiresPermission: true, canRequest: false, canOpenSettings: true };
+  }
+  return {
+    status: 'unavailable',
+    requiresPermission: true,
+    canRequest: false,
+    canOpenSettings: false,
+  };
+};
 
 const COMMAND_TIMEOUT_MS = 5_000;
 const IDENTITY_TIMEOUT_MS = 8_000;
 
+/** macOS「系统设置 → 隐私与安全性 → 定位服务」直达 URL。 */
+export const MAC_LOCATION_SETTINGS_URL =
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices';
+
 type CommandRunner = (file: string, args: readonly string[]) => Promise<string>;
 export type WindowsIdentityReader = () => Promise<NetworkIdentitySnapshot | null>;
+export type MacIdentityReader = () => Promise<NetworkIdentitySnapshot | null>;
+
+export interface MacNetworkIdentityProvider {
+  getIdentity: MacIdentityReader;
+  getPermissionStatus: () => string;
+  requestPermission: () => string;
+}
 
 export interface NetworkIdentityDependencies {
   platform?: string;
   runCommand?: CommandRunner;
   readWindowsIdentity?: WindowsIdentityReader;
+  readMacIdentity?: MacIdentityReader;
   timeoutMs?: number;
+}
+
+export interface NetworkIdentityPermissionDependencies {
+  platform?: string;
+  getMacPermissionStatus?: () => string;
+  requestMacPermission?: () => string;
+  openSettingsUrl?: (url: string) => Promise<void>;
 }
 
 export interface NetworkIdentitySnapshot {
@@ -77,24 +138,35 @@ export const hashNetworkIdentity = (platform: string, value: unknown): string | 
     .digest('hex');
 };
 
-type NativeWindowsIdentityAddon = {
+type NativePlatformIdentityAddon = {
   getWindowsNetworkIdentity?: () => Promise<NetworkIdentitySnapshot | null>;
+  getMacNetworkIdentity?: () => Promise<NetworkIdentitySnapshot | null>;
+  getMacLocationPermissionStatus?: () => string;
+  requestMacLocationPermission?: () => string;
 };
 
 let registeredWindowsIdentityReader: WindowsIdentityReader | null = null;
-let standaloneWindowsAddon: NativeWindowsIdentityAddon | null | undefined;
+let registeredMacIdentityProvider: MacNetworkIdentityProvider | null = null;
+let standalonePlatformAddon: NativePlatformIdentityAddon | null | undefined;
 
-/** 由 Electron 主进程注册统一加载的原生模块读取器，避免本模块直接耦合 electron 包。 */
+/** 由 Electron 主进程注册统一加载的 Windows 原生读取器，避免本模块直接耦合 electron 包。 */
 export const registerWindowsNetworkIdentityReader = (
   reader: WindowsIdentityReader | null,
 ): void => {
   registeredWindowsIdentityReader = reader;
 };
 
-const loadStandaloneWindowsAddon = (): NativeWindowsIdentityAddon | null => {
-  if (standaloneWindowsAddon !== undefined) return standaloneWindowsAddon;
-  standaloneWindowsAddon = null;
-  if (process.platform !== 'win32') return null;
+/** 由 Electron 主进程注册统一加载的 macOS 原生读取器与定位权限接口。 */
+export const registerMacNetworkIdentityProvider = (
+  provider: MacNetworkIdentityProvider | null,
+): void => {
+  registeredMacIdentityProvider = provider;
+};
+
+const loadStandalonePlatformAddon = (): NativePlatformIdentityAddon | null => {
+  if (standalonePlatformAddon !== undefined) return standalonePlatformAddon;
+  standalonePlatformAddon = null;
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return null;
   const nodeRequire = createRequire(join(process.cwd(), 'package.json'));
   const candidates = [
     ...(typeof process.resourcesPath === 'string' && process.resourcesPath
@@ -104,10 +176,10 @@ const loadStandaloneWindowsAddon = (): NativeWindowsIdentityAddon | null => {
   ];
   for (const candidatePath of candidates) {
     try {
-      const loaded = nodeRequire(candidatePath) as NativeWindowsIdentityAddon;
-      if (typeof loaded?.getWindowsNetworkIdentity === 'function') {
-        standaloneWindowsAddon = loaded;
-        return standaloneWindowsAddon;
+      const loaded = nodeRequire(candidatePath) as NativePlatformIdentityAddon;
+      if (loaded && typeof loaded === 'object') {
+        standalonePlatformAddon = loaded;
+        return standalonePlatformAddon;
       }
     } catch {
       // 当前候选路径不存在或版本不匹配时继续尝试下一路径，全部失败后保守返回 null。
@@ -121,9 +193,37 @@ const readWindowsNativeIdentity: WindowsIdentityReader = async () => {
   if (registeredWindowsIdentityReader) {
     return registeredWindowsIdentityReader();
   }
-  const addon = loadStandaloneWindowsAddon();
-  if (!addon?.getWindowsNetworkIdentity) return null;
+  const addon = loadStandalonePlatformAddon();
+  if (typeof addon?.getWindowsNetworkIdentity !== 'function') return null;
   return addon.getWindowsNetworkIdentity();
+};
+
+/** macOS 仅走系统原生 SystemConfiguration + CoreWLAN + CoreLocation 接口，绝不拉起子进程。 */
+const readMacNativeIdentity: MacIdentityReader = async () => {
+  if (registeredMacIdentityProvider) {
+    return registeredMacIdentityProvider.getIdentity();
+  }
+  const addon = loadStandalonePlatformAddon();
+  if (typeof addon?.getMacNetworkIdentity !== 'function') return null;
+  return addon.getMacNetworkIdentity();
+};
+
+const readMacNativePermissionStatus = (): string => {
+  if (registeredMacIdentityProvider) {
+    return registeredMacIdentityProvider.getPermissionStatus();
+  }
+  const addon = loadStandalonePlatformAddon();
+  if (typeof addon?.getMacLocationPermissionStatus !== 'function') return 'unavailable';
+  return addon.getMacLocationPermissionStatus();
+};
+
+const requestMacNativePermission = (): string => {
+  if (registeredMacIdentityProvider) {
+    return registeredMacIdentityProvider.requestPermission();
+  }
+  const addon = loadStandalonePlatformAddon();
+  if (typeof addon?.requestMacLocationPermission !== 'function') return 'unavailable';
+  return addon.requestMacLocationPermission();
 };
 
 const runSystemCommand: CommandRunner = (file, args) => {
@@ -264,38 +364,61 @@ const readLinuxIdentity = async (run: CommandRunner): Promise<NetworkIdentitySna
     : null;
 };
 
-/** macOS 的 route get 直接查询内核出口，不能用列表里第一张 Wi-Fi 网卡替代实际默认接口。 */
-export const parseMacDefaultInterface = (text: string | null): string | null => {
-  if (!text || !/^\s*flags: <[^>]*\bUP\b[^>]*>/m.test(text)) return null;
-  return /^\s*interface: ([\w.:-]+)\s*$/m.exec(text)?.[1] || null;
+/** 平台网络识别权限检查、请求与系统设置跳转控制器；仅 macOS 需要定位权限。 */
+export const createNetworkIdentityPermissionController = (
+  dependencies: NetworkIdentityPermissionDependencies = {},
+) => {
+  const platform = dependencies.platform ?? process.platform;
+  const readStatus = dependencies.getMacPermissionStatus ?? readMacNativePermissionStatus;
+  const requestStatus = dependencies.requestMacPermission ?? requestMacNativePermission;
+  const openSettingsUrl = dependencies.openSettingsUrl;
+
+  const toState = (raw: unknown): NetworkIdentityPermissionState => {
+    const normalized: NetworkIdentityPermissionStatus =
+      normalizeNetworkIdentityPermissionStatus(raw);
+    return buildNetworkIdentityPermissionState(normalized);
+  };
+
+  return {
+    getPermissionState(): NetworkIdentityPermissionState {
+      if (platform !== 'darwin') {
+        return buildNetworkIdentityPermissionState('not-required');
+      }
+      try {
+        return toState(readStatus());
+      } catch {
+        return buildNetworkIdentityPermissionState('unavailable');
+      }
+    },
+    requestPermission(): NetworkIdentityPermissionState {
+      if (platform !== 'darwin') {
+        return buildNetworkIdentityPermissionState('not-required');
+      }
+      try {
+        return toState(requestStatus());
+      } catch {
+        return buildNetworkIdentityPermissionState('unavailable');
+      }
+    },
+    async openPermissionSettings(): Promise<boolean> {
+      if (platform !== 'darwin' || !openSettingsUrl) return false;
+      try {
+        await openSettingsUrl(MAC_LOCATION_SETTINGS_URL);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
 };
 
-const readMacIdentity = async (run: CommandRunner): Promise<NetworkIdentitySnapshot | null> => {
-  const [v4, v6, hardware] = await Promise.all([
-    safeCommand(run, '/sbin/route', ['-n', 'get', 'default']),
-    safeCommand(run, '/sbin/route', ['-n', 'get', '-inet6', 'default']),
-    safeCommand(run, '/usr/sbin/networksetup', ['-listallhardwareports']),
-  ]);
-  const interfaces = new Set(
-    [parseMacDefaultInterface(v4), parseMacDefaultInterface(v6)].filter(Boolean),
-  );
-  // 两个地址族出口不同时，macOS 的输出不能可靠比较综合 metric，宁可不识别。
-  if (interfaces.size !== 1 || hardware === null) return null;
-  const iface = [...interfaces][0]!;
-  const port = hardware.split(/\r?\n\s*\r?\n/).find((block) => {
-    return (
-      /^Hardware Port: (?:Wi-Fi|AirPort)\s*$/m.test(block) &&
-      /^Device: ([\w.:-]+)\s*$/m.exec(block)?.[1] === iface
-    );
-  });
-  const mac = normalizeMac(port && /^Ethernet Address: ([\da-f:]+)\s*$/im.exec(port)?.[1]);
-  if (!mac) return null;
-  const wifi = await safeCommand(run, '/usr/sbin/networksetup', ['-getairportnetwork', iface]);
-  const ssid = wifi && /^Current Wi-Fi Network: (.*)$/m.exec(wifi)?.[1];
-  return usableNetworkName(ssid)
-    ? { mac, networkKind: 'ssid', networkId: ssid, connected: true }
-    : null;
-};
+const defaultPermissionController = createNetworkIdentityPermissionController();
+
+export const getNetworkIdentityPermissionState = (): NetworkIdentityPermissionState =>
+  defaultPermissionController.getPermissionState();
+
+export const requestNetworkIdentityPermission = (): NetworkIdentityPermissionState =>
+  defaultPermissionController.requestPermission();
 
 /** 可注入原生读取器或系统命令用于测试；只合并正在执行的请求，结束后立即清除，不做时间缓存。 */
 export const createNetworkIdentityGetter = (
@@ -304,6 +427,7 @@ export const createNetworkIdentityGetter = (
   const platform = dependencies.platform ?? process.platform;
   const run = dependencies.runCommand ?? runSystemCommand;
   const readWindows = dependencies.readWindowsIdentity ?? readWindowsNativeIdentity;
+  const readMac = dependencies.readMacIdentity ?? readMacNativeIdentity;
   const timeoutMs = dependencies.timeoutMs ?? IDENTITY_TIMEOUT_MS;
   let inFlight: Promise<string | null> | null = null;
   const query = async (): Promise<string | null> => {
@@ -311,12 +435,15 @@ export const createNetworkIdentityGetter = (
       // Windows 原生模块内部已做连续双次快照比对，直接校验并哈希。
       return hashNetworkIdentity(platform, await readWindows());
     }
-    if (platform !== 'linux' && platform !== 'darwin') return null;
-    const read = platform === 'linux' ? readLinuxIdentity : readMacIdentity;
+    if (platform === 'darwin') {
+      // macOS 原生模块内部已做定位权限校验与连续双次快照比对，绝不拉起子进程。
+      return hashNetworkIdentity(platform, await readMac());
+    }
+    if (platform !== 'linux') return null;
     // 多条系统命令之间可能切换 Wi-Fi；稳定的连续快照才可用于网络计分。
-    const first = hashNetworkIdentity(platform, await read(run));
+    const first = hashNetworkIdentity(platform, await readLinuxIdentity(run));
     if (!first) return null;
-    const second = hashNetworkIdentity(platform, await read(run));
+    const second = hashNetworkIdentity(platform, await readLinuxIdentity(run));
     return first === second ? first : null;
   };
   return () => {

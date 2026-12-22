@@ -66,6 +66,7 @@ import type {
 } from '../shared/audioSpectrum';
 import type { LogSettings } from '../shared/logging';
 import type { NetworkSettingsState, NetworkSettingsUpdateRequest } from '../shared/network';
+import type { NetworkIdentityPermissionState } from '../shared/domainAffinity';
 import type {
   PluginBackupCreateResult,
   PluginBackupInspectResult,
@@ -497,6 +498,9 @@ export interface IElectronAPI {
   };
   network?: {
     getIdentity: () => Promise<string | null>;
+    getIdentityPermission?: () => Promise<NetworkIdentityPermissionState>;
+    requestIdentityPermission?: () => Promise<NetworkIdentityPermissionState>;
+    openIdentityPermissionSettings?: () => Promise<boolean>;
     get: () => Promise<NetworkSettingsState>;
     update: (request: NetworkSettingsUpdateRequest) => Promise<NetworkSettingsState>;
   };

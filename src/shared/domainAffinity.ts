@@ -1,3 +1,60 @@
+export type NetworkIdentityPermissionStatus =
+  | 'not-required'
+  | 'authorized'
+  | 'not-determined'
+  | 'denied'
+  | 'restricted'
+  | 'disabled'
+  | 'unavailable';
+
+export interface NetworkIdentityPermissionState {
+  status: NetworkIdentityPermissionStatus;
+  /** 是否需要先完成系统权限授权，才能在当前平台正常识别 Wi-Fi。 */
+  requiresPermission: boolean;
+  /** 是否可通过原生系统弹窗主动请求权限（如 macOS 尚未决定时）。 */
+  canRequest: boolean;
+  /** 是否支持直接打开系统隐私设置页引导用户手动开启。 */
+  canOpenSettings: boolean;
+}
+
+const KNOWN_PERMISSION_STATUSES = new Set<NetworkIdentityPermissionStatus>([
+  'not-required',
+  'authorized',
+  'not-determined',
+  'denied',
+  'restricted',
+  'disabled',
+  'unavailable',
+]);
+
+export const normalizeNetworkIdentityPermissionStatus = (
+  value: unknown,
+): NetworkIdentityPermissionStatus =>
+  typeof value === 'string' &&
+  KNOWN_PERMISSION_STATUSES.has(value as NetworkIdentityPermissionStatus)
+    ? (value as NetworkIdentityPermissionStatus)
+    : 'unavailable';
+
+export const buildNetworkIdentityPermissionState = (
+  status: NetworkIdentityPermissionStatus,
+): NetworkIdentityPermissionState => {
+  if (status === 'not-required' || status === 'authorized') {
+    return { status, requiresPermission: false, canRequest: false, canOpenSettings: false };
+  }
+  if (status === 'not-determined') {
+    return { status, requiresPermission: true, canRequest: true, canOpenSettings: true };
+  }
+  if (status === 'denied' || status === 'disabled' || status === 'restricted') {
+    return { status, requiresPermission: true, canRequest: false, canOpenSettings: true };
+  }
+  return {
+    status: 'unavailable',
+    requiresPermission: true,
+    canRequest: false,
+    canOpenSettings: false,
+  };
+};
+
 export interface DomainAffinityContext {
   /** 取址时确认的网络身份；若起播预算内尚未返回则先置 null，由在途查询异步补全。 */
   networkKey: string | null;

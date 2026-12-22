@@ -57,9 +57,13 @@ import { setMainAppSetting } from '../storage/settings';
 import { getNetworkSettingsState, updateNetworkSettings } from '../networkSettings';
 import {
   getCurrentNetworkIdentity,
+  getNetworkIdentityPermissionState,
+  MAC_LOCATION_SETTINGS_URL,
+  registerMacNetworkIdentityProvider,
   registerWindowsNetworkIdentityReader,
+  requestNetworkIdentityPermission,
 } from '../networkIdentity';
-import { getNativeNetworkIdentity } from '../native/platform';
+import { getNativeMacNetworkIdentity, getNativeNetworkIdentity } from '../native/platform';
 import {
   COMMUNITY_AUDIO_SESSION_PARTITION,
   attachProxyLoginHandler,
@@ -1395,7 +1399,31 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
   registerWindowsNetworkIdentityReader(
     () => getNativeNetworkIdentity()?.getWindowsNetworkIdentity() ?? Promise.resolve(null),
   );
+  registerMacNetworkIdentityProvider({
+    getIdentity: () =>
+      getNativeMacNetworkIdentity()?.getMacNetworkIdentity() ?? Promise.resolve(null),
+    getPermissionStatus: () =>
+      getNativeMacNetworkIdentity()?.getMacLocationPermissionStatus() ?? 'unavailable',
+    requestPermission: () =>
+      getNativeMacNetworkIdentity()?.requestMacLocationPermission() ?? 'unavailable',
+  });
   ipcRegistry.registerHandler('network:get-identity', () => getCurrentNetworkIdentity());
+  ipcRegistry.registerHandler('network:get-identity-permission', () =>
+    getNetworkIdentityPermissionState(),
+  );
+  ipcRegistry.registerHandler('network:request-identity-permission', () =>
+    requestNetworkIdentityPermission(),
+  );
+  ipcRegistry.registerHandler('network:open-identity-permission-settings', async () => {
+    if (process.platform !== 'darwin') return false;
+    try {
+      await shell.openExternal(MAC_LOCATION_SETTINGS_URL);
+      return true;
+    } catch (error) {
+      log.warn('[Network] Failed to open macOS location settings:', error);
+      return false;
+    }
+  });
   ipcRegistry.registerHandler('network:get-settings', () => getNetworkSettingsState());
 
   ipcRegistry.registerHandler(

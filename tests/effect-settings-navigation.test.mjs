@@ -134,10 +134,10 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
   assert.match(viewButton, /@click="openDomainAffinityScores"/);
   assert.match(
     row,
-    /<Switch v-model="settingStore\.domainAffinityEnabled" aria-label="域名亲和性" \/>/,
+    /<Switch\s+:model-value="settingStore\.domainAffinityEnabled"\s+:disabled="domainAffinityPermissionChecking"\s+aria-label="域名亲和性"\s+@update:model-value="handleDomainAffinityToggle"\s*\/>/,
   );
   assert.ok(
-    row.indexOf(viewButton) < row.indexOf('<Switch v-model="settingStore.domainAffinityEnabled"'),
+    row.indexOf(viewButton) < row.indexOf(':model-value="settingStore.domainAffinityEnabled"'),
     '查看按钮应与开关并排且位于开关前',
   );
   // 打开分数弹窗不应触发数据重置
@@ -152,10 +152,18 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
     descriptor.scriptSetup.content,
     /defineAsyncComponent\(\s*\(\)\s*=>\s*import\('\.\/DomainAffinityScoresDialog\.vue'\)/,
   );
+  assert.match(
+    descriptor.scriptSetup.content,
+    /defineAsyncComponent\(\s*\(\)\s*=>\s*import\('\.\/DomainAffinityPermissionDialog\.vue'\)/,
+  );
   assert.match(descriptor.scriptSetup.content, /const showDomainAffinityScores = ref\(false\)/);
   assert.match(
     content,
     /<DomainAffinityScoresDialog\s+v-if="showDomainAffinityScores"\s+v-model:open="showDomainAffinityScores"\s*\/>/,
+  );
+  assert.match(
+    content,
+    /<DomainAffinityPermissionDialog[\s\S]*?v-if="showDomainAffinityPermission"[\s\S]*?@granted="handleDomainAffinityPermissionGranted"/,
   );
 
   // 单独编译真实设置项，验证按钮与开关绑定，不运行播放器或网络依赖。
@@ -191,10 +199,19 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
   };
   const settingStore = vue.reactive({ domainAffinityEnabled: true, mvAudioFallbackEnabled: false });
   let openCalls = 0;
+  let guideCalls = 0;
   const context = {
     settingStore,
+    domainAffinityPermissionChecking: false,
+    showMacDomainAffinityPermissionWarning: false,
     openDomainAffinityScores: () => {
       openCalls++;
+    },
+    openDomainAffinityPermissionGuide: () => {
+      guideCalls++;
+    },
+    handleDomainAffinityToggle: (enabled) => {
+      settingStore.domainAffinityEnabled = enabled;
     },
   };
   const renderRow = () => module.exports.render(context, []);
@@ -211,15 +228,24 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
 
   const switchNode = findSwitch();
   assert.ok(switchNode, '应能递归找到嵌套在 flex 容器中的开关');
-  assert.equal(switchNode.props.modelValue, true);
+  const readSwitchValue = (node) => node.props.modelValue ?? node.props['model-value'];
+  assert.equal(readSwitchValue(switchNode), true);
   switchNode.props['onUpdate:modelValue'](false);
   assert.equal(settingStore.domainAffinityEnabled, false);
-  assert.equal(findSwitch().props.modelValue, false);
+  assert.equal(readSwitchValue(findSwitch()), false);
   switchNode.props['onUpdate:modelValue'](true);
   assert.equal(settingStore.domainAffinityEnabled, true);
   assert.equal(settingStore.mvAudioFallbackEnabled, false);
 
+  // macOS 已开启但权限缺失时显示权限提示及快捷引导按钮
+  context.showMacDomainAffinityPermissionWarning = true;
+  const guideButton = findAll(renderRow(), (node) => node.type === 'button')[0];
+  assert.ok(guideButton, 'macOS 权限缺失时应展示查看开启指引按钮');
+  guideButton.props.onClick();
+  assert.equal(guideCalls, 1);
+
   // 开关关闭时查看按钮仍可独立打开分数弹窗
+  context.showMacDomainAffinityPermissionWarning = false;
   settingStore.domainAffinityEnabled = false;
   const buttonNode = findViewButton();
   assert.ok(buttonNode, '开关关闭时也应提供查看分数按钮');
@@ -229,6 +255,117 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
   assert.equal(openCalls, 1, '点击查看按钮应打开弹窗且不应重置分数');
   assert.equal(settingStore.domainAffinityEnabled, false, '查看分数不应改变开关状态');
   assert.equal(settingStore.mvAudioFallbackEnabled, false);
+});
+
+test('macOS 开启域名亲和性时先检查定位权限，未授权弹出引导，授权后自动开启开关', async () => {
+  const source = readFileSync(
+    new URL(
+      '../src/renderer/views/settings/components/PlaybackSettingsSection.vue',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const { descriptor } = parse(source);
+  const script = descriptor.scriptSetup.content;
+  const toggleStart = script.indexOf('const handleDomainAffinityToggle =');
+  const toggleEnd = script.indexOf('onMounted(', toggleStart);
+  const toggleCode = transformSync(script.slice(toggleStart, toggleEnd), { loader: 'ts' }).code;
+
+  let permissionState = {
+    status: 'not-determined',
+    requiresPermission: true,
+    canRequest: true,
+    canOpenSettings: true,
+  };
+  let permissionChecks = 0;
+  const createHarness = (platform) => {
+    const settingStore = vue.reactive({ domainAffinityEnabled: false });
+    const showDomainAffinityPermission = vue.ref(false);
+    const domainAffinityPermissionChecking = vue.ref(false);
+    const domainAffinityPermissionState = vue.ref(null);
+    const isMacPlatform = vue.computed(() => platform === 'darwin');
+    const win = {
+      electron: {
+        platform,
+        network: {
+          getIdentityPermission: async () => {
+            permissionChecks++;
+            return permissionState;
+          },
+        },
+      },
+    };
+    const handleDomainAffinityToggle = new Function(
+      'settingStore',
+      'isMacPlatform',
+      'domainAffinityPermissionChecking',
+      'domainAffinityPermissionState',
+      'showDomainAffinityPermission',
+      'window',
+      `${toggleCode}; return handleDomainAffinityToggle;`,
+    )(
+      settingStore,
+      isMacPlatform,
+      domainAffinityPermissionChecking,
+      domainAffinityPermissionState,
+      showDomainAffinityPermission,
+      win,
+    );
+    return {
+      settingStore,
+      showDomainAffinityPermission,
+      domainAffinityPermissionState,
+      handleDomainAffinityToggle,
+    };
+  };
+
+  // 非 macOS 直接开启，不查权限
+  const winHarness = createHarness('win32');
+  await winHarness.handleDomainAffinityToggle(true);
+  assert.equal(winHarness.settingStore.domainAffinityEnabled, true);
+  assert.equal(winHarness.showDomainAffinityPermission.value, false);
+  assert.equal(permissionChecks, 0);
+
+  // macOS 未授权时保持关闭并打开引导弹窗
+  const macHarness = createHarness('darwin');
+  await macHarness.handleDomainAffinityToggle(true);
+  assert.equal(permissionChecks, 1);
+  assert.equal(macHarness.settingStore.domainAffinityEnabled, false, '未授权时不得开启假开关');
+  assert.equal(macHarness.showDomainAffinityPermission.value, true, '未授权时弹出引导弹窗');
+  assert.equal(macHarness.domainAffinityPermissionState.value.status, 'not-determined');
+
+  // macOS 授权后开启直接生效
+  permissionState = {
+    status: 'authorized',
+    requiresPermission: false,
+    canRequest: false,
+    canOpenSettings: false,
+  };
+  macHarness.showDomainAffinityPermission.value = false;
+  await macHarness.handleDomainAffinityToggle(true);
+  assert.equal(macHarness.settingStore.domainAffinityEnabled, true);
+  assert.equal(macHarness.showDomainAffinityPermission.value, false);
+
+  // 关闭开关直接生效，不再检查权限
+  const checksBeforeDisable = permissionChecks;
+  await macHarness.handleDomainAffinityToggle(false);
+  assert.equal(macHarness.settingStore.domainAffinityEnabled, false);
+  assert.equal(permissionChecks, checksBeforeDisable);
+
+  // 引导弹窗包含核心交互按钮与说明文案
+  const dialogSource = readFileSync(
+    new URL(
+      '../src/renderer/views/settings/components/DomainAffinityPermissionDialog.vue',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  assert.match(dialogSource, /请求定位权限/);
+  assert.match(dialogSource, /打开系统设置/);
+  assert.match(dialogSource, /我已开启，重新检查/);
+  assert.match(dialogSource, /不会收集或上传您的地理位置/);
+  assert.match(dialogSource, /requestIdentityPermission/);
+  assert.match(dialogSource, /openIdentityPermissionSettings/);
 });
 
 test('provider presets stay selectable after playback format is known', () => {

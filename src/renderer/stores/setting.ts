@@ -88,6 +88,10 @@ export const DEFAULT_SHORTCUT_LABELS: Record<string, string> = resolveDefaultSho
   typeof window !== 'undefined' ? window.electron?.platform : undefined,
 );
 
+/** 按平台解析域名亲和性默认开关：macOS 读取 Wi-Fi 需定位权限，默认关闭；其余平台默认开启。 */
+export const resolveDefaultDomainAffinityEnabled = (platform?: string | null): boolean =>
+  platform !== 'darwin';
+
 export const DEFAULT_GLOBAL_SHORTCUT_LABELS: Record<string, string> = {
   togglePlayback: '⌘⇧Space',
   previousTrack: '⌘⇧←',
@@ -230,7 +234,9 @@ export const useSettingStore = defineStore('setting', {
     lyricSnapToLyric: true,
     autoNext: false,
     mvAudioFallbackEnabled: false,
-    domainAffinityEnabled: true,
+    domainAffinityEnabled: resolveDefaultDomainAffinityEnabled(
+      typeof window !== 'undefined' ? window.electron?.platform : undefined,
+    ),
     autoNextDelaySeconds: 3,
     autoNextMaxAttempts: 10,
     preventSleep: true,

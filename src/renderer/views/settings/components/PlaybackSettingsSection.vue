@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import { usePlayerStore } from '@/stores/player';
 import { clampPreferredAudioQuality, isViperAudioQuality } from '@/utils/song';
 import type { AudioQualityValue } from '@/types';
+import type { NetworkIdentityPermissionState } from '../../../../shared/domainAffinity';
 import Switch from '@/components/ui/Switch.vue';
 import Button from '@/components/ui/Button.vue';
 import Slider from '@/components/ui/Slider.vue';
@@ -28,10 +29,77 @@ const playerStore = usePlayerStore();
 const DomainAffinityScoresDialog = defineAsyncComponent(
   () => import('./DomainAffinityScoresDialog.vue'),
 );
+const DomainAffinityPermissionDialog = defineAsyncComponent(
+  () => import('./DomainAffinityPermissionDialog.vue'),
+);
 const showDomainAffinityScores = ref(false);
+const showDomainAffinityPermission = ref(false);
+const domainAffinityPermissionChecking = ref(false);
+const domainAffinityPermissionState = ref<NetworkIdentityPermissionState | null>(null);
+const isMacPlatform = computed(
+  () => typeof window !== 'undefined' && window.electron?.platform === 'darwin',
+);
+const showMacDomainAffinityPermissionWarning = computed(
+  () =>
+    isMacPlatform.value &&
+    settingStore.domainAffinityEnabled &&
+    Boolean(domainAffinityPermissionState.value?.requiresPermission),
+);
 const openDomainAffinityScores = () => {
   showDomainAffinityScores.value = true;
 };
+const openDomainAffinityPermissionGuide = () => {
+  showDomainAffinityPermission.value = true;
+};
+const handleDomainAffinityPermissionGranted = (state: NetworkIdentityPermissionState) => {
+  domainAffinityPermissionState.value = state;
+  settingStore.domainAffinityEnabled = true;
+};
+const handleDomainAffinityToggle = async (enabled: boolean) => {
+  if (!enabled) {
+    settingStore.domainAffinityEnabled = false;
+    return;
+  }
+  const checkPermission =
+    typeof window !== 'undefined' ? window.electron?.network?.getIdentityPermission : undefined;
+  if (!isMacPlatform.value || !checkPermission) {
+    settingStore.domainAffinityEnabled = true;
+    return;
+  }
+  if (domainAffinityPermissionChecking.value) return;
+  domainAffinityPermissionChecking.value = true;
+  try {
+    const state = await checkPermission();
+    domainAffinityPermissionState.value = state;
+    if (!state.requiresPermission) {
+      settingStore.domainAffinityEnabled = true;
+    } else {
+      settingStore.domainAffinityEnabled = false;
+      showDomainAffinityPermission.value = true;
+    }
+  } catch {
+    settingStore.domainAffinityEnabled = false;
+    domainAffinityPermissionState.value = {
+      status: 'unavailable',
+      requiresPermission: true,
+      canRequest: false,
+      canOpenSettings: false,
+    };
+    showDomainAffinityPermission.value = true;
+  } finally {
+    domainAffinityPermissionChecking.value = false;
+  }
+};
+onMounted(() => {
+  if (!isMacPlatform.value || !settingStore.domainAffinityEnabled) return;
+  const checkPermission = window.electron?.network?.getIdentityPermission;
+  if (!checkPermission) return;
+  void checkPermission()
+    .then((state) => {
+      domainAffinityPermissionState.value = state;
+    })
+    .catch(() => undefined);
+});
 
 const playbackQueueModeOptions = [
   { label: '当前歌曲所在列表', value: 'context' },
@@ -356,6 +424,20 @@ const volumeNormalizationStatus = computed(() => {
           单独统计，仅对酷狗非云盘音乐生效。首次连续失败只记录，后续每次失败扣 1 分，最低 0
           分；成功后重置失败标记。开关只控制排序，关闭或分数不足时仍正常计分
         </p>
+        <p
+          v-if="showMacDomainAffinityPermissionWarning"
+          class="text-xs text-primary-text"
+          role="status"
+        >
+          当前未获得 macOS 定位服务权限，暂无法识别 Wi-Fi。
+          <button
+            type="button"
+            class="underline underline-offset-2 hover:opacity-80"
+            @click="openDomainAffinityPermissionGuide"
+          >
+            查看开启指引
+          </button>
+        </p>
       </div>
       <div class="flex shrink-0 items-center gap-3">
         <Button
@@ -367,7 +449,12 @@ const volumeNormalizationStatus = computed(() => {
         >
           查看分数
         </Button>
-        <Switch v-model="settingStore.domainAffinityEnabled" aria-label="域名亲和性" />
+        <Switch
+          :model-value="settingStore.domainAffinityEnabled"
+          :disabled="domainAffinityPermissionChecking"
+          aria-label="域名亲和性"
+          @update:model-value="handleDomainAffinityToggle"
+        />
       </div>
     </div>
     <div class="settings-divider"></div>
@@ -443,6 +530,12 @@ const volumeNormalizationStatus = computed(() => {
     <DomainAffinityScoresDialog
       v-if="showDomainAffinityScores"
       v-model:open="showDomainAffinityScores"
+    />
+    <DomainAffinityPermissionDialog
+      v-if="showDomainAffinityPermission"
+      v-model:open="showDomainAffinityPermission"
+      v-model:permission-state="domainAffinityPermissionState"
+      @granted="handleDomainAffinityPermissionGranted"
     />
   </SettingsSectionShell>
 </template>

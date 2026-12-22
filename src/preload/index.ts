@@ -65,6 +65,7 @@ import type {
 } from '../shared/audioSpectrum';
 import type { LogSettings } from '../shared/logging';
 import type { NetworkSettingsState, NetworkSettingsUpdateRequest } from '../shared/network';
+import type { NetworkIdentityPermissionState } from '../shared/domainAffinity';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
 import type {
   TouchpadFrame,
@@ -912,6 +913,16 @@ contextBridge.exposeInMainWorld('electron', {
   },
   network: {
     getIdentity: () => ipcRenderer.invoke('network:get-identity') as Promise<string | null>,
+    getIdentityPermission: () =>
+      ipcRenderer.invoke(
+        'network:get-identity-permission',
+      ) as Promise<NetworkIdentityPermissionState>,
+    requestIdentityPermission: () =>
+      ipcRenderer.invoke(
+        'network:request-identity-permission',
+      ) as Promise<NetworkIdentityPermissionState>,
+    openIdentityPermissionSettings: () =>
+      ipcRenderer.invoke('network:open-identity-permission-settings') as Promise<boolean>,
     get: () => ipcRenderer.invoke('network:get-settings') as Promise<NetworkSettingsState>,
     update: (request: NetworkSettingsUpdateRequest) =>
       invokeWithPlainPayload<NetworkSettingsState>('network:update-settings', request),

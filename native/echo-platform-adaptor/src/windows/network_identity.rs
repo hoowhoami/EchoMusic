@@ -95,17 +95,7 @@ fn format_guid(guid: &GUID) -> String {
     let d4 = guid.data4;
     format!(
         "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        guid.data1,
-        guid.data2,
-        guid.data3,
-        d4[0],
-        d4[1],
-        d4[2],
-        d4[3],
-        d4[4],
-        d4[5],
-        d4[6],
-        d4[7],
+        guid.data1, guid.data2, guid.data3, d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7],
     )
 }
 
@@ -411,7 +401,9 @@ mod tests {
                 adapter_id: ADAPTER_A.to_string(),
             },
         ];
-        assert!(select_windows_network_identity(&same_iface_dual_stack, &base_connections()).is_some());
+        assert!(
+            select_windows_network_identity(&same_iface_dual_stack, &base_connections()).is_some()
+        );
 
         // NLM 断开或无匹配连接
         let mut disconnected = base_connections();

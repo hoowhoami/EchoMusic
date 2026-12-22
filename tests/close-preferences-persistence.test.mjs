@@ -129,7 +129,7 @@ function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
   };
 }
 
-function settingOptions() {
+function settingModule(platform) {
   const module = { exports: {} };
   const dependencies = {
     pinia: { defineStore: (_id, options) => options },
@@ -139,19 +139,31 @@ function settingOptions() {
     '../../shared/miniPlayer': { DEFAULT_MINI_LYRIC_STYLE: {} },
     '../../shared/network': { DEFAULT_NETWORK_SETTINGS: {} },
   };
+  const win = platform ? { electron: { platform } } : undefined;
   // 只替换无关依赖，使用真实设置默认值和持久化配置。
-  new Function('require', 'module', 'exports', compiled.renderer)(
+  new Function('require', 'module', 'exports', 'window', compiled.renderer)(
     (id) => dependencies[id] ?? {},
     module,
     module.exports,
+    win,
   );
-  return module.exports.useSettingStore;
+  return module.exports;
 }
 
-test('域名亲和性默认开启且 MV 音频回退仍默认关闭', () => {
-  const defaults = settingOptions().state();
+function settingOptions(platform) {
+  return settingModule(platform).useSettingStore;
+}
+
+test('域名亲和性在 Windows/Linux 默认开启、macOS 默认关闭，MV 音频回退仍默认关闭', () => {
+  const mod = settingModule();
+  assert.equal(mod.resolveDefaultDomainAffinityEnabled('win32'), true);
+  assert.equal(mod.resolveDefaultDomainAffinityEnabled('linux'), true);
+  assert.equal(mod.resolveDefaultDomainAffinityEnabled('darwin'), false);
+  const defaults = settingOptions('win32').state();
   assert.equal(defaults.domainAffinityEnabled, true);
   assert.equal(defaults.mvAudioFallbackEnabled, false);
+  const macDefaults = settingOptions('darwin').state();
+  assert.equal(macDefaults.domainAffinityEnabled, false, 'macOS 默认关闭域名亲和性');
 });
 
 test('域名亲和性兼容旧设置并持久化开关的两种状态', async (t) => {

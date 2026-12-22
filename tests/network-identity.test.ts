@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   createNetworkIdentityGetter,
+  createNetworkIdentityPermissionController,
   hashNetworkIdentity,
-  parseMacDefaultInterface,
+  MAC_LOCATION_SETTINGS_URL,
+  registerMacNetworkIdentityProvider,
   registerWindowsNetworkIdentityReader,
   selectLinuxDefaultInterface,
   splitNmcliFields,
@@ -327,55 +329,157 @@ test('Linux 无 nmcli 时可用当前 iw 链路，查询失败、空 SSID 和未
   assert.equal(await failedRoute(), null);
 });
 
-const macRoute = (iface: string) =>
-  `   destination: default\n     interface: ${iface}\n         flags: <UP,GATEWAY,DONE,STATIC>\n`;
-const macHardware =
-  'Hardware Port: Wi-Fi\nDevice: en0\nEthernet Address: 02:11:22:33:44:55\n\nHardware Port: Ethernet\nDevice: en1\nEthernet Address: 02:11:22:33:44:66\n';
-
-test('macOS 以内核默认路由绑定 Wi-Fi，跨地址族出口不一致或无权限时为 null', async () => {
-  assert.equal(parseMacDefaultInterface(macRoute('en0')), 'en0');
-  assert.equal(parseMacDefaultInterface('interface: en0'), null);
-  for (const mode of ['wifi', 'ipv6', 'different', 'ethernet', 'denied', 'redacted']) {
+test('macOS 仅走系统原生读取器，不启动子进程，无权限或无效快照返回 null', async () => {
+  for (const output of [
+    null,
+    { ...wifiSnapshot, connected: false },
+    { ...wifiSnapshot, networkId: '<redacted>' },
+    { ...wifiSnapshot, mac: undefined },
+  ]) {
+    let calls = 0;
     const get = createNetworkIdentityGetter({
       platform: 'darwin',
-      runCommand: async (file, args) => {
-        if (file === '/sbin/route') {
-          if (mode === 'ipv6' && !args.includes('-inet6')) throw new Error('no route');
-          return macRoute(
-            mode === 'ethernet' || (mode === 'different' && args.includes('-inet6'))
-              ? 'en1'
-              : 'en0',
-          );
-        }
-        if (args[0] === '-listallhardwareports') return macHardware;
-        assert.deepEqual(args, ['-getairportnetwork', 'en0']);
-        if (mode === 'denied') throw new Error('location permission denied');
-        return `Current Wi-Fi Network: ${mode === 'redacted' ? '<redacted>' : '家中 Wi-Fi'}`;
+      runCommand: async () => {
+        assert.fail('macOS 不得回退到 /sbin/route 或 /usr/sbin/networksetup 子进程');
+      },
+      readMacIdentity: async () => {
+        calls++;
+        return output as NetworkIdentitySnapshot | null;
       },
     });
-    const identity = await get();
-    if (mode === 'wifi' || mode === 'ipv6') assert.match(identity!, /^[a-f0-9]{64}$/);
-    else assert.equal(identity, null);
+    assert.equal(await get(), null);
+    assert.equal(calls, 1);
+  }
+  const ok = createNetworkIdentityGetter({
+    platform: 'darwin',
+    runCommand: async () => {
+      assert.fail('macOS 不得执行外部命令');
+    },
+    readMacIdentity: async () => wifiSnapshot,
+  });
+  assert.equal(await ok(), hashNetworkIdentity('darwin', wifiSnapshot));
+  const denied = createNetworkIdentityGetter({
+    platform: 'darwin',
+    readMacIdentity: async () => {
+      throw new Error('CoreWLAN error');
+    },
+  });
+  assert.equal(await denied(), null);
+});
+
+test('macOS 原生权限控制器正确区分各定位授权状态与系统设置跳转，非 macOS 无需权限', async () => {
+  const winCtrl = createNetworkIdentityPermissionController({ platform: 'win32' });
+  assert.deepEqual(winCtrl.getPermissionState(), {
+    status: 'not-required',
+    requiresPermission: false,
+    canRequest: false,
+    canOpenSettings: false,
+  });
+  assert.equal(await winCtrl.openPermissionSettings(), false);
+
+  let status = 'not-determined';
+  let requestCalls = 0;
+  const openedUrls: string[] = [];
+  const macCtrl = createNetworkIdentityPermissionController({
+    platform: 'darwin',
+    getMacPermissionStatus: () => status,
+    requestMacPermission: () => {
+      requestCalls++;
+      status = 'authorized';
+      return status;
+    },
+    openSettingsUrl: async (url) => {
+      openedUrls.push(url);
+    },
+  });
+  assert.deepEqual(macCtrl.getPermissionState(), {
+    status: 'not-determined',
+    requiresPermission: true,
+    canRequest: true,
+    canOpenSettings: true,
+  });
+  assert.deepEqual(macCtrl.requestPermission(), {
+    status: 'authorized',
+    requiresPermission: false,
+    canRequest: false,
+    canOpenSettings: false,
+  });
+  assert.equal(requestCalls, 1);
+
+  for (const deniedStatus of ['denied', 'disabled', 'restricted']) {
+    status = deniedStatus;
+    assert.deepEqual(macCtrl.getPermissionState(), {
+      status: deniedStatus,
+      requiresPermission: true,
+      canRequest: false,
+      canOpenSettings: true,
+    });
+  }
+  status = 'unavailable';
+  assert.deepEqual(macCtrl.getPermissionState(), {
+    status: 'unavailable',
+    requiresPermission: true,
+    canRequest: false,
+    canOpenSettings: false,
+  });
+  assert.equal(await macCtrl.openPermissionSettings(), true);
+  assert.deepEqual(openedUrls, [MAC_LOCATION_SETTINGS_URL]);
+
+  // 主进程注册 macOS 原生提供者后，默认 getter 与权限读取即时生效
+  try {
+    registerMacNetworkIdentityProvider({
+      getIdentity: async () => wifiSnapshot,
+      getPermissionStatus: () => 'authorized',
+      requestPermission: () => 'authorized',
+    });
+    const get = createNetworkIdentityGetter({
+      platform: 'darwin',
+      runCommand: async () => {
+        assert.fail('不应执行外部命令');
+      },
+    });
+    assert.equal(await get(), hashNetworkIdentity('darwin', wifiSnapshot));
+    const registeredCtrl = createNetworkIdentityPermissionController({ platform: 'darwin' });
+    assert.equal(registeredCtrl.getPermissionState().status, 'authorized');
+  } finally {
+    registerMacNetworkIdentityProvider(null);
   }
 });
 
-test('Windows 网络识别源码不依赖 pwsh/PowerShell，IPC 接入原生平台模块', () => {
+test('Windows 与 macOS 网络识别均走系统原生接口，IPC、preload 与 Info.plist 权限声明齐备', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
   const networkSource = read('../src/main/networkIdentity.ts');
   assert.doesNotMatch(networkSource, /\bpwsh\b|powershell/i);
+  assert.doesNotMatch(networkSource, /\/sbin\/route|\/usr\/sbin\/networksetup/);
   const settingsSource = read('../src/main/ipc/settings.ts');
   assert.match(settingsSource, /registerWindowsNetworkIdentityReader\(/);
+  assert.match(settingsSource, /registerMacNetworkIdentityProvider\(/);
   assert.match(settingsSource, /getNativeNetworkIdentity\(\)/);
+  assert.match(settingsSource, /getNativeMacNetworkIdentity\(\)/);
   assert.match(
     settingsSource,
     /registerHandler\('network:get-identity', \(\) => getCurrentNetworkIdentity\(\)\)/,
   );
+  assert.match(settingsSource, /registerHandler\('network:get-identity-permission'/);
+  assert.match(settingsSource, /registerHandler\('network:request-identity-permission'/);
+  assert.match(settingsSource, /registerHandler\('network:open-identity-permission-settings'/);
+  const preloadSource = read('../src/preload/index.ts');
   assert.match(
-    read('../src/preload/index.ts'),
-    /getIdentity: \(\) => ipcRenderer.invoke\('network:get-identity'\) as Promise<string \| null>/,
+    preloadSource,
+    /getIdentity: \(\) => ipcRenderer\.invoke\('network:get-identity'\) as Promise<string \| null>/,
   );
-  assert.match(
-    read('../src/renderer/electron.d.ts'),
-    /network\?: \{\s*getIdentity: \(\) => Promise<string \| null>/,
+  assert.match(preloadSource, /getIdentityPermission:/);
+  assert.match(preloadSource, /requestIdentityPermission:/);
+  assert.match(preloadSource, /openIdentityPermissionSettings:/);
+  const rendererTypes = read('../src/renderer/electron.d.ts');
+  assert.match(rendererTypes, /network\?: \{\s*getIdentity: \(\) => Promise<string \| null>/);
+  assert.match(rendererTypes, /getIdentityPermission\?:/);
+  assert.match(rendererTypes, /requestIdentityPermission\?:/);
+  assert.match(rendererTypes, /openIdentityPermissionSettings\?:/);
+  const pkg = JSON.parse(read('../package.json'));
+  assert.ok(
+    typeof pkg.build?.mac?.extendInfo?.NSLocationUsageDescription === 'string' &&
+      pkg.build.mac.extendInfo.NSLocationUsageDescription.length > 0,
+    'macOS 打包清单必须声明 NSLocationUsageDescription 才能触发定位权限弹窗',
   );
 });

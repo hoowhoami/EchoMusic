@@ -20,6 +20,9 @@ function setup({ platform = 'win32', packaged = false, valid = true } = {}) {
       'taskbarThumbnailSetCover',
       'TaskbarLyricSession',
       'getWindowsNetworkIdentity',
+      'getMacNetworkIdentity',
+      'getMacLocationPermissionStatus',
+      'requestMacLocationPermission',
     ].map((name) => [name, () => {}]),
   );
   runInNewContext(code, {
@@ -44,6 +47,7 @@ function setup({ platform = 'win32', packaged = false, valid = true } = {}) {
     get: module.exports.getNativePlatform,
     getLyric: module.exports.getNativeTaskbarLyric,
     getNetworkIdentity: module.exports.getNativeNetworkIdentity,
+    getMacNetworkIdentity: module.exports.getNativeMacNetworkIdentity,
     paths,
     warnings,
     api,
@@ -93,4 +97,15 @@ test('Windows native network identity validates ABI independently and degrades o
   assert.equal(missing.getNetworkIdentity(), null);
   assert.equal(missing.warnings.length, 1);
   assert.equal(setup({ platform: 'darwin' }).getNetworkIdentity(), null);
+});
+test('macOS native network identity validates ABI independently and degrades once', () => {
+  const e = setup({ platform: 'darwin' });
+  assert.equal(e.getMacNetworkIdentity(), e.api);
+  assert.equal(e.getMacNetworkIdentity(), e.api);
+  assert.equal(e.paths.length, 1);
+  const missing = setup({ platform: 'darwin', valid: false });
+  assert.equal(missing.getMacNetworkIdentity(), null);
+  assert.equal(missing.getMacNetworkIdentity(), null);
+  assert.equal(missing.warnings.length, 1);
+  assert.equal(setup({ platform: 'win32' }).getMacNetworkIdentity(), null);
 });
