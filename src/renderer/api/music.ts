@@ -306,6 +306,28 @@ export function getEverydayStyleRecommend(params: EverydayStyleRecommendParams =
   });
 }
 
+export interface EverydayHistoryParams {
+  mode: 'list' | 'song';
+  history_name?: string;
+  /** YYYYMMDD，mode 为 song 时必传 */
+  date?: string;
+  platform?: 'ios' | 'android';
+}
+
+/**
+ * 获取历史每日推荐日期列表（mode=list）或指定日期歌曲（mode=song）
+ */
+export function getEverydayHistory(params: EverydayHistoryParams) {
+  return request.get('/everyday/history', {
+    params: {
+      mode: params.mode,
+      platform: params.platform ?? 'ios',
+      ...(params.history_name ? { history_name: params.history_name } : {}),
+      ...(params.date ? { date: params.date } : {}),
+    },
+  });
+}
+
 // App 端（概念版）首拉/播放默认参数；上游 KuGouMusicApi 只负责字段透传，这些默认值属于本项目的本地策略。
 const PERSONAL_FM_APP_DEFAULTS: PersonalFmParams = {
   platform: 'android',

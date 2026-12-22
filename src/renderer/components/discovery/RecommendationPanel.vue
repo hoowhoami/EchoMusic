@@ -190,6 +190,10 @@ const openDetail = () => {
     void router.push({ name: 'discover-flow' });
     return;
   }
+  if (props.cardKey === 'daily') {
+    void router.push({ name: 'recommend-songs' });
+    return;
+  }
   if (props.cardKey === 'new') {
     void router.push({ name: 'new-song' });
     return;
