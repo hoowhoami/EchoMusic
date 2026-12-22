@@ -129,6 +129,7 @@ function setup({
     playMode: 'list',
     playbackRequestSeq: 1,
     audioEffect: 'none',
+    abLoop: { available: false, enabled: false, startMs: -1, endMs: -1 },
     stemMixStream: null,
     currentAudioQualityOverride: null,
     sleepTimer: { deadline: null },

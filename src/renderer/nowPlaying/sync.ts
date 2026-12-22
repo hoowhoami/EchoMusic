@@ -149,6 +149,9 @@ const buildPlaybackPayload = (): NowPlayingPlaybackPayload | null => {
     updatedAt,
     seekTimestamp,
     clock: playerStore.playbackClock,
+    abLoop: playerStore.abLoop
+      ? { ...playerStore.abLoop }
+      : { available: false, enabled: false, startMs: -1, endMs: -1 },
   };
 };
 
@@ -335,6 +338,18 @@ export const initNowPlayingSync = async () => {
       } else if (command.type === 'adjustVolume') {
         playerStore.adjustVolume(command.delta);
         syncPlaybackSnapshot();
+      } else if (command.type === 'abLoop') {
+        if (
+          command.revision !== undefined &&
+          String(command.revision) !== String(playerStore.playbackRequestSeq)
+        )
+          return;
+        if (
+          playerStore.abLoop?.available &&
+          playerStore.configureAbLoop(command.startMs, command.endMs, command.enabled)
+        ) {
+          syncPlaybackSnapshot();
+        }
       }
       return;
     }
@@ -387,6 +402,10 @@ export const initNowPlayingSync = async () => {
         currentTrackId,
         currentTrackSnapshot,
         seekTimestamp,
+        () => playerStore.abLoop?.available,
+        () => playerStore.abLoop?.enabled,
+        () => playerStore.abLoop?.startMs,
+        () => playerStore.abLoop?.endMs,
         favorites,
         favoritesLoaded,
         favoriteExtensionsRevision,

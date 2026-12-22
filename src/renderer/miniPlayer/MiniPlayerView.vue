@@ -8,6 +8,7 @@ import SliderRoot from '@/components/ui/SliderRoot.vue';
 import Cover from '@/components/ui/Cover.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
+import AbLoopProgressOverlay from '@/components/player/AbLoopProgressOverlay.vue';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import MiniLyricPanel from './MiniLyricPanel.vue';
 import { useVirtualList } from '@/composables/useVirtualList';
@@ -1118,6 +1119,10 @@ onUnmounted(() => {
             </SliderRange>
           </SliderTrack>
           <SliderThumb class="echo-slider-thumb" :aria-label="progressAriaLabel" />
+          <AbLoopProgressOverlay
+            :loop="playback?.abLoop ?? null"
+            :duration="playback?.duration ?? 0"
+          />
         </SliderRoot>
       </div>
 

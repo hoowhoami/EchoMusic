@@ -177,6 +177,7 @@ export interface EchoPluginContext {
     onSeek: (handler: (payload: PlayerEventPayload) => void) => () => void;
     onError: (handler: (payload: PlayerEventPayload) => void) => () => void;
     onTimeUpdate: (handler: (payload: PlayerEventPayload) => void) => () => void;
+    onAbLoopChange: (handler: (payload: PlayerEventPayload) => void) => () => void;
     on: (event: PlayerEventName, handler: (payload: PlayerEventPayload) => void) => () => void;
   };
   dom: {
@@ -425,6 +426,7 @@ export const createPluginContext = (
       onSeek: (handler) => registerPlayerEvent('seek', handler),
       onError: (handler) => registerPlayerEvent('error', handler),
       onTimeUpdate: (handler) => registerPlayerEvent('timeupdate', handler),
+      onAbLoopChange: (handler) => registerPlayerEvent('abloopchange', handler),
       on: (event, handler) => registerPlayerEvent(event, handler),
     },
     dom: createDomApi(descriptor.id, addDisposable, runPluginCallback),

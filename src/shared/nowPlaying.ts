@@ -1,5 +1,6 @@
 import type { LyricLinePayload } from './lyrics';
 import type { LyricTextConversionMode } from './opencc';
+import type { AbLoopSnapshot } from './abLoop';
 import type { PlaybackClockSnapshot } from './playback';
 import type { ShortcutCommand } from './shortcuts';
 
@@ -19,7 +20,14 @@ export type NowPlayingCommand =
   // 与 MiniPlayerCommand（./miniPlayer）的 adjustVolume 语义一致——两者是独立通道，字段名保持统一。
   | { type: 'seek'; value: number }
   | { type: 'setVolume'; value: number }
-  | { type: 'adjustVolume'; delta: number };
+  | { type: 'adjustVolume'; delta: number }
+  | {
+      type: 'abLoop';
+      startMs: number;
+      endMs: number;
+      enabled: boolean;
+      revision?: string | number;
+    };
 
 /** 所有合法的字符串形式 NowPlayingCommand（来自快捷键与 nowPlaying 扩展命令） */
 export const NOW_PLAYING_COMMANDS = new Set<string>([
@@ -73,6 +81,24 @@ export const isNowPlayingCommand = (value: unknown): value is NowPlayingCommand 
   ) {
     return true;
   }
+  if (cmd.type === 'abLoop') {
+    const range = value as {
+      startMs?: unknown;
+      endMs?: unknown;
+      enabled?: unknown;
+      revision?: unknown;
+    };
+    const isTimestamp = (input: unknown) =>
+      typeof input === 'number' && Number.isInteger(input) && input >= -1 && input <= 1e12;
+    return (
+      isTimestamp(range.startMs) &&
+      isTimestamp(range.endMs) &&
+      typeof range.enabled === 'boolean' &&
+      (range.revision === undefined ||
+        typeof range.revision === 'string' ||
+        (typeof range.revision === 'number' && Number.isFinite(range.revision)))
+    );
+  }
   return false;
 };
 
@@ -94,6 +120,8 @@ export interface NowPlayingPlaybackPayload {
   updatedAt: number;
   seekTimestamp?: number;
   clock?: PlaybackClockSnapshot;
+  /** AB 循环只读镜像状态（主窗口快照写入；插件在壁纸等镜像窗口可读不可写）。 */
+  abLoop?: AbLoopSnapshot;
 }
 
 export interface NowPlayingLyricPayload {

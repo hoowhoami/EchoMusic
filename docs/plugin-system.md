@@ -31,6 +31,10 @@ ctx.events.on('favoritechange', (snapshot) => {
 
 旧版本已持久化的插件队列曲目没有 `pluginSource`，重新入队后才会接入插件收藏。
 
+**AB 循环**
+
+播放器支持 AB 循环：`ctx.player.abLoop`（computed，读取 `.value`）提供当前歌曲的 `available/enabled/startMs/endMs`，时间使用原曲整数毫秒，未设置为 `-1`。通过 `ctx.player.setAbLoop({ startMs, endMs, enabled })` 一次提交区间和开关；开启时要求 `0 <= startMs < endMs <= durationMs`，传原区间并关闭以保留打点，两点传 `-1` 并关闭以清空，当前歌曲不可用或区间无效时会抛错。`ctx.events.on('abloopchange', payload)`（或 `onAbLoopChange`）在状态变化时派发最新 `payload.abLoop`。当前歌曲切换会清空打点；开启时从 A 点开始，暂停状态保持不变；循环期间暂停跨曲过渡，关闭后沿用用户的歌曲过渡设置。插件歌词页上下文通过 `state.abLoop` 与 `playback.setAbLoop(range)` 提供同样能力，壁纸只读；nowPlaying 快照的 `playback.abLoop` 同步镜像只读状态，对象命令 `{ type: 'abLoop', startMs, endMs, enabled }` 可经 nowPlaying 命令通道提交。
+
 插件可以通过 `ctx.lyrics.registerCandidateProvider(id, { source, list, load })` 向「选择歌词」添加多个版本。需声明 `lyrics` capability，仅主窗口运行时生效。默认只提供候选，不改变智能推荐。打开列表时 `list({ hash, track, duration, request })` 返回带稳定 `id`（`[A-Za-z0-9_.-]`，最长 128）和显示标题 `title` 的数组，可选 `wordTimed` / `scrollable` 布尔提示，最多 64 项且不得携带正文；任一项不合法时整份作废。选中时 `load({ hash, track, candidateId, request })` 返回歌词文本或 `{ content }`。版本列在宿主候选之后，从不被隐式选中，预览时才读取。用户应用后，宿主按曲目、插件、提供方和版本 ID 记住选择；之后播放该曲目时会重新 `list` 确认版本仍在再 `load`，版本不可用时提示并保留选择，不会回退到其它歌词，点击「恢复智能推荐」即可解除。`request.signal` 在超时（单次回调 2.5 秒）、切歌或宿主改用其它歌词、关闭弹窗、切换预览版本、插件停用或重新注册同 id 提供方时中止，弹窗预览、恢复已选版本与自动匹配三条路径一致。回调上下文中的 `preserveCurrent` 表示宿主是否在读取期间保留当前显示的歌词，仅供参考。
 
 例如在线播放时，插件可在用户授权的本地目录中匹配「歌手 - 歌名.lrc」和同名逐字歌词，预览时才读文件，文件访问另需 `localFiles` 能力。注册时显式设置 `automatic: true` 才会让首个版本按 `order` 与 `registerResolver` 一起参与自动匹配：参与自动匹配的提供方会同时开始 `list` + `load`，两步合计 2.5 秒预算，宿主按 `order` 取第一份有效歌词，其余在途读取随即中止，不会逐家串行拖慢在线兜底。原有 `registerResolver` 仍用于直接返回单份歌词。

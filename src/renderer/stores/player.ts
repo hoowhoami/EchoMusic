@@ -11,6 +11,8 @@ import {
 } from './domainAffinity';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
+import { useOutputStore } from './output';
+import { isWallpaperSurface } from '@/utils/windowSurface';
 import logger from '@/utils/logger';
 import { resolveAccountId } from '@/utils/userSession';
 import { normalizePlayerErrorPayload, PlayerEngine, type PlayerEngineEvents } from '@/utils/player';
@@ -20,8 +22,14 @@ import type { NowPlayingPlaybackPayload } from '../../shared/nowPlaying';
 import {
   createPlaybackClock,
   matchesPendingSeekTarget,
+  projectPlaybackClockPositionMs,
   type PlaybackProgressBusyReason,
 } from '../../shared/playback';
+import {
+  isAbLoopSnapshotEqual,
+  normalizeAbLoopSnapshot,
+  type AbLoopSnapshot,
+} from '../../shared/abLoop';
 import type { AudioEffectPlaybackOptions, SpatialAudioEffectEntry } from '../../shared/audio';
 import { createLatestRequestQueue } from '../../shared/latestRequestQueue';
 import { resolvePlaybackSourceQueueId } from '../../shared/playbackQueueDecision';
@@ -53,6 +61,7 @@ import {
 import { capturePlayerSession, restorePlayerSession } from './player/session';
 import { createSleepTimer } from './player/sleepTimer';
 import { createPlaybackManager } from './player/playback';
+import { createAbLoopController } from './player/abLoop';
 import { createAudioManager } from './player/audio';
 import { createResolver } from './player/resolver';
 import { useSongQualityAccessStore } from './songQualityAccess';
@@ -116,6 +125,11 @@ export const usePlayerStore = defineStore(
     const lyricStore = useLyricStore();
     const toastStore = useToastStore();
     const userStore = useUserStore();
+    const outputStore = useOutputStore();
+    const isRemoteOutput = computed(() => {
+      const protocol = outputStore.snapshot?.protocol;
+      return Boolean(protocol && protocol !== 'local');
+    });
     watchPlaybackNoticeToasts(state, toastStore);
     // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
     setPluginFavoriteNoticeHandler((message, warning) => {
@@ -971,6 +985,8 @@ export const usePlayerStore = defineStore(
       },
     });
 
+    // 播放管理器先创建，其回调在运行时才经由该引用调用 AB 循环控制器。
+    const abLoopRef: { manager?: ReturnType<typeof createAbLoopController> } = {};
     const playbackManager = createPlaybackManager(
       state,
       engine,
@@ -992,7 +1008,85 @@ export const usePlayerStore = defineStore(
           return Promise.resolve();
         return recordDomainAffinityFailure(context, url, key, error);
       },
+      {
+        reset: () => abLoopRef.manager?.reset(),
+        isEnabled: () => state.abLoop.enabled,
+      },
     );
+    const abLoopManager = createAbLoopController(state.abLoop, {
+      getDurationMs: () => Math.max(0, Math.round(state.duration * 1000)),
+      getPositionMs: () => projectPlaybackClockPositionMs(playbackClock.value),
+      getSeekCheckpointMs: () =>
+        state.seekTargetTime !== null && Number.isFinite(state.seekTargetTime)
+          ? Math.round(state.seekTargetTime * 1000)
+          : null,
+      isSupported: () =>
+        Boolean(state.currentTrackId) &&
+        !state.isLiveStream &&
+        state.isSeekable &&
+        !isRemoteOutput.value,
+      isLoading: () => getPlaybackIsLoading(state) || state.awaitingTrackLoad,
+      hasError: () => getPlaybackHasFailed(state) || Boolean(state.lastError),
+      isPlaying: () => getPlaybackIsPlaying(state),
+      isAdvancing: () => playbackClock.value.isAdvancing === true,
+      getPlaybackRate: () => {
+        const rate = Number(playbackClock.value.playbackRate);
+        return Number.isFinite(rate) && rate > 0 ? rate : 1;
+      },
+      isSeeking: () => state.seekTargetTime !== null || state.nativeSeekActive,
+      isAutoplay: () => state.playbackIntent.shouldPlay,
+      seek: (positionMs) => {
+        void playbackManager.seek(positionMs / 1000);
+      },
+      play: () => {
+        setPlaybackIntentPlayback(state, true);
+        settingStore.syncPreventSleep(true);
+        engine.updateMediaPlaybackState(buildMediaState(state));
+        void engine.play().catch((error) => {
+          logger.warn('PlayerStore', 'AB loop restart playback failed', error);
+        });
+      },
+      onChanged: (snapshot: AbLoopSnapshot) =>
+        emitPlayerEvent('abloopchange', { abLoop: snapshot }),
+    });
+    abLoopRef.manager = abLoopManager;
+    onScopeDispose(() => abLoopManager?.dispose());
+    if (!isWallpaperSurface()) {
+      // 可用性只由主窗口维护；壁纸镜像直接采信 nowPlaying 快照里的 abLoop。
+      watch(
+        () =>
+          [
+            state.currentTrackId,
+            state.duration,
+            state.isLiveStream,
+            state.isSeekable,
+            state.awaitingTrackLoad,
+            state.playbackIntent.phase,
+            state.enginePlayback.status,
+            state.lastError,
+            isRemoteOutput.value,
+          ] as const,
+        () => abLoopManager?.refresh(),
+        { immediate: true },
+      );
+      watch(
+        () =>
+          [
+            playbackClock.value.positionMs,
+            playbackClock.value.isAdvancing,
+            playbackClock.value.playbackRate,
+            state.seekTargetTime,
+            state.nativeSeekActive,
+            state.awaitingTrackLoad,
+            getPlaybackIsPlaying(state),
+          ] as const,
+        () => abLoopManager?.schedule(),
+      );
+    }
+    const configureAbLoop = (startMs: number, endMs: number, enabled: boolean) =>
+      abLoopManager?.configure(startMs, endMs, enabled) ?? false;
+    const markAbLoop = (end: boolean) => abLoopManager?.mark(end);
+    const resetAbLoop = () => abLoopManager?.reset();
     onScopeDispose(() => playbackManager.cancelStemMixPreparation());
     // ── 伴唱混音：三路分轨混音开关与滑块 ──
     const normalizeStemMixBalance = (value: unknown) => {
@@ -1869,6 +1963,11 @@ export const usePlayerStore = defineStore(
           // 引擎能力上报独立于绑定语义：file-loaded 的 capabilities 是引擎对当前实际
           // 加载源的事实，任何采纳路径都必须消费，否则直播流会被误判为普通进度。
           const liveFromPayload = () => payload?.capabilities?.timelineKind === 'live';
+          const seekableFromPayload = () => payload?.capabilities?.seekable !== false;
+          const applySourceCapabilities = () => {
+            state.isLiveStream = liveFromPayload();
+            state.isSeekable = seekableFromPayload();
+          };
           const isCurrentSourceEvent = () =>
             payloadSeq != null &&
             Number(payloadSeq) === Number(state.nativeTrackSeq) &&
@@ -1883,6 +1982,7 @@ export const usePlayerStore = defineStore(
           ) {
             // gapless commit 不经过 bindNativeTrackLoad，能力上报在此补消费
             if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
+            if (isCurrentSourceEvent()) state.isSeekable = seekableFromPayload();
             return;
           }
           if (
@@ -1895,11 +1995,11 @@ export const usePlayerStore = defineStore(
           if (!bindNativeTrackLoad(state, payloadSeq)) {
             // 命令 ack 已完成绑定后到达的同源补充上报（如引擎迟到的真实事件）：
             // 采信其能力上报；异源迟到事件仍按原样忽略。
-            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
+            if (isCurrentSourceEvent()) applySourceCapabilities();
             return;
           }
           // 直播流时间轴（HLS live）：无时长、不可 seek，恢复播放需重新解析
-          state.isLiveStream = liveFromPayload();
+          applySourceCapabilities();
           void playbackManager.completeEmbeddedMetadata();
           state.playbackEnded = false;
           setEnginePlaybackStatus(state, 'loading');
@@ -1917,6 +2017,9 @@ export const usePlayerStore = defineStore(
             state.playbackEnded
           )
             return;
+          // AB 终点点位在物理结尾时，原生 EOF 可能先于投影时钟的截止定时器到达：
+          // 保持当前歌曲并从 A 点重新循环，不走切歌与结束事件。
+          if (!state.recentSeekIgnoreEnd && abLoopManager?.restartAtEnd()) return;
           setEnginePlaybackStatus(state, 'stopped');
           if (!state.recentSeekIgnoreEnd) {
             state.playbackEnded = true;
@@ -2119,7 +2222,11 @@ export const usePlayerStore = defineStore(
         state.currentTrackId = null;
         state.currentTrackSnapshot = null;
         state.duration = 0;
+        const nextAbLoop = normalizeAbLoopSnapshot(null);
+        const loopChanged = !isAbLoopSnapshotEqual(state.abLoop, nextAbLoop);
+        state.abLoop = nextAbLoop;
         setEnginePlaybackStatus(state, 'idle', null);
+        if (loopChanged) emitPlayerEvent('abloopchange', { abLoop: { ...nextAbLoop } });
         return;
       }
       state.currentTrackId = playback.trackId || null;
@@ -2144,7 +2251,11 @@ export const usePlayerStore = defineStore(
       state.duration = playback.duration;
       state.playbackRate = playback.playbackRate || 1;
       state.seekTimestamp = playback.seekTimestamp ?? 0;
+      const nextAbLoop = normalizeAbLoopSnapshot(playback.abLoop);
+      const loopChanged = !isAbLoopSnapshotEqual(state.abLoop, nextAbLoop);
+      state.abLoop = nextAbLoop;
       setEnginePlaybackStatus(state, playback.isPlaying ? 'playing' : 'paused', playback.trackId);
+      if (loopChanged) emitPlayerEvent('abloopchange', { abLoop: { ...nextAbLoop } });
     };
 
     // Explicitly return state and actions to help TypeScript
@@ -2208,6 +2319,9 @@ export const usePlayerStore = defineStore(
       playPersonalFmTrack: playbackManager.playPersonalFmTrack,
       prev: playbackManager.prev,
       stop: playbackManager.stop,
+      configureAbLoop,
+      markAbLoop,
+      resetAbLoop,
 
       toggleLyricView,
       showPlaybackNotice,

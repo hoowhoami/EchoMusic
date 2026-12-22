@@ -104,6 +104,7 @@ function harness() {
       if (name === '@iconify/vue') return { Icon: {} };
       if (name === 'reka-ui') return { SliderTrack: {}, SliderRange: {}, SliderThumb: {} };
       if (name === '@/components/ui/SliderRoot.vue') return { default: {} };
+      if (name === '@/components/player/AbLoopProgressOverlay.vue') return { default: {} };
       if (name === './TaskbarLyricLine.vue') return { default: {} };
       if (name === '@/theme/sliders.css') return {};
       throw new Error(`Unexpected dependency: ${name}`);

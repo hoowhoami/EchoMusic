@@ -10,6 +10,7 @@ import * as audio from '../src/shared/audio.ts';
 import * as nowPlaying from '../src/shared/nowPlaying.ts';
 import * as opencc from '../src/shared/opencc.ts';
 import * as lyricPageBackground from '../src/shared/lyricPageBackground.ts';
+import * as abLoop from '../src/shared/abLoop.ts';
 import { createLyricTimeline } from '../src/renderer/composables/useLyricTimeline.ts';
 
 const require = createRequire(import.meta.url);
@@ -258,6 +259,7 @@ test('plugin snapshot transport preserves source clock and seek identity', () =>
     electron: { BrowserWindow: { getAllWindows: () => [] } },
     '../shared/nowPlaying': nowPlaying,
     '../shared/playback': playback,
+    '../shared/abLoop': abLoop,
     '../shared/lyricPageBackground': lyricPageBackground,
     './window': { getMainWindow: () => null },
     './taskbarThumbnail': {

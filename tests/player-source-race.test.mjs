@@ -508,6 +508,7 @@ test('renderer discards residual outgoing EOF and repeated EOF after an adopted 
     'sleepTimer',
     'emitPlayerEvent',
     'handlePlaybackEnded',
+    'abLoopManager',
     `return ({${source.slice(start, end)}});`,
   )(
     state,
@@ -521,6 +522,7 @@ test('renderer discards residual outgoing EOF and repeated EOF after an adopted 
     },
     () => {},
     () => advances++,
+    { restartAtEnd: () => false },
   );
   events.ended({ trackSeq: 1 });
   assert.equal(endings, 0);

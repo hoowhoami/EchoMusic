@@ -34,7 +34,10 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
   const track = vue.ref({ hash: 'A', name: 'Song' });
   const slots = hasBarrage ? { barrage: () => null } : {};
   const controls = {
-    player: vue.reactive({ playMode: 'sequential' }),
+    player: vue.reactive({
+      playMode: 'sequential',
+      abLoop: { available: false, enabled: false, startMs: -1, endMs: -1 },
+    }),
     isFavorite: vue.ref(false),
     favoriteAvailable: vue.ref(true),
     favoriteKnown: vue.ref(true),

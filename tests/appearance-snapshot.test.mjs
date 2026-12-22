@@ -21,6 +21,7 @@ const api = load('../src/main/nowPlaying.ts', {
   './storage/settings': {},
   '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
   '../shared/playback': load('../src/shared/playback.ts', {}),
+  '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
   '../shared/opencc': load('../src/shared/opencc.ts', {}),
   '../shared/lyricPageBackground': load('../src/shared/lyricPageBackground.ts', {}),
   './taskbarThumbnail': { isCoverPreviewEnabled: () => false, setTaskbarCardPlayback() {} },

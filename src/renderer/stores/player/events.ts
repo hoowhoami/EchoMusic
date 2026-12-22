@@ -1,8 +1,17 @@
 import type { Song } from '@/models/song';
+import type { AbLoopSnapshot } from '../../../shared/abLoop';
 
 /** 播放生命周期事件名 */
 export type PlayerEventName =
-  'trackchange' | 'play' | 'pause' | 'ended' | 'seek' | 'error' | 'timeupdate' | 'favoritechange';
+  | 'trackchange'
+  | 'play'
+  | 'pause'
+  | 'ended'
+  | 'seek'
+  | 'error'
+  | 'timeupdate'
+  | 'favoritechange'
+  | 'abloopchange';
 
 /** 播放事件统一负载，携带当前播放状态快照，订阅方无需再单独查询 */
 export interface PlayerEventPayload {
@@ -32,6 +41,8 @@ export interface PlayerEventPayload {
   favoriteBusy?: boolean;
   /** 最近一次收藏读取/保存失败原因 */
   favoriteError?: string;
+  /** AB 循环快照，仅 abloopchange 事件提供 */
+  abLoop?: AbLoopSnapshot;
 }
 
 export type PlayerEventHandler = (payload: PlayerEventPayload) => void;

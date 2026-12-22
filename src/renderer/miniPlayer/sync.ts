@@ -167,6 +167,9 @@ const buildPlaybackPayload = (): MiniPlayerPlaybackPayload | null => {
     updatedAt,
     seekTimestamp,
     clock: playerStore.playbackClock,
+    abLoop: playerStore.abLoop
+      ? { ...playerStore.abLoop }
+      : { available: false, enabled: false, startMs: -1, endMs: -1 },
   };
 };
 
@@ -531,6 +534,10 @@ export const initMiniPlayerSync = async () => {
         // 直播标识与展示态供 Mini 的 LIVE 徽标判定；用 getter 保持响应性
         () => playerStore.isLiveStream,
         () => playerStore.playbackDisplayState,
+        () => playerStore.abLoop?.available,
+        () => playerStore.abLoop?.enabled,
+        () => playerStore.abLoop?.startMs,
+        () => playerStore.abLoop?.endMs,
         favorites,
         favoritesLoaded,
         favoriteExtensionsRevision,

@@ -129,6 +129,7 @@ export const createPlaybackManager = (
   onGaplessTrackEnded?: () => void,
   onPlaybackStopped?: () => void,
   onDomainAffinityFailure?: DomainAffinityFailureRecorder,
+  abLoop?: { reset: () => void; isEnabled: () => boolean },
 ) => {
   const recordCurrentDomainAffinityFailure = (error: unknown) => {
     if (
@@ -993,6 +994,7 @@ export const createPlaybackManager = (
     ].join('|');
 
   const canAutoAdvanceGaplessly = () =>
+    !state.abLoop.enabled &&
     canPrepareGaplessForQueue(
       state.currentSourceQueueId ?? playlistStore.activeQueue?.id,
       state.autoNextSuppressed || state.sleepTimer.deadline !== null,
@@ -1200,6 +1202,8 @@ export const createPlaybackManager = (
       state.currentAudioQualityOverride ?? settingStore.defaultAudioQuality,
       settingStore.defaultAudioQuality,
       settingStore.compatibilityMode ? 'compat' : 'strict',
+      // AB 循环期间暂停跨曲过渡；关闭后沿用用户的歌曲过渡设置。
+      state.abLoop.enabled ? 'ab-loop' : '',
     ].join('|');
   };
 
@@ -1244,6 +1248,29 @@ export const createPlaybackManager = (
     invalidatedGaplessSources.delete(seq);
     const known =
       gaplessPreparedSource?.nativeSeq === seq ? gaplessPreparedSource : retained?.prepared;
+    // 原生在 clearNext 之前已把预准备源转正时，开启 AB 循环的当前选择不能被切走：
+    // 不消费下一首，直接重开当前曲目并从 A 点重新开始。
+    if (state.abLoop.enabled && known) {
+      clearGaplessPreparedSource(false);
+      const currentTrackId = String(state.currentTrackId ?? '');
+      if (currentTrackId) {
+        const list = state.currentPlaylist ?? [];
+        const sourceQueueId =
+          state.currentSourceQueueId ??
+          playlistStore.activeQueue?.id ??
+          playlistStore.activeQueueId ??
+          null;
+        const loopStartSeconds =
+          state.abLoop.startMs >= 0 ? state.abLoop.startMs / 1000 : state.currentTime;
+        void playTrack(currentTrackId, list, {
+          sourceQueueId,
+          autoPlay: true,
+          preserveAbLoop: true,
+          startTime: loopStartSeconds,
+        });
+      }
+      return true;
+    }
     if (known?.fromPersonalFm) {
       adoptedNativeSeqs.add(seq);
       if (adoptedNativeSeqs.size > 128)
@@ -1336,6 +1363,7 @@ export const createPlaybackManager = (
       return true;
     }
     clearGaplessPreparedSource(false);
+    abLoop?.reset();
     logger.info('PlayerPlayback', 'Gapless transition activated', {
       fromTrackId: prepared.currentTrackId,
       targetTrackId: prepared.targetTrackId,
@@ -1822,6 +1850,10 @@ export const createPlaybackManager = (
       fmCandidate?: PersonalFmCandidate;
       /** 详情页点播带的续播认领；不带就说明这次播放不属于任何桶。 */
       resumeClaim?: ResumeClaim | null;
+      /** AB 循环内部重开当前曲目时保留已打点区间。 */
+      preserveAbLoop?: boolean;
+      /** 覆盖续播位置（秒）：AB 循环重开当前曲目时直接从 A 点加载。 */
+      startTime?: number;
     },
   ) => {
     const requestSeq = ++state.playbackRequestSeq;
@@ -1857,6 +1889,7 @@ export const createPlaybackManager = (
       playlistStore.favorites.find((s) => String(s.id) === resolvedId);
 
     if (!track) return;
+    if (!options?.preserveAbLoop) abLoop?.reset();
     // 认领只属于真正起播的这次：找不到曲目就不动认领与静音，旧曲目的写入继续走它原来的线。
     // 认领只在这次起播有效：详情页点播会带；队列上记着归属的（详情页起播那次写下的），
     // 在同一队列里点别的歌、上一首下一首也接着认，否则整张连播会掉回单曲线。
@@ -1949,12 +1982,10 @@ export const createPlaybackManager = (
         resumeClaimFromQueues(playlistStore.playbackQueues, state.currentSourceQueueId),
       ),
     });
-    state.currentTime = resolveResumePosition(
-      state,
-      resolvedId,
-      Number(track.duration) || 0,
-      resumeEntry,
-    );
+    state.currentTime =
+      typeof options?.startTime === 'number' && Number.isFinite(options.startTime)
+        ? Math.max(0, options.startTime)
+        : resolveResumePosition(state, resolvedId, Number(track.duration) || 0, resumeEntry);
     state.currentTimeUpdatedAt = Date.now();
     state.duration = 0;
     beginPlaybackIntent(state, {
@@ -2673,6 +2704,7 @@ export const createPlaybackManager = (
   };
 
   const stop = () => {
+    abLoop?.reset();
     cancelStemMixPreparation();
     // 停止前结算本地收听时长（currentTrackSnapshot 随后会被清空）
     onPlaybackStopped?.();

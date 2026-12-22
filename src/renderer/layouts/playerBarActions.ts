@@ -2,11 +2,13 @@ import type { Component } from 'vue';
 import type { PluginIcon } from '@/plugins/registry';
 
 export function getPlayerBarBadgeTone(key: string, value: string | null) {
-  // 桌面层开关（桌面歌词 / 动态歌词壁纸 / 任务栏歌词）与投屏：开着就该是强调色 + ON 徽标。
+  // 桌面层开关（桌面歌词 / 动态歌词壁纸 / 任务栏歌词）、AB 循环与投屏：
+  // 开着就该是强调色 + ON 徽标，关闭时为弱化态。
   if (
     key === 'desktop-lyric' ||
     key === 'desktop-wallpaper' ||
     key === 'taskbar-lyric' ||
+    key === 'ab-loop' ||
     key === 'cast'
   ) {
     return value === 'OFF' ? 'muted' : 'accent';
@@ -37,7 +39,15 @@ export interface PlayerBarAction {
   icon?: PluginIcon;
   iconComponent?: Component;
   component?:
-    'play-mode' | 'sleep-timer' | 'volume' | 'speed' | 'quality' | 'effect' | 'cast' | 'barrage';
+    | 'play-mode'
+    | 'sleep-timer'
+    | 'volume'
+    | 'speed'
+    | 'quality'
+    | 'effect'
+    | 'ab-loop'
+    | 'cast'
+    | 'barrage';
   trigger?: PlayerBarInteractionTrigger;
   tooltip?: string;
   defaultPlacement: PlayerBarPlacement;

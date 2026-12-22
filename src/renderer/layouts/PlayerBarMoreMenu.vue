@@ -10,6 +10,7 @@ import Popover from '@/components/ui/Popover.vue';
 import PlayModePopover from '@/components/player/PlayModePopover.vue';
 import CastPopover from '@/components/player/CastPopover.vue';
 import EffectPopover from '@/components/player/EffectPopover.vue';
+import AbLoopPopover from '@/components/player/AbLoopPopover.vue';
 import QualityPopover from '@/components/player/QualityPopover.vue';
 import SleepTimerPopover from '@/components/player/SleepTimerPopover.vue';
 import SpeedPopover from '@/components/player/SpeedPopover.vue';
@@ -93,6 +94,7 @@ const popoverComponents = new Set([
   'speed',
   'quality',
   'effect',
+  'ab-loop',
   'cast',
 ]);
 
@@ -574,6 +576,11 @@ onBeforeUnmount(() => {
         />
         <EffectPopover
           v-else-if="floatingAction.component === 'effect'"
+          :open="true"
+          @update:open="!$event && closeFloatingPanels()"
+        />
+        <AbLoopPopover
+          v-else-if="floatingAction.component === 'ab-loop'"
           :open="true"
           @update:open="!$event && closeFloatingPanels()"
         />

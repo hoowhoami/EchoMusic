@@ -5,6 +5,7 @@ import type {
   PlaybackDisplayState,
   PlaybackProgressBusyReason,
 } from './playback';
+import type { AbLoopSnapshot } from './abLoop';
 
 export type MiniPlayerExpandDirection = 'down' | 'up';
 
@@ -63,6 +64,7 @@ export interface MiniPlayerPlaybackPayload {
   updatedAt: number;
   seekTimestamp?: number;
   clock?: PlaybackClockSnapshot;
+  abLoop?: AbLoopSnapshot;
 }
 
 export interface MiniPlayerQueueTrack {
