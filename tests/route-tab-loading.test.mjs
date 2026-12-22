@@ -22,6 +22,7 @@ const mounted = (source) => source.match(/onMounted\((?:async )?\(\) => \{[\s\S]
 for (const [page, tab, count, fetch] of [
   ['details/ArtistDetail.vue', 'mvs', 'mvFetched', 'fetchMvs'],
   ['details/ArtistDetail.vue', 'albums', 'albumFetched', 'fetchMoreAlbums'],
+  ['details/ArtistDetail.vue', 'hotwords', 'hotwordsFetched', 'fetchHotwords'],
   ['details/AlbumDetail.vue', 'comments', null, 'fetchComments'],
   ['Favorites.vue', 'videos', 'videosLoaded', 'fetchVideos'],
   ['Favorites.vue', 'singers', 'followedLoaded', 'fetchFollowed'],
@@ -37,6 +38,7 @@ for (const [page, tab, count, fetch] of [
       currentUserKey: ref('1'),
       mvFetched: ref(false),
       albumFetched: ref(false),
+      hotwordsFetched: ref(false),
       videosLoaded: ref(false),
       followedLoaded: ref(false),
       comments: ref([]),
@@ -50,6 +52,7 @@ for (const [page, tab, count, fetch] of [
       // 两者都必须有桩；被计数的那个仍放在最后，覆盖上面的默认桩。
       fetchFollowed: () => {},
       fetchVideos: () => {},
+      fetchHotwords: () => {},
       [fetch]: () => {
         calls++;
       },

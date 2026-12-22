@@ -22,6 +22,8 @@ export const beginPlaybackIntent = (
 };
 
 export const beginNativeTrackLoad = (state: PlayerState) => {
+  // 旧状态或测试桩可能缺失字段；每次实际换源都开启独立计分代次。
+  state.domainAffinityAttemptSeq = (Number(state.domainAffinityAttemptSeq) || 0) + 1;
   // 换源会取代当前 seek；后续加载状态由 awaitingTrackLoad 单独驱动。
   state.seekTargetTime = null;
   state.nativeSeekActive = false;
@@ -35,6 +37,7 @@ export const beginNativeTrackLoad = (state: PlayerState) => {
   state.awaitingTrackLoad = true;
   // 新源尚未上报能力，先按非直播处理，待 file-loaded 的 capabilities 落定
   state.isLiveStream = false;
+  state.isSeekable = true;
 };
 
 export const bindNativeTrackLoad = (state: PlayerState, trackSeq?: number): boolean => {

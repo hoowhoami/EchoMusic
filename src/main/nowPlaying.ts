@@ -21,6 +21,7 @@ import { setTaskbarProgressEnabled } from './taskbarProgress';
 import { updateThumbarPlayback } from './thumbar';
 import { setMainAppSetting } from './storage/settings';
 import { buildPlaybackClockSnapshot } from '../shared/playback';
+import { normalizeAbLoopSnapshot } from '../shared/abLoop';
 import { normalizeLyricTextConversionMode } from '../shared/opencc';
 import {
   normalizeLyricPageBackgroundFps,
@@ -157,6 +158,7 @@ const sanitizePlayback = (payload: unknown): NowPlayingPlaybackPayload | null =>
   if (!trackId) return null;
   const playback: NowPlayingPlaybackPayload = {
     trackId,
+    albumAudioId: toOptionalString(payload.albumAudioId),
     lyricHash: String(payload.lyricHash || trackId),
     title: String(payload.title || '未知歌曲'),
     artist: String(payload.artist || '未知歌手'),
@@ -170,6 +172,7 @@ const sanitizePlayback = (payload: unknown): NowPlayingPlaybackPayload | null =>
     playbackRate: Math.max(0.1, toFiniteNumber(payload.playbackRate, 1)),
     updatedAt: toFiniteNumber(payload.updatedAt, Date.now()),
     seekTimestamp: Math.max(0, toFiniteNumber(payload.seekTimestamp)),
+    abLoop: normalizeAbLoopSnapshot(payload.abLoop),
   };
   const clock = isPlainRecord(payload.clock) ? payload.clock : {};
   playback.clock = buildPlaybackClockSnapshot({

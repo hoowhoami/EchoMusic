@@ -102,6 +102,8 @@ pub enum PlaybackSignal {
         output_position_secs: f64,
     },
     TrackSwitch(TrackSwitchInfo),
+    /// 三路混音过渡的混合段已被输出消费完毕，需要把下一首分轨组转正。
+    LaneTransitionPromote,
     PlaybackEnd,
     Stop,
 }

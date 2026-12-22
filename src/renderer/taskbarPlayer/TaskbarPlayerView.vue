@@ -22,6 +22,7 @@ import {
 } from '@/icons';
 import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
 import SliderRoot from '@/components/ui/SliderRoot.vue';
+import AbLoopProgressOverlay from '@/components/player/AbLoopProgressOverlay.vue';
 import TaskbarLyricLine from './TaskbarLyricLine.vue';
 import type { NowPlayingCommand } from '../../shared/nowPlaying';
 import type { LyricLinePayload } from '../../shared/lyrics';
@@ -615,6 +616,7 @@ onUnmounted(() => {
               ><SliderRange class="progress-range echo-slider-range"
             /></SliderTrack>
             <SliderThumb class="echo-slider-thumb" aria-label="播放进度" />
+            <AbLoopProgressOverlay :loop="playback.abLoop ?? null" :duration="duration" />
           </SliderRoot>
         </div>
       </div>

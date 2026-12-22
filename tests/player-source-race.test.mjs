@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as loudness from '../src/shared/loudness.ts';
+import * as audio from '../src/shared/audio.ts';
 
 const require = createRequire(import.meta.url);
 const logger = { info() {}, warn() {}, error() {}, debug() {} };
@@ -49,6 +50,7 @@ function controllerFixture(proxy = async () => [], adoptCover = async () => unde
     '../networkPolicy': { resolveNativeProxyUrls: proxy },
     '../dohResolver': { getDohResolverUrls: () => [] },
     '../../shared/audioEffectSupport': {},
+    '../../shared/audio': audio,
   });
   const controller = new PlayerController();
   const loads = [],
@@ -136,6 +138,36 @@ test('a slow native load does not block newer loads and only the latest completi
   controller.handleAddonEvent({ event: 'time-update', time: 90, trackSeq: loads[0].seq });
   controller.handleAddonEvent({ event: 'time-update', time: 1, trackSeq: result.seq });
   assert.deepEqual(events, [1]);
+});
+
+test('慢三路原生装载被快速切歌取代，新歌成功后旧成功或失败都不能改会话', async () => {
+  for (const oldFails of [false, true]) {
+    const { controller, addon, loads, calls } = controllerFixture();
+    addon.loadLanes = (urls, seq) => addon.loadFile(urls[0], seq);
+    const oldId = controller.beginSourceChange();
+    const old = controller.loadLanes(['old', 'old-vocals', 'old-backing'], oldId);
+    const obsolete = oldFails ? assert.rejects(old, /old canceled/) : old;
+    await flush();
+    const currentId = controller.beginSourceChange();
+    const current = controller.loadLanes(['new', 'new-vocals', 'new-backing'], currentId);
+    await flush();
+    assert.deepEqual(
+      loads.map((load) => load.url),
+      ['old', 'new'],
+    );
+    loads[1].resolve();
+    const result = await current;
+    await controller.play(currentId);
+    if (oldFails) loads[0].reject(new Error('old canceled'));
+    else loads[0].resolve();
+    assert.equal(await obsolete, oldFails ? undefined : null);
+    assert.equal(controller.pendingLoadSeq, null);
+    assert.equal(controller.activeTrackSeq, result.seq);
+    assert.equal(controller.getState().path, 'new');
+    assert.deepEqual(controller.activeLanes, ['new', 'new-vocals', 'new-backing']);
+    await controller.play(oldId);
+    assert.deepEqual(calls, ['invalidate', 'invalidate', 'play']);
+  }
 });
 
 test('12 rapid requests coalesce even when proxy resolution completes out of order', async () => {
@@ -303,6 +335,10 @@ function engineFixture() {
       async setStemBalance(position) {
         calls.push(['balance', position]);
       },
+      async prepareNextSource(...args) {
+        calls.push(['prepare', ...args]);
+        return 101;
+      },
       load(url, requestId) {
         const pending = defer();
         loads.push({ url, requestId, ...pending });
@@ -334,12 +370,13 @@ function engineFixture() {
     {
       './logger': logger,
       '../../shared/loudness': loudness,
+      '../../shared/audio': audio,
       '../../shared/playback': { DEFAULT_PLAYER_VOLUME: 50 },
     },
-    { electron: { player: api } },
+    { electron: { player: api }, setTimeout, clearTimeout },
   );
   const engine = new PlayerEngine();
-  return { engine, handlers, loads, calls };
+  return { engine, api, handlers, loads, calls };
 }
 
 test('prepared loudness adoption updates the cache without overwriting native overlap gains', () => {
@@ -471,6 +508,7 @@ test('renderer discards residual outgoing EOF and repeated EOF after an adopted 
     'sleepTimer',
     'emitPlayerEvent',
     'handlePlaybackEnded',
+    'abLoopManager',
     `return ({${source.slice(start, end)}});`,
   )(
     state,
@@ -484,6 +522,7 @@ test('renderer discards residual outgoing EOF and repeated EOF after an adopted 
     },
     () => {},
     () => advances++,
+    { restartAtEnd: () => false },
   );
   events.ended({ trackSeq: 1 });
   assert.equal(endings, 0);
@@ -614,6 +653,161 @@ test('the stem slider moves without reloading a shared MKV or advancing the sour
   ]);
 });
 
+test('过渡预加载从渲染引擎到原生保留同地址分轨及音轨编号', async () => {
+  const { engine, calls } = engineFixture();
+  const auxSources = [
+    { url: 'stems.mkv', audioTrackId: 2 },
+    { url: 'stems.mkv', audioTrackId: 1 },
+  ];
+  assert.equal(
+    await engine.prepareNextSource({ url: 'original.flac', audioTrackId: 3 }, 7, -2, auxSources),
+    101,
+  );
+  assert.deepEqual(calls, [
+    ['prepare', 'original.flac', 7, 3, -2, ['stems.mkv', 'stems.mkv'], [2, 1]],
+  ]);
+
+  const { controller, addon } = controllerFixture();
+  const prepared = [];
+  addon.prepareNextSource = async (...args) => {
+    prepared.push(args);
+    return true;
+  };
+  const seq = await controller.prepareNextSource(
+    'original.flac',
+    7,
+    3,
+    -2,
+    ['stems.mkv', 'stems.mkv'],
+    [2, 1],
+  );
+  assert.deepEqual(prepared, [
+    ['original.flac', 3, seq, 7, -2, ['stems.mkv', 'stems.mkv'], [2, 1]],
+  ]);
+});
+
+test('独立分轨与单路过渡继续使用默认音轨', async () => {
+  const { engine, calls } = engineFixture();
+  await engine.prepareNextSource({ url: 'original.flac' }, 7, 0, [
+    { url: 'vocal.flac' },
+    { url: 'accompaniment.flac' },
+  ]);
+  await engine.prepareNextSource({ url: 'original.flac' }, 8);
+  assert.deepEqual(calls, [
+    ['prepare', 'original.flac', 7, null, 0, ['vocal.flac', 'accompaniment.flac'], [0, 0]],
+    ['prepare', 'original.flac', 8, null, 0, null, null],
+  ]);
+  const { controller, addon } = controllerFixture();
+  addon.prepareNextSource = async (...args) => {
+    assert.deepEqual(args.slice(-2), [
+      ['vocal.flac', 'accompaniment.flac'],
+      [0, 0],
+    ]);
+    return true;
+  };
+  assert.equal(
+    typeof (await controller.prepareNextSource('original.flac', 7, null, 0, [
+      'vocal.flac',
+      'accompaniment.flac',
+    ])),
+    'number',
+  );
+});
+
+test('过渡分轨映射不完整时拒绝准备而不静默选错音轨', async () => {
+  const { controller, addon } = controllerFixture();
+  addon.prepareNextSource = () => assert.fail('无效映射不能进入原生准备');
+  for (const [urls, ids] of [
+    [['stems.mkv', 'stems.mkv'], [2]],
+    [
+      ['', 'stems.mkv'],
+      [2, 1],
+    ],
+    [
+      ['stems.mkv', 'stems.mkv'],
+      [257, 1],
+    ],
+    [
+      ['stems.mkv', 'stems.mkv'],
+      [2, -1],
+    ],
+  ])
+    await assert.rejects(controller.prepareNextSource('original.flac', 7, null, 0, urls, ids));
+});
+
+test('过渡预加载 IPC 与 preload 透传分轨音轨编号', async () => {
+  const source = readFileSync(new URL('../src/main/ipc/player.ts', import.meta.url), 'utf8');
+  const start = source.lastIndexOf(
+    '  ipcRegistry.registerHandler(',
+    source.indexOf("'player:prepare-next-source'"),
+  );
+  const end = source.indexOf('  ipcRegistry.registerHandler(', start + 1);
+  const code = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  let handler;
+  const calls = [];
+  const ref = { current: { prepareNextSource: async (...args) => (calls.push(args), 101) } };
+  new Function('ipcRegistry', 'ref', 'getOutputHost', code)(
+    { registerHandler: (_name, fn) => (handler = fn) },
+    ref,
+    () => null,
+  );
+  const args = [
+    'original.flac',
+    7,
+    null,
+    0,
+    ['stems.mkv', 'stems.mkv'],
+    [2, 1],
+    [
+      ['stems.mkv', 'backup.mkv'],
+      ['stems.mkv', 'backup.mkv'],
+    ],
+  ];
+  assert.equal(await handler(null, ...args), 101);
+  assert.deepEqual(calls, [args]);
+
+  const preload = readFileSync(new URL('../src/preload/index.ts', import.meta.url), 'utf8');
+  const preloadStart = preload.indexOf('    prepareNextSource: (');
+  const preloadEnd = preload.indexOf('    clearPreparedNextSource:', preloadStart);
+  const bridge = transformSync(`({${preload.slice(preloadStart, preloadEnd)}})`, {
+    loader: 'ts',
+  }).code;
+  const invokeCalls = [];
+  const api = new Function('ipcRenderer', `return ${bridge}`)({
+    invoke: async (...args) => (invokeCalls.push(args), 101),
+  });
+  assert.equal(await api.prepareNextSource(...args), 101);
+  assert.deepEqual(invokeCalls, [['player:prepare-next-source', ...args]]);
+  // Omitting the new parameter preserves the legacy bridge call shape.
+  await handler(null, ...args.slice(0, 6));
+  await api.prepareNextSource(...args.slice(0, 6));
+  assert.deepEqual(calls.at(-1), args.slice(0, 6));
+  assert.deepEqual(invokeCalls.at(-1), ['player:prepare-next-source', ...args.slice(0, 6)]);
+
+  const { controller, addon } = controllerFixture();
+  const nativeCalls = [];
+  addon.prepareNextSource = async (...nativeArgs) => (nativeCalls.push(nativeArgs), true);
+  ref.current = controller;
+  const nativeBridge = new Function('ipcRenderer', `return ${bridge}`)({
+    invoke: async (_channel, ...request) => handler(null, ...request),
+  });
+  const { engine, api: engineApi } = engineFixture();
+  engineApi.prepareNextSource = nativeBridge.prepareNextSource;
+  const seq = await engine.prepareNextSource(
+    { url: args[0] },
+    args[1],
+    args[3],
+    [
+      { url: args[4][0], audioTrackId: 2 },
+      { url: args[4][1], audioTrackId: 1 },
+    ],
+    args[6],
+  );
+  assert.deepEqual(nativeCalls, [
+    [args[0], null, seq, args[1], args[3], args[4], args[5], args[6]],
+  ]);
+});
+
 test('initial stem balance is published before the native load, including coincident URLs', async () => {
   const { controller, addon, calls } = controllerFixture();
   addon.loadLanes = async (...args) => calls.push(['lanes', ...args]);
@@ -644,4 +838,632 @@ test('moving the slider during proxy resolution supersedes the initial balance',
   await pending;
   assert.deepEqual(calls, ['invalidate', ['balance', 0], ['balance', 0.625], 'loaded']);
   await assert.rejects(controller.loadLanes(['a', 'b'], undefined, 0, { trackIds: [2] }));
+});
+
+test('engine setLanes loads track ids together', async () => {
+  const { engine, calls } = engineFixture();
+  await engine.setLanes([{ url: 'original.flac' }, { url: 'stems.mkv', audioTrackId: 1 }], {
+    force: true,
+    startPosition: 3.5,
+  });
+  assert.deepEqual(calls.at(-1), [
+    'lanes',
+    ['original.flac', 'stems.mkv'],
+    1,
+    3.5,
+    { trackIds: [0, 1] },
+  ]);
+});
+
+test('engine setLanes forwards the initial stem balance for three lanes', async () => {
+  const { engine, calls } = engineFixture();
+  await engine.setLanes(
+    ['original.flac', { url: 'stems.mkv', audioTrackId: 2 }, { url: 'stems.mkv', audioTrackId: 1 }],
+    { force: true, balance: -0.25 },
+  );
+  assert.deepEqual(calls.at(-1), [
+    'lanes',
+    ['original.flac', 'stems.mkv', 'stems.mkv'],
+    1,
+    undefined,
+    { trackIds: [0, 2, 1], balance: -0.25 },
+  ]);
+  await assert.rejects(
+    engine.setLanes(['original.flac', 'stems.mkv'], { force: true, balance: 0 }),
+    /伴唱/,
+  );
+});
+
+test('过渡和多路加载完整候选去重仅限槽内，同 MKV 的音轨不合并', async () => {
+  const sources = [
+    { url: 'stems.mkv', audioTrackId: 2 },
+    { url: 'stems.mkv', audioTrackId: 1 },
+  ];
+  const candidates = [
+    ['stems.mkv', 'backup.mkv', 'backup.mkv'],
+    ['backup.mkv', 'stems.mkv'],
+  ];
+  const expected = [
+    ['stems.mkv', 'backup.mkv'],
+    ['stems.mkv', 'backup.mkv'],
+  ];
+  const { engine, api } = engineFixture();
+  const { controller, addon } = controllerFixture();
+  const prepared = [];
+  addon.prepareNextSource = async (...args) => (prepared.push(args), true);
+  api.prepareNextSource = (...args) => controller.prepareNextSource(...args);
+  const seq = await engine.prepareNextSource({ url: 'original.flac' }, 7, -2, sources, candidates);
+  assert.deepEqual(prepared, [
+    ['original.flac', null, seq, 7, -2, ['stems.mkv', 'stems.mkv'], [2, 1], expected],
+  ]);
+  const lanes = [];
+  addon.loadLanes = async (...args) => lanes.push(args);
+  const loaded = await controller.loadLanes(
+    ['original.flac', 'stems.mkv', 'stems.mkv'],
+    undefined,
+    12,
+    {
+      trackIds: [0, 2, 1],
+      candidateUrls: [['original.flac'], ...candidates],
+    },
+  );
+  assert.deepEqual(lanes, [
+    [
+      ['original.flac', 'stems.mkv', 'stems.mkv'],
+      loaded.seq,
+      12,
+      [0, 2, 1],
+      [['original.flac'], ...expected],
+    ],
+  ]);
+  assert.deepEqual(candidates, [
+    ['stems.mkv', 'backup.mkv', 'backup.mkv'],
+    ['backup.mkv', 'stems.mkv'],
+  ]);
+});
+
+test('无效候选映射在 renderer/controller 拒绝，不过滤空项也不改变音轨槽位', async () => {
+  const box = await loadedController();
+  const { engine, api } = engineFixture();
+  engine.adoptPreparedSource('original.flac');
+  api.attachLanes = () => assert.fail('invalid attachment reached bridge');
+  api.cancelLaneAttachment = async () => {};
+  api.prepareNextSource = () => assert.fail('invalid transition reached bridge');
+  box.addon.prepareNextSource = () => assert.fail('invalid transition reached native');
+  box.addon.loadLanes = () => assert.fail('invalid load reached native');
+  const sources = [
+    { url: 'stems.mkv', audioTrackId: 2 },
+    { url: 'stems.mkv', audioTrackId: 1 },
+  ];
+  for (const candidates of [
+    null,
+    [],
+    [['stems.mkv']],
+    [['stems.mkv'], []],
+    [['stems.mkv'], ['']],
+    [['stems.mkv'], [42]],
+    [['stems.mkv'], ['   ']],
+    [['stems.mkv'], 'backup.mkv'],
+    new Array(2),
+    [['stems.mkv'], new Array(1)],
+  ]) {
+    await assert.rejects(engine.attachLanes(sources, { candidateUrls: candidates }), /备用候选/);
+    await assert.rejects(
+      engine.prepareNextSource({ url: 'original.flac' }, 7, 0, sources, candidates),
+      /备用候选/,
+    );
+    await assert.rejects(
+      box.controller.attachLanes(['stems.mkv', 'stems.mkv'], box.requestId, {
+        candidateUrls: candidates,
+      }),
+      /备用候选/,
+    );
+    await assert.rejects(
+      box.controller.prepareNextSource(
+        'original.flac',
+        7,
+        null,
+        0,
+        ['stems.mkv', 'stems.mkv'],
+        [2, 1],
+        candidates,
+      ),
+      /备用候选/,
+    );
+    await assert.rejects(
+      box.controller.loadLanes(['stems.mkv', 'stems.mkv'], undefined, 0, {
+        candidateUrls: candidates,
+      }),
+      /备用候选/,
+    );
+  }
+  await assert.rejects(
+    engine.prepareNextSource({ url: 'original.flac' }, 7, 0, [{ url: '' }, sources[1]]),
+    /无效/,
+  );
+  assert.deepEqual(box.attachments, []);
+  assert.equal(box.loads.length, 1);
+});
+
+test('附加/过渡代理校验覆盖所有备用和原声，备用代理不一致不能回退绕过校验', async () => {
+  for (const mode of ['attach', 'prepare', 'load']) {
+    const checked = [];
+    const box = await loadedController((url) => {
+      checked.push(url);
+      return Promise.resolve(url.includes('backup') ? ['different-proxy'] : ['main-proxy']);
+    });
+    const original = 'https://audio.test/original.flac';
+    const stem = 'https://audio.test/stems.mkv';
+    const backup = 'https://backup.test/stems.mkv';
+    const candidates = [
+      [stem, backup],
+      [stem, backup],
+    ];
+    box.controller.state.path = original;
+    checked.length = 0;
+    box.addon.prepareNextSource = () => assert.fail('inconsistent proxy reached native');
+    box.addon.loadLanes = () => assert.fail('inconsistent proxy reached native');
+    const task =
+      mode === 'attach'
+        ? box.controller.attachLanes([stem, stem], box.requestId, {
+            trackIds: [2, 1],
+            candidateUrls: candidates,
+          })
+        : mode === 'prepare'
+          ? box.controller.prepareNextSource(original, 7, null, 0, [stem, stem], [2, 1], candidates)
+          : box.controller.loadLanes([original, stem, stem], undefined, 0, {
+              trackIds: [0, 2, 1],
+              candidateUrls: [[original], ...candidates],
+            });
+    await assert.rejects(task, /一致的代理/);
+    assert.deepEqual(checked, [original, stem, backup, stem, backup]);
+    assert.deepEqual(box.attachments, []);
+    assert.equal(box.loads.length, 1);
+  }
+});
+
+test('有备用候选时保留当前原生错误，旧取消和迟到代理失败不能覆盖新过渡', async () => {
+  const proxy = defer();
+  const { controller, addon } = controllerFixture((url) =>
+    url.includes('old-backup') ? proxy.promise : Promise.resolve(['']),
+  );
+  let request = 6;
+  addon.beginNextSourcePreparation = () => ++request;
+  addon.cancelNextSourcePreparation = () => true;
+  const submitted = [];
+  addon.prepareNextSource = async (...args) => (submitted.push(args), true);
+  const oldId = controller.beginNextSourcePreparation();
+  const old = controller.prepareNextSource(
+    'original.flac',
+    oldId,
+    null,
+    0,
+    ['stems.mkv', 'stems.mkv'],
+    [2, 1],
+    [['stems.mkv', 'https://old-backup.test/stems.mkv'], ['stems.mkv']],
+  );
+  const newId = controller.beginNextSourcePreparation();
+  controller.cancelNextSourcePreparation(oldId);
+  const current = await controller.prepareNextSource(
+    'new.flac',
+    newId,
+    null,
+    0,
+    ['stems.mkv', 'stems.mkv'],
+    [2, 1],
+    [
+      ['stems.mkv', 'backup.mkv'],
+      ['stems.mkv', 'backup.mkv'],
+    ],
+  );
+  assert.equal(typeof current, 'number');
+  proxy.reject(new Error('obsolete proxy lookup failed'));
+  assert.equal(await old, null);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0][3], newId);
+  const failure = new Error('auxiliary decoder unavailable');
+  addon.prepareNextSource = async () => {
+    throw failure;
+  };
+  await assert.rejects(
+    controller.prepareNextSource(
+      'new.flac',
+      newId,
+      null,
+      0,
+      ['stems.mkv', 'stems.mkv'],
+      [2, 1],
+      [
+        ['stems.mkv', 'backup.mkv'],
+        ['stems.mkv', 'backup.mkv'],
+      ],
+    ),
+    (error) => error === failure,
+  );
+});
+
+test('备用代理等待和原生过渡完成后保留取消/换源/seek/switch 代次门禁', async () => {
+  for (const stage of ['proxy', 'native-success', 'native-error']) {
+    for (const action of ['cancel', 'clear', 'source', 'seek', 'switch', 'newer']) {
+      const proxy = defer();
+      const native = defer();
+      const box = await loadedController((url) =>
+        url.includes('backup') ? proxy.promise : Promise.resolve(['']),
+      );
+      const submitted = [];
+      let nextId = 6;
+      box.addon.beginNextSourcePreparation = () => ++nextId;
+      box.addon.cancelNextSourcePreparation = () => true;
+      box.addon.clearPreparedNextSource = () => {};
+      box.addon.prepareNextSource = (...args) => (submitted.push(args), native.promise);
+      const id = box.controller.beginNextSourcePreparation();
+      const pending = box.controller.prepareNextSource(
+        'original.flac',
+        id,
+        null,
+        0,
+        ['stems.mkv', 'stems.mkv'],
+        [2, 1],
+        [['stems.mkv', 'https://backup.test/stems.mkv'], ['stems.mkv']],
+      );
+      if (stage !== 'proxy') {
+        proxy.resolve(['']);
+        await flush();
+      }
+      if (action === 'cancel') box.controller.cancelNextSourcePreparation(id);
+      else if (action === 'clear') box.controller.clearPreparedNextSource();
+      else if (action === 'source') box.controller.beginSourceChange();
+      else if (action === 'seek') await box.controller.seek(20);
+      else if (action === 'switch') {
+        box.addon.switchSource = async () => [20, 123];
+        await box.controller.switchSource('quality.flac');
+      } else {
+        box.controller.beginNextSourcePreparation();
+        box.controller.cancelNextSourcePreparation(id);
+      }
+      proxy.resolve(['']);
+      if (stage === 'native-error') native.reject(new Error('obsolete auxiliary decode failed'));
+      else native.resolve(true);
+      assert.equal(await pending, null, `${stage}/${action}`);
+      assert.equal(submitted.length, stage === 'proxy' ? 0 : 1);
+    }
+  }
+});
+
+test('过渡先发布本次 file-loaded 再完成准备时可以认领，用户取消或 seek 仍拒绝迟到结果', async () => {
+  for (const action of ['none', 'cancel', 'seek']) {
+    const box = await loadedController();
+    const native = defer();
+    let submittedSeq;
+    box.addon.beginNextSourcePreparation = () => 7;
+    box.addon.cancelNextSourcePreparation = () => true;
+    box.addon.prepareNextSource = (...args) => {
+      submittedSeq = args[2];
+      return native.promise;
+    };
+    const requestId = box.controller.beginNextSourcePreparation();
+    const pending = box.controller.prepareNextSource('next.flac', requestId);
+    await flush();
+    box.controller.handleAddonEvent({
+      event: 'file-loaded',
+      seq: submittedSeq,
+      trackSeq: submittedSeq,
+      generation: box.controller.activeGeneration,
+      path: 'next.flac',
+    });
+    assert.equal(box.controller.activeTrackSeq, submittedSeq);
+    if (action === 'cancel') box.controller.cancelNextSourcePreparation(requestId);
+    if (action === 'seek') await box.controller.seek(20);
+    native.resolve(true);
+    assert.equal(await pending, action === 'none' ? submittedSeq : null, action);
+  }
+});
+
+async function loadedController(proxy) {
+  const box = controllerFixture(proxy);
+  const requestId = box.controller.beginSourceChange();
+  const loading = box.controller.loadFile('original.flac', requestId);
+  await flush();
+  box.loads[0].resolve();
+  const loaded = await loading;
+  const attachments = [];
+  const cancellations = [];
+  box.addon.attachLanes = (...args) => {
+    const pending = defer();
+    attachments.push({ args, ...pending });
+    return pending.promise;
+  };
+  box.addon.cancelLaneAttachment = (seq) => cancellations.push(seq);
+  box.addon.setStemBalance = (value) => box.calls.push(['balance', value]);
+  box.addon.seek = async () => {};
+  return { ...box, requestId, loaded, attachments, cancellations };
+}
+
+test('后台附加保留主轨身份/时长/事件，同 MKV 的两个音轨不合并且慢附加不阻塞 play', async () => {
+  const box = await loadedController();
+  const { controller, loaded, requestId, attachments, calls } = box;
+  const before = {
+    load: controller.loadSeq,
+    request: controller.sourceRequestSeq,
+    generation: controller.activeGeneration,
+    queue: controller.commandQueue,
+    state: controller.getState(),
+  };
+  const files = [];
+  controller.on('file-loaded', (event) => files.push(event));
+  const attaching = controller.attachLanes(['stems.mkv', 'stems.mkv'], requestId, {
+    trackIds: [2, 1],
+    balance: -0.25,
+  });
+  await flush();
+  assert.deepEqual(attachments[0].args, [['stems.mkv', 'stems.mkv'], loaded.seq, [2, 1], -0.25]);
+  assert.equal(controller.commandQueue, before.queue);
+  assert.equal(controller.pendingLoadSeq, null);
+  assert.deepEqual(controller.activeLanes, []);
+  assert.equal(
+    calls.some((call) => Array.isArray(call) && call[0] === 'balance'),
+    false,
+  );
+  await controller.play(requestId);
+  assert.equal(calls.at(-1), 'play');
+  attachments[0].resolve(true);
+  assert.equal(await attaching, true);
+  assert.deepEqual(controller.activeLanes, ['original.flac', 'stems.mkv', 'stems.mkv']);
+  assert.equal(controller.activeTrackSeq, loaded.seq);
+  assert.equal(controller.activeGeneration, before.generation);
+  assert.equal(controller.loadSeq, before.load);
+  assert.equal(controller.sourceRequestSeq, before.request);
+  assert.deepEqual(controller.getState(), before.state);
+  assert.deepEqual(files, []);
+  assert.equal(box.loads.length, 1);
+});
+
+test('附加前校验 loaded/request/参数，旧请求取消不能触碰当前 native job', async () => {
+  const box = await loadedController();
+  const { controller, requestId, attachments, cancellations, loaded } = box;
+  assert.equal(await controller.attachLanes(['v', 'i'], requestId - 1), false);
+  controller.pendingLoadSeq = loaded.seq + 1;
+  assert.equal(await controller.attachLanes(['v', 'i'], requestId), false);
+  controller.pendingLoadSeq = null;
+  for (const [urls, options] of [
+    [['v'], {}],
+    [['v', 'i', 'x'], {}],
+    [['', 'i'], {}],
+    [['v', 'i'], { trackIds: [2] }],
+    [['v', 'i'], { trackIds: [2, 257] }],
+    [['v', 'i'], { balance: NaN }],
+    [['v', 'i'], { balance: Infinity }],
+    [['v', 'i'], { balance: 1.1 }],
+  ])
+    await assert.rejects(controller.attachLanes(urls, requestId, options));
+  assert.deepEqual(attachments, []);
+  const attaching = controller.attachLanes(['v', 'i'], requestId);
+  await flush();
+  controller.cancelLaneAttachment(requestId - 1);
+  assert.deepEqual(cancellations, []);
+  controller.cancelLaneAttachment(requestId);
+  assert.deepEqual(cancellations, [loaded.seq]);
+  attachments[0].resolve(true);
+  assert.equal(await attaching, false);
+  assert.deepEqual(controller.activeLanes, []);
+});
+
+test('附加整组代理包含当前原声，代理乱序和准备期 slider 不会启动旧附加', async () => {
+  const proxies = [];
+  const box = await loadedController((url) => {
+    if (url === 'original.flac') return Promise.resolve(['']);
+    const pending = defer();
+    proxies.push({ url, ...pending });
+    return pending.promise;
+  });
+  const { controller, requestId, attachments, calls } = box;
+  // 换成网络原声，以验证它也参与代理一致性检查。
+  controller.state.path = 'https://audio.invalid/main';
+  const old = controller.attachLanes(
+    ['https://audio.invalid/old-v', 'https://audio.invalid/old-i'],
+    requestId,
+  );
+  const current = controller.attachLanes(
+    ['https://audio.invalid/v', 'https://audio.invalid/i'],
+    requestId,
+    { balance: 0 },
+  );
+  controller.setStemBalance(0.75);
+  proxies.slice(3).forEach((proxy) => proxy.resolve(['proxy']));
+  await flush();
+  assert.equal(attachments.length, 1);
+  assert.equal(attachments[0].args[3], 0.75);
+  proxies
+    .slice(0, 3)
+    .reverse()
+    .forEach((proxy) => proxy.resolve(['proxy']));
+  assert.equal(await old, false);
+  attachments[0].resolve(true);
+  assert.equal(await current, true);
+  assert.deepEqual(
+    calls.filter((call) => Array.isArray(call)),
+    [['balance', 0.75]],
+  );
+  assert.equal(proxies.filter((proxy) => proxy.url.endsWith('/main')).length, 2);
+  const inconsistent = controller.attachLanes(
+    ['https://audio.invalid/v2', 'https://audio.invalid/i2'],
+    requestId,
+  );
+  const rejected = assert.rejects(inconsistent, /一致的代理/);
+  proxies
+    .slice(6)
+    .forEach((proxy, index) => proxy.resolve(index === 0 ? ['main-proxy'] : ['aux-proxy']));
+  await rejected;
+  assert.equal(attachments.length, 1);
+  await controller.play();
+});
+
+test('切歌/seek/质量切换取消旧附加且迟到成功不能绑定，取消使用捕获而非当前 native seq', async () => {
+  for (const action of ['source', 'seek', 'switch', 'boundary']) {
+    const box = await loadedController();
+    const { controller, attachments, cancellations, loaded, addon } = box;
+    const attaching = controller.attachLanes(['v', 'i'], box.requestId);
+    await flush();
+    if (action === 'source') controller.beginSourceChange();
+    else if (action === 'seek') await controller.seek(20);
+    else if (action === 'switch') {
+      addon.switchSource = async () => [20, 123];
+      await controller.switchSource('quality.flac');
+    } else {
+      controller.activeTrackSeq = loaded.seq + 5;
+      controller.cancelLaneAttachment(box.requestId);
+    }
+    assert.deepEqual(cancellations, [loaded.seq]);
+    attachments[0].resolve(true);
+    assert.equal(await attaching, false);
+    assert.deepEqual(controller.activeLanes, []);
+  }
+});
+
+test('代理等待期间切歌或 seek 不下发附加/取消，不污染主轨加载门禁', async () => {
+  for (const action of ['source', 'seek']) {
+    const proxy = defer();
+    const box = await loadedController((url) => (url === 'original.flac' ? [''] : proxy.promise));
+    const attaching = box.controller.attachLanes(['v', 'i'], box.requestId, {
+      trackIds: [2, 1],
+      candidateUrls: [['v', 'https://backup.test/stems.mkv'], ['i']],
+    });
+    if (action === 'source') box.controller.beginSourceChange();
+    else await box.controller.seek(20);
+    proxy.resolve(['']);
+    assert.equal(await attaching, false);
+    assert.deepEqual(box.attachments, []);
+    assert.deepEqual(box.cancellations, []);
+    if (action === 'seek') await box.controller.play();
+  }
+});
+
+test('附加 false/失败/旧模块都保留原声，仍可 play 且不会自动 load', async () => {
+  const box = await loadedController();
+  const first = box.controller.attachLanes(['v', 'i'], box.requestId);
+  await flush();
+  box.attachments[0].resolve(false);
+  assert.equal(await first, false);
+  const second = box.controller.attachLanes(['v', 'i'], box.requestId);
+  const rejected = assert.rejects(second, /aux unavailable/);
+  await flush();
+  box.attachments[1].reject(new Error('aux unavailable'));
+  await rejected;
+  delete box.addon.attachLanes;
+  await assert.rejects(box.controller.attachLanes(['v', 'i']), /保留原声/);
+  await box.controller.play(box.requestId);
+  assert.equal(box.loads.length, 1);
+  assert.equal(box.controller.getState().path, 'original.flac');
+  assert.equal(box.controller.pendingLoadSeq, null);
+});
+
+function laneIpc(ref, getOutputHost = () => null) {
+  const source = readFileSync(new URL('../src/main/ipc/player.ts', import.meta.url), 'utf8');
+  const start = source.indexOf('  const laneAttachments =');
+  const end = source.indexOf("  ipcRegistry.registerHandler('player:replace-lane'", start);
+  const code = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  const handlers = new Map();
+  new Function('ipcRegistry', 'ref', 'getOutputHost', code)(
+    { registerHandler: (name, handler) => handlers.set(name, handler) },
+    ref,
+    getOutputHost,
+  );
+  return handlers;
+}
+
+test('engine → preload → IPC → controller 实执行附加和取消，主轨没有额外加载/事件', async () => {
+  const box = await loadedController();
+  const { engine, api } = engineFixture();
+  const handlers = laneIpc({ current: box.controller });
+  const preload = readFileSync(new URL('../src/preload/index.ts', import.meta.url), 'utf8');
+  const start = preload.indexOf('    attachLanes:');
+  const end = preload.indexOf('    setStemBalance:', start);
+  const code = transformSync(`({${preload.slice(start, end)}})`, { loader: 'ts' }).code;
+  const bridge = new Function('ipcRenderer', `return ${code}`)({
+    invoke: async (channel, ...args) => handlers.get(channel)(null, ...args),
+  });
+  api.attachLanes = bridge.attachLanes;
+  api.cancelLaneAttachment = bridge.cancelLaneAttachment;
+  api.beginSourceChange = async () => box.requestId;
+  api.load = async () => box.loaded;
+  api.play = (requestId) => box.controller.play(requestId);
+  const files = [];
+  engine.setEvents({ fileLoaded: (event) => files.push(event.seq) });
+  await engine.setSource('original.flac');
+  const before = [engine.sourceRevision, engine.sourceRequest, engine.sourceLoadPromise];
+  const attached = engine.attachLanes(
+    [
+      { url: 'stems.mkv', audioTrackId: 2 },
+      { url: 'stems.mkv', audioTrackId: 1 },
+    ],
+    {
+      balance: 0.3,
+      candidateUrls: [
+        ['stems.mkv', 'backup.mkv', 'backup.mkv'],
+        ['stems.mkv', 'backup.mkv'],
+      ],
+    },
+  );
+  await flush();
+  await engine.play();
+  assert.deepEqual(box.attachments[0].args, [
+    ['stems.mkv', 'stems.mkv'],
+    box.loaded.seq,
+    [2, 1],
+    0.3,
+    [
+      ['stems.mkv', 'backup.mkv'],
+      ['stems.mkv', 'backup.mkv'],
+    ],
+  ]);
+  box.attachments[0].resolve(true);
+  assert.equal(await attached, true);
+  const canceled = engine.attachLanes(['v2', 'i2']);
+  await flush();
+  engine.cancelLaneAttachment();
+  assert.equal(await canceled, false);
+  assert.deepEqual(box.cancellations, [box.loaded.seq]);
+  box.attachments[1].resolve(true);
+  await flush();
+  assert.deepEqual([engine.sourceRevision, engine.sourceRequest, engine.sourceLoadPromise], before);
+  assert.equal(engine.duration, 123);
+  assert.equal(engine.source, 'original.flac');
+  assert.equal(box.loads.length, 1);
+  assert.deepEqual(files, [box.loaded.seq]);
+  assert.deepEqual(box.controller.activeLanes, ['original.flac', 'stems.mkv', 'stems.mkv']);
+});
+
+test('原生 seek generation 和自动切歌事件使附加失效，新附加使用实际原声地址', async () => {
+  for (const event of ['seek', 'generation', 'boundary']) {
+    const box = await loadedController();
+    box.controller.activeGeneration = 2;
+    const pending = box.controller.attachLanes(['v', 'i']);
+    await flush();
+    if (event === 'seek')
+      box.controller.handleAddonEvent({ event: 'seek', trackSeq: box.loaded.seq, generation: 2 });
+    else if (event === 'generation')
+      box.controller.handleAddonEvent({
+        event: 'time-update',
+        trackSeq: box.loaded.seq,
+        generation: 3,
+        time: 20,
+      });
+    else
+      box.controller.handleAddonEvent({
+        event: 'file-loaded',
+        trackSeq: box.loaded.seq + 1,
+        path: 'incoming.flac',
+      });
+    assert.deepEqual(box.cancellations, [box.loaded.seq]);
+    box.attachments[0].resolve(true);
+    assert.equal(await pending, false);
+    assert.deepEqual(box.controller.activeLanes, []);
+    if (event === 'boundary') {
+      const next = box.controller.attachLanes(['next-v', 'next-i']);
+      await flush();
+      box.attachments[1].resolve(true);
+      assert.equal(await next, true);
+      assert.deepEqual(box.controller.activeLanes, ['incoming.flac', 'next-v', 'next-i']);
+    }
+  }
 });

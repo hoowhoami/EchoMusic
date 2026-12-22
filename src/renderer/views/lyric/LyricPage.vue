@@ -59,11 +59,14 @@ import CommentDrawer from '@/components/music/CommentDrawer.vue';
 import CoverMode from './CoverMode.vue';
 import PortraitMode from './PortraitMode.vue';
 import LyricMode from './LyricMode.vue';
-import { loadAmllMode, loadFullCoverMode } from './loaders';
+import KtvBackground from './KtvBackground.vue';
+import { loadAmllMode, loadFullCoverMode, loadKtvMode } from './loaders';
 // Apple Music（AMLL）皮肤为异步组件：仅当该皮肤被使用时才加载其依赖。
 const AmllMode = /* #__PURE__ */ defineAsyncComponent(loadAmllMode);
 // 全屏封面基于 Apple Music 样式独立改编，同样按需加载。
 const FullCoverMode = /* #__PURE__ */ defineAsyncComponent(loadFullCoverMode);
+// KTV 模式同样按需加载。
+const KtvMode = /* #__PURE__ */ defineAsyncComponent(loadKtvMode);
 import LyricPlayerControls from './LyricPlayerControls.vue';
 import LyricSettingsDrawer from './LyricSettingsDrawer.vue';
 import { openSettingsDialog } from '@/composables/useSettingsDialog';
@@ -150,6 +153,7 @@ const viewMode = computed(() => {
   if (key === `${HOST_SKIN_PREFIX}cover`) return 'cover';
   if (key === `${HOST_SKIN_PREFIX}amll`) return 'amll';
   if (key === `${HOST_SKIN_PREFIX}fullCover`) return 'fullCover';
+  if (key === `${HOST_SKIN_PREFIX}ktv`) return 'ktv';
   return 'lyric';
 });
 
@@ -177,11 +181,13 @@ const backgroundEffectStyle = computed(
 );
 /** 模糊封面兜底层与动态背景都需要封面；纯色档不加载背景封面。 */
 const hasCoverBackground = computed(() => backgroundStyleKind.value !== 'solid');
-/** 毛玻璃窗口由系统背景接管，不再叠加播放页背景效果；壁纸「仅歌词」也不画背景。 */
+/** 毛玻璃窗口由系统背景接管，不再叠加播放页背景效果；壁纸「仅歌词」也不画背景；
+ *  KTV 模式由背景视频接管画面，底层画布不空跑。 */
 const backgroundEffectEnabled = computed(
   () =>
     !settingStore.effectiveWindowBackground.frosted &&
     viewMode.value !== 'portrait' &&
+    viewMode.value !== 'ktv' &&
     !isClearWallpaper.value,
 );
 
@@ -424,8 +430,11 @@ const LYRIC_PAGE_PALETTES = {
     dimOverlay: 'white',
   },
 } as const;
+// KTV 模式固定深色舞台底，避免浅色主题下回退到亮背景导致白色描边歌词不可读
 const lyricPalette = computed(() =>
-  lyricIsDark.value ? LYRIC_PAGE_PALETTES.dark : LYRIC_PAGE_PALETTES.light,
+  lyricIsDark.value || viewMode.value === 'ktv'
+    ? LYRIC_PAGE_PALETTES.dark
+    : LYRIC_PAGE_PALETTES.light,
 );
 
 /**
@@ -443,6 +452,9 @@ const blurOverlayStyle = computed(() => {
 
 // 背景样式
 const backgroundStyle = computed(() => {
+  if (viewMode.value === 'ktv') {
+    return { backgroundColor: '#05060a' };
+  }
   if (viewMode.value === 'portrait') {
     // 写真模式：封面背景启用时用底色承托，否则不设（让写真图片透出）
     if (hasCoverBackground.value && settledBlurCoverUrl.value) {
@@ -469,7 +481,8 @@ const pageStyle = computed(() => ({
     themeStore.accentColor,
     (isBuiltinSkin.value && backgroundStyle.value.backgroundColor) ||
       lyricPalette.value.pluginFallbackBg,
-    lyricIsDark.value,
+    // KTV 模式固定深色舞台：浅色主题下也使用浅色文字，避免顶栏/工具在视频上不可读
+    lyricIsDark.value || viewMode.value === 'ktv',
   ),
   ...(isBuiltinSkin.value && viewMode.value === 'portrait' && !isClearWallpaper.value
     ? backgroundStyle.value
@@ -786,6 +799,8 @@ onUnmounted(() => {
         />
         <div class="lyric-blur-bg-overlay" :style="blurOverlayStyle"></div>
       </div>
+      <!-- KTV 模式背景视频：歌曲 MV / 服务端兜底背景视频，失败或关闭时保持透明回退普通背景 -->
+      <KtvBackground v-if="isBuiltinSkin && viewMode === 'ktv' && !isClearWallpaper" />
       <!-- 全屏封面：左侧 60% 封面大图叠在背景样式之上，右缘渐隐 + 上下压暗
            （复刻 next lyric-fluid.frag 的 full 分支） -->
       <div v-if="fullCoverBackdropVisible" class="lyric-full-cover-bg">
@@ -986,7 +1001,7 @@ onUnmounted(() => {
 
         <!-- 中间：轮播切换按钮 或 歌曲信息（歌词模式） -->
         <div class="toolbar-center">
-          <div v-if="viewMode === 'lyric'" class="toolbar-song-info">
+          <div v-if="viewMode === 'lyric' || viewMode === 'ktv'" class="toolbar-song-info">
             <span class="toolbar-song-title">{{ currentTrack?.name || '未在播放' }}</span>
             <span v-if="currentTrack?.artist" class="toolbar-song-artist">{{
               currentTrack.artist
@@ -1055,6 +1070,7 @@ onUnmounted(() => {
             :color-override="lyricColor"
             :full-cover="fullCoverLayout"
           />
+          <KtvMode v-else-if="viewMode === 'ktv'" :interactive="!isWallpaper" />
           <LyricMode v-else :color-override="lyricColor" />
         </div>
 

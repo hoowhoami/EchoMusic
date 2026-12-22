@@ -4,7 +4,7 @@ import type { LyricsPageContext } from '../views/lyric/composables/useLyricsPage
 import type { LyricSkinHandle } from '../views/lyric/composables/useLyricSkin';
 
 export const HOST_SKIN_PREFIX = 'host:';
-export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover';
+export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover' | 'ktv';
 
 /** 内置皮肤的功能分类，用于换肤面板分组展示。 */
 export type LyricSkinCategory = 'player' | 'effect';
@@ -93,7 +93,8 @@ export function resolveLyricSkinKey(provider: string, viewMode: string | HostSki
       viewMode === 'portrait' ||
       viewMode === 'lyric' ||
       viewMode === 'amll' ||
-      viewMode === 'fullCover'
+      viewMode === 'fullCover' ||
+      viewMode === 'ktv'
         ? viewMode
         : 'cover';
     return `${HOST_SKIN_PREFIX}${mode}`;

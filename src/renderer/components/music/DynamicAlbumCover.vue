@@ -25,6 +25,11 @@ const props = withDefaults(
     /** 静态封面裁切比例（顶部/底部，0~1），视频按相同比例裁切以保持缩放一致。 */
     trimTop?: number;
     trimBottom?: number;
+    /**
+     * 宿主已从新版聚合接口拿到的动态封面：
+     * undefined 走封面服务加载，null 表示确认无动态封面，对象直接使用。
+     */
+    dynamicCover?: AlbumDynamicCover | null;
   }>(),
   {
     url: '',
@@ -97,9 +102,19 @@ watch(
 );
 
 watch(
-  [resourceKey, canPlay],
-  async ([key, playing], _previous, onCleanup) => {
-    if (!playing || !audioId.value) return;
+  [resourceKey, canPlay, () => props.dynamicCover],
+  async ([key, playing, dynamicCover], _previous, onCleanup) => {
+    if (!playing) return;
+    if (dynamicCover !== undefined) {
+      const nextUrls = dynamicCover?.urls ?? [];
+      if (JSON.stringify(nextUrls) !== JSON.stringify(cover.value?.urls ?? [])) {
+        sourceIndex.value = 0;
+        ready.value = false;
+      }
+      cover.value = dynamicCover;
+      return;
+    }
+    if (!audioId.value) return;
     let canceled = false;
     onCleanup(() => {
       canceled = true;

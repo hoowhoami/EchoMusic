@@ -183,6 +183,7 @@ pub(crate) fn switch_output(device: String, exclusive: bool) -> napi::Result<()>
         frozen.spatial_file_path.clone(),
         frozen.pause_on_device_disconnect,
         interrupt.clone(),
+        request_seq,
         Some(probe),
         // 延迟打开输出：旧输出在提交阶段退役后再启动新流，避免独占端点互斥。
         false,

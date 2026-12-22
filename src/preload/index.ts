@@ -65,6 +65,7 @@ import type {
 } from '../shared/audioSpectrum';
 import type { LogSettings } from '../shared/logging';
 import type { NetworkSettingsState, NetworkSettingsUpdateRequest } from '../shared/network';
+import type { NetworkIdentityPermissionState } from '../shared/domainAffinity';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
 import type {
   TouchpadFrame,
@@ -911,6 +912,17 @@ contextBridge.exposeInMainWorld('electron', {
       invokeWithPlainPayload<LogSettings>('logging:update-settings', settings),
   },
   network: {
+    getIdentity: () => ipcRenderer.invoke('network:get-identity') as Promise<string | null>,
+    getIdentityPermission: () =>
+      ipcRenderer.invoke(
+        'network:get-identity-permission',
+      ) as Promise<NetworkIdentityPermissionState>,
+    requestIdentityPermission: () =>
+      ipcRenderer.invoke(
+        'network:request-identity-permission',
+      ) as Promise<NetworkIdentityPermissionState>,
+    openIdentityPermissionSettings: () =>
+      ipcRenderer.invoke('network:open-identity-permission-settings') as Promise<boolean>,
     get: () => ipcRenderer.invoke('network:get-settings') as Promise<NetworkSettingsState>,
     update: (request: NetworkSettingsUpdateRequest) =>
       invokeWithPlainPayload<NetworkSettingsState>('network:update-settings', request),
@@ -933,6 +945,10 @@ contextBridge.exposeInMainWorld('electron', {
       startPosition?: number,
       options?: AudioLaneOptions,
     ) => ipcRenderer.invoke('player:load-lanes', urls, requestId, startPosition, options),
+    attachLanes: (urls: string[], requestId?: number, options?: AudioLaneOptions) =>
+      ipcRenderer.invoke('player:attach-lanes', urls, requestId, options) as Promise<boolean>,
+    cancelLaneAttachment: (requestId?: number) =>
+      ipcRenderer.invoke('player:cancel-lane-attachment', requestId) as Promise<void>,
     setStemBalance: (position: number) => ipcRenderer.invoke('player:set-stem-balance', position),
     replaceLane: (slot: number, url: string) =>
       ipcRenderer.invoke('player:replace-lane', slot, url),
@@ -954,6 +970,9 @@ contextBridge.exposeInMainWorld('electron', {
       requestId: number,
       trackId?: number | null,
       normalizationGainDb?: number,
+      auxUrls?: string[] | null,
+      auxTrackIds?: number[] | null,
+      auxiliaryCandidateUrls?: string[][],
     ) =>
       ipcRenderer.invoke(
         'player:prepare-next-source',
@@ -961,6 +980,9 @@ contextBridge.exposeInMainWorld('electron', {
         requestId,
         trackId,
         normalizationGainDb,
+        auxUrls,
+        auxTrackIds,
+        ...(auxiliaryCandidateUrls !== undefined ? [auxiliaryCandidateUrls] : []),
       ),
     clearPreparedNextSource: () => ipcRenderer.invoke('player:clear-prepared-next-source'),
     commitPreparedNextSource: (transitionMs?: number) =>

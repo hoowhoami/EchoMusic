@@ -18,6 +18,7 @@ import { useProgressPreview } from '@/composables/useProgressPreview';
 import { useLyricSeekSnap } from '@/composables/useLyricSeekSnap';
 import { useSnappedSeek } from '@/composables/useSnappedSeek';
 import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
+import AbLoopProgressOverlay from '@/components/player/AbLoopProgressOverlay.vue';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import { useSettingStore } from '@/stores/setting';
 import { useOverlayToggles } from '@/composables/useOverlayToggles';
@@ -34,6 +35,7 @@ import PlayModePopover from '@/components/player/PlayModePopover.vue';
 import SleepTimerPopover from '@/components/player/SleepTimerPopover.vue';
 import QualityPopover from '@/components/player/QualityPopover.vue';
 import EffectPopover from '@/components/player/EffectPopover.vue';
+import AbLoopPopover from '@/components/player/AbLoopPopover.vue';
 import VolumePopover from '@/components/player/VolumePopover.vue';
 import CastPopover from '@/components/player/CastPopover.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
@@ -67,6 +69,7 @@ import {
   iconMoon,
   iconSpeedometer,
   iconSlidersHorizontal,
+  iconRepeat,
   iconCast,
   iconBrandYoutube,
 } from '@/icons';
@@ -413,6 +416,22 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     onClick: () => {},
   },
   {
+    id: 'ab-loop',
+    title: 'AB 循环',
+    icon: iconRepeat as IconifyIcon,
+    component: 'ab-loop',
+    trigger: 'click',
+    defaultPlacement: 'more',
+    order: 45,
+    visible: true,
+    active: playerStore.abLoop.enabled,
+    disabled: !playerStore.abLoop.available,
+    badge: playerStore.abLoop.enabled ? 'ON' : 'OFF',
+    badgeTitle: 'AB 循环',
+    badgeDefaultVisible: true,
+    onClick: () => {},
+  },
+  {
     id: 'desktop-lyric',
     title: '桌面歌词',
     icon: iconTypography as IconifyIcon,
@@ -584,6 +603,7 @@ useResizeObserver(
           </SliderRange>
         </SliderTrack>
         <SliderThumb class="echo-slider-thumb" :aria-label="progressAriaLabel" />
+        <AbLoopProgressOverlay :loop="playerStore.abLoop" :duration="playerStore.duration" />
       </SliderRoot>
       <!-- hover 预览：时间 + 命中的歌词行 -->
       <ProgressPreviewTooltip
@@ -622,6 +642,10 @@ useResizeObserver(
               <SpeedPopover v-else-if="item.component === 'speed'" />
               <QualityPopover v-else-if="item.component === 'quality'" />
               <EffectPopover v-else-if="item.component === 'effect'" />
+              <AbLoopPopover
+                v-else-if="item.component === 'ab-loop'"
+                :show-badge="Boolean(item.visibleBadge)"
+              />
               <CastPopover
                 v-else-if="item.component === 'cast'"
                 variant="lyric"
@@ -668,6 +692,10 @@ useResizeObserver(
             <SpeedPopover v-else-if="item.component === 'speed'" />
             <QualityPopover v-else-if="item.component === 'quality'" />
             <EffectPopover v-else-if="item.component === 'effect'" />
+            <AbLoopPopover
+              v-else-if="item.component === 'ab-loop'"
+              :show-badge="Boolean(item.visibleBadge)"
+            />
             <CastPopover
               v-else-if="item.component === 'cast'"
               variant="lyric"
@@ -730,6 +758,10 @@ useResizeObserver(
           <SpeedPopover v-else-if="item.component === 'speed'" />
           <QualityPopover v-else-if="item.component === 'quality'" />
           <EffectPopover v-else-if="item.component === 'effect'" />
+          <AbLoopPopover
+            v-else-if="item.component === 'ab-loop'"
+            :show-badge="Boolean(item.visibleBadge)"
+          />
           <CastPopover
             v-else-if="item.component === 'cast'"
             variant="lyric"

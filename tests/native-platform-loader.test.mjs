@@ -19,6 +19,10 @@ function setup({ platform = 'win32', packaged = false, valid = true } = {}) {
       'taskbarThumbnailDisable',
       'taskbarThumbnailSetCover',
       'TaskbarLyricSession',
+      'getWindowsNetworkIdentity',
+      'getMacNetworkIdentity',
+      'getMacLocationPermissionStatus',
+      'requestMacLocationPermission',
     ].map((name) => [name, () => {}]),
   );
   runInNewContext(code, {
@@ -42,6 +46,8 @@ function setup({ platform = 'win32', packaged = false, valid = true } = {}) {
   return {
     get: module.exports.getNativePlatform,
     getLyric: module.exports.getNativeTaskbarLyric,
+    getNetworkIdentity: module.exports.getNativeNetworkIdentity,
+    getMacNetworkIdentity: module.exports.getNativeMacNetworkIdentity,
     paths,
     warnings,
     api,
@@ -80,4 +86,26 @@ test('missing ABI surface degrades once and non-Windows never loads the DLL', ()
   const mac = setup({ platform: 'darwin' });
   assert.equal(mac.get(), null);
   assert.equal(mac.paths.length, 0);
+});
+test('Windows native network identity validates ABI independently and degrades once', () => {
+  const e = setup();
+  assert.equal(e.getNetworkIdentity(), e.api);
+  assert.equal(e.getNetworkIdentity(), e.api);
+  assert.equal(e.paths.length, 1);
+  const missing = setup({ valid: false });
+  assert.equal(missing.getNetworkIdentity(), null);
+  assert.equal(missing.getNetworkIdentity(), null);
+  assert.equal(missing.warnings.length, 1);
+  assert.equal(setup({ platform: 'darwin' }).getNetworkIdentity(), null);
+});
+test('macOS native network identity validates ABI independently and degrades once', () => {
+  const e = setup({ platform: 'darwin' });
+  assert.equal(e.getMacNetworkIdentity(), e.api);
+  assert.equal(e.getMacNetworkIdentity(), e.api);
+  assert.equal(e.paths.length, 1);
+  const missing = setup({ platform: 'darwin', valid: false });
+  assert.equal(missing.getMacNetworkIdentity(), null);
+  assert.equal(missing.getMacNetworkIdentity(), null);
+  assert.equal(missing.warnings.length, 1);
+  assert.equal(setup({ platform: 'win32' }).getMacNetworkIdentity(), null);
 });

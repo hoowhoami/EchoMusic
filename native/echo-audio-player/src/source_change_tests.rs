@@ -252,3 +252,63 @@ fn latest_load_produces_new_audio_and_an_advancing_clock_after_rapid_skips() {
     destroy().unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn cancelled_source_request_stays_cancelled_after_reader_interrupt_reset() {
+    let _guard = crate::TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let request = next_source_open_request_seq();
+    let interrupt = AtomicBool::new(false);
+    assert!(!source_open_cancelled(request, &interrupt));
+    interrupt.store(true, Ordering::Release);
+    assert!(source_open_cancelled(request, &interrupt));
+    let newer = next_source_open_request_seq();
+    // 模拟 seek 清除读者的临时 I/O 标记，旧请求仍必须保持取消。
+    interrupt.store(false, Ordering::Release);
+    assert!(source_open_cancelled(request, &interrupt));
+    assert!(!source_open_cancelled(newer, &interrupt));
+    let error = prepare_source(
+        Vec::new(), "must-not-be-opened".into(), None, 1, 103.0,
+        PlayerConfig::default(), DspSettings::default(), None, false,
+        Arc::new(interrupt), request,
+    ).err().unwrap();
+    assert_eq!(error, SOURCE_OPEN_CANCELLED);
+}
+
+#[test]
+fn cancelled_stem_prepare_cannot_open_following_lanes() {
+    let _guard = crate::TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let request = next_source_open_request_seq();
+    invalidate_source_open_requests();
+    let main = Arc::new(SharedAudio::new(
+        MixFormat::stereo_f32(48_000), 0.2, 8.0, &DspSettings::default(),
+    ));
+    let sources = vec![multitrack::LaneSource {
+        url: "must-not-be-opened".into(), ordinal: None,
+        ..multitrack::LaneSource::default()
+    }];
+    let result = multitrack::prepare(
+        &main, sources, &PlayerConfig::default(), 103.0, 200.0,
+        Arc::new(AtomicBool::new(false)), request,
+    );
+    assert_eq!(result.unwrap_err(), SOURCE_OPEN_CANCELLED);
+    assert!(main.lanes.get().is_none());
+}
+
+#[test]
+fn source_positioning_uses_request_cancellation_without_losing_valid_seek() {
+    let _guard = crate::TEST_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/embedded-metadata.flac");
+    let config = PlayerConfig::default();
+    let mut decoder = open_decoder(
+        path.into(), None, None, config.packet_cache_options_for_url(path),
+        &config.stream_options(),
+    ).unwrap();
+    let request = next_source_open_request_seq();
+    let interrupt = AtomicBool::new(false);
+    seek_source_open(&mut decoder, 0.05, request, &interrupt).unwrap();
+    invalidate_source_open_requests();
+    assert_eq!(
+        seek_source_open(&mut decoder, 0.1, request, &interrupt).unwrap_err(),
+        SOURCE_OPEN_CANCELLED,
+    );
+}

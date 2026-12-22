@@ -1,5 +1,6 @@
 mod file;
 mod http;
+pub(crate) mod shared_input;
 pub mod sniff;
 mod url;
 

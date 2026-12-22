@@ -88,6 +88,10 @@ export const DEFAULT_SHORTCUT_LABELS: Record<string, string> = resolveDefaultSho
   typeof window !== 'undefined' ? window.electron?.platform : undefined,
 );
 
+/** 按平台解析域名亲和性默认开关：macOS 读取 Wi-Fi 需定位权限，默认关闭；其余平台默认开启。 */
+export const resolveDefaultDomainAffinityEnabled = (platform?: string | null): boolean =>
+  platform !== 'darwin';
+
 export const DEFAULT_GLOBAL_SHORTCUT_LABELS: Record<string, string> = {
   togglePlayback: '⌘⇧Space',
   previousTrack: '⌘⇧←',
@@ -190,14 +194,15 @@ export const useSettingStore = defineStore('setting', {
     /** 续播卡贴多久自己收走（秒） */
     resumeHintVisibleSecs: 10,
     volumeFade: true,
-    volumeFadeTime: 1000,
+    /** 开始播放时淡入时长（ms），对齐 EchoMusicNext：0–3000 ms，默认 400 ms，0 表示直接播放。 */
+    volumeFadeTime: 400,
     /** 歌曲过渡设置：无缝 / 淡入淡出 / 智能混音基础 / 智能混音进阶 / 关闭。 */
     trackTransitionMode: DEFAULT_TRACK_TRANSITION_MODE as TrackTransitionMode,
     /** 淡入淡出播放时长，0~15 秒。 */
     fadeCrossSecs: DEFAULT_FADE_CROSS_SECS,
     /** 节奏融合时是否把出曲变速对齐下一首 BPM。默认关，避免尾声听起来被催着走。 */
     automixMatchTempo: DEFAULT_AUTOMIX_MATCH_TEMPO,
-    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover',
+    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover' | 'ktv',
     lyricsPageProvider: 'host:cover',
     /** 皮肤名 → 皮肤配置。由各皮肤的 defaults/validate 解释，宿主只负责隔离与持久化。 */
     lyricsPageSkinConfigs: {} as Record<string, Record<string, unknown>>,
@@ -230,12 +235,19 @@ export const useSettingStore = defineStore('setting', {
     lyricSnapToLyric: true,
     autoNext: false,
     mvAudioFallbackEnabled: false,
+    domainAffinityEnabled: resolveDefaultDomainAffinityEnabled(
+      typeof window !== 'undefined' ? window.electron?.platform : undefined,
+    ),
     autoNextDelaySeconds: 3,
     autoNextMaxAttempts: 10,
     preventSleep: true,
     defaultAudioQuality: 'high' as AudioQualityValue,
     viperQualityEnabled: false,
     compatibilityMode: true,
+    /** 伴唱混音：同时加载人声、原声、伴奏三路并按比例混音；默认关闭 */
+    stemMixingEnabled: false,
+    /** 伴唱混音比例：-1 人声、0 原声、1 伴奏 */
+    stemBalance: 0,
     globalShortcutsEnabled: false,
     shortcutConflictPromptEnabled: true,
     shortcutBindings: {} as Record<string, string>,

@@ -71,6 +71,7 @@ function setup() {
     // maybeShowResumeHint），不在本测试切片的源码区间内，因此以空桩注入：它只负责弹续播卡，
     // 不参与睡眠定时器的暂停 / 重播决策，也不应写入 calls。
     showResumeCard: () => {},
+    abLoopManager: { restartAtEnd: () => false },
   };
   const toggle = new Function(...Object.keys(deps), `${toggleCode}; return togglePlay;`)(
     ...Object.values(deps),

@@ -657,6 +657,7 @@ pub(crate) fn armed_transition_from_prepared(
         post_overlap_normalization_gain_db: next_normalization_gain_db,
         request_id,
         outgoing_seq,
+        lane_aux: None,
     }
 }
 

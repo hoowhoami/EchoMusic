@@ -1,10 +1,18 @@
 import { defineStore } from 'pinia';
-import { computed, onScopeDispose, reactive, toRefs, watch } from 'vue';
+import { computed, onScopeDispose, reactive, toRaw, toRefs, watch } from 'vue';
+import type { DomainAffinityContext } from '../../shared/domainAffinity';
 import { DISCOVER_QUEUE_ID, PERSONAL_FM_QUEUE_ID, usePlaylistStore } from './playlist';
 import { useLyricStore } from './lyric';
 import { useSettingStore } from './setting';
+import {
+  createPlayerDomainAffinityFailureRecorder,
+  createPlayerDomainAffinityRecorder,
+  useDomainAffinityStore,
+} from './domainAffinity';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
+import { useOutputStore } from './output';
+import { isWallpaperSurface } from '@/utils/windowSurface';
 import logger from '@/utils/logger';
 import { resolveAccountId } from '@/utils/userSession';
 import { normalizePlayerErrorPayload, PlayerEngine, type PlayerEngineEvents } from '@/utils/player';
@@ -14,8 +22,14 @@ import type { NowPlayingPlaybackPayload } from '../../shared/nowPlaying';
 import {
   createPlaybackClock,
   matchesPendingSeekTarget,
+  projectPlaybackClockPositionMs,
   type PlaybackProgressBusyReason,
 } from '../../shared/playback';
+import {
+  isAbLoopSnapshotEqual,
+  normalizeAbLoopSnapshot,
+  type AbLoopSnapshot,
+} from '../../shared/abLoop';
 import type { AudioEffectPlaybackOptions, SpatialAudioEffectEntry } from '../../shared/audio';
 import { createLatestRequestQueue } from '../../shared/latestRequestQueue';
 import { resolvePlaybackSourceQueueId } from '../../shared/playbackQueueDecision';
@@ -47,6 +61,7 @@ import {
 import { capturePlayerSession, restorePlayerSession } from './player/session';
 import { createSleepTimer } from './player/sleepTimer';
 import { createPlaybackManager } from './player/playback';
+import { createAbLoopController } from './player/abLoop';
 import { createAudioManager } from './player/audio';
 import { createResolver } from './player/resolver';
 import { useSongQualityAccessStore } from './songQualityAccess';
@@ -110,6 +125,11 @@ export const usePlayerStore = defineStore(
     const lyricStore = useLyricStore();
     const toastStore = useToastStore();
     const userStore = useUserStore();
+    const outputStore = useOutputStore();
+    const isRemoteOutput = computed(() => {
+      const protocol = outputStore.snapshot?.protocol;
+      return Boolean(protocol && protocol !== 'local');
+    });
     watchPlaybackNoticeToasts(state, toastStore);
     // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
     setPluginFavoriteNoticeHandler((message, warning) => {
@@ -123,11 +143,82 @@ export const usePlayerStore = defineStore(
       resolveInitialization = resolve;
     });
 
+    const domainAffinityStore = useDomainAffinityStore();
+    const mergeDomainAffinityKeys = (left?: string[], right?: string[]) => {
+      const merged = [...new Set([...(left ?? []), ...(right ?? [])])];
+      return merged.length ? merged : undefined;
+    };
+    /** 以整体替换更新域名亲和性上下文，确保标量化会话监听能及时同步去重标记。 */
+    const replaceCurrentDomainAffinity = (
+      previous: DomainAffinityContext,
+      next: DomainAffinityContext,
+    ) => {
+      const current = state.currentDomainAffinity;
+      if (!current) return;
+      const sameReference = toRaw(current) === toRaw(previous);
+      const samePending =
+        typeof previous.pendingNetworkId === 'number' &&
+        current.pendingNetworkId === previous.pendingNetworkId;
+      if (!sameReference && !samePending) return;
+      const successfulPlaybackKeys = mergeDomainAffinityKeys(
+        current.successfulPlaybackKeys,
+        next.successfulPlaybackKeys,
+      );
+      const failedPlaybackKeys = mergeDomainAffinityKeys(
+        current.failedPlaybackKeys,
+        next.failedPlaybackKeys,
+      );
+      state.currentDomainAffinity = {
+        networkKey: next.networkKey,
+        urls: [...next.urls],
+        ...(successfulPlaybackKeys ? { successfulPlaybackKeys } : {}),
+        ...(failedPlaybackKeys ? { failedPlaybackKeys } : {}),
+      };
+    };
+    // 当起播阶段网络识别超出短预算时，后台在途查询完成后整体回填网络身份并同步会话。
+    watch(
+      () => state.currentDomainAffinity?.pendingNetworkId,
+      (pendingId) => {
+        if (typeof pendingId !== 'number') return;
+        const resolvePending = domainAffinityStore.resolvePendingNetworkKey;
+        if (typeof resolvePending !== 'function') return;
+        void resolvePending(pendingId)
+          .then((resolvedKey) => {
+            const current = state.currentDomainAffinity;
+            if (!current || current.pendingNetworkId !== pendingId) return;
+            if (!resolvedKey) {
+              state.currentDomainAffinity = null;
+              return;
+            }
+            replaceCurrentDomainAffinity(current, {
+              ...current,
+              networkKey: resolvedKey,
+              pendingNetworkId: undefined,
+            });
+          })
+          .catch(() => {
+            const current = state.currentDomainAffinity;
+            if (current && current.pendingNetworkId === pendingId) {
+              state.currentDomainAffinity = null;
+            }
+          });
+      },
+    );
+    const recordDomainAffinitySuccess = createPlayerDomainAffinityRecorder(
+      replaceCurrentDomainAffinity,
+    );
+    const recordDomainAffinityFailure = createPlayerDomainAffinityFailureRecorder(
+      replaceCurrentDomainAffinity,
+    );
     const resolver = createResolver(
       state,
       playlistStore,
       settingStore,
       useSongQualityAccessStore(),
+      (source, options) => domainAffinityStore.rankSource(source, options),
+      typeof domainAffinityStore.prefetchNetworkIdentity === 'function'
+        ? () => domainAffinityStore.prefetchNetworkIdentity()
+        : undefined,
     );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
@@ -364,12 +455,15 @@ export const usePlayerStore = defineStore(
         return;
       }
       const requestSeq = ++state.playbackRequestSeq;
+      playbackManager.cancelStemMixPreparation?.();
       const refreshTrackId = String(state.currentTrackId);
       state.mvAudioFallbackFailureReason = '';
       const isRefreshCurrent = () =>
         requestSeq === state.playbackRequestSeq && String(state.currentTrackId) === refreshTrackId;
       const track = findTrackById(state.currentTrackId, state.currentPlaylist, playlistStore);
       if (!track) return;
+      const wasStemMixActive = Boolean(state.stemMixStream);
+      const wantStemMix = playbackManager?.shouldLoadStemMix?.(track) ?? false;
 
       state.audioSourceRefreshRequestSeq = requestSeq;
       const refreshStartedAt = Date.now();
@@ -387,8 +481,23 @@ export const usePlayerStore = defineStore(
             : 'audio-quality';
         state.pendingSettingRefresh = false;
         const wasPlaying = getPlaybackIsPlaying(state);
-        const seamless = options?.seamless === true && wasPlaying && !!state.currentAudioUrl;
+        // 伴唱三路会话占用的输出会话不能走 switchSource（原生要求改用 replace_lane 重载），
+        // 因此混音相关刷新统一走完整重载并保留播放位置。
+        const seamless =
+          options?.seamless === true &&
+          wasPlaying &&
+          !!state.currentAudioUrl &&
+          !wasStemMixActive &&
+          !wantStemMix;
         const previousTime = state.currentTime;
+        const savedDuration = state.duration;
+        // 完整重载直接从恢复位置解码，避免加载完成后再做一次网络定位。
+        const knownDuration = savedDuration > 0 ? savedDuration : (track.duration ?? 0);
+        const startPosition =
+          previousTime > 0 && (knownDuration <= 0 || previousTime < knownDuration - 0.5)
+            ? previousTime
+            : 0;
+        let restoredTime = startPosition;
         if (!seamless) {
           beginPlaybackIntent(state, {
             seq: requestSeq,
@@ -400,10 +509,15 @@ export const usePlayerStore = defineStore(
         }
 
         let resolved: ResolvedAudioSource;
+        const pendingStems = wantStemMix
+          ? playbackManager.resolveStemTracksCached(track, { reuseRelateGoods: true })
+          : undefined;
         try {
+          // 音质/音效刷新先恢复原声，分轨解析与加载不能占用主轨的起播等待。
           resolved = await resolver.resolveAudioUrl(track, {
             forceReload: true,
             reuseRelateGoods: true,
+            ...(wantStemMix ? { effect: 'none' as const } : {}),
           });
         } catch (error) {
           if (!isRefreshCurrent()) return;
@@ -482,8 +596,8 @@ export const usePlayerStore = defineStore(
         const playbackSources = getResolvedPlaybackSources(resolved);
         let playbackSource = playbackSources[0] ?? { url: resolved.url };
         let playbackSourceIndex = 0;
-        const savedDuration = state.duration;
         try {
+          if (!seamless) state.stemMixStream = null;
           if (seamless) {
             let switched = false;
             let lastError: unknown;
@@ -517,6 +631,12 @@ export const usePlayerStore = defineStore(
                   index,
                   error: String(error),
                 });
+                void recordDomainAffinityFailure(
+                  resolved.sourceKind === 'catalog' ? resolved.domainAffinity : null,
+                  candidate.url,
+                  `refresh:${requestSeq}:${index}`,
+                  error,
+                );
                 // A different URL cannot repair a cancelled transport operation.
                 if (
                   /source switch (?:cancelled|was superseded|timed out|preparation (?:timed out|unavailable))|stale source switch|active decoder stopped/i.test(
@@ -527,7 +647,42 @@ export const usePlayerStore = defineStore(
               }
             }
             if (!switched) throw lastError ?? new Error('No playable source candidate');
-          } else await engine.setSource(playbackSource, { force: true });
+          } else {
+            try {
+              await engine.setSource(playbackSource, { force: true, startPosition });
+            } catch (error) {
+              if (!isRefreshCurrent()) return;
+              void recordDomainAffinityFailure(
+                resolved.sourceKind === 'catalog' ? resolved.domainAffinity : null,
+                playbackSource.url,
+                `load:${state.domainAffinityAttemptSeq}`,
+                error,
+              );
+              throw error;
+            }
+          }
+          if (!isRefreshCurrent()) return;
+          if (!seamless && startPosition > 0) {
+            let actualDuration = engine.duration;
+            if (actualDuration <= 0) {
+              for (let i = 0; i < 10; i++) {
+                await new Promise((r) => window.setTimeout(r, 50));
+                if (!isRefreshCurrent()) return;
+                actualDuration = engine.duration;
+                if (actualDuration > 0) break;
+              }
+            }
+            // 只有新源实际时长更短、恢复位置越界时才补定位；完成前不能播放或提交会话。
+            if (actualDuration > 0 && startPosition >= actualDuration - 0.5) {
+              state.recentSeekIgnoreEnd = true;
+              window.setTimeout(() => {
+                if (isRefreshCurrent()) state.recentSeekIgnoreEnd = false;
+              }, 1500);
+              await engine.seek(0);
+              if (!isRefreshCurrent()) return;
+              restoredTime = 0;
+            }
+          }
         } catch (error) {
           if (isRefreshCurrent()) {
             if (seamless) {
@@ -560,11 +715,15 @@ export const usePlayerStore = defineStore(
           return;
         }
         if (!isRefreshCurrent()) return;
+        // 无缝换源不经过加载状态机，提交后仍是一次独立播放地址尝试。
+        if (seamless)
+          state.domainAffinityAttemptSeq = (Number(state.domainAffinityAttemptSeq) || 0) + 1;
         state.currentAudioUrl = playbackSource.url;
         state.currentPlaybackSource = playbackSource;
         state.currentAudioCandidateUrls = playbackSources.map((source) => source.url);
         state.currentAudioCandidateSources = playbackSources;
         state.currentAudioCandidateIndex = playbackSourceIndex;
+        if (!seamless) state.stemMixStream = null;
         state.currentResolvedAudioQuality = resolved.quality;
         state.currentResolvedAudioEffect = resolved.effect;
         if (resolved.noticeCode) {
@@ -575,6 +734,8 @@ export const usePlayerStore = defineStore(
 
         state.currentResolvedAudioLoudness = resolved.loudness;
         state.currentResolvedSourceKind = resolved.sourceKind ?? 'catalog';
+        state.currentDomainAffinity =
+          resolved.sourceKind === 'catalog' ? (resolved.domainAffinity ?? null) : null;
         track.audioUrl = playbackSource.url;
         if (!state.duration && !engine.duration && savedDuration) state.duration = savedDuration;
         engine.applyTrackLoudness(resolved.loudness);
@@ -582,39 +743,32 @@ export const usePlayerStore = defineStore(
         void resolver.fetchClimaxMarks(track);
 
         if (!seamless && previousTime > 0) {
-          state.recentSeekIgnoreEnd = true;
-          window.setTimeout(() => {
-            state.recentSeekIgnoreEnd = false;
-          }, 1500);
-          let actualDuration = engine.duration;
-          if (actualDuration <= 0) {
-            for (let i = 0; i < 10; i++) {
-              await new Promise((r) => window.setTimeout(r, 50));
-              if (requestSeq !== state.playbackRequestSeq) return;
-              actualDuration = engine.duration;
-              if (actualDuration > 0) break;
-            }
-          }
-          if (requestSeq !== state.playbackRequestSeq) return;
-          let safeTime = previousTime;
-          if (actualDuration > 0 && previousTime >= actualDuration - 0.5) safeTime = 0;
-          engine.seek(safeTime);
-          state.currentTime = safeTime;
+          // 加载及必要的越界纠正全部完成后，才更新界面位置。
+          state.currentTime = restoredTime;
           state.currentTimeUpdatedAt = Date.now();
         }
 
         let resumed = seamless || !wasPlaying;
         if (!seamless && wasPlaying) {
           try {
+            if (!isRefreshCurrent()) return;
             await engine.play();
-            if (requestSeq !== state.playbackRequestSeq) return;
+            if (!isRefreshCurrent()) return;
             resumed = true;
           } catch (error) {
             logger.error('PlayerStore', 'Reload track failed:', error);
+            if (isRefreshCurrent()) {
+              void recordDomainAffinityFailure(
+                state.currentDomainAffinity,
+                state.currentAudioUrl,
+                `load:${state.domainAffinityAttemptSeq}`,
+                error,
+              );
+            }
             resumed = false;
           }
         }
-        if (requestSeq !== state.playbackRequestSeq) return;
+        if (!isRefreshCurrent()) return;
         if (!state.duration && !engine.duration && track.duration) state.duration = track.duration;
         if (wasPlaying && resumed) engine.setVolume(state.volume);
         if (!seamless) {
@@ -622,6 +776,7 @@ export const usePlayerStore = defineStore(
           setEnginePlaybackStatus(state, wasPlaying && resumed ? 'playing' : 'paused');
         }
         if (wasPlaying && resumed) historyManager.observeCloudHistory();
+        if (wantStemMix) void playbackManager.prepareStemMix(track, requestSeq, pendingStems);
       } finally {
         if (state.audioSourceRefreshRequestSeq === requestSeq) {
           state.audioSourceRefreshRequestSeq = null;
@@ -749,9 +904,13 @@ export const usePlayerStore = defineStore(
         error,
         mvAudioFallbackFailureReason: state.mvAudioFallbackFailureReason,
       });
-      if (code.startsWith('audio-effect-')) {
+      if (code.startsWith('audio-effect-') || code.startsWith('stem-mix-')) {
         // Effect feedback stays inline and does not trigger a playback-error toast.
-        if (state.playbackNotice?.code.startsWith('audio-effect-')) state.playbackNotice = null;
+        if (
+          state.playbackNotice?.code.startsWith('audio-effect-') ||
+          state.playbackNotice?.code.startsWith('stem-mix-')
+        )
+          state.playbackNotice = null;
         state.audioEffectError = notice.reason;
         return;
       }
@@ -826,6 +985,8 @@ export const usePlayerStore = defineStore(
       },
     });
 
+    // 播放管理器先创建，其回调在运行时才经由该引用调用 AB 循环控制器。
+    const abLoopRef: { manager?: ReturnType<typeof createAbLoopController> } = {};
     const playbackManager = createPlaybackManager(
       state,
       engine,
@@ -841,7 +1002,170 @@ export const usePlayerStore = defineStore(
         void listeningTimeManager.flush('完整播放');
       },
       () => localListenHistory.stop(),
+      (context, url, key, error) => {
+        // 刷新未提交时当前快照仍指向旧源，新候选的失败由刷新流程独立记录。
+        if (state.audioSourceRefreshRequestSeq === state.playbackRequestSeq)
+          return Promise.resolve();
+        return recordDomainAffinityFailure(context, url, key, error);
+      },
+      {
+        reset: () => abLoopRef.manager?.reset(),
+        isEnabled: () => state.abLoop.enabled,
+      },
     );
+    const abLoopManager = createAbLoopController(state.abLoop, {
+      getDurationMs: () => Math.max(0, Math.round(state.duration * 1000)),
+      getPositionMs: () => projectPlaybackClockPositionMs(playbackClock.value),
+      getSeekCheckpointMs: () =>
+        state.seekTargetTime !== null && Number.isFinite(state.seekTargetTime)
+          ? Math.round(state.seekTargetTime * 1000)
+          : null,
+      isSupported: () =>
+        Boolean(state.currentTrackId) &&
+        !state.isLiveStream &&
+        state.isSeekable &&
+        !isRemoteOutput.value,
+      isLoading: () => getPlaybackIsLoading(state) || state.awaitingTrackLoad,
+      hasError: () => getPlaybackHasFailed(state) || Boolean(state.lastError),
+      isPlaying: () => getPlaybackIsPlaying(state),
+      isAdvancing: () => playbackClock.value.isAdvancing === true,
+      getPlaybackRate: () => {
+        const rate = Number(playbackClock.value.playbackRate);
+        return Number.isFinite(rate) && rate > 0 ? rate : 1;
+      },
+      isSeeking: () => state.seekTargetTime !== null || state.nativeSeekActive,
+      isAutoplay: () => state.playbackIntent.shouldPlay,
+      seek: (positionMs) => {
+        void playbackManager.seek(positionMs / 1000);
+      },
+      play: () => {
+        setPlaybackIntentPlayback(state, true);
+        settingStore.syncPreventSleep(true);
+        engine.updateMediaPlaybackState(buildMediaState(state));
+        void engine.play().catch((error) => {
+          logger.warn('PlayerStore', 'AB loop restart playback failed', error);
+        });
+      },
+      onChanged: (snapshot: AbLoopSnapshot) =>
+        emitPlayerEvent('abloopchange', { abLoop: snapshot }),
+    });
+    abLoopRef.manager = abLoopManager;
+    onScopeDispose(() => abLoopManager?.dispose());
+    if (!isWallpaperSurface()) {
+      // 可用性只由主窗口维护；壁纸镜像直接采信 nowPlaying 快照里的 abLoop。
+      watch(
+        () =>
+          [
+            state.currentTrackId,
+            state.duration,
+            state.isLiveStream,
+            state.isSeekable,
+            state.awaitingTrackLoad,
+            state.playbackIntent.phase,
+            state.enginePlayback.status,
+            state.lastError,
+            isRemoteOutput.value,
+          ] as const,
+        () => abLoopManager?.refresh(),
+        { immediate: true },
+      );
+      watch(
+        () =>
+          [
+            playbackClock.value.positionMs,
+            playbackClock.value.isAdvancing,
+            playbackClock.value.playbackRate,
+            state.seekTargetTime,
+            state.nativeSeekActive,
+            state.awaitingTrackLoad,
+            getPlaybackIsPlaying(state),
+          ] as const,
+        () => abLoopManager?.schedule(),
+      );
+    }
+    const configureAbLoop = (startMs: number, endMs: number, enabled: boolean) =>
+      abLoopManager?.configure(startMs, endMs, enabled) ?? false;
+    const markAbLoop = (end: boolean) => abLoopManager?.mark(end);
+    const resetAbLoop = () => abLoopManager?.reset();
+    onScopeDispose(() => playbackManager.cancelStemMixPreparation());
+    // ── 伴唱混音：三路分轨混音开关与滑块 ──
+    const normalizeStemMixBalance = (value: unknown) => {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed)) return 0;
+      return Math.max(-1, Math.min(1, parsed));
+    };
+    /** 拖动滑块时只把比例实时下发到已激活的三路会话，不改写已持久化的设置。 */
+    const previewStemBalance = (position: number) => {
+      if (!settingStore.stemMixingEnabled) return;
+      if (!state.stemMixStream || !state.currentTrackId) return;
+      if (String(state.stemMixStream.trackId) !== String(state.currentTrackId)) return;
+      void engine.setStemBalance(normalizeStemMixBalance(position)).catch((error: unknown) => {
+        logger.warn('PlayerStore', 'Stem balance preview failed:', error);
+      });
+    };
+    const setStemBalance = (position: number) => {
+      const value = normalizeStemMixBalance(position);
+      settingStore.stemBalance = value;
+      previewStemBalance(value);
+    };
+    const setStemMixingEnabled = (enabled: boolean) => {
+      const next = Boolean(enabled);
+      if (Boolean(settingStore.stemMixingEnabled) === next) return;
+      const reusableStemSession =
+        Boolean(state.stemMixStream) &&
+        Boolean(state.currentTrackId) &&
+        String(state.stemMixStream?.trackId ?? '') === String(state.currentTrackId) &&
+        state.audioEffect === 'none';
+      settingStore.stemMixingEnabled = next;
+      if (!next) {
+        playbackManager.cancelStemMixPreparation?.();
+        // 附加可能已在原生提交、但渲染层尚未收到确认，关闭也必须把输出退回原声。
+        if (state.currentAudioUrl && !reusableStemSession)
+          void engine.setStemBalance(0).catch((error: unknown) => {
+            logger.warn('PlayerStore', 'Cancel pending stem balance failed:', error);
+          });
+      }
+      if (next) {
+        state.audioEffect = 'none';
+        state.audioEffectError = '';
+        if (reusableStemSession) {
+          // 本歌内三路分轨仍保留：直接恢复混音目标比例，不重新加载音频
+          const balance = normalizeStemMixBalance(settingStore.stemBalance);
+          state.currentResolvedAudioEffect = 'none';
+          void engine.setStemBalance(balance).catch((error: unknown) => {
+            logger.warn('PlayerStore', 'Restore stem balance failed:', error);
+          });
+          return;
+        }
+      } else if (reusableStemSession) {
+        // 关闭混音不重载音频：保留三路会话，只把输出切回原声；滑杆比例继续记忆
+        void engine.setStemBalance(0).catch((error: unknown) => {
+          logger.warn('PlayerStore', 'Switch to original lane failed:', error);
+        });
+        return;
+      }
+      if (!state.currentTrackId) return;
+      if (getPlaybackIsLoading(state) || state.nativeSeekActive || state.seekTargetTime != null) {
+        if (next) state.pendingSettingRefresh = true;
+        return;
+      }
+      if (!state.currentAudioUrl) return;
+      if (next) {
+        const track =
+          findTrackById(state.currentTrackId, state.currentPlaylist, playlistStore) ??
+          state.currentTrackSnapshot;
+        if (
+          track &&
+          state.currentResolvedAudioEffect === 'none' &&
+          state.currentResolvedSourceKind === 'catalog'
+        ) {
+          // 现有原声继续播放，后台附加分轨；不为打开伴唱重载或重新定位主轨。
+          void playbackManager.prepareStemMix(track);
+        } else {
+          void refreshCurrentTrack({ seamless: false });
+        }
+      }
+    };
     let audioDeviceListListenerRegistered = false;
 
     const sleepTimer = createSleepTimer(
@@ -1257,6 +1581,8 @@ export const usePlayerStore = defineStore(
       state.currentResolvedAudioEffect = 'none';
       state.currentResolvedAudioLoudness = null;
       state.currentResolvedSourceKind = 'catalog';
+      state.currentDomainAffinity = null;
+      state.stemMixStream = null;
       state.currentAudioQualityOverride = null;
       state.currentCatalogSourceOverrideTrackId = null;
       state.currentCloudSourceOverrideTrackId = null;
@@ -1430,6 +1756,9 @@ export const usePlayerStore = defineStore(
           return [
             // 直接派生自共享键表，避免手写副本随 PLAYER_SESSION_KEYS 演进而漂移。
             ...PLAYER_SESSION_KEYS.map((key) => state[key]),
+            state.currentDomainAffinity?.networkKey,
+            state.currentDomainAffinity?.successfulPlaybackKeys,
+            state.currentDomainAffinity?.failedPlaybackKeys,
             queue,
             queue?.playbackRevision,
             queue?.currentTrackId,
@@ -1542,6 +1871,21 @@ export const usePlayerStore = defineStore(
           ) {
             state.nativePlaybackEventRevision += 1;
             state.nativePlaybackProgressRevision = state.nativePlaybackEventRevision;
+            // 原生时间推进证明实际出声，seek 的合成进度、加载成功和暂停恢复均不计分；
+            // 纳入 domainAffinityAttemptSeq 区分同 trackSeq 下的无缝换源切回，保留暂停恢复去重。
+            if (
+              getPlaybackIsPlaying(state) &&
+              !state.nativeSeekActive &&
+              state.seekTargetTime === null &&
+              state.currentResolvedSourceKind === 'catalog'
+            ) {
+              const attemptSeq = Number(state.domainAffinityAttemptSeq) || 0;
+              void recordDomainAffinitySuccess(
+                state.currentDomainAffinity,
+                state.currentAudioUrl,
+                `${contextualTrackSeq}:${attemptSeq}`,
+              );
+            }
           }
           state.currentTime = currentTime;
           state.currentTimeUpdatedAt = payload?.sampledAt ?? now;
@@ -1619,6 +1963,11 @@ export const usePlayerStore = defineStore(
           // 引擎能力上报独立于绑定语义：file-loaded 的 capabilities 是引擎对当前实际
           // 加载源的事实，任何采纳路径都必须消费，否则直播流会被误判为普通进度。
           const liveFromPayload = () => payload?.capabilities?.timelineKind === 'live';
+          const seekableFromPayload = () => payload?.capabilities?.seekable !== false;
+          const applySourceCapabilities = () => {
+            state.isLiveStream = liveFromPayload();
+            state.isSeekable = seekableFromPayload();
+          };
           const isCurrentSourceEvent = () =>
             payloadSeq != null &&
             Number(payloadSeq) === Number(state.nativeTrackSeq) &&
@@ -1632,7 +1981,7 @@ export const usePlayerStore = defineStore(
             )
           ) {
             // gapless commit 不经过 bindNativeTrackLoad，能力上报在此补消费
-            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
+            if (isCurrentSourceEvent()) applySourceCapabilities();
             return;
           }
           if (
@@ -1645,11 +1994,11 @@ export const usePlayerStore = defineStore(
           if (!bindNativeTrackLoad(state, payloadSeq)) {
             // 命令 ack 已完成绑定后到达的同源补充上报（如引擎迟到的真实事件）：
             // 采信其能力上报；异源迟到事件仍按原样忽略。
-            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
+            if (isCurrentSourceEvent()) applySourceCapabilities();
             return;
           }
           // 直播流时间轴（HLS live）：无时长、不可 seek，恢复播放需重新解析
-          state.isLiveStream = liveFromPayload();
+          applySourceCapabilities();
           void playbackManager.completeEmbeddedMetadata();
           state.playbackEnded = false;
           setEnginePlaybackStatus(state, 'loading');
@@ -1667,6 +2016,9 @@ export const usePlayerStore = defineStore(
             state.playbackEnded
           )
             return;
+          // AB 终点点位在物理结尾时，原生 EOF 可能先于投影时钟的截止定时器到达：
+          // 保持当前歌曲并从 A 点重新循环，不走切歌与结束事件。
+          if (!state.recentSeekIgnoreEnd && abLoopManager?.restartAtEnd()) return;
           setEnginePlaybackStatus(state, 'stopped');
           if (!state.recentSeekIgnoreEnd) {
             state.playbackEnded = true;
@@ -1725,6 +2077,8 @@ export const usePlayerStore = defineStore(
           }
           const requestSeq = state.playbackRequestSeq;
           const trackId = String(state.currentTrackId ?? '');
+          // 在首次 await 前捕获刷新状态，不能在刷新结束后把新源的旧错误扣到原音源。
+          const isRefreshSourceError = state.audioSourceRefreshRequestSeq === requestSeq;
           const isCurrentRequest = () =>
             requestSeq === state.playbackRequestSeq &&
             String(state.currentTrackId ?? '') === trackId;
@@ -1746,6 +2100,7 @@ export const usePlayerStore = defineStore(
               error: detail,
               reason: 'player-error',
               position: state.currentTime,
+              ...(isRefreshSourceError ? { skipDomainAffinityFailure: true } : {}),
             });
             if (triedFallback) return;
             if (!isCurrentRequest()) return;
@@ -1834,6 +2189,14 @@ export const usePlayerStore = defineStore(
           state.currentTimeUpdatedAt = Date.now();
         }
       });
+      if (
+        recoveredLiveSession &&
+        settingStore.stemMixingEnabled &&
+        !state.stemMixStream &&
+        state.currentTrackSnapshot
+      ) {
+        void playbackManager.prepareStemMix(state.currentTrackSnapshot);
+      }
       resolveInitialization();
       return recoveredLiveSession;
     };
@@ -1858,7 +2221,11 @@ export const usePlayerStore = defineStore(
         state.currentTrackId = null;
         state.currentTrackSnapshot = null;
         state.duration = 0;
+        const nextAbLoop = normalizeAbLoopSnapshot(null);
+        const loopChanged = !isAbLoopSnapshotEqual(state.abLoop, nextAbLoop);
+        state.abLoop = nextAbLoop;
         setEnginePlaybackStatus(state, 'idle', null);
+        if (loopChanged) emitPlayerEvent('abloopchange', { abLoop: { ...nextAbLoop } });
         return;
       }
       state.currentTrackId = playback.trackId || null;
@@ -1871,6 +2238,7 @@ export const usePlayerStore = defineStore(
         albumName: playback.album ?? '',
         coverUrl: playback.coverUrl ?? '',
         duration: playback.duration,
+        albumAudioId: playback.albumAudioId,
         // 快照里的 trackId 就是主窗口的曲目标识，历史/收藏也按它认同一首；
         // 歌词标识走 hash，与主窗口派生方式一致（nowPlaying/sync 用 track.hash 作为 lyricHash）。
         mixSongId: playback.trackId,
@@ -1882,7 +2250,11 @@ export const usePlayerStore = defineStore(
       state.duration = playback.duration;
       state.playbackRate = playback.playbackRate || 1;
       state.seekTimestamp = playback.seekTimestamp ?? 0;
+      const nextAbLoop = normalizeAbLoopSnapshot(playback.abLoop);
+      const loopChanged = !isAbLoopSnapshotEqual(state.abLoop, nextAbLoop);
+      state.abLoop = nextAbLoop;
       setEnginePlaybackStatus(state, playback.isPlaying ? 'playing' : 'paused', playback.trackId);
+      if (loopChanged) emitPlayerEvent('abloopchange', { abLoop: { ...nextAbLoop } });
     };
 
     // Explicitly return state and actions to help TypeScript
@@ -1926,6 +2298,9 @@ export const usePlayerStore = defineStore(
       setReferenceLufs: audioManager.setReferenceLufs,
       setEq: audioManager.setEq,
       setAudioEffect: audioManager.setAudioEffect,
+      setStemMixingEnabled,
+      setStemBalance,
+      previewStemBalance,
       fadeVolume: audioManager.fadeVolume,
       setCurrentAudioQualityOverride: audioManager.setCurrentAudioQualityOverride,
       setPreferredAudioQuality: audioManager.setPreferredAudioQuality,
@@ -1943,6 +2318,9 @@ export const usePlayerStore = defineStore(
       playPersonalFmTrack: playbackManager.playPersonalFmTrack,
       prev: playbackManager.prev,
       stop: playbackManager.stop,
+      configureAbLoop,
+      markAbLoop,
+      resetAbLoop,
 
       toggleLyricView,
       showPlaybackNotice,

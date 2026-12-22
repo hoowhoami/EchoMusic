@@ -44,6 +44,15 @@ const { useLyricsPageContext } = load(
     '@/composables/useLyricTimeline': { createLyricTimeline: () => ({ getTimelineMs: () => 0 }) },
     './useLyricAppearance': { useLyricPageIsDark: () => ref(false) },
     '@/wallpaper/frameContract': { wallpaperFrameMode: ref({ fps: 60, frozen: false }) },
+    '../../../../shared/abLoop': {
+      parseAbLoopRangeInput: (value) => {
+        if (!value || typeof value !== 'object') return null;
+        const { startMs, endMs, enabled, revision } = value;
+        const valid = (v) => typeof v === 'number' && Number.isInteger(v) && v >= -1 && v <= 1e12;
+        if (!valid(startMs) || !valid(endMs) || typeof enabled !== 'boolean') return null;
+        return { startMs, endMs, enabled, ...(revision !== undefined ? { revision } : {}) };
+      },
+    },
   },
 );
 
@@ -66,6 +75,12 @@ const build = (wallpaper) => {
     playbackRate: 1,
     playMode: 'list',
     audioEffect: 'none',
+    abLoop: { available: true, enabled: false, startMs: -1, endMs: -1 },
+    playbackRequestSeq: 1,
+    configureAbLoop(startMs, endMs, enabled) {
+      calls.push(['configureAbLoop', startMs, endMs, enabled]);
+      return true;
+    },
   };
   const controls = {
     player,
@@ -116,6 +131,7 @@ test('壁纸窗口里九个播放动作全部抛错，错误里带动作名', ()
     'next',
     'prev',
     'seek',
+    'setAbLoop',
     'setMode',
     'setPlaybackRate',
     'setVolume',
@@ -124,7 +140,10 @@ test('壁纸窗口里九个播放动作全部抛错，错误里带动作名', ()
   ]);
   for (const name of names) {
     assert.throws(
-      () => context.playback[name](0),
+      () =>
+        context.playback[name](
+          name === 'setAbLoop' ? { startMs: 1000, endMs: 2000, enabled: true } : 0,
+        ),
       { message: '壁纸窗口是只读镜像，不能控制播放（playback.' + name + '）' },
       name + ' 在壁纸窗口里必须抛错',
     );
@@ -140,13 +159,47 @@ test('非壁纸窗口照旧转发给播放器', () => {
   context.playback.seek(120);
   context.playback.seek(-5);
   context.playback.setVolume(300);
+  context.playback.setAbLoop({ startMs: 1000, endMs: 2000, enabled: true });
   assert.deepEqual(calls, [
     ['togglePlay'],
     ['next'],
     ['seek', 120],
     ['seek', 0],
     ['setVolume', 100],
+    ['configureAbLoop', 1000, 2000, true],
   ]);
+  scope.stop();
+});
+
+test('AB 循环提交参数按整数毫秒与布尔开关校验', () => {
+  const { context, calls, scope } = build(false);
+  assert.throws(
+    () => context.playback.setAbLoop({ startMs: 1.5, endMs: 2000, enabled: true }),
+    /整数 startMs、endMs 和布尔 enabled/,
+  );
+  assert.throws(
+    () => context.playback.setAbLoop({ startMs: -2, endMs: 2000, enabled: true }),
+    /整数 startMs、endMs 和布尔 enabled/,
+  );
+  assert.throws(
+    () => context.playback.setAbLoop({ startMs: 1000, endMs: 2000, enabled: 'yes' }),
+    /整数 startMs、endMs 和布尔 enabled/,
+  );
+  assert.throws(
+    () =>
+      context.playback.setAbLoop({
+        startMs: 1000,
+        endMs: 2000,
+        enabled: true,
+        revision: 'old',
+      }),
+    /播放曲目已切换/,
+  );
+  assert.equal(
+    context.playback.setAbLoop({ startMs: -1, endMs: -1, enabled: false, revision: 1 }),
+    true,
+  );
+  assert.deepEqual(calls, [['configureAbLoop', -1, -1, false]]);
   scope.stop();
 });
 

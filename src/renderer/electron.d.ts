@@ -66,6 +66,7 @@ import type {
 } from '../shared/audioSpectrum';
 import type { LogSettings } from '../shared/logging';
 import type { NetworkSettingsState, NetworkSettingsUpdateRequest } from '../shared/network';
+import type { NetworkIdentityPermissionState } from '../shared/domainAffinity';
 import type {
   PluginBackupCreateResult,
   PluginBackupInspectResult,
@@ -496,6 +497,10 @@ export interface IElectronAPI {
     update: (settings: Partial<LogSettings>) => Promise<LogSettings>;
   };
   network?: {
+    getIdentity: () => Promise<string | null>;
+    getIdentityPermission?: () => Promise<NetworkIdentityPermissionState>;
+    requestIdentityPermission?: () => Promise<NetworkIdentityPermissionState>;
+    openIdentityPermissionSettings?: () => Promise<boolean>;
     get: () => Promise<NetworkSettingsState>;
     update: (request: NetworkSettingsUpdateRequest) => Promise<NetworkSettingsState>;
   };
@@ -992,6 +997,13 @@ export interface IElectronAPI {
       startPosition?: number,
       options?: AudioLaneOptions,
     ) => Promise<{ seq: number; duration: number } | null>;
+    /** 仅附加两路分轨；旧 bridge 可能没有接口，调用方必须保留原声降级。 */
+    attachLanes?: (
+      urls: string[],
+      requestId?: number,
+      options?: AudioLaneOptions,
+    ) => Promise<boolean>;
+    cancelLaneAttachment?: (requestId?: number) => Promise<void>;
     replaceLane: (slot: number, url: string) => Promise<void>;
     setStemBalance: (position: number) => Promise<void>;
     setLaneVolume: (slot: number, volume: number) => Promise<void>;
@@ -1019,6 +1031,9 @@ export interface IElectronAPI {
       requestId: number,
       trackId?: number | null,
       normalizationGainDb?: number,
+      auxUrls?: string[] | null,
+      auxTrackIds?: number[] | null,
+      auxiliaryCandidateUrls?: string[][],
     ) => Promise<number | null>;
     clearPreparedNextSource: () => Promise<void>;
     commitPreparedNextSource: (transitionMs?: number) => Promise<boolean>;

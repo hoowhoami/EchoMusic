@@ -3,9 +3,7 @@ use crate::shared::{
     AudioSampleFormat, DecodedAudioChunk, DecodedAudioData, DecodedAudioFormat,
     PacketCacheSeekableRange, PacketCacheStats, SharedAudio,
 };
-use crate::stream::{
-    is_network_url, open_decoder_input, open_stream, ReadSeek, StreamOptions,
-};
+use crate::stream::{is_network_url, open_decoder_input, open_stream, ReadSeek, StreamOptions};
 use crate::transition_runner::{
     split_chunk_at, AbortedTransition, ArmedTransition, RunnerStep, TransitionRunner,
 };
@@ -48,6 +46,7 @@ pub enum DecodeCommand {
     SwitchTrack {
         decoder: Box<DecoderData>,
         predecoded: Vec<DecodedAudioChunk>,
+        lane_aux: Option<Vec<crate::shared::lanes::Auxiliary>>,
         info: crate::shared::TrackSwitchInfo,
         preferred_output_sample_format: AudioSampleFormat,
         normalization_gain_db: f32,
@@ -169,7 +168,13 @@ impl DecoderData {
             interrupt,
             packet_cache,
             &options,
-        );
+        )
+        .and_then(|decoder| {
+            if let Some(timing) = &timing {
+                timing.check_startup_budget()?;
+            }
+            Ok(decoder)
+        });
         match result {
             Ok(mut decoder) => {
                 if let Some(timing) = &timing {
@@ -244,6 +249,24 @@ impl DecoderData {
             source,
             packet_cache,
             icecast_live,
+        )
+    }
+
+    /// 同一分轨容器的各音轨共用下载缓存，但各持有自己的读游标与中断标志。
+    pub(crate) fn open_shared_input(
+        input: &crate::stream::shared_input::SharedInput,
+        audio_stream_ordinal: Option<usize>,
+        interrupt: Arc<AtomicBool>,
+        packet_cache: PacketCacheOptions,
+    ) -> Result<Self, String> {
+        Self::from_source(
+            String::new(),
+            audio_stream_ordinal,
+            None,
+            interrupt.clone(),
+            input.reader(interrupt),
+            packet_cache,
+            false,
         )
     }
 
@@ -344,6 +367,12 @@ impl DecoderData {
         self.live_chunk_end = Some(decoded_chunk_end_secs(chunk, base));
     }
 
+    /// 播放控制只唤醒包消费者；真正停止或物理定位才中断底层输入。
+    pub fn decoder_interrupt(&self) -> ffmpeg_audio::DecoderInterrupt {
+        self.reader.interrupt_handle()
+    }
+
+    /// 请求级取消仍保留独立输入标志，供准备任务和打开任务使用。
     pub fn interrupt_handle(&self) -> Arc<AtomicBool> {
         self.interrupt.clone()
     }
@@ -447,6 +476,10 @@ impl DecoderData {
                 .map(|frame| decoded_chunk_from_frame(&frame))
                 .transpose()?;
             let Some(mut chunk) = chunk else {
+                // 底层网络失败可能被解封装器折叠成 EOF，首帧前预算耗尽仍必须报错。
+                if let Some(timing) = &self.input_timing {
+                    timing.check_startup_budget()?;
+                }
                 return Ok(None);
             };
             if chunk.frames > 0 {
@@ -949,7 +982,7 @@ impl WorkerState {
     }
 
     /// Drop everything transition-related (Stop / source replacement).
-    fn drop_transition_state(&mut self) {
+    fn drop_transition_state(&mut self, shared: &SharedAudio) {
         crate::retire_value_background(
             self.armed_transition.take(),
             "player-transition-armed-reaper".to_string(),
@@ -958,6 +991,7 @@ impl WorkerState {
             self.pending_arm.take(),
             "player-transition-pending-reaper".to_string(),
         );
+        crate::shared::lanes::clear_lane_transition(shared);
         self.fail_start_now("transition cancelled");
     }
 
@@ -993,6 +1027,7 @@ fn abort_runner(
     // The output callback publishes the incoming track's sequence exactly when it crosses
     // the boundary; anything queued but not yet rendered was thrown away by the reset.
     let incoming_is_audible = shared.current_track_seq() == incoming_seq;
+    let mut incoming_live = false;
     match runner.abort_for_transport(incoming_is_audible || prefer_incoming) {
         Some((decoder, position)) => {
             // The incoming track is already audible: it is the live decoder now, whatever
@@ -1004,11 +1039,16 @@ fn abort_runner(
             );
             state.decoded_position_secs = position;
             state.live_seq = incoming_seq;
-            shared.bind_interrupt(data.interrupt.clone());
+            incoming_live = true;
         }
-        None => {
-            shared.bind_interrupt(data.interrupt.clone());
-        }
+        None => {}
+    }
+    shared.bind_interrupt(data.decoder_interrupt());
+    // 过渡被中止：若下一首已经接管主轨且分轨组已跟随输出，则转正，否则清理过渡分轨组。
+    if incoming_live && shared.lane_transition_active() && shared.lane_transition_engaged() {
+        crate::shared::lanes::promote_lane_transition(shared);
+    } else {
+        crate::shared::lanes::clear_lane_transition(shared);
     }
 }
 
@@ -1028,6 +1068,7 @@ fn disarm_matching_runner(
     shared.bind_secondary_interrupt(None);
     let incoming_seq = runner.incoming_seq();
     let incoming_is_audible = shared.current_track_seq() == incoming_seq;
+    let mut incoming_live = false;
     match runner.abort(incoming_is_audible) {
         Some(AbortedTransition::Live(decoder, position)) => {
             let previous = std::mem::replace(data, decoder);
@@ -1037,18 +1078,24 @@ fn disarm_matching_runner(
             );
             state.decoded_position_secs = position;
             state.live_seq = incoming_seq;
-            shared.bind_interrupt(data.interrupt.clone());
+            shared.bind_interrupt(data.decoder_interrupt());
+            incoming_live = true;
         }
         Some(AbortedTransition::Rearm(armed)) => {
             crate::retire_value_background(
                 Some(armed),
                 "player-transition-disarm-incoming-reaper".to_string(),
             );
-            shared.bind_interrupt(data.interrupt.clone());
+            shared.bind_interrupt(data.decoder_interrupt());
         }
         None => {
-            shared.bind_interrupt(data.interrupt.clone());
+            shared.bind_interrupt(data.decoder_interrupt());
         }
+    }
+    if incoming_live && shared.lane_transition_active() && shared.lane_transition_engaged() {
+        crate::shared::lanes::promote_lane_transition(shared);
+    } else {
+        crate::shared::lanes::clear_lane_transition(shared);
     }
 }
 
@@ -1058,7 +1105,7 @@ fn decode_worker_loop(
     mut generation: u64,
     commands: Receiver<DecodeCommand>,
 ) -> Option<DecoderData> {
-    shared.bind_interrupt(data.interrupt.clone());
+    shared.bind_interrupt(data.decoder_interrupt());
     let mut produced_frames = 0u64;
     let mut state = WorkerState::new(shared.position_secs(), shared.current_track_seq());
 
@@ -1120,7 +1167,7 @@ fn decode_worker_loop(
                     state.decoded_position_secs = handoff.decoded_position_secs;
                     state.live_seq = finished_seq;
                     produced_frames = handoff.produced_frames;
-                    shared.bind_interrupt(data.interrupt.clone());
+                    shared.bind_interrupt(data.decoder_interrupt());
                     shared.bind_secondary_interrupt(None);
                     data.publish_packet_cache_stats(&shared);
                     // A transition prepared for the track that just became live can now
@@ -1316,6 +1363,17 @@ fn decode_worker_loop(
                 if !shared.is_decode_generation_current(generation) {
                     continue;
                 }
+                // 实际播放线程直接读取 reader，同样不能把首帧前网络超时认作正常结束。
+                if let Some(timing) = &data.input_timing {
+                    if let Err(error) = timing.check_startup_budget() {
+                        if data.interrupt.load(Ordering::Acquire) || shared.should_stop_decoding() {
+                            continue;
+                        }
+                        shared.mark_decode_failed();
+                        emit_decode_error(&shared, error);
+                        return None;
+                    }
+                }
                 // A transition armed for a cut point we never reached (track shorter than
                 // expected, trailing-silence trim beyond the real end): run it now as a
                 // gapless hand-off so the incoming track still starts at its cue point.
@@ -1463,19 +1521,29 @@ fn begin_transition(
     }
     shared.set_source_sample_format(armed.decoder.source_sample_format());
     shared.set_preferred_output_sample_format(armed.preferred_output_sample_format);
-    // Both decoders must be cancellable while the blend runs (seek/stop set the flag
-    // bound here); route the incoming deck's flag through the outgoing one.
-    let incoming_interrupt = armed.decoder.interrupt_handle();
-    incoming_interrupt.store(false, Ordering::Release);
-    let runner = TransitionRunner::start(
+    // 过渡中的 A/B 读者同时接收定位唤醒与停止取消，缓存定位不能打断底层解封装。
+    let incoming_interrupt = armed.decoder.decoder_interrupt();
+    incoming_interrupt.reset();
+    let mut armed = armed;
+    let lane_aux = armed.lane_aux.take();
+    let runner = match TransitionRunner::start(
         shared,
         *armed,
         a_tail,
         a_preroll,
         state.decoded_position_secs,
         generation,
-    )?;
-    shared.bind_interrupt(data.interrupt.clone());
+    ) {
+        Ok(runner) => runner,
+        Err((err, mut armed)) => {
+            armed.lane_aux = lane_aux;
+            return Err((err, armed));
+        }
+    };
+    if let Some(aux) = lane_aux {
+        crate::shared::lanes::install_lane_transition(shared, aux, false);
+    }
+    shared.bind_interrupt(data.decoder_interrupt());
     shared.bind_secondary_interrupt(Some(incoming_interrupt));
     state.runner = Some(runner);
     emit_decode_info(
@@ -1497,7 +1565,8 @@ fn hand_off_armed_directly(
     state: &mut WorkerState,
     generation: u64,
 ) {
-    let armed = *armed;
+    let mut armed = *armed;
+    let lane_aux = armed.lane_aux.take();
     let mut info = armed.info;
     info.start_position_secs = armed.plan.b_start_secs;
     info.transition = Some(crate::events::TrackTransitionInfo {
@@ -1510,13 +1579,16 @@ fn hand_off_armed_directly(
     let live_seq = info.seq;
     shared.set_source_sample_format(armed.decoder.source_sample_format());
     shared.set_preferred_output_sample_format(armed.preferred_output_sample_format);
+    if let Some(aux) = lane_aux {
+        crate::shared::lanes::install_lane_transition(shared, aux, true);
+    }
     shared.mark_track_boundary_continuous(info);
     let previous = std::mem::replace(data, *armed.decoder);
     crate::retire_value_background(
         Some(previous),
         "player-transition-outgoing-reaper".to_string(),
     );
-    shared.bind_interrupt(data.interrupt.clone());
+    shared.bind_interrupt(data.decoder_interrupt());
     shared.bind_secondary_interrupt(None);
     state.live_seq = live_seq;
     state.decoded_position_secs = armed.plan.b_start_secs;
@@ -1727,7 +1799,7 @@ fn handle_decode_command(
             // when the caller names it), otherwise the outgoing track remains live.
             let prefer_incoming = state.targets_incoming(track_seq, shared);
             abort_runner(data, shared, state, prefer_incoming);
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             if let Some(seq) = track_seq {
                 if seq != state.live_seq && state.runner.is_none() {
                     // The caller is on a track we do not have (should not happen); the seek
@@ -1778,7 +1850,7 @@ fn handle_decode_command(
                 let _ = reply.send(Err("source switch cancelled: track changed".to_string()));
                 return DecodeCommandResult::Ignored;
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             if let Some(runner) = state.runner.as_mut() {
                 runner.finish_for_source_switch();
                 emit_decode_info(
@@ -1813,7 +1885,7 @@ fn handle_decode_command(
                 let _ = reply.send(Err("source switch cancelled: track changed".to_string()));
                 return DecodeCommandResult::Ignored;
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             if let Some(runner) = state.runner.as_mut() {
                 runner.finish_for_source_switch();
             }
@@ -1835,6 +1907,7 @@ fn handle_decode_command(
         DecodeCommand::SwitchTrack {
             mut decoder,
             mut predecoded,
+            lane_aux,
             info,
             preferred_output_sample_format,
             normalization_gain_db,
@@ -1856,7 +1929,7 @@ fn handle_decode_command(
             if let Some(runner) = state.runner.take() {
                 drop(runner.abort(true));
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             decoder.interrupt.store(false, Ordering::Release);
             decoder.discard_before_secs = None;
             // Manual track changes are interactive: discard the old decoded/output backlog
@@ -1867,9 +1940,19 @@ fn handle_decode_command(
             shared.set_source_sample_format(decoder.source_sample_format());
             shared.set_preferred_output_sample_format(preferred_output_sample_format);
             shared.set_normalization_gain_db(normalization_gain_db);
+            // 无 transition plan 的手动提交也必须交接 B 分轨。此处旧 PCM 已清空，
+            // 不存在待输出的 A 尾巴，可直接转正；释放 A 的线程只发生在解码线程。
+            if shared.lanes.get().is_some() {
+                crate::shared::lanes::install_lane_transition(
+                    shared,
+                    lane_aux.unwrap_or_default(),
+                    true,
+                );
+                crate::shared::lanes::promote_lane_transition(shared);
+            }
             let switched_seq = info.seq;
             shared.mark_track_boundary(info, transition_fade_frames);
-            shared.bind_interrupt(decoder.interrupt.clone());
+            shared.bind_interrupt(decoder.decoder_interrupt());
             let previous = std::mem::replace(data, *decoder);
             crate::retire_value_background(
                 Some(previous),
@@ -2020,7 +2103,7 @@ fn handle_decode_command(
             if let Some(runner) = state.runner.take() {
                 drop(runner.abort(true));
             }
-            state.drop_transition_state();
+            state.drop_transition_state(&shared);
             DecodeCommandResult::Stop
         }
     }
@@ -2141,7 +2224,7 @@ fn activate_pending_source_switch(
     decoder.interrupt.store(false, Ordering::Release);
     decoder.discard_before_secs = Some(handoff_position);
     shared.set_source_sample_format(decoder.source_sample_format());
-    shared.bind_interrupt(decoder.interrupt.clone());
+    shared.bind_interrupt(decoder.decoder_interrupt());
     let previous = std::mem::replace(data, *decoder);
     crate::retire_value_background(Some(previous), "player-source-switch-reaper".to_string());
     state.pts_warnings = DecodedPtsWarnings::default();
@@ -2240,6 +2323,39 @@ mod tests {
             pts_secs: Some(start),
             frames,
             data: DecodedAudioData::F32(vec![0.25; frames * 2]),
+        }
+    }
+
+    #[test]
+    fn exhausted_startup_budget_is_failure_in_both_chunk_and_worker_eof_paths() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for worker in [false, true] {
+            let mut data = source_switch_decoder();
+            while data.decode_next_chunk().unwrap().is_some() {}
+            // 模拟 FFmpeg 把启动网络错误折叠成 reader EOF，而尚未交付首帧。
+            data.input_timing = Some(crate::input_timing::InputTiming::new(None, Duration::ZERO));
+            if worker {
+                let shared = Arc::new(SharedAudio::new(
+                    crate::MixFormat::stereo_f32(48000),
+                    0.2,
+                    8.,
+                    &crate::DspSettings::default(),
+                ));
+                shared.set_secondary();
+                let (handle, _commands) =
+                    spawn_decode_worker(data, shared.clone(), shared.current_decode_generation())
+                        .unwrap();
+                assert!(handle.join().unwrap().is_none());
+                assert!(shared.lane_decode_failed());
+                assert!(!shared.has_decoded_eof(), "网络失败不能发布正常 EOF");
+            } else {
+                assert!(data
+                    .decode_next_chunk()
+                    .unwrap_err()
+                    .contains("budget exhausted"));
+            }
         }
     }
 
@@ -2407,6 +2523,94 @@ mod tests {
             &StreamOptions::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn manual_track_switch_installs_incoming_lanes_without_a_transition_plan() {
+        use crate::shared::lanes::{Auxiliary, LaneDecoder, MultiBus};
+        use crate::shared::{MixFormat, TrackSwitchInfo};
+        use std::sync::Mutex;
+        let _guard = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for has_incoming_lane in [true, false] {
+            let main = Arc::new(SharedAudio::new(
+                MixFormat::stereo_f32(48_000),
+                1.0,
+                8.0,
+                &crate::dsp::DspSettings::default(),
+            ));
+            main.set_track_seq(7);
+            let make_lane = |value| {
+                let shared = Arc::new(SharedAudio::new(
+                    MixFormat::stereo_f32(48_000),
+                    1.0,
+                    8.0,
+                    &crate::dsp::DspSettings::default(),
+                ));
+                shared.set_secondary();
+                shared.push_samples(&[value; 256]);
+                shared.mark_eof();
+                Auxiliary {
+                    shared,
+                    filter: None,
+                    decoder: Mutex::new(LaneDecoder {
+                        url: Default::default(),
+                        thread: None,
+                        commands: None,
+                    }),
+                }
+            };
+            assert!(main.lanes.set(MultiBus::new(vec![make_lane(0.1)])).is_ok());
+            let incoming = has_incoming_lane.then(|| vec![make_lane(0.2)]);
+            let incoming_shared = incoming.as_ref().map(|group| group[0].shared.clone());
+            let generation = main.current_decode_generation();
+            let mut data = source_switch_decoder();
+            let mut state = WorkerState::new(3.0, 7);
+            let (reply, received) = sync_channel(1);
+            let outcome = handle_decode_command(
+                &mut data,
+                &main,
+                DecodeCommand::SwitchTrack {
+                    decoder: Box::new(source_switch_decoder()),
+                    predecoded: Vec::new(),
+                    lane_aux: incoming,
+                    info: TrackSwitchInfo::new("incoming".into(), None, 8, 12.0),
+                    preferred_output_sample_format: AudioSampleFormat::F32,
+                    normalization_gain_db: 0.0,
+                    transition_fade_frames: 0,
+                    generation,
+                    reply,
+                },
+                &mut state,
+            );
+            assert!(matches!(outcome, DecodeCommandResult::Continue(next) if next > generation));
+            assert_eq!(received.try_recv().unwrap(), Ok(()));
+            assert_eq!(state.live_seq, 8);
+            assert!(!main.lane_transition_active());
+            assert!(main.transition_auxiliaries().is_none());
+            let group = main.auxiliaries();
+            if let Some(incoming_shared) = incoming_shared {
+                assert!(Arc::ptr_eq(&group[0].shared, &incoming_shared));
+            } else {
+                assert!(group.is_empty(), "没有 B 分轨时也不能残留 A 分轨");
+            }
+            main.push_samples(&[0.0; 256]);
+            main.mark_eof();
+            let mut output = [0.0; 128];
+            main.mix_lanes(&mut output, main.lanes.get().unwrap());
+            assert_eq!(main.current_track_seq(), 8);
+            assert_eq!(main.lane_position(), main.position_secs());
+            let expected = if has_incoming_lane {
+                0.2 * 0.501_187_2
+            } else {
+                0.0
+            };
+            assert!(output
+                .iter()
+                .all(|sample| (*sample - expected).abs() < 1e-6));
+        }
+        crate::shared::lanes::reset_volumes();
     }
 
     #[test]
@@ -2643,6 +2847,7 @@ mod tests {
             post_overlap_normalization_gain_db: -6.0,
             request_id: 1,
             outgoing_seq: 1,
+            lane_aux: None,
         };
         state.runner = Some(
             TransitionRunner::start(&shared, armed, None, Vec::new(), 100.0, generation)

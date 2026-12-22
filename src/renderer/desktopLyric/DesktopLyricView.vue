@@ -14,6 +14,7 @@ import { useWindowSize } from '@vueuse/core';
 import {
   iconLock,
   iconLockOpen,
+  iconDots,
   iconPause,
   iconPlayerPlay,
   iconStepBack,
@@ -54,6 +55,7 @@ import { subscribeWithSnapshot } from '@/utils/snapshotSubscription';
 import { findNextVisibleLyricIndex, resolveVisibleLyricIndex } from '@/utils/lyricFilter';
 import { useWindowDrag } from '@/composables/useWindowDrag';
 import { useWindowResize, type WindowResizeDirection } from '@/composables/useWindowResize';
+import { computeDesktopLyricToolbarLayout } from './toolbarLayout';
 
 // ── 渲染行类型 ──
 
@@ -429,6 +431,9 @@ const lyricEffectSummary = computed(() => getPluginLyricEffectSummary('desktop')
 
 // hover 状态
 const isHovered = ref(false);
+// 窄窗口下收进「更多」菜单的按钮开关
+const moreMenuOpen = ref(false);
+let disposeMoreMenuOutsideListener: (() => void) | null = null;
 let lastRequestedIgnoreMouseEvents: boolean | null = null;
 
 const setDesktopLyricIgnoreMouseEvents = (ignore: boolean, force = false) => {
@@ -463,16 +468,58 @@ const handleMouseMove = (event: MouseEvent) => {
     event.clientY <= window.innerHeight;
 };
 
+const closeMoreMenu = () => {
+  moreMenuOpen.value = false;
+};
+
+const toggleMoreMenu = () => {
+  if (isLocked.value) return;
+  moreMenuOpen.value = !moreMenuOpen.value;
+};
+
+// 菜单项执行后立即收起菜单，再触发原命令
+const runMenuAction = (action: () => void) => {
+  closeMoreMenu();
+  action();
+};
+
 const handleMouseLeave = () => {
   isHovered.value = false;
+  closeMoreMenu();
   if (isLocked.value) {
     setDesktopLyricIgnoreMouseEvents(true);
   }
 };
 
 const handleWindowBlur = () => {
+  closeMoreMenu();
   if (!isLocked.value) isHovered.value = false;
 };
+
+const handleWindowKeyDown = (event: KeyboardEvent) => {
+  if (event.key !== 'Escape' || !moreMenuOpen.value) return;
+  event.stopPropagation();
+  closeMoreMenu();
+};
+
+// 点击菜单以外的区域时收起菜单；捕获阶段处理，避免被按钮上的 stopPropagation 拦截
+const handleMoreMenuOutsidePointerDown = (event: PointerEvent) => {
+  if (!moreMenuOpen.value) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('.more-menu, .more-button')) return;
+  closeMoreMenu();
+};
+
+watch(moreMenuOpen, (open) => {
+  if (open && !disposeMoreMenuOutsideListener) {
+    document.addEventListener('pointerdown', handleMoreMenuOutsidePointerDown, true);
+    disposeMoreMenuOutsideListener = () =>
+      document.removeEventListener('pointerdown', handleMoreMenuOutsidePointerDown, true);
+  } else if (!open && disposeMoreMenuOutsideListener) {
+    disposeMoreMenuOutsideListener();
+    disposeMoreMenuOutsideListener = null;
+  }
+});
 
 // ── 占位行 ──
 
@@ -1013,6 +1060,46 @@ const invalidatePendingResize = () => cancelWindowResize();
 
 const { height: winHeight, width: winWidth } = useWindowSize();
 
+// 工具栏按窗口宽度自适应：窄窗时隐藏次要按钮并收进「更多」菜单
+const toolbarLayout = computed(() =>
+  computeDesktopLyricToolbarLayout(Number(winWidth.value ?? 0), {
+    vertical: isVerticalLayout.value,
+    hasLyrics: hasLyrics.value,
+    hasSecondary: hasSecondary.value,
+    hasTrackName: Boolean(songName.value || artistName.value),
+  }),
+);
+
+const moreMenuStyle = computed(() => {
+  const { inset, buttonSize } = toolbarLayout.value;
+  const windowHeight = Number(winHeight.value ?? 0);
+  // 窗口极矮时让菜单覆盖工具栏区域，争取更多可操作高度
+  const shortWindow = windowHeight > 0 && windowHeight < 120;
+  const top = shortWindow ? 4 : inset + buttonSize + 4;
+  return {
+    top: `${top}px`,
+    right: `${inset}px`,
+    width: `min(280px, calc(100vw - ${inset * 2}px))`,
+    maxHeight: shortWindow ? 'calc(100vh - 8px)' : `calc(100vh - ${top + 4}px)`,
+  };
+});
+
+const offsetSecondsLabel = computed(() => {
+  const seconds = currentTrackTimeOffset.value / 1000;
+  const text = Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1);
+  return `${seconds > 0 ? '+' : ''}${text} 秒`;
+});
+
+watch(
+  () => toolbarLayout.value.more && !isLocked.value,
+  (canShowMenu) => {
+    if (!canShowMenu) closeMoreMenu();
+  },
+);
+watch(isLocked, (locked) => {
+  if (locked) closeMoreMenu();
+});
+
 let lastUnlockButtonBoundsKey: string | null = null;
 const syncUnlockButtonBounds = () => {
   void nextTick(() => {
@@ -1278,6 +1365,7 @@ onMounted(async () => {
   document.addEventListener('mousemove', handleMouseMove);
   document.addEventListener('mouseleave', handleMouseLeave);
   window.addEventListener('blur', handleWindowBlur);
+  window.addEventListener('keydown', handleWindowKeyDown);
 });
 
 onBeforeUnmount(() => {
@@ -1285,6 +1373,9 @@ onBeforeUnmount(() => {
   document.removeEventListener('mousemove', handleMouseMove);
   document.removeEventListener('mouseleave', handleMouseLeave);
   window.removeEventListener('blur', handleWindowBlur);
+  window.removeEventListener('keydown', handleWindowKeyDown);
+  disposeMoreMenuOutsideListener?.();
+  disposeMoreMenuOutsideListener = null;
   invalidatePendingResize();
   reducedMotionQuery?.removeEventListener?.('change', updateReducedMotion);
   reducedMotionQuery = null;
@@ -1320,6 +1411,9 @@ onBeforeUnmount(() => {
         dragging: dragState.isDragging,
         resizing: isResizing,
         'is-wayland': isWayland,
+        'toolbar-compact': toolbarLayout.compact,
+        'toolbar-split': toolbarLayout.split,
+        'toolbar-small-inset': toolbarLayout.inset < 12,
       },
     ]"
     data-echo-lyric-host="desktop"
@@ -1346,8 +1440,10 @@ onBeforeUnmount(() => {
     <!-- 顶部工具栏 -->
     <div class="header">
       <div class="header-left" @pointerdown.stop>
-        <span class="song-name">{{ songName }} - {{ artistName }}</span>
-        <div v-if="hasLyrics" class="offset-controls">
+        <span v-if="!isLocked && toolbarLayout.showTitle" class="song-name">
+          {{ songName }} - {{ artistName }}
+        </span>
+        <div v-if="!isLocked && toolbarLayout.offsets" class="offset-controls">
           <button
             v-tooltip="`歌词后退 ${offsetStepLabel}`"
             class="menu-btn"
@@ -1376,77 +1472,256 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="header-center" @pointerdown.stop>
-        <button
-          v-tooltip="'上一首'"
-          class="menu-btn"
-          aria-label="上一首"
-          @click.stop="playPrevious"
-        >
-          <Icon :icon="iconStepBack" width="20" height="20" />
-        </button>
-        <button
-          v-tooltip="isPlaying ? '暂停' : '播放'"
-          class="menu-btn"
-          :aria-label="isPlaying ? '暂停' : '播放'"
-          @click.stop="togglePlayback"
-        >
-          <Icon :icon="isPlaying ? iconPause : iconPlayerPlay" width="20" height="20" />
-        </button>
-        <button v-tooltip="'下一首'" class="menu-btn" aria-label="下一首" @click.stop="playNext">
-          <Icon :icon="iconStepForward" width="20" height="20" />
-        </button>
+        <template v-if="!isLocked">
+          <button
+            v-if="toolbarLayout.skips"
+            v-tooltip="'上一首'"
+            class="menu-btn"
+            aria-label="上一首"
+            @click.stop="playPrevious"
+          >
+            <Icon :icon="iconStepBack" width="20" height="20" />
+          </button>
+          <button
+            v-tooltip="isPlaying ? '暂停' : '播放'"
+            class="menu-btn"
+            :aria-label="isPlaying ? '暂停' : '播放'"
+            @click.stop="togglePlayback"
+          >
+            <Icon :icon="isPlaying ? iconPause : iconPlayerPlay" width="20" height="20" />
+          </button>
+          <button
+            v-if="toolbarLayout.skips"
+            v-tooltip="'下一首'"
+            class="menu-btn"
+            aria-label="下一首"
+            @click.stop="playNext"
+          >
+            <Icon :icon="iconStepForward" width="20" height="20" />
+          </button>
+        </template>
       </div>
       <div class="header-right" @pointerdown.stop>
-        <button
-          v-tooltip="'选择歌词'"
-          class="menu-btn"
-          aria-label="选择歌词"
-          @click.stop="openLyricSource"
-        >
-          <Icon :icon="iconList" width="20" height="20" />
-        </button>
-        <div v-if="hasLyrics && hasSecondary" class="tran-group">
+        <template v-if="!isLocked">
           <button
-            v-tooltip="'翻译'"
-            v-if="hasTranslation"
-            class="menu-btn text-toggle-btn"
-            :class="{ 'is-active': settings?.wantTranslation }"
-            aria-label="翻译"
-            @click.stop="toggleTranslation"
+            v-if="toolbarLayout.source"
+            v-tooltip="'选择歌词'"
+            class="menu-btn"
+            aria-label="选择歌词"
+            @click.stop="openLyricSource"
           >
-            译
+            <Icon :icon="iconList" width="20" height="20" />
+          </button>
+          <div v-if="toolbarLayout.texts" class="tran-group">
+            <button
+              v-tooltip="'翻译'"
+              v-if="hasTranslation"
+              class="menu-btn text-toggle-btn"
+              :class="{ 'is-active': settings?.wantTranslation }"
+              aria-label="翻译"
+              @click.stop="toggleTranslation"
+            >
+              译
+            </button>
+            <button
+              v-tooltip="'音译'"
+              v-if="hasRomanization"
+              class="menu-btn text-toggle-btn"
+              :class="{ 'is-active': settings?.wantRomanization }"
+              aria-label="音译"
+              @click.stop="toggleRomanization"
+            >
+              音
+            </button>
+          </div>
+          <button
+            v-if="toolbarLayout.settings"
+            v-tooltip="'桌面歌词设置'"
+            class="menu-btn"
+            aria-label="桌面歌词设置"
+            @click.stop="openDesktopLyricSettings"
+          >
+            <Icon :icon="iconSettings" width="19" height="19" />
           </button>
           <button
-            v-tooltip="'音译'"
-            v-if="hasRomanization"
-            class="menu-btn text-toggle-btn"
-            :class="{ 'is-active': settings?.wantRomanization }"
-            aria-label="音译"
-            @click.stop="toggleRomanization"
+            v-if="toolbarLayout.more"
+            v-tooltip="'更多'"
+            class="menu-btn more-button"
+            :class="{ 'is-open': moreMenuOpen }"
+            aria-label="更多"
+            aria-haspopup="menu"
+            :aria-expanded="moreMenuOpen"
+            @click.stop="toggleMoreMenu"
           >
-            音
+            <Icon :icon="iconDots" width="20" height="20" />
           </button>
-        </div>
+        </template>
         <button
-          v-tooltip="'桌面歌词设置'"
-          class="menu-btn"
-          aria-label="桌面歌词设置"
-          @click.stop="openDesktopLyricSettings"
-        >
-          <Icon :icon="iconSettings" width="19" height="19" />
-        </button>
-        <button
-          v-if="!isLocked || canShowUnlockButton"
+          v-if="isLocked ? canShowUnlockButton : toolbarLayout.lock"
           ref="lockButtonRef"
           class="menu-btn lock-btn"
           @click.stop="toggleLyricLock"
         >
           <Icon :icon="isLocked ? iconLockOpen : iconLock" width="20" height="20" />
         </button>
-        <button class="menu-btn" @click.stop="closeWindow">
+        <button v-if="!isLocked && toolbarLayout.close" class="menu-btn" @click.stop="closeWindow">
           <Icon :icon="iconX" width="20" height="20" />
         </button>
       </div>
+    </div>
+
+    <!-- 窄窗口「更多」菜单 -->
+    <div
+      v-if="moreMenuOpen && !isLocked"
+      class="more-menu"
+      :class="{ 'is-icon-grid': toolbarLayout.menuIconGrid }"
+      :style="moreMenuStyle"
+      role="menu"
+      aria-label="更多操作"
+      @pointerdown.stop
+    >
+      <div v-if="!toolbarLayout.showTitle" class="more-menu-track">
+        {{ artistName ? `${songName} - ${artistName}` : songName }}
+      </div>
+      <div v-if="!toolbarLayout.skips" class="more-menu-group">
+        <button
+          v-tooltip="'上一首'"
+          class="more-menu-item"
+          type="button"
+          role="menuitem"
+          aria-label="上一首"
+          @click.stop="runMenuAction(playPrevious)"
+        >
+          <Icon :icon="iconStepBack" width="18" height="18" />
+          <span class="more-menu-label">上一首</span>
+        </button>
+        <button
+          v-tooltip="'下一首'"
+          class="more-menu-item"
+          type="button"
+          role="menuitem"
+          aria-label="下一首"
+          @click.stop="runMenuAction(playNext)"
+        >
+          <Icon :icon="iconStepForward" width="18" height="18" />
+          <span class="more-menu-label">下一首</span>
+        </button>
+      </div>
+      <button
+        v-if="!toolbarLayout.source"
+        v-tooltip="'选择歌词'"
+        class="more-menu-item"
+        type="button"
+        role="menuitem"
+        aria-label="选择歌词"
+        @click.stop="runMenuAction(openLyricSource)"
+      >
+        <Icon :icon="iconList" width="18" height="18" />
+        <span class="more-menu-label">选择歌词</span>
+      </button>
+      <template v-if="hasLyrics && hasSecondary && !toolbarLayout.texts">
+        <button
+          v-if="hasTranslation"
+          v-tooltip="'翻译'"
+          class="more-menu-item"
+          :class="{ 'is-active': settings?.wantTranslation }"
+          type="button"
+          role="menuitemcheckbox"
+          :aria-checked="Boolean(settings?.wantTranslation)"
+          aria-label="翻译"
+          @click.stop="toggleTranslation"
+        >
+          <span class="more-menu-glyph">译</span>
+          <span class="more-menu-label">翻译</span>
+        </button>
+        <button
+          v-if="hasRomanization"
+          v-tooltip="'音译'"
+          class="more-menu-item"
+          :class="{ 'is-active': settings?.wantRomanization }"
+          type="button"
+          role="menuitemcheckbox"
+          :aria-checked="Boolean(settings?.wantRomanization)"
+          aria-label="音译"
+          @click.stop="toggleRomanization"
+        >
+          <span class="more-menu-glyph">音</span>
+          <span class="more-menu-label">音译</span>
+        </button>
+      </template>
+      <div v-if="hasLyrics && !toolbarLayout.offsets" class="more-menu-offset-row">
+        <span class="more-menu-label">歌词偏移</span>
+        <div class="more-menu-stepper">
+          <button
+            v-tooltip="`歌词后退 ${offsetStepLabel}`"
+            class="more-menu-icon-btn"
+            type="button"
+            role="menuitem"
+            :aria-label="`歌词后退 ${offsetStepLabel}`"
+            @click.stop="adjustLyricOffsetBackward"
+          >
+            <Icon :icon="iconRotateCcw" width="17" height="17" />
+          </button>
+          <span class="more-menu-offset-value">{{ offsetSecondsLabel }}</span>
+          <button
+            v-tooltip="`歌词前进 ${offsetStepLabel}`"
+            class="more-menu-icon-btn"
+            type="button"
+            role="menuitem"
+            :aria-label="`歌词前进 ${offsetStepLabel}`"
+            @click.stop="adjustLyricOffsetForward"
+          >
+            <Icon :icon="iconRotateCw" width="17" height="17" />
+          </button>
+          <button
+            v-tooltip="'重置单曲偏移'"
+            class="more-menu-icon-btn"
+            type="button"
+            role="menuitem"
+            aria-label="重置单曲偏移"
+            :disabled="currentTrackTimeOffset === 0"
+            @click.stop="resetLyricOffset"
+          >
+            <Icon :icon="iconRefreshCw" width="16" height="16" />
+          </button>
+        </div>
+      </div>
+      <button
+        v-if="!toolbarLayout.settings"
+        v-tooltip="'桌面歌词设置'"
+        class="more-menu-item"
+        type="button"
+        role="menuitem"
+        aria-label="桌面歌词设置"
+        @click.stop="runMenuAction(openDesktopLyricSettings)"
+      >
+        <Icon :icon="iconSettings" width="18" height="18" />
+        <span class="more-menu-label">桌面歌词设置</span>
+      </button>
+      <button
+        v-if="!toolbarLayout.lock"
+        v-tooltip="'锁定桌面歌词'"
+        class="more-menu-item"
+        type="button"
+        role="menuitem"
+        aria-label="锁定桌面歌词"
+        @click.stop="runMenuAction(toggleLyricLock)"
+      >
+        <Icon :icon="iconLock" width="18" height="18" />
+        <span class="more-menu-label">锁定桌面歌词</span>
+      </button>
+      <button
+        v-if="!toolbarLayout.close"
+        v-tooltip="'关闭桌面歌词'"
+        class="more-menu-item"
+        type="button"
+        role="menuitem"
+        aria-label="关闭桌面歌词"
+        @click.stop="runMenuAction(closeWindow)"
+      >
+        <Icon :icon="iconX" width="18" height="18" />
+        <span class="more-menu-label">关闭桌面歌词</span>
+      </button>
     </div>
 
     <!-- 歌词区域 -->
@@ -1842,6 +2117,40 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
+/* 窄窗口工具栏：缩小尺寸、收紧间距，极窄时左右两端排布避免相互覆盖 */
+.desktop-lyric.toolbar-small-inset:not([data-echo-lyric-layout='vertical']) {
+  padding: 8px;
+}
+.desktop-lyric.toolbar-compact:not([data-echo-lyric-layout='vertical']) .header {
+  grid-gap: 6px;
+}
+.desktop-lyric.toolbar-compact:not([data-echo-lyric-layout='vertical']) .header-left,
+.desktop-lyric.toolbar-compact:not([data-echo-lyric-layout='vertical']) .header-right,
+.desktop-lyric.toolbar-compact:not([data-echo-lyric-layout='vertical']) .offset-controls {
+  gap: 2px;
+}
+.desktop-lyric.toolbar-compact:not([data-echo-lyric-layout='vertical']) .menu-btn {
+  width: 30px;
+  height: 30px;
+  padding: 5px;
+}
+.desktop-lyric.toolbar-compact:not([data-echo-lyric-layout='vertical']) .text-toggle-btn {
+  width: 30px;
+  height: 30px;
+  font-size: 11px;
+}
+.desktop-lyric.toolbar-compact:not([data-echo-lyric-layout='vertical']) .song-name {
+  line-height: 30px;
+}
+.desktop-lyric.toolbar-split:not([data-echo-lyric-layout='vertical']) .header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.desktop-lyric.toolbar-split:not([data-echo-lyric-layout='vertical']) .header-left {
+  display: none;
+}
+
 .song-name {
   font-size: 1em;
   text-align: left;
@@ -1860,7 +2169,10 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
   padding: 6px;
+  box-sizing: border-box;
   border-radius: var(--radius-control);
   border: none;
   background: transparent;
@@ -1871,6 +2183,9 @@ onBeforeUnmount(() => {
     background-color 0.3s,
     transform 0.3s;
   cursor: pointer;
+}
+.menu-btn.more-button.is-open {
+  background-color: rgba(255, 255, 255, 0.3);
 }
 .menu-btn.lock-btn {
   pointer-events: auto;
@@ -2251,6 +2566,155 @@ onBeforeUnmount(() => {
 .desktop-lyric.locked.hovered .lock-btn {
   opacity: 1;
   background-color: rgba(0, 0, 0, 0.45);
+}
+
+/* 窄窗口「更多」菜单 */
+.more-menu {
+  position: absolute;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  box-sizing: border-box;
+  color: #fff;
+  background: rgba(18, 18, 18, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  overflow-x: hidden;
+  overflow-y: auto;
+  cursor: default;
+}
+.more-menu-track {
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  opacity: 0.72;
+  overflow-wrap: anywhere;
+}
+.more-menu-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.more-menu-item {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.more-menu-item:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+.more-menu-item.is-active {
+  color: #31cfa1;
+}
+.more-menu-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 18px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.more-menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.more-menu-offset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 0 0 auto;
+  gap: 8px;
+  min-height: 34px;
+  padding: 3px 4px 3px 8px;
+}
+.more-menu-stepper {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+}
+.more-menu-icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.more-menu-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+.more-menu-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.more-menu-offset-value {
+  min-width: 52px;
+  font-size: 12px;
+  text-align: center;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+/* 极窄窗口下菜单改用纯图标网格，文字标签隐藏，靠 tooltip / aria-label 说明 */
+.more-menu.is-icon-grid {
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+}
+.more-menu.is-icon-grid .more-menu-track,
+.more-menu.is-icon-grid .more-menu-label,
+.more-menu.is-icon-grid .more-menu-offset-value {
+  display: none;
+}
+.more-menu.is-icon-grid .more-menu-item {
+  justify-content: center;
+  width: 30px;
+  min-height: 0;
+  height: 30px;
+  padding: 0;
+}
+.more-menu.is-icon-grid .more-menu-group {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px;
+}
+.more-menu.is-icon-grid .more-menu-offset-row {
+  flex-wrap: wrap;
+  justify-content: center;
+  min-height: 0;
+  padding: 0;
+}
+.more-menu.is-icon-grid .more-menu-stepper {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px;
 }
 
 .sync-warning {

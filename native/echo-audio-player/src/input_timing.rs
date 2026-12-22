@@ -48,6 +48,15 @@ impl InputTiming {
         ));
     }
 
+    /// FFmpeg 探测可能吞掉底层超时并返回成功或 EOF，不能据此认领一个死亡读者。
+    pub(crate) fn check_startup_budget(&self) -> Result<(), String> {
+        if self.budget.active() && self.budget.remaining().is_zero() {
+            Err("audio input startup network budget exhausted before first PCM".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     /// 首段有采样帧的 PCM 解码成功后结束启动预算，恢复稳态网络超时。
     pub fn first_pcm(&self) {
         if !self.first_pcm.swap(true, Ordering::AcqRel) {

@@ -277,12 +277,13 @@ const schedulePluginLyricsRetry = () => {
     pluginLyricsRetryTimer = null;
     pluginLyricsRetryCount += 1;
     if (pluginLyrics.value || pendingPluginLyrics) return;
-    askPluginLyrics();
+    // 重试也先登记超时，确保插件同步回执能取消本轮计时器。
     pluginLyricsTimer = setTimeout(() => {
       pluginLyricsTimer = null;
       setPluginLyrics(false);
       schedulePluginLyricsRetry();
     }, PLUGIN_LYRICS_TIMEOUT);
+    askPluginLyrics();
   }, PLUGIN_LYRICS_RETRY_MS);
 };
 // 插件回话：只有明确声明 available 为真才接管歌词。
@@ -319,12 +320,13 @@ const requestPluginLyrics = () => {
   clearPluginLyricsRetry();
   pendingPluginLyrics = false;
   setPluginLyrics(false);
-  askPluginLyrics();
+  // 派发事件会同步触发插件回执，必须先登记超时，避免接管后又补建回退计时器。
   pluginLyricsTimer = setTimeout(() => {
     pluginLyricsTimer = null;
     setPluginLyrics(false);
     schedulePluginLyricsRetry();
   }, PLUGIN_LYRICS_TIMEOUT);
+  askPluginLyrics();
 };
 
 // 模式变化后重新询问一次插件。

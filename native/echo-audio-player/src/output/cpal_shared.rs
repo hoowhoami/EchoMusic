@@ -25,7 +25,6 @@ use cpal::{
 use ffmpeg_audio::{sys, SwrContext};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-#[cfg(not(target_os = "windows"))]
 use std::sync::Arc;
 #[cfg(not(target_os = "windows"))]
 use std::thread;
@@ -660,7 +659,24 @@ fn fill_output_converted<T>(
 }
 
 pub(crate) struct OutputResampler {
+    /// 常驻主组的分轨转换器。
     auxiliaries: Vec<OutputResampler>,
+    /// 过渡期间下一首分轨组的转换器（预留固定槽位，避免在实时回调里分配）。
+    transition_auxiliaries: Vec<OutputResampler>,
+    /// 上一次回调看到的过渡分组状态，用于检测激活/转正切换。
+    transition_active_seen: bool,
+    /// 上一次回调看到的过渡分轨组地址，用于识别过渡结束后主组是否被替换为 B 组。
+    transition_group_ptr: usize,
+    primary_group_ptr: usize,
+    /// 输入端跨界只决定 B 分轨何时送入 SWR，绝不提前激活设备端包络。
+    input_transition_engaged: bool,
+    /// 距设备消费点的边界帧数，含 converted_pending 和 SWR 的滤波延迟。
+    pending_lane_boundary: Option<usize>,
+    /// 同曲附加的设备边界，与歌曲过渡标记完全独立。
+    pending_attachment_boundary: Option<usize>,
+    input_attachment_seen: bool,
+    lane_delay_frames: usize,
+    lane_sample_remainder: u64,
     context: SwrContext,
     input_sample_rate: u32,
     output_sample_rate: u32,
@@ -687,6 +703,16 @@ impl OutputResampler {
         let output_channels = output_channels.max(1);
         Ok(Self {
             auxiliaries: Vec::new(),
+            transition_auxiliaries: Vec::new(),
+            transition_active_seen: false,
+            transition_group_ptr: 0,
+            primary_group_ptr: 0,
+            input_transition_engaged: false,
+            pending_lane_boundary: None,
+            pending_attachment_boundary: None,
+            input_attachment_seen: false,
+            lane_delay_frames: 0,
+            lane_sample_remainder: 0,
             context: build_swr_context(
                 input_sample_rate,
                 output_sample_rate,
@@ -714,7 +740,7 @@ impl OutputResampler {
         shared: &SharedAudio,
     ) -> Result<(), String> {
         self.reserve_realtime_capacity(frames)?;
-        for _ in shared.auxiliaries() {
+        let make = || -> Result<OutputResampler, String> {
             let mut converter = Self::new(
                 self.input_sample_rate,
                 self.output_sample_rate,
@@ -722,7 +748,16 @@ impl OutputResampler {
                 self.output_channels,
             )?;
             converter.reserve_realtime_capacity(frames)?;
-            self.auxiliaries.push(converter);
+            Ok(converter)
+        };
+        // 手动切歌可能改变辅助组数量；固定预留槽位，设备回调内不能分配转换器。
+        for _ in 0..(crate::shared::lanes::MAX_LANES - 1) {
+            self.auxiliaries.push(make()?);
+        }
+        self.primary_group_ptr = Arc::as_ptr(&shared.auxiliaries()) as usize;
+        // 过渡期间最多再挂一组下一首分轨（人声/伴奏），提前预留转换器。
+        for _ in 0..(crate::shared::lanes::MAX_LANES - 1) {
+            self.transition_auxiliaries.push(make()?);
         }
         Ok(())
     }
@@ -783,6 +818,10 @@ impl OutputResampler {
         self.converted_scratch.clear();
         self.device_output.clear();
         self.converted_pending.clear();
+        self.lane_delay_frames = self
+            .context
+            .delay(i64::from(self.output_sample_rate))
+            .max(0) as usize;
         self.realtime_frame_capacity = output_frames;
         Ok(())
     }
@@ -809,6 +848,9 @@ impl OutputResampler {
         }
 
         self.sync_decode_generation(shared);
+        for converter in &mut self.auxiliaries {
+            converter.sync_decode_generation(shared);
+        }
         let output_channels = output_channels.max(1);
         let frames = output.len() / output_channels;
         if frames == 0 {
@@ -833,6 +875,7 @@ impl OutputResampler {
     }
 
     fn fill_device(&mut self, frames: usize, shared: &SharedAudio) {
+        self.sync_lane_groups(shared);
         if shared.lanes.get().is_some() {
             self.fill_lanes(frames, shared);
         } else {
@@ -850,15 +893,80 @@ impl OutputResampler {
         if shared.lanes.get().is_some() && take_samples > 0 {
             let channels = self.output_channels;
             let count = take_samples / channels;
+            // 预读边界可跨多次设备回调；只在真实输出经过它时激活 B。
+            let boundary_frame = self.pending_lane_boundary.and_then(|remaining| {
+                if count >= remaining {
+                    self.pending_lane_boundary = None;
+                    shared.engage_lane_transition();
+                    Some(remaining)
+                } else {
+                    self.pending_lane_boundary = Some(remaining - count);
+                    None
+                }
+            });
+            let delay = count.min(self.lane_delay_frames);
+            self.lane_delay_frames -= delay;
+            let numerator = (count - delay) as u64 * u64::from(self.input_sample_rate)
+                + self.lane_sample_remainder;
+            let engine_frames = numerator / u64::from(self.output_sample_rate);
+            self.lane_sample_remainder = numerator % u64::from(self.output_sample_rate);
+            let engine_samples = engine_frames as usize * self.input_channels;
+            shared.consume_resampled_lane_timeline(engine_samples);
             let output = &mut self.device_output[..take_samples];
-            let ramps = shared.lane_ramps(count);
-            ramps[0].scale(output, channels);
+            let attachment_boundary = self.pending_attachment_boundary.and_then(|remaining| {
+                if count >= remaining {
+                    self.pending_attachment_boundary = None;
+                    Some(remaining)
+                } else {
+                    self.pending_attachment_boundary = Some(remaining - count);
+                    None
+                }
+            });
+            let ramps = shared.lane_ramps(
+                count,
+                boundary_frame,
+                attachment_boundary,
+                self.output_sample_rate,
+            );
+            ramps.primary[0].scale(output, channels);
             for (slot, converter) in self.auxiliaries.iter_mut().enumerate() {
                 converter.device_output.resize(take_samples, 0.);
                 for sample in &mut converter.device_output {
                     *sample = converter.converted_pending.pop_front().unwrap_or(0.);
                 }
-                ramps[slot + 1].add(output, &converter.device_output, channels, 0);
+                if let Some(ramp) = ramps.primary.get(slot + 1) {
+                    ramp.add(output, &converter.device_output, channels, 0);
+                }
+            }
+            // 过渡分轨组：未跨边界前只消费其静音输出以保持转换时钟一致；
+            // 跨边界后按 B 组包络混入。
+            if shared.lane_transition_active() {
+                let engaged = ramps.transition_engaged;
+                for (slot, converter) in self.transition_auxiliaries.iter_mut().enumerate() {
+                    converter.device_output.resize(take_samples, 0.);
+                    for sample in &mut converter.device_output {
+                        *sample = converter.converted_pending.pop_front().unwrap_or(0.);
+                    }
+                    if engaged {
+                        if let Some(ramp) = ramps
+                            .transition
+                            .as_ref()
+                            .and_then(|transition| transition.get(slot + 1))
+                        {
+                            ramp.add(output, &converter.device_output, channels, 0);
+                        }
+                    }
+                }
+            }
+            shared.advance_lane_transition_promote(engine_samples);
+            if boundary_frame.is_some() && shared.lane_transition_snapshot().direct {
+                shared.request_lane_transition_promote();
+            }
+        } else {
+            // 单流也消费预留辅助转换器的静音，使其 SWR 相位、pending 与主路一致。
+            for converter in &mut self.auxiliaries {
+                let take = take_samples.min(converter.converted_pending.len());
+                converter.converted_pending.drain(..take);
             }
         }
         self.apply_generation_fade();
@@ -883,6 +991,16 @@ impl OutputResampler {
         self.converted_pending.clear();
         self.converted_scratch.clear();
         self.device_output.clear();
+        self.pending_lane_boundary = None;
+        self.pending_attachment_boundary = None;
+        // seek 后已安装分轨从新的共同入点起播，不再等待旧曲内接入点。
+        self.input_attachment_seen = shared.lanes.get().is_some_and(|bus| bus.is_attached());
+        self.input_transition_engaged = false;
+        self.lane_sample_remainder = 0;
+        self.lane_delay_frames = self
+            .context
+            .delay(i64::from(self.output_sample_rate))
+            .max(0) as usize;
         self.generation_fade_frames = ((self.output_sample_rate as usize * 15) / 1_000).max(1);
         self.generation_fade_elapsed = 0;
     }
@@ -903,24 +1021,123 @@ impl OutputResampler {
         }
     }
 
+    /// 跟踪主组/过渡分轨组的切换：过渡结束且 B 组转正时交换转换器状态，
+    /// 并清理复用槽位，避免在下一次过渡里带入旧流残余。
+    fn sync_lane_groups(&mut self, shared: &SharedAudio) {
+        if shared.lanes.get().is_none() {
+            return;
+        }
+        let active = shared.lane_transition_active();
+        let primary = shared.auxiliaries();
+        let primary_ptr = Arc::as_ptr(&primary) as usize;
+        let transition = shared.transition_auxiliaries();
+        let transition_ptr = transition
+            .as_ref()
+            .map_or(0, |group| Arc::as_ptr(group) as usize);
+        let promoted = self.transition_active_seen
+            && !active
+            && self.transition_group_ptr != 0
+            && primary_ptr == self.transition_group_ptr;
+        if promoted {
+            std::mem::swap(&mut self.auxiliaries, &mut self.transition_auxiliaries);
+        } else if self.primary_group_ptr != 0
+            && primary_ptr != self.primary_group_ptr
+            && !shared
+                .lanes
+                .get()
+                .is_some_and(|bus| bus.is_attached() && !self.input_attachment_seen)
+        {
+            for converter in &mut self.auxiliaries {
+                converter.reset_realtime_buffers();
+            }
+        }
+        self.primary_group_ptr = primary_ptr;
+        if self.transition_active_seen && !active {
+            for converter in self.transition_auxiliaries.iter_mut() {
+                converter.reset_realtime_buffers();
+            }
+            self.transition_group_ptr = 0;
+        }
+        if active {
+            if !self.transition_active_seen || transition_ptr != self.transition_group_ptr {
+                self.input_transition_engaged = shared.lane_transition_engaged();
+                self.pending_lane_boundary = None;
+                for converter in self.transition_auxiliaries.iter_mut() {
+                    converter.reset_realtime_buffers();
+                }
+            }
+            self.transition_group_ptr = transition_ptr;
+        }
+        self.transition_active_seen = active;
+    }
+
+    fn reset_realtime_buffers(&mut self) {
+        self.converted_pending.clear();
+        self.converted_scratch.clear();
+        self.device_output.clear();
+    }
+
     // Feed every SWR instance exactly the primary input frame count, including
     // silence. Converted queues remain separate until this device callback.
     fn fill_lanes(&mut self, frames: usize, shared: &SharedAudio) {
         for converter in &mut self.auxiliaries {
             converter.sync_decode_generation(shared);
         }
+        for converter in &mut self.transition_auxiliaries {
+            converter.sync_decode_generation(shared);
+        }
         while self.converted_pending.len() / self.output_channels < frames {
+            // 每次取数前重新对齐分轨组（过渡转正可能发生在两次回调之间）。
+            self.sync_lane_groups(shared);
+            let primary_aux = shared.auxiliaries();
+            let transition_aux = shared.transition_auxiliaries();
             let missing = frames - self.converted_pending.len() / self.output_channels;
             let needed = self
                 .input_frames_for_output(missing)
                 .saturating_add(256)
                 .max(2048);
             self.input_scratch.resize(needed * self.input_channels, 0.);
-            let count = shared.pull_lane(&mut self.input_scratch, true);
+            let cursor = shared.played_sample_count();
+            let pull = shared.pull_primary_lane_deferred(&mut self.input_scratch);
+            let count = pull.frames;
+            let attached = shared.lanes.get().filter(|bus| bus.is_attached());
+            let attach_offset = attached.map_or(0, |bus| {
+                bus.attachment_input_offset(cursor, count, shared.speed())
+            });
+            if attached.is_some() && !self.input_attachment_seen && attach_offset < count {
+                self.pending_attachment_boundary = Some(
+                    self.converted_pending.len() / self.output_channels
+                        + self
+                            .context
+                            .delay(i64::from(self.output_sample_rate))
+                            .max(0) as usize
+                        + (attach_offset as u64 * u64::from(self.output_sample_rate))
+                            .div_ceil(u64::from(self.input_sample_rate))
+                            as usize,
+                );
+                self.input_attachment_seen = true;
+            }
+            if let Some(offset) = pull.boundary_frame {
+                let device_offset = (offset as u64 * u64::from(self.output_sample_rate))
+                    .div_ceil(u64::from(self.input_sample_rate))
+                    as usize;
+                self.pending_lane_boundary = Some(
+                    self.converted_pending.len() / self.output_channels
+                        + self
+                            .context
+                            .delay(i64::from(self.output_sample_rate))
+                            .max(0) as usize
+                        + device_offset,
+                );
+                self.input_transition_engaged = true;
+            }
             if count == 0 {
                 if shared.is_drained_for_output() {
                     self.flush_converter();
                     for converter in &mut self.auxiliaries {
+                        converter.flush_converter();
+                    }
+                    for converter in &mut self.transition_auxiliaries {
                         converter.flush_converter();
                     }
                 }
@@ -929,12 +1146,61 @@ impl OutputResampler {
             if !self.convert_input(count) {
                 break;
             }
-            for (converter, lane) in self.auxiliaries.iter_mut().zip(shared.auxiliaries()) {
+            // 常驻主组分轨：与主轨输入同帧数进转换器。
+            for (slot, converter) in self.auxiliaries.iter_mut().enumerate() {
                 converter
                     .input_scratch
                     .resize(count * self.input_channels, 0.);
-                lane.shared.pull_lane(&mut converter.input_scratch, false);
+                converter.input_scratch.fill(0.);
+                if let Some(lane) = primary_aux.get(slot) {
+                    if attached.is_some() {
+                        if attach_offset < count {
+                            let frame = cursor
+                                + (attach_offset as f64 * f64::from(shared.speed())).round() as u64;
+                            lane.shared.pull_attached_aux(
+                                &mut converter.input_scratch[attach_offset * self.input_channels..],
+                                frame,
+                            );
+                        }
+                    } else {
+                        lane.shared.pull_aux_lane(&mut converter.input_scratch);
+                    }
+                }
                 converter.convert_input(count);
+            }
+            // 过渡组分轨：激活但未跨边界时喂静音保持转换时钟；跨边界时从边界帧开始接入。
+            if shared.lane_transition_active() {
+                let engaged = self.input_transition_engaged;
+                let boundary_offset = if engaged {
+                    pull.boundary_frame.unwrap_or(0).min(count)
+                } else {
+                    count
+                };
+                for (converter, lane) in self
+                    .transition_auxiliaries
+                    .iter_mut()
+                    .zip(transition_aux.iter().flat_map(|group| group.iter()))
+                {
+                    converter
+                        .input_scratch
+                        .resize(count * self.input_channels, 0.);
+                    converter.input_scratch.fill(0.);
+                    if engaged && boundary_offset < count {
+                        lane.shared.pull_aux_lane(
+                            &mut converter.input_scratch[boundary_offset * self.input_channels..],
+                        );
+                    }
+                    converter.convert_input(count);
+                }
+                // 过渡组尚未安装（prepare 提交前）时仍推进预留转换器的时钟。
+                if transition_aux.is_none() {
+                    for converter in self.transition_auxiliaries.iter_mut() {
+                        converter
+                            .input_scratch
+                            .resize(count * self.input_channels, 0.);
+                        converter.convert_input(count);
+                    }
+                }
             }
         }
     }
@@ -976,6 +1242,13 @@ impl OutputResampler {
             }
             if !self.convert_input(consumed_frames) {
                 break;
+            }
+            for converter in &mut self.auxiliaries {
+                converter
+                    .input_scratch
+                    .resize(consumed_frames * self.input_channels, 0.);
+                converter.input_scratch.fill(0.);
+                converter.convert_input(consumed_frames);
             }
         }
     }

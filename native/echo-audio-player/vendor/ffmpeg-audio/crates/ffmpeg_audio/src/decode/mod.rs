@@ -12,7 +12,9 @@ pub(crate) use demuxer::Demuxer;
 pub(crate) use engine::DecodeEngine;
 pub use engine::ScanMode;
 pub(crate) use packet_cache::PacketCache;
-pub use packet_cache::{PacketCacheOptions, PacketCacheSeekableRange, PacketCacheStats};
+pub use packet_cache::{
+    DecoderInterrupt, PacketCacheOptions, PacketCacheSeekableRange, PacketCacheStats,
+};
 
 /// Specifies the precision mode used during stream seeking operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

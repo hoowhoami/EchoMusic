@@ -573,7 +573,15 @@ export const mapAlbumSong = (json: unknown): Song => {
       ),
     ),
     fileId: parseOptionalInt(
-      pickValue(record.fileid, record.file_id, record.Audioid, record.audio_id, audioInfo.audio_id),
+      pickValue(
+        record.fileid,
+        record.file_id,
+        record.Audioid,
+        record.audio_id,
+        base.audio_id,
+        base.Audioid,
+        audioInfo.audio_id,
+      ),
     ),
     privilege: parseOptionalInt(pickValue(record.privilege, copyright.privilege, undefined)),
     relateGoods: buildRelateGoods(record, audioInfo),
@@ -930,5 +938,53 @@ export const mapCloudSong = (json: unknown): Song => {
         }
       : undefined,
     source: 'cloud',
+  };
+};
+
+// 歌手歌曲热词接口返回的歌曲：字段结构与歌单/搜索不同，保留基础播放信息
+export const mapArtistHotwordSong = (json: unknown): Song => {
+  const record = toRecord(json);
+  const rawTitle = readString(
+    pickValue(record.songname, record.song_name, record.name, record.filename, '未知歌曲'),
+    '未知歌曲',
+  );
+  const title = cleanupAudioExtension(processSongTitle(rawTitle)) || '未知歌曲';
+  const artistName = normalizeText(
+    readString(pickValue(record.author_name, record.singername, ''), ''),
+  );
+  const hash = readString(pickValue(record.hash_128, record.hash, ''), '').trim();
+  const albumAudioId = parseIntSafe(pickValue(record.album_audio_id, 0));
+  const audioId = parseOptionalInt(pickValue(record.audio_id, record.audioId));
+  const artists: SongArtist[] = artistName ? [{ name: artistName }] : [];
+
+  const relateGoods: SongRelateGood[] = [];
+  const hash320 = readString(record.hash_320, '').trim();
+  if (hash320) relateGoods.push({ hash: hash320, quality: '320', level: 4 });
+  const hashFlac = readString(pickValue(record.hash_flac, record.hash_sq), '').trim();
+  if (hashFlac) relateGoods.push({ hash: hashFlac, quality: 'flac', level: 5 });
+
+  return {
+    id: readString(pickValue(record.album_audio_id, record.audio_id, hash, ''), ''),
+    songId: audioId !== undefined ? String(audioId) : undefined,
+    title,
+    name: title,
+    artist: artistName || '未知歌手',
+    artists,
+    singers: artists,
+    album: '',
+    albumName: '',
+    albumId: readString(pickValue(record.album_id, ''), ''),
+    albumAudioId: albumAudioId > 0 ? albumAudioId : undefined,
+    duration: Math.floor(parseIntSafe(pickValue(record.timelength, 0)) / 1000),
+    coverUrl: '',
+    cover: '',
+    audioUrl: '',
+    hash,
+    mixSongId: albumAudioId,
+    fileId: audioId,
+    privilege: parseOptionalInt(
+      pickValue(record.privilege_128, record.privilege, record.privilege_320),
+    ),
+    relateGoods,
   };
 };

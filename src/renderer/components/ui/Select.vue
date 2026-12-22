@@ -36,6 +36,8 @@ interface Props {
   maxTagCount?: number;
   /** 虚拟滚动阈值 */
   virtualThreshold?: number;
+  /** 自定义单选触发器显示文本（不影响下拉选项选中态） */
+  displayText?: string;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -54,6 +56,7 @@ const props = withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: SelectValueType | SelectValueType[]): void;
+  (e: 'update:open', open: boolean): void;
 }>();
 
 const open = ref(false);
@@ -227,6 +230,7 @@ const removeTag = (value: SelectValueType, e: Event) => {
 };
 
 watch(open, (val) => {
+  emit('update:open', val);
   searchTerm.value = '';
   if (val) {
     setListScrollTop(0);
@@ -259,7 +263,9 @@ watch(open, (val) => {
     <template #trigger>
       <div
         v-tooltip="{
-          content: props.multiple ? selectedTags.map((tag) => tag.label).join('、') : selectedLabel,
+          content: props.multiple
+            ? selectedTags.map((tag) => tag.label).join('、')
+            : props.displayText || selectedLabel,
           mode: props.multiple && overflowCount > 0 ? 'always' : 'overflow',
           disabled: props.filterable && !!searchTerm,
         }"
@@ -331,9 +337,9 @@ watch(open, (val) => {
             v-else
             class="echo-select-value"
             data-tooltip-label
-            :class="{ 'is-placeholder': !selectedLabel }"
+            :class="{ 'is-placeholder': !displayText && !selectedLabel }"
           >
-            {{ selectedLabel || props.placeholder }}
+            {{ displayText || selectedLabel || props.placeholder }}
           </span>
         </template>
 

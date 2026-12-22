@@ -3,11 +3,12 @@
 // PlayerBar 根组件模板中，会让整个常驻 PlayerBar（三组按钮条 + 多个 Popover +
 // 底部抽屉）跟着做全量 render + VNode diff。把进度相关状态全部收敛到本组件内，
 // 高频更新只重渲染本组件。
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
 import SliderRoot from '@/components/ui/SliderRoot.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
 import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
+import AbLoopProgressOverlay from '@/components/player/AbLoopProgressOverlay.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
@@ -15,6 +16,22 @@ import { useProgressPreview } from '@/composables/useProgressPreview';
 import { useLyricSeekSnap } from '@/composables/useLyricSeekSnap';
 import { useSnappedSeek } from '@/composables/useSnappedSeek';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
+
+const props = withDefaults(
+  defineProps<{
+    /** 贴边进度条（AB 循环弹窗内）：隐藏两侧时间文本，仅保留滑块。 */
+    edgeToEdge?: boolean;
+    /** 弹窗预览：AB 循环未开启时也展示已打点的区间。 */
+    previewAbLoop?: boolean;
+  }>(),
+  {
+    edgeToEdge: false,
+    previewAbLoop: false,
+  },
+);
+const emit = defineEmits<{
+  (e: 'displayedMs', ms: number): void;
+}>();
 
 const player = usePlayerStore();
 const dragSeekSnap = useLyricSeekSnap(() => player.duration);
@@ -64,14 +81,16 @@ const {
   resolveSnap: dragSeekSnap.resolveSnap,
 });
 
-// 拖动中显示吸附后的预览时间；未拖动时保持真实播放进度。
-const displayTime = computed(() =>
-  formatTime(
-    isDraggingSeek.value && pendingSeekTime.value !== null
+// 拖动中显示吸附后的预览时间（对齐 Next displayedMs 口径）；未拖动时保持真实播放进度。
+const displayedMs = computed(() =>
+  Math.round(
+    (isDraggingSeek.value && pendingSeekTime.value !== null
       ? progressPreviewTime.value
-      : player.currentTime,
+      : player.currentTime) * 1000,
   ),
 );
+const displayTime = computed(() => formatTime(displayedMs.value / 1000));
+watch(displayedMs, (ms) => emit('displayedMs', ms), { immediate: true });
 
 // 拖动且命中歌词句首时，滑块的已播填充与拇指一起吸附到目标句首（与 Next 的 horizontalPosition 一致）。
 const {
@@ -101,6 +120,7 @@ const {
     </div>
     <template v-else>
       <span
+        v-if="!props.edgeToEdge"
         class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-right tabular-nums"
         >{{ displayTime }}</span
       >
@@ -147,8 +167,14 @@ const {
           :aria-label="progressAriaLabel"
           :aria-valuetext="displayTime"
         />
+        <AbLoopProgressOverlay
+          :loop="player.abLoop"
+          :duration="player.duration"
+          :preview="props.previewAbLoop"
+        />
       </SliderRoot>
       <span
+        v-if="!props.edgeToEdge"
         class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums"
         >{{ formatTime(player.duration) }}</span
       >

@@ -9,11 +9,14 @@ import { extractFirstObject, extractList } from '@/utils/extractors';
 import { useRoute, useRouter } from 'vue-router';
 import { useRouteId } from '@/composables/useRouteId';
 import {
+  getAlbumAudios,
   getAlbumDetail,
   getAlbumSongs,
   favoriteAlbum as favoriteAlbumApi,
   unfavoriteAlbum as unfavoriteAlbumApi,
 } from '@/api/album';
+import { hasMoreAlbumAudios, parseAlbumAudiosResponse } from '@/utils/albumAudios';
+import { mapAlbumInfoDynamicCover, type AlbumDynamicCover } from '@/utils/albumDynamicCover';
 import { useDetailComments } from '@/composables/useDetailComments';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
 import DetailPageSkeleton from '@/components/music/DetailPageSkeleton.vue';
@@ -36,7 +39,7 @@ import { usePlaylistStore } from '@/stores/playlist';
 import type { Song, SongArtist } from '@/models/song';
 import Button from '@/components/ui/Button.vue';
 import { mapAlbumDetailMeta, mapAlbumSong } from '@/utils/mappers';
-import type { AlbumMeta } from '@/models/album';
+import type { AlbumMeta, AlbumTag } from '@/models/album';
 import type { SortField, SortOrder } from '@/components/music/SongListHeader.vue';
 import { usePlayerStore } from '@/stores/player';
 import { resumeRecordForScope } from '@/stores/player/resume';
@@ -74,9 +77,12 @@ const route = useRoute();
 const router = useRouter();
 const { id: currentId, onIdChange } = useRouteId();
 const getAlbumId = () => currentId.value;
+const ALBUM_SONGS_PAGE_SIZE = 30;
 
 const loading = ref(true);
 const album = ref<AlbumMeta | null>(null);
+// undefined = 等待动态封面服务兜底；null = 新版接口确认无动态封面；对象 = 新版接口直接返回的动态封面
+const albumDynamicCover = ref<AlbumDynamicCover | null | undefined>(undefined);
 // 有声判定：接口返回的 category 最可靠，取不到时退回路由参数（搜索、收藏等入口会带 category=2）
 const albumCategory = ref('');
 const readAlbumCategory = (value: unknown) => {
@@ -109,6 +115,108 @@ const albumSongCount = computed(() => {
   return metaCount > 0 ? metaCount : loadedSongCount.value;
 });
 
+const formatAlbumTotalDuration = (seconds?: number): string => {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return '';
+  const totalMinutes = Math.max(1, Math.round(seconds / 60));
+  if (totalMinutes < 60) return `${totalMinutes} 分钟`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
+};
+
+const albumTags = computed<AlbumTag[]>(() => album.value?.tags ?? []);
+
+// 仅第一个标签按类型着色，后续标签按接口顺序使用灰色
+const albumTagToneClass = (tag: AlbumTag, index: number) => {
+  if (index > 0) return 'album-tag-muted';
+  switch (Number(tag.type)) {
+    case 1:
+      return 'album-tag-honor';
+    case 3:
+      return 'album-tag-hot';
+    case 4:
+      return 'album-tag-quality';
+    default:
+      return 'album-tag-accent';
+  }
+};
+
+const albumTagTypeTitle = (tag: AlbumTag) => {
+  switch (Number(tag.type)) {
+    case 1:
+      return '榜单标签';
+    case 3:
+      return '热度标签';
+    case 4:
+      return '音质标签';
+    default:
+      return '';
+  }
+};
+
+const albumGradeCount = computed(() => album.value?.gradeCount ?? 0);
+const albumGradeText = computed(() => {
+  const grade = album.value?.grade;
+  if (grade === undefined || grade === null || !Number.isFinite(grade) || grade <= 0) return '';
+  return Number(grade).toFixed(1);
+});
+const albumCompany = computed(() => album.value?.publishCompany || album.value?.company || '');
+
+const albumMetaParts = computed(() => {
+  const meta = album.value;
+  if (!meta) return [] as string[];
+  const parts: string[] = [];
+  // 新接口 style_tag 已汇总发行年份/风格/语言，缺失时按旧字段拼接
+  if (meta.styleTag) {
+    parts.push(meta.styleTag);
+  } else {
+    if (meta.publishTime) parts.push(meta.publishTime);
+    if (meta.type) parts.push(meta.type);
+    if (meta.language) parts.push(meta.language);
+  }
+  parts.push(`${albumSongCount.value} 首歌曲`);
+  const durationText = formatAlbumTotalDuration(meta.totalDuration);
+  if (durationText) parts.push(durationText);
+  return parts;
+});
+
+// 简介预览优先 short_intro_v2，缺失时回退完整 intro
+const albumIntroPreview = computed(() => album.value?.shortIntroV2 || album.value?.intro || '');
+const hasAlbumShortIntro = computed(() => Boolean(album.value?.shortIntroV2));
+const albumFullIntro = computed(() => {
+  const intro = album.value?.intro?.trim() ?? '';
+  const shortIntro = album.value?.shortIntroV2?.trim() ?? '';
+  if (!intro) return '';
+  if (shortIntro && shortIntro === intro) return '';
+  return intro;
+});
+
+const albumIntroMetaRows = computed(() => {
+  const meta = album.value;
+  if (!meta) return [] as { label: string; value: string }[];
+  const rows: { label: string; value: string }[] = [];
+  // 按参考界面的列表顺序展示基础信息
+  if (meta.language) rows.push({ label: '语言', value: meta.language });
+  if (meta.publishTime) rows.push({ label: '发行时间', value: meta.publishTime });
+  if (meta.type) rows.push({ label: '专辑类型', value: meta.type });
+  if (albumCompany.value) rows.push({ label: '唱片公司', value: albumCompany.value });
+  if (albumSongCount.value > 0) {
+    rows.push({ label: '歌曲数量', value: `${albumSongCount.value} 首` });
+  }
+  const durationText = formatAlbumTotalDuration(meta.totalDuration);
+  if (durationText) rows.push({ label: '专辑时长', value: durationText });
+  if (albumGradeText.value) {
+    rows.push({
+      label: '评分',
+      value:
+        albumGradeCount.value > 0
+          ? `${albumGradeText.value} 分（${albumGradeCount.value} 人评分）`
+          : `${albumGradeText.value} 分`,
+    });
+  }
+  return rows;
+});
+
 const playerStore = usePlayerStore();
 const settingStore = useSettingStore();
 const playlistStore = usePlaylistStore();
@@ -127,15 +235,28 @@ const { tabsTop, tabsMinHeight } = useStickyTabsLayout(sliverHeaderRef);
 
 const albumArtists = ref<SongArtist[]>([]);
 
+const normalizeAlbumArtistAvatar = (value: unknown) => {
+  if (!value) return undefined;
+  let url = String(value).replaceAll('{size}', '100');
+  if (url.startsWith('//')) url = `https:${url}`;
+  return url || undefined;
+};
+
 const parseAlbumArtists = (payload: unknown): SongArtist[] => {
   if (!isRecord(payload)) return [];
   const rawAuthors = Array.isArray(payload.authors) ? payload.authors : [];
   const mapped = rawAuthors
     .filter((item) => isRecord(item))
-    .map((item) => ({
-      id: item.author_id != null ? String(item.author_id) : undefined,
-      name: String(item.author_name ?? '').trim(),
-    }))
+    .map((item) => {
+      const avatar = normalizeAlbumArtistAvatar(
+        item.avatar ?? item.sizable_avatar ?? item.singer_img ?? item.pic,
+      );
+      return {
+        id: item.author_id != null ? String(item.author_id) : undefined,
+        name: String(item.author_name ?? '').trim(),
+        ...(avatar ? { pic: avatar } : {}),
+      };
+    })
     .filter((item) => item.name.length > 0);
 
   if (mapped.length > 0) return mapped;
@@ -345,6 +466,20 @@ watch(scrollContainerRef, () => {
 
 let loadGeneration = 0;
 let disposed = false;
+
+const readLegacyAlbumSongsPage = async (
+  albumId: string,
+  page: number,
+  pageSize: number,
+): Promise<{ items: Song[]; hasMore: boolean }> => {
+  const res = await getAlbumSongs(albumId, page, pageSize);
+  if (!res || typeof res !== 'object' || !('status' in res) || res.status !== 1) {
+    return { items: [], hasMore: false };
+  }
+  const items = extractList(res).map((item) => mapAlbumSong(item));
+  return { items, hasMore: items.length >= pageSize };
+};
+
 const fetchData = async () => {
   if (disposed) return;
   const generation = ++loadGeneration;
@@ -355,54 +490,34 @@ const fetchData = async () => {
   loadingSongs.value = true;
   albumCategory.value = '';
 
-  // 1. 先获取专辑详情
-  const detailTask = getAlbumDetail(albumId)
-    .then((detailRes) => {
-      if (!isCurrent()) return;
-
-      const detailRaw = extractFirstObject(detailRes);
-      albumCategory.value = readAlbumCategory(detailRaw);
-      const meta = detailRaw && mapAlbumDetailMeta(detailRaw);
-      // Empty detail is unavailable content, not an album with a fabricated zero ID.
-      if (!meta?.id) return;
-      album.value = meta;
-      albumArtists.value = parseAlbumArtists(detailRaw);
-      // 进详情页就登记：有声入口打开的书进「有声」桶，其余进「专辑」桶
-      playerStore.registerResumeScope(
-        isAudiobookAlbum.value ? 'audiobook' : 'album',
-        String(meta.id),
-        { name: meta.name, cover: meta.pic },
-      );
-    })
-    .catch((e) => {
-      if (!isCurrent()) return;
-      logger.error('AlbumDetail', 'Fetch album detail error', e);
-      if (album.value) toastStore.loadFailed('专辑详情');
-    })
-    .finally(() => {
-      if (isCurrent()) loading.value = false;
-    });
-
-  // 2. 中止上一次加载
+  // 中止上一次加载
   if (songLoader) {
     songLoader.abort();
   }
 
-  // 3. 创建加载器获取歌曲
-  const loader = new PagedSongLoader<Song>(
-    async (page, pageSize) => {
-      if (!isCurrent()) throw new Error('专辑加载已失效');
-      const res = await getAlbumSongs(albumId, page, pageSize);
-      if (!isCurrent()) throw new Error('专辑加载已失效');
+  const applyAlbumDetail = (raw: unknown) => {
+    if (!isCurrent()) return null;
+    const detailRaw = isRecord(raw) ? raw : undefined;
+    albumCategory.value = readAlbumCategory(detailRaw);
+    const meta = detailRaw && mapAlbumDetailMeta(detailRaw);
+    // Empty detail is unavailable content, not an album with a fabricated zero ID.
+    if (!meta?.id) return null;
+    album.value = meta;
+    albumArtists.value = parseAlbumArtists(detailRaw);
+    // 进详情页就登记：有声入口打开的书进「有声」桶，其余进「专辑」桶
+    playerStore.registerResumeScope(
+      isAudiobookAlbum.value ? 'audiobook' : 'album',
+      String(meta.id),
+      { name: meta.name, cover: meta.pic },
+    );
+    return meta;
+  };
 
-      if (!res || typeof res !== 'object' || !('status' in res) || res.status !== 1) {
-        return { items: [], hasMore: false };
-      }
-      const items = extractList(res).map((item) => mapAlbumSong(item));
-      return { items, hasMore: items.length >= pageSize };
-    },
-    {
-      pageSize: 30,
+  const createSongLoader = (
+    fetcher: (page: number, pageSize: number) => Promise<{ items: Song[]; hasMore: boolean }>,
+  ) => {
+    const loader = new PagedSongLoader<Song>(fetcher, {
+      pageSize: ALBUM_SONGS_PAGE_SIZE,
       concurrency: 3,
       dedupeKey: (song) => String(song.mixSongId || song.id),
       logTag: 'AlbumSongsLoader',
@@ -423,26 +538,115 @@ const fetchData = async () => {
       onError() {
         if (isCurrent()) toastStore.loadFailed('专辑歌曲');
       },
-    },
-  );
+    });
+    songLoader = loader;
+    return loader;
+  };
 
-  songLoader = loader;
-  const songsTask = loader
-    .loadFirstPage()
-    .then(() => {
-      if (!isCurrent()) return;
-      loadingSongs.value = false;
-      // 首页加载完后，只要还有更多数据就继续加载剩余页
-      if (!loader.fullyLoaded && !loader.failed) {
-        void loader.loadRemaining();
+  const startSongLoader = (loader: PagedSongLoader<Song>) =>
+    loader
+      .loadFirstPage()
+      .then(() => {
+        if (!isCurrent()) return;
+        loadingSongs.value = false;
+        // 首页加载完后，只要还有更多数据就继续加载剩余页
+        if (!loader.fullyLoaded && !loader.failed) {
+          void loader.loadRemaining();
+        }
+      })
+      .catch((e) => {
+        if (!isCurrent()) return;
+        console.error('Fetch album songs error:', e);
+        loadingSongs.value = false;
+      });
+
+  // 1. 新版聚合接口优先：一次请求同时返回专辑详情、动态封面与首页歌曲
+  let newFirstPage: { items: Song[]; hasMore: boolean } | null = null;
+  try {
+    const res = await getAlbumAudios(albumId, 1, ALBUM_SONGS_PAGE_SIZE);
+    if (!isCurrent()) return;
+    const parsed = parseAlbumAudiosResponse(res);
+    if (parsed) {
+      const meta = applyAlbumDetail(parsed.albumRaw);
+      if (meta) {
+        const items = parsed.songs.map((item) => mapAlbumSong(item));
+        newFirstPage = {
+          items,
+          hasMore: hasMoreAlbumAudios(1, ALBUM_SONGS_PAGE_SIZE, items.length, parsed.total),
+        };
+        albumDynamicCover.value = mapAlbumInfoDynamicCover(parsed.albumRaw, String(meta.id));
+        loading.value = false;
       }
+    }
+  } catch (e) {
+    if (!isCurrent()) return;
+    logger.debug('AlbumDetail', 'New album audios api failed, falling back to legacy endpoints', e);
+  }
+  if (!isCurrent()) return;
+
+  if (newFirstPage) {
+    let prefetchedFirstPage: { items: Song[]; hasMore: boolean } | null = newFirstPage;
+    const loader = createSongLoader(async (page, pageSize) => {
+      if (!isCurrent()) throw new Error('专辑加载已失效');
+      if (page === 1 && prefetchedFirstPage) {
+        const firstPage = prefetchedFirstPage;
+        prefetchedFirstPage = null;
+        return firstPage;
+      }
+      try {
+        const res = await getAlbumAudios(albumId, page, pageSize);
+        if (!isCurrent()) throw new Error('专辑加载已失效');
+        const parsed = parseAlbumAudiosResponse(res);
+        if (parsed) {
+          const items = parsed.songs.map((item) => mapAlbumSong(item));
+          return {
+            items,
+            hasMore: hasMoreAlbumAudios(page, pageSize, items.length, parsed.total),
+          };
+        }
+      } catch (error) {
+        if (!isCurrent()) throw error;
+        logger.debug(
+          'AlbumDetail',
+          'Album audios page failed, falling back to legacy songs',
+          error,
+        );
+      }
+      // 新版接口该页不可用时用旧歌曲接口兜底
+      const legacyPage = await readLegacyAlbumSongsPage(albumId, page, pageSize);
+      if (!isCurrent()) throw new Error('专辑加载已失效');
+      return legacyPage;
+    });
+    await startSongLoader(loader);
+    return;
+  }
+
+  // 2. 新版接口不支持当前数据时回退旧接口：专辑详情与歌曲列表并行请求
+  const detailTask = getAlbumDetail(albumId)
+    .then((detailRes) => {
+      if (!isCurrent()) return;
+      const detailRaw = extractFirstObject(detailRes);
+      const meta = applyAlbumDetail(detailRaw);
+      if (!meta) return;
+      // 旧详情接口不返回动态封面，交回 DynamicAlbumCover 由封面服务兜底
+      albumDynamicCover.value = undefined;
     })
     .catch((e) => {
       if (!isCurrent()) return;
-      console.error('Fetch album songs error:', e);
-      loadingSongs.value = false;
+      logger.error('AlbumDetail', 'Fetch album detail error', e);
+      if (album.value) toastStore.loadFailed('专辑详情');
+    })
+    .finally(() => {
+      if (isCurrent()) loading.value = false;
     });
 
+  const loader = createSongLoader(async (page, pageSize) => {
+    if (!isCurrent()) throw new Error('专辑加载已失效');
+    const pageData = await readLegacyAlbumSongsPage(albumId, page, pageSize);
+    if (!isCurrent()) throw new Error('专辑加载已失效');
+    return pageData;
+  });
+  const songsTask = startSongLoader(loader);
   await Promise.allSettled([detailTask, songsTask]);
 };
 
@@ -472,6 +676,7 @@ onIdChange(() => {
   songsAllLoaded.value = false;
   album.value = null;
   albumArtists.value = [];
+  albumDynamicCover.value = undefined;
   songs.value = [];
   loadedSongCount.value = 0;
   if (songLoader) {
@@ -882,7 +1087,7 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
           ref="sliverHeaderRef"
           typeLabel="ALBUM"
           :title="album.name"
-          :description="album.intro"
+          :description="albumIntroPreview"
           @description-click="showIntroDialog = true"
           :coverUrl="album.pic"
           :hasDetails="true"
@@ -895,6 +1100,7 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
               :url="album.pic"
               :album-audio-id="coverAudioId"
               :album-id="album.id"
+              :dynamic-cover="albumDynamicCover"
               :active="expanded && !playerStore.isLyricViewOpen"
               :border-radius="borderRadius"
               :size="400"
@@ -908,32 +1114,48 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
                   v-for="(artistItem, index) in albumArtists"
                   :key="`${artistItem.name}-${index}`"
                 >
-                  <Button
-                    variant="unstyled"
-                    size="none"
-                    type="button"
-                    class="album-singer-link"
-                    :class="{ 'is-link': isAlbumArtistClickable(artistItem) }"
-                    :disabled="!isAlbumArtistClickable(artistItem)"
-                    @click="openAlbumArtist(artistItem)"
-                  >
-                    {{ artistItem.name }}
-                  </Button>
+                  <span class="album-artist-item">
+                    <img
+                      v-if="artistItem.pic"
+                      class="album-artist-avatar"
+                      :src="artistItem.pic"
+                      alt=""
+                    />
+                    <Button
+                      variant="unstyled"
+                      size="none"
+                      type="button"
+                      class="album-singer-link"
+                      :class="{ 'is-link': isAlbumArtistClickable(artistItem) }"
+                      :disabled="!isAlbumArtistClickable(artistItem)"
+                      @click="openAlbumArtist(artistItem)"
+                    >
+                      {{ artistItem.name }}
+                    </Button>
+                  </span>
                   <span v-if="index < albumArtists.length - 1" class="album-artist-separator">
                     /
                   </span>
                 </template>
               </div>
-              <div class="text-[11px] font-semibold text-text-secondary">
-                {{ album.publishTime }} • {{ albumSongCount }} 首歌曲
-              </div>
               <div
-                v-if="album.type || album.language"
-                class="text-[11px] font-semibold text-text-secondary"
+                v-if="albumMetaParts.length"
+                class="album-meta-line text-[11px] font-semibold text-text-secondary"
               >
-                <span v-if="album.type">{{ album.type }}</span>
-                <span v-if="album.type && album.language"> • </span>
-                <span v-if="album.language">{{ album.language }}</span>
+                {{ albumMetaParts.join(' • ') }}
+              </div>
+              <div v-if="albumTags.length" class="album-tags-row">
+                <div class="album-tags-list">
+                  <span
+                    v-for="(tag, index) in albumTags"
+                    :key="`${tag.desc}-${index}`"
+                    class="album-tag"
+                    :class="albumTagToneClass(tag, index)"
+                    :title="albumTagTypeTitle(tag)"
+                  >
+                    {{ tag.desc }}
+                  </span>
+                </div>
               </div>
             </div>
           </template>
@@ -1131,11 +1353,25 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
         <Dialog
           v-model:open="showIntroDialog"
           title="专辑介绍"
-          :description="album.intro"
           contentClass="detail-intro-dialog"
-          descriptionClass="text-[13px]"
           showClose
-        />
+        >
+          <div v-if="albumIntroMetaRows.length" class="album-intro-meta">
+            <div v-for="item in albumIntroMetaRows" :key="item.label" class="album-intro-meta-row">
+              {{ item.label }}：{{ item.value }}
+            </div>
+          </div>
+          <div v-if="hasAlbumShortIntro" class="album-intro-summary">
+            <div class="album-intro-label">简短介绍</div>
+            <p class="album-intro-summary-text">{{ album.shortIntroV2 }}</p>
+          </div>
+          <template v-if="albumFullIntro">
+            <div v-if="hasAlbumShortIntro" class="album-intro-label album-intro-label-muted">
+              完整介绍
+            </div>
+            <p class="album-intro-text">{{ albumFullIntro }}</p>
+          </template>
+        </Dialog>
       </template>
     </div>
   </PageScrollContainer>
@@ -1170,6 +1406,142 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
   font-size: 13px;
   font-weight: 600;
   color: var(--color-text-secondary);
+}
+
+.album-artist-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
+}
+
+.album-artist-avatar {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  object-fit: cover;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+
+.album-meta-line {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.album-tags-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+  min-height: 22px;
+}
+
+.album-tags-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.album-tag {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.album-tag-honor {
+  color: color-mix(in srgb, #d9930d 68%, var(--color-text-main));
+  background: color-mix(in srgb, #e8a317 12%, transparent);
+  border-color: color-mix(in srgb, #e8a317 26%, var(--border-light));
+}
+
+.album-tag-hot {
+  color: color-mix(in srgb, #f97316 68%, var(--color-text-main));
+  background: color-mix(in srgb, #f97316 11%, transparent);
+  border-color: color-mix(in srgb, #f97316 25%, var(--border-light));
+}
+
+.album-tag-quality {
+  color: color-mix(in srgb, #3b82f6 68%, var(--color-text-main));
+  background: color-mix(in srgb, #3b82f6 10%, transparent);
+  border-color: color-mix(in srgb, #3b82f6 24%, var(--border-light));
+}
+
+.album-tag-accent {
+  color: var(--color-primary-text);
+  background: var(--control-active-bg);
+  border-color: color-mix(in srgb, var(--color-primary) 24%, var(--control-border));
+}
+
+.album-tag-muted {
+  color: var(--color-text-secondary);
+  background: var(--control-muted-bg);
+  border-color: var(--border-subtle);
+}
+
+.album-intro-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 24px;
+  color: var(--color-text-main);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.album-intro-meta-row {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.album-intro-summary {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 18%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-primary) 7%, transparent);
+}
+
+.album-intro-label {
+  margin-bottom: 4px;
+  color: var(--color-primary-text);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.album-intro-label-muted {
+  color: var(--color-text-secondary);
+}
+
+.album-intro-summary-text {
+  margin: 0;
+  color: var(--color-text-main);
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.album-intro-text {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .search-expand-enter-active,

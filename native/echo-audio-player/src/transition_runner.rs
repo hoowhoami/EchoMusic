@@ -42,6 +42,8 @@ pub struct ArmedTransition {
     pub request_id: u64,
     /// Track sequence of the outgoing track this transition was planned against.
     pub outgoing_seq: u64,
+    /// 三路混音会话下，过渡期间下一首的人声/伴奏分轨通道（在混音开始时挂接到 lanes）。
+    pub lane_aux: Option<Vec<crate::shared::lanes::Auxiliary>>,
 }
 
 impl ArmedTransition {
@@ -386,6 +388,13 @@ impl TransitionRunner {
             self.b.produced_frames +=
                 (output.b_frames_consumed as f64 * f64::from(self.speed)).round() as u64;
             self.mixed_frames += frames as u64;
+            // 三路混音：按输出积压把本块包络排入输出时间线（在推送本块之前计算位置）。
+            if shared.lane_transition_active() {
+                shared.schedule_lane_envelope_point(
+                    self.mixer.a_envelope(),
+                    self.mixer.b_envelope(),
+                );
+            }
             if !self.push_mixed(shared, output.samples) {
                 return RunnerStep::Continue;
             }
@@ -613,6 +622,11 @@ impl TransitionRunner {
             // Switch only where unscaled B resumes, not at the nominal overlap end.
             self.post_gain_marked = true;
             shared.mark_gain_marker(self.rearm.post_overlap_normalization_gain_db);
+            // 三路混音：混合段结束时 B 组包络收到满音量，并在同一位置登记分轨组转正。
+            if shared.lane_transition_active() {
+                shared.schedule_lane_envelope_point(0.0, 1.0);
+                shared.mark_lane_transition_promote();
+            }
             crate::decoder::emit_decode_info(
                 shared,
                 &format!(
@@ -705,6 +719,7 @@ impl TransitionRunner {
             post_overlap_normalization_gain_db: self.rearm.post_overlap_normalization_gain_db,
             request_id: self.rearm.request_id,
             outgoing_seq: self.rearm.outgoing_seq,
+            lane_aux: None,
         })))
     }
 }
@@ -817,6 +832,7 @@ mod tests {
             post_overlap_normalization_gain_db: 0.0,
             request_id: 1,
             outgoing_seq: 1,
+            lane_aux: None,
         }
     }
 

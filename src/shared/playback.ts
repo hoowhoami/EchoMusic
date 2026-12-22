@@ -77,6 +77,30 @@ export const normalizePlaybackRate = (value: unknown) => {
   return rate > 0 ? rate : 1;
 };
 
+/**
+ * 按共享时钟锚点投影当前位置（毫秒），对齐 Next PlaybackClock::position：
+ * 仅在 isAdvancing 时按已流逝时间外推，最多外推 1000 ms，并钳制到时长内。
+ */
+export const projectPlaybackClockPositionMs = (
+  clock:
+    | Pick<
+        PlaybackClockSnapshot,
+        'positionMs' | 'durationMs' | 'playbackRate' | 'isAdvancing' | 'sampledAt'
+      >
+    | null
+    | undefined,
+  now = Date.now(),
+) => {
+  if (!clock) return 0;
+  let value = Math.max(0, finiteNumber(clock.positionMs, 0));
+  if (clock.isAdvancing && finiteNumber(clock.sampledAt, 0) > 0) {
+    const elapsed = Math.min(1000, Math.max(0, now - finiteNumber(clock.sampledAt, 0)));
+    value += elapsed * normalizePlaybackRate(clock.playbackRate);
+  }
+  const duration = Math.max(0, finiteNumber(clock.durationMs, 0));
+  return duration > 0 ? Math.min(value, duration) : value;
+};
+
 export const buildPlaybackClockSnapshot = (source: PlaybackClockSource): PlaybackClockSnapshot => {
   const seekTimestamp = finiteNumber(source.seekTimestamp, 0);
   const sampledAt = finiteNumber(source.updatedAt, 0);

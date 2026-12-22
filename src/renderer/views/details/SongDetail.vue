@@ -20,13 +20,17 @@ import {
   getCommentCount,
   type MusicCommentOrder,
 } from '@/api/comment';
-import { getSongPrivilegeLite, getSongRanking, getSongRankingFilter } from '@/api/music';
+import {
+  getSongMetadata,
+  getSongPrivilegeLite,
+  getSongRanking,
+  getSongRankingFilter,
+} from '@/api/music';
 import { mapCommentItem } from '@/utils/mappers';
 import { enrichCommentsWithYoungVip } from '@/utils/commentVipCache';
 import type { Comment } from '@/models/comment';
 import type { Song } from '@/models/song';
-import { completeSongMetadata } from '@/services/songMetadata';
-import { needsSongMetadata } from '@/utils/mappers/songMetadata';
+import { applyMissingSongMetadata, needsSongMetadata } from '@/utils/mappers/songMetadata';
 import { readPositiveId } from '@/utils/mappers/shared';
 import { getSongEffectTags, getSongQualityTags } from '@/utils/song';
 import { buildArtistLinks } from '@/utils/artistLinks';
@@ -42,6 +46,8 @@ import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
 import ActionRow from '@/components/music/DetailPageActionRow.vue';
 import DetailPageError from '@/components/music/DetailPageError.vue';
 import DetailPageSkeleton from '@/components/music/DetailPageSkeleton.vue';
+import SongDataPanel from '@/components/music/SongDataPanel.vue';
+import SongInteractionPanel from '@/components/music/SongInteractionPanel.vue';
 import AddToPlaylistDialog from '@/components/music/AddToPlaylistDialog.vue';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import Button from '@/components/ui/Button.vue';
@@ -93,6 +99,15 @@ const songMixSongId = computed(() =>
   String(route.query.mixSongId ?? detailSong.value?.mixSongId ?? (isSongHashId(id) ? '' : id)),
 );
 
+// 指数接口只接受专辑歌曲 ID/MixSongID，不把权限接口的普通 audio_id 或 hash 当作歌曲身份。
+const songDataId = computed(() =>
+  readPositiveId(
+    route.query.albumAudioId,
+    detailSong.value?.albumAudioId,
+    route.query.mixSongId,
+    !detailSong.value && !isSongHashId(id) ? id : undefined,
+  ),
+);
 const isMusicType = computed(() => type === 'music');
 const resourceTitle = computed(() => songTitle.value || String(route.query.title ?? ''));
 // const resourceSubtitle = computed(() => {
@@ -127,7 +142,7 @@ const {
   isActive,
 } = useRouteTabs(
   {
-    tab: ['detail', 'comment'],
+    tab: ['detail', 'data', 'interaction', 'comment'],
     commentTab: commentTabValues,
   },
   { tab: 'mainTab' },
@@ -180,6 +195,15 @@ const detailLoading = ref(isMusicType.value);
 const detailFailed = ref(false);
 let detailRequestGeneration = 0;
 const privilegeData = ref<Record<string, unknown> | null>(null);
+const songExtra = ref<Record<string, unknown> | null>(null);
+const songAchievements = ref<Array<{ name: string; publishDate: string }>>([]);
+const achievementsExpanded = ref(false);
+const achievementPreviewCount = 8;
+const visibleSongAchievements = computed(() =>
+  achievementsExpanded.value
+    ? songAchievements.value
+    : songAchievements.value.slice(0, achievementPreviewCount),
+);
 const rankingData = ref<Record<string, unknown> | null>(null);
 const rankingFilterData = ref<Record<string, unknown> | null>(null);
 const rankingFilterLoading = ref(false);
@@ -668,6 +692,8 @@ const resolveCommentCountFromHeaderStats = (): number | null => {
   return null;
 };
 
+const songDataCommentCount = computed(() => resolveCommentCountFromHeaderStats());
+
 const scrollChipRowToActive = (container: HTMLElement | null) => {
   if (!container) return;
   const activeChip = container.querySelector<HTMLElement>('.comment-chip.is-active');
@@ -754,6 +780,15 @@ const relateGoods = computed(() =>
 const qualityTags = computed(() => getSongQualityTags(relateGoods.value));
 
 const effectTags = computed(() => getSongEffectTags(relateGoods.value));
+
+const songTempo = computed(() => {
+  const description = songExtra.value?.bpm_desc;
+  if (typeof description === 'string' && description.trim()) return description.trim();
+  const value = songExtra.value?.bpm;
+  const bpm = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+  // 只展示接口的节奏描述或有效 BPM，不根据 bpm_type 猜测快慢。
+  return Number.isFinite(bpm) && bpm > 0 ? `${bpm} BPM` : '';
+});
 
 const rankingInfo = computed<Array<Record<string, unknown>>>(() => {
   const data = rankingData.value?.data as Record<string, unknown> | undefined;
@@ -1299,6 +1334,8 @@ const hasDetailContent = computed(
     !!(
       qualityTags.value.length ||
       effectTags.value.length ||
+      songTempo.value ||
+      songAchievements.value.length ||
       rankingInfo.value.length ||
       rankingSummary.value
     ),
@@ -1329,19 +1366,6 @@ const fetchDetailData = async () => {
           } else {
             privilegeData.value = item;
             detailSong.value = song;
-            if (needsSongMetadata(song)) {
-              // hash 详情可能只有合并的歌手名；按专辑歌曲 ID 取完整作者列表，避免按名字猜 ID。
-              const [completed] = await completeSongMetadata(
-                [{ ...song, artists: [], singers: [] }],
-                isCurrent,
-              );
-              if (!isCurrent()) return;
-              detailSong.value = {
-                ...completed,
-                artists: completed.artists?.length ? completed.artists : song.artists,
-                singers: completed.singers?.length ? completed.singers : song.singers,
-              };
-            }
           }
         }
       } catch {
@@ -1350,11 +1374,21 @@ const fetchDetailData = async () => {
       }
     }
     const mixSongId = getValidMixSongId();
-    if (mixSongId) {
-      rankingFilterLoading.value = true;
-      const [rankingResult, rankingFilterResult] = await Promise.allSettled([
-        getSongRanking(mixSongId),
-        getSongRankingFilter(mixSongId),
+    // 普通 audio_id 不能关联聚合信息；仅使用专辑歌曲 ID、MixSongID 或纯数字详情路由。
+    const metadataId = readPositiveId(
+      route.query.albumAudioId,
+      detailSong.value?.albumAudioId,
+      route.query.mixSongId,
+      !detailSong.value && !isSongHashId(id) ? id : undefined,
+    );
+    if (mixSongId || metadataId) {
+      rankingFilterLoading.value = !!mixSongId;
+      const [rankingResult, rankingFilterResult, metadataResult] = await Promise.allSettled([
+        mixSongId ? getSongRanking(mixSongId) : Promise.resolve(null),
+        mixSongId ? getSongRankingFilter(mixSongId) : Promise.resolve(null),
+        metadataId
+          ? getSongMetadata([metadataId], 'album_info,base,authors.base,extra,ips_full')
+          : Promise.resolve(null),
       ]);
       if (!isCurrent()) return;
       const rankingRes =
@@ -1368,7 +1402,56 @@ const fetchDetailData = async () => {
         rankingFilterData.value = rankingFilterRes;
         rankingFilterLoaded.value = true;
       }
-      if (!rankingRes || !rankingFilterRes) detailFailed.value = true;
+      if (mixSongId && (!rankingRes || !rankingFilterRes)) detailFailed.value = true;
+      if (metadataId) {
+        const metadataRes =
+          metadataResult.status === 'fulfilled' ? readDetailResponse(metadataResult.value) : null;
+        if (!metadataRes) {
+          detailFailed.value = true;
+        } else {
+          // 按 ID 匹配而非读取首项，空响应或其他版本不能覆盖已有内容。
+          const record = readArray(metadataRes.data)
+            .map(toPlainRecord)
+            .find(
+              (item) =>
+                item &&
+                Number(item.__status ?? 1) === 1 &&
+                readPositiveId(readRecord(item, 'base')?.album_audio_id) === metadataId,
+            );
+          if (record) {
+            songExtra.value = readRecord(record, 'extra');
+            const seen = new Set<string>();
+            // ips_full 同时包含荣誉、影视关联和标签，保留原文及顺序，不猜测分类。
+            songAchievements.value = readArray(record.ips_full).flatMap((value) => {
+              const item = toPlainRecord(value);
+              const name = typeof item?.name === 'string' ? item.name.trim() : '';
+              if (!name) return [];
+              const date = typeof item?.publish_date === 'string' ? item.publish_date.trim() : '';
+              // 上游用 0000-00-00、0001-01-01 表示无日期，不作为真实成就日期展示。
+              const publishDate = /^[1-9]\d{3}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date)
+                ? date
+                : '';
+              const key = JSON.stringify([name, publishDate]);
+              if (seen.has(key)) return [];
+              seen.add(key);
+              return [{ name, publishDate }];
+            });
+            const song = detailSong.value;
+            if (song && needsSongMetadata(song)) {
+              // hash 详情可能只有合并的歌手名；复用本次响应获取完整作者，避免重复请求。
+              const [completed] = applyMissingSongMetadata(
+                [{ ...song, artists: [], singers: [] }],
+                { data: [record] },
+              );
+              detailSong.value = {
+                ...completed,
+                artists: completed.artists?.length ? completed.artists : song.artists,
+                singers: completed.singers?.length ? completed.singers : song.singers,
+              };
+            }
+          }
+        }
+      }
     } else if (!hash) {
       detailFailed.value = true;
     }
@@ -1572,7 +1655,7 @@ watch(total, (value) => {
           <Tabs
             :model-value="mainTab"
             :style="{ minHeight: tabsMinHeight }"
-            @update:model-value="mainTab = $event as 'detail' | 'comment'"
+            @update:model-value="mainTab = $event as 'detail' | 'data' | 'interaction' | 'comment'"
           >
             <PageStickyHeader
               class="comment-main-tabs sticky z-120 bg-bg-main"
@@ -1584,6 +1667,8 @@ watch(total, (value) => {
                 @dblclick="onTabDoubleClick"
               >
                 <TabsTrigger value="detail" class="comment-main-tab-trigger">详情</TabsTrigger>
+                <TabsTrigger value="data" class="comment-main-tab-trigger">数据</TabsTrigger>
+                <TabsTrigger value="interaction" class="comment-main-tab-trigger">互动</TabsTrigger>
                 <TabsTrigger value="comment" class="comment-main-tab-trigger">评论</TabsTrigger>
               </TabsList>
             </PageStickyHeader>
@@ -1616,6 +1701,41 @@ watch(total, (value) => {
                       tag
                     }}</Tag>
                   </div>
+                </div>
+                <div v-if="songTempo" class="detail-block">
+                  <div class="detail-title">歌曲节奏</div>
+                  <div class="detail-tags">
+                    <Tag tone="accent" size="sm">{{ songTempo }}</Tag>
+                  </div>
+                </div>
+                <div v-if="songAchievements.length" class="detail-block">
+                  <div class="detail-title">歌曲成就</div>
+                  <div id="song-achievements" class="song-achievement-list">
+                    <div
+                      v-for="achievement in visibleSongAchievements"
+                      :key="JSON.stringify([achievement.name, achievement.publishDate])"
+                      class="song-achievement-item"
+                      :title="achievement.publishDate || undefined"
+                    >
+                      <span class="song-achievement-name">{{ achievement.name }}</span>
+                    </div>
+                  </div>
+                  <Button
+                    v-if="songAchievements.length > achievementPreviewCount"
+                    variant="unstyled"
+                    size="none"
+                    type="button"
+                    class="song-achievement-more"
+                    :aria-expanded="achievementsExpanded"
+                    aria-controls="song-achievements"
+                    @click="achievementsExpanded = !achievementsExpanded"
+                  >
+                    {{
+                      achievementsExpanded
+                        ? '收起成就'
+                        : `展开全部 ${songAchievements.length} 项成就`
+                    }}
+                  </Button>
                 </div>
                 <div v-if="rankingSummary || rankingInfo.length" class="detail-block">
                   <div class="detail-title">榜单成就</div>
@@ -1715,6 +1835,23 @@ watch(total, (value) => {
               >
                 暂无更多歌曲详情
               </p>
+            </TabsContent>
+
+            <TabsContent value="data" force-mount v-show="mainTab === 'data'">
+              <SongDataPanel
+                :song-id="songDataId"
+                :enabled="isActive && mainTab === 'data'"
+                :comment-count="songDataCommentCount"
+              />
+            </TabsContent>
+
+            <TabsContent value="interaction" force-mount v-show="mainTab === 'interaction'">
+              <SongInteractionPanel
+                :song-id="songDataId"
+                :singer-id="songArtistIdFromQuery"
+                :enabled="isActive && mainTab === 'interaction'"
+                :artist="songArtist"
+              />
             </TabsContent>
 
             <TabsContent value="comment">
@@ -2202,6 +2339,37 @@ watch(total, (value) => {
   font-size: 12px;
   color: var(--color-text-secondary);
   margin-bottom: 12px;
+}
+
+.song-achievement-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  /* 卡片按自身内容取高，避免有日期的条目拉伸同一行的其他卡片。 */
+  align-items: start;
+  gap: 8px;
+}
+
+.song-achievement-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--color-text-main) 4%, transparent);
+  font-size: 12px;
+}
+
+.song-achievement-name {
+  color: var(--color-text-main);
+  overflow-wrap: anywhere;
+}
+
+.song-achievement-more {
+  margin-top: 12px;
+  color: var(--color-primary-text);
+  font-size: 12px;
+  cursor: pointer;
 }
 
 .ranking-list {

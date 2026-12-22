@@ -6,6 +6,7 @@ import type { AudioQualityValue, AudioEffectValue, PlayMode } from '@/types';
 import { createLyricTimeline } from '@/composables/useLyricTimeline';
 import { useLyricPageIsDark } from './useLyricAppearance';
 import { wallpaperFrameMode } from '@/wallpaper/frameContract';
+import { parseAbLoopRangeInput } from '../../../../shared/abLoop';
 
 export type LyricsPagePanel =
   | 'queue'
@@ -72,6 +73,9 @@ export function useLyricsPageContext(
       playbackRate: player.playbackRate,
       playMode: player.playMode,
       playModeLabel: controls.playModeLabel.value,
+      abLoop: {
+        ...(player.abLoop ?? { available: false, enabled: false, startMs: -1, endMs: -1 }),
+      },
       isFavorite: controls.isFavorite.value,
       favoriteBusy: favoriteBusy.value,
       canAddToPlaylist: controls.canAddToPlaylist.value,
@@ -159,6 +163,19 @@ export function useLyricsPageContext(
       if (!['sequential', 'list', 'random', 'single'].includes(mode))
         throw new Error('无效的播放模式');
       player.setPlayMode(mode);
+    }),
+    setAbLoop: action((range: unknown) => {
+      const parsed = parseAbLoopRangeInput(range);
+      if (!parsed) throw new Error('AB 循环需要整数 startMs、endMs 和布尔 enabled');
+      if (
+        parsed.revision !== undefined &&
+        String(parsed.revision) !== String(player.playbackRequestSeq)
+      )
+        throw new Error('播放曲目已切换');
+      if (!player.abLoop?.available) throw new Error('当前歌曲不支持 AB 循环');
+      if (!player.configureAbLoop(parsed.startMs, parsed.endMs, parsed.enabled))
+        throw new Error('AB 循环区间无效');
+      return true;
     }),
   };
   return {

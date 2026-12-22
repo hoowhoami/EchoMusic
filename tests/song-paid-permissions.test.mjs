@@ -68,11 +68,15 @@ const rights = {
 
 const setupResolver = (payload = rights, url = '', options = {}) => {
   const refreshed = [];
+  const privilegeCalls = [];
   const { createResolver, parseTrackMetadataFromPrivilege } = compile(
     '../src/renderer/stores/player/resolver.ts',
     {
       '@/api/music': {
-        getSongPrivilegeLite: async () => ({ status: 1, data: [payload] }),
+        getSongPrivilegeLite: async (...args) => {
+          privilegeCalls.push(args);
+          return { status: 1, data: [payload] };
+        },
         getSongUrl: options.getSongUrl ?? (async () => ({ status: 1, url: url ? [url] : [] })),
       },
       '@/utils/logger': { debug() {}, info() {}, warn() {} },
@@ -89,8 +93,12 @@ const setupResolver = (payload = rights, url = '', options = {}) => {
       './utils': utils,
     },
   );
+  const state = {
+    audioEffect: options.audioEffect ?? 'none',
+    currentTrackId: String(favorite.mixsongid),
+  };
   const resolver = createResolver(
-    { audioEffect: 'none', currentTrackId: String(favorite.mixsongid) },
+    state,
     { refreshFavoriteSongIdentity: (track) => refreshed.push(track) },
     { defaultAudioQuality: options.quality ?? '128', compatibilityMode: true },
     {
@@ -99,7 +107,7 @@ const setupResolver = (payload = rights, url = '', options = {}) => {
       captureAccessRequest: () => () => true,
     },
   );
-  return { resolver, refreshed, parseTrackMetadataFromPrivilege };
+  return { resolver, refreshed, state, privilegeCalls, parseTrackMetadataFromPrivilege };
 };
 
 test('actual favorite media permission fields restore the paid tag and purchase failure hint', () => {
@@ -468,4 +476,139 @@ test('MV fallback rejection is visible alongside the original failure and automa
   });
   assert.match(notice.reason, /购买|权限/);
   assert.equal(notice.detail, `${reason}；3 秒后尝试下一首`);
+});
+
+test('indexed effect resolution reuses privilege data without touching the playback effect', async () => {
+  const calls = [];
+  const payload = {
+    ...rights,
+    relate_goods: [
+      ...rights.relate_goods,
+      { hash: 'ACCOMPANIMENTHASH000000000000000', quality: 'acappella', level: 2 },
+    ],
+  };
+  const e = setupResolver(payload, '', {
+    audioEffect: 'accompaniment',
+    getSongUrl: async (hash, quality, _ppage, options) => {
+      calls.push({ hash, quality, options });
+      if (quality === 'acappella') return { status: 1, url: ['https://audio.test/acc.mp3'] };
+      return { status: 1, url: ['https://audio.test/original.mp3'] };
+    },
+  });
+  const track = {
+    id: String(favorite.mixsongid),
+    hash: favorite.hash,
+    albumId: favorite.album_id,
+    albumAudioId: favorite.mixsongid,
+    relateGoods: [],
+  };
+  const original = await e.resolver.resolveAudioUrl(track, { effect: 'none', forceReload: true });
+  assert.equal(original.effect, 'none');
+  assert.equal(original.url, 'https://audio.test/original.mp3');
+  assert.equal(e.state.audioEffect, 'accompaniment');
+
+  const before = e.privilegeCalls.length;
+  const accompaniment = await e.resolver.resolveEffectSource(track, 'accompaniment', {
+    reuseRelateGoods: true,
+  });
+  assert.equal(accompaniment.effect, 'accompaniment');
+  assert.equal(accompaniment.url, 'https://audio.test/acc.mp3');
+  assert.equal(accompaniment.quality, '128');
+  assert.equal(accompaniment.sourceKind, 'catalog');
+  assert.equal(e.privilegeCalls.length, before);
+  const effectCall = calls.find((call) => call.quality === 'acappella');
+  assert.equal(effectCall.hash, 'ACCOMPANIMENTHASH000000000000000');
+  assert.equal(effectCall.options.albumAudioId, String(favorite.mixsongid));
+  assert.equal(e.state.audioEffect, 'accompaniment');
+});
+
+test('伴唱分轨解析只请求一次 acappella、零远程探测并保留主备 MKV 音轨', async () => {
+  const calls = [];
+  const probes = [];
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    electron: {
+      player: {
+        getTrackList: async (url) => {
+          probes.push(url);
+          return [
+            { id: 1, type: 'audio', title: '伴奏', codec: 'aac' },
+            { id: 2, type: 'audio', title: '人声', codec: 'aac' },
+          ];
+        },
+      },
+    },
+  };
+  try {
+    const payload = {
+      ...rights,
+      relate_goods: [
+        ...rights.relate_goods,
+        { hash: 'ACCOMPANIMENTHASH000000000000000', quality: 'acappella', level: 2 },
+      ],
+    };
+    const e = setupResolver(payload, '', {
+      getSongUrl: async (hash, quality, _ppage, options) => {
+        calls.push({ hash, quality, options });
+        return {
+          status: 1,
+          url: [
+            'https://audio.test/stems.mkv',
+            'https://backup.test/stems.mkv',
+            'https://audio.test/stems.mkv',
+          ],
+          volume: 0,
+        };
+      },
+    });
+    const track = {
+      id: '1',
+      hash: favorite.hash,
+      albumId: favorite.album_id,
+      albumAudioId: favorite.mixsongid,
+      relateGoods: [],
+    };
+    const stems = await e.resolver.resolveStemTracks(track);
+    assert.ok(stems.vocal && stems.accompaniment);
+    assert.equal(stems.vocal.effect, 'vocal');
+    assert.equal(stems.accompaniment.effect, 'accompaniment');
+    assert.equal(stems.vocal.audioTrackId, 2);
+    assert.equal(stems.accompaniment.audioTrackId, 1);
+    assert.equal(calls.filter((call) => call.quality === 'acappella').length, 1);
+    assert.deepEqual(probes, []);
+    for (const [effect, id] of [
+      ['vocal', 2],
+      ['accompaniment', 1],
+    ]) {
+      assert.deepEqual(stems[effect].sources, [
+        { url: 'https://audio.test/stems.mkv', audioTrackId: id },
+        { url: 'https://backup.test/stems.mkv', audioTrackId: id },
+      ]);
+      assert.deepEqual(stems[effect].urls, [
+        'https://audio.test/stems.mkv',
+        'https://backup.test/stems.mkv',
+      ]);
+    }
+    // 非 MKV 即使拥有 MKV 备用地址，也不能给主地址选择容器音轨。
+    const nonMkv = setupResolver(payload, '', {
+      getSongUrl: async () => ({
+        status: 1,
+        url: ['https://audio.test/stems.mp3', 'https://backup.test/stems.mkv'],
+      }),
+    });
+    const mixed = await nonMkv.resolver.resolveStemTracks({ ...track, relateGoods: [] });
+    for (const [effect, id] of [
+      ['vocal', 2],
+      ['accompaniment', 1],
+    ]) {
+      assert.equal(mixed[effect].audioTrackId, null);
+      assert.deepEqual(mixed[effect].sources, [
+        { url: 'https://audio.test/stems.mp3' },
+        { url: 'https://backup.test/stems.mkv', audioTrackId: id },
+      ]);
+    }
+    assert.deepEqual(probes, []);
+  } finally {
+    globalThis.window = previousWindow;
+  }
 });

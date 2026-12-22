@@ -9,6 +9,7 @@ export const HOST_SKIN_KEYS = {
   lyric: 'host:lyric',
   amll: 'host:amll',
   fullCover: 'host:fullCover',
+  ktv: 'host:ktv',
 } as const;
 
 /**
@@ -125,6 +126,42 @@ export const LYRIC_SKIN_FULL_COVER_DEFAULTS: LyricSkinConfigFullCover = {
   dynamicAlbumCover: true,
   temporarilyDisableWindowEffects: true,
 };
+
+/** KTV 模式：背景视频（歌曲 MV / 服务端兜底背景视频）+ 卡拉 OK 风格逐字歌词。 */
+export interface LyricSkinConfigKtv extends Record<string, unknown> {
+  /** 是否加载 KTV 背景视频；关闭或无可用视频时回退普通歌词页背景 */
+  backgroundVideo: boolean;
+  /** /ktv/bg/video 的 quality 参数：1 标清 / 2 高清（默认 QHD）/ 3 超清 / 4 原画 */
+  videoQuality: number;
+  /** KTV 歌词字号倍率 */
+  fontScale: number;
+}
+
+export const LYRIC_SKIN_KTV_DEFAULTS: LyricSkinConfigKtv = {
+  backgroundVideo: true,
+  videoQuality: 2,
+  fontScale: 1,
+};
+
+/** KTV 背景视频清晰度档位（对应接口 quality 参数）。 */
+export const KTV_VIDEO_QUALITY_OPTIONS: { label: string; value: number }[] = [
+  { label: '标清', value: 1 },
+  { label: '高清', value: 2 },
+  { label: '超清', value: 3 },
+  { label: '原画', value: 4 },
+];
+
+export function validateKtvSettings(values: Record<string, unknown>) {
+  const quality = Number(values.videoQuality);
+  const fontScale = Number(values.fontScale);
+  let errors: string[] | undefined;
+  if (!Number.isInteger(quality) || quality < 1 || quality > 4) {
+    errors = ['视频清晰度无效'];
+  } else if (!Number.isFinite(fontScale) || fontScale < 0.7 || fontScale > 1.4) {
+    errors = ['歌词字号需在 70%~140% 之间'];
+  }
+  return { errors };
+}
 
 export const AMLL_TEXT_COLOR_FALLBACK = '#ffffff';
 /** 浅色歌词页的 AMLL 文字回退色：深色文字保证浅背景可读。 */

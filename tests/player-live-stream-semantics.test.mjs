@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as audio from '../src/shared/audio.ts';
 
 const require = createRequire(import.meta.url);
 const logger = { info() {}, warn() {}, error() {}, debug() {} };
@@ -92,6 +93,7 @@ function engineWindow(bridgeCalls) {
 }
 const engineMocks = {
   './logger': logger,
+  '../../shared/audio': audio,
   '../../shared/loudness': {
     calculateNormalizationGainDb: () => 0,
     DEFAULT_REFERENCE_LUFS: -14,
@@ -420,12 +422,12 @@ test('fileLoaded 处理器只保留一个 gapless 激活调用且其分支消费
     'activateGaplessPreparedTransition 必须恰好调用一次：重复调用会 early-return 吞掉后续能力采纳',
   );
   const gaplessCall = handler.indexOf('activateGaplessPreparedTransition(');
-  const gaplessBranchAdoption = handler.indexOf(
-    'isCurrentSourceEvent()) state.isLiveStream',
-    gaplessCall,
-  );
+  const gaplessReturn = handler.indexOf('return;', gaplessCall);
+  const gaplessBranch = handler.slice(gaplessCall, gaplessReturn);
   assert.ok(
-    gaplessBranchAdoption > gaplessCall,
+    handler.includes('state.isLiveStream = liveFromPayload();') &&
+      handler.includes('state.isSeekable = seekableFromPayload();') &&
+      gaplessBranch.includes('if (isCurrentSourceEvent()) applySourceCapabilities();'),
     'gapless 分支内必须紧跟能力采纳（gapless 提交不经过 bindNativeTrackLoad）',
   );
 });

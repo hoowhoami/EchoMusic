@@ -5,6 +5,7 @@ import { dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as audio from '../src/shared/audio.ts';
 
 const require = createRequire(import.meta.url);
 const noop = () => {};
@@ -180,6 +181,7 @@ test('audio player registers the bridge before initialization, including after r
     '../networkPolicy': {},
     '../dohResolver': { getDohResolverUrls: () => [] },
     '../../shared/audioEffectSupport': {},
+    '../../shared/audio': audio,
   });
   const controller = new PlayerController();
   controller.resolveAddonPath = () => '/test/audio.node';

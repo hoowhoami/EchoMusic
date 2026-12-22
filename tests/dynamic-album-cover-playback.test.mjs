@@ -24,7 +24,7 @@ const cover = (id) => ({
   urls: [`https://example.com/${id}.mp4`, `https://example.com/${id}-backup.mp4`],
 });
 
-function setup(loader = async (id) => cover(id)) {
+function setup(loader = async (id) => cover(id), initialProps = {}) {
   const visible = Vue.ref(true);
   const documentVisibility = Vue.ref('visible');
   const reducedMotion = Vue.ref('no-preference');
@@ -60,7 +60,13 @@ function setup(loader = async (id) => cover(id)) {
     module,
     module.exports,
   );
-  const props = Vue.reactive({ albumAudioId: '1', albumId: '', active: true, enabled: true });
+  const props = Vue.reactive({
+    albumAudioId: '1',
+    albumId: '',
+    active: true,
+    enabled: true,
+    ...initialProps,
+  });
   const scope = Vue.effectScope();
   const state = scope.run(() => module.exports.default.setup(props, { expose() {} }));
   const dispose = () => {
@@ -95,6 +101,31 @@ function video(src) {
     },
   });
 }
+
+test('preloaded album dynamic cover skips the cover service request', async () => {
+  let calls = 0;
+  const preloaded = { albumId: '979601', urls: ['https://example.com/preloaded.mp4'] };
+  const e = setup(
+    async (id) => {
+      calls++;
+      return cover(id);
+    },
+    { albumId: '979601', dynamicCover: preloaded },
+  );
+  await flush();
+  assert.equal(calls, 0);
+  assert.equal(e.state.videoUrl.value, preloaded.urls[0]);
+  // null 表示新版接口确认没有动态封面，同样不再请求旧接口
+  e.props.dynamicCover = null;
+  await flush();
+  assert.equal(e.state.videoUrl.value, '');
+  assert.equal(calls, 0);
+  // undefined 交回封面服务加载
+  e.props.dynamicCover = undefined;
+  await flush();
+  assert.equal(calls, 1);
+  e.dispose();
+});
 
 test('late cover responses cannot replace a newer song or resume a hidden page', async () => {
   const pending = new Map();

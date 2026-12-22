@@ -138,7 +138,14 @@ test('closing search restores the selected label instead of displaying an abando
   await vue.nextTick();
   assert.equal(s.api.searchTerm.value, '');
   assert.equal(s.api.selectedLabel.value, '匹配 5');
-  assert.deepEqual(s.events, []);
+  assert.deepEqual(
+    s.events.filter(([name]) => name === 'update:modelValue'),
+    [],
+  );
+  assert.deepEqual(s.events, [
+    ['update:open', true],
+    ['update:open', false],
+  ]);
 });
 
 test('virtual rows include the option gap without adding a trailing gap', (t) => {

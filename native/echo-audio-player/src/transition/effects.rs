@@ -138,6 +138,22 @@ impl DeckEffectChain {
     }
 
     /// Whether any stage keeps producing audio after its input stops (reverb/echo tails).
+    /// 当前自动化增益（Gain 级线性振幅的乘积，含旁路回干混合）。
+    /// 供三路混音的分轨分组包络跟随主轨 deck 的增益自动化。
+    pub fn current_gain(&self) -> f32 {
+        let mut gain = 1.0f32;
+        for stage in &self.stages {
+            if let StageKind::Gain = stage.kind {
+                gain *= stage.smoother.current.max(0.0);
+            }
+        }
+        if let Some(blend) = self.bypass_blend.as_ref() {
+            let wet = blend.remaining_frames as f32 / blend.total_frames.max(1) as f32;
+            gain = 1.0 + (gain - 1.0) * wet;
+        }
+        gain.max(0.0)
+    }
+
     pub fn has_tail(&self) -> bool {
         self.stages
             .iter()

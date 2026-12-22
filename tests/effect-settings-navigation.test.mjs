@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
-import { compileScript, parse } from 'vue/compiler-sfc';
+import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc';
 import * as settings from '../src/shared/dspProviderSettings.ts';
 import * as audio from '../src/shared/audio.ts';
 import * as audioSupport from '../src/shared/audioEffectSupport.ts';
@@ -101,6 +101,269 @@ test('playback settings hide viper choices while preserving their saved preferen
   settingStore.viperQualityEnabled = true;
   assert.equal(api.defaultAudioQuality.value, 'viper_tape');
   assert.equal(api.availableAudioQualityOptions.value.length, 7);
+});
+
+test('域名亲和性显示适用范围并通过开关双向更新设置', () => {
+  const source = readFileSync(
+    new URL(
+      '../src/renderer/views/settings/components/PlaybackSettingsSection.vue',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const { descriptor } = parse(source);
+  const content = descriptor.template.content;
+  const headingIndex = content.indexOf('<h3 class="font-semibold">域名亲和性</h3>');
+  assert.ok(headingIndex >= 0, '域名亲和性应有独立设置项');
+  const rowStart = content.lastIndexOf('<div class="settings-item">', headingIndex);
+  const dividerIndex = content.indexOf('<div class="settings-divider"></div>', headingIndex);
+  assert.ok(rowStart >= 0 && dividerIndex > headingIndex);
+  const row = content.slice(rowStart, dividerIndex);
+  assert.match(row, /优先使用可用性高的域名/);
+  assert.match(row, /仅对酷狗非云盘音乐生效/);
+  assert.match(row, /开关只控制排序，关闭或分数不足时仍正常计分/);
+  // 查看按钮与原开关包在同一个横向 flex 容器中
+  assert.match(row, /<div class="flex shrink-0 items-center gap-3">/);
+  const viewButton = row.match(/<Button[\s\S]*?<\/Button>/)?.[0];
+  assert.ok(viewButton, '应提供查看分数按钮');
+  assert.match(viewButton, /aria-label="查看域名亲和性分数"/);
+  assert.match(viewButton, /class="settings-action"/);
+  assert.match(viewButton, />\s*查看分数\s*</);
+  assert.match(viewButton, /@click="openDomainAffinityScores"/);
+  assert.match(
+    row,
+    /<Switch\s+:model-value="settingStore\.domainAffinityEnabled"\s+:disabled="domainAffinityPermissionChecking"\s+aria-label="域名亲和性"\s+@update:model-value="handleDomainAffinityToggle"\s*\/>/,
+  );
+  assert.ok(
+    row.indexOf(viewButton) < row.indexOf(':model-value="settingStore.domainAffinityEnabled"'),
+    '查看按钮应与开关并排且位于开关前',
+  );
+  // 打开分数弹窗不应触发数据重置
+  assert.doesNotMatch(source, /resetScores/);
+
+  const between = content.slice(dividerIndex, content.indexOf('音频播放失败时尝试 MV 音频'));
+  assert.match(between, /class="settings-divider"/);
+  assert.equal((between.match(/<h3/g) ?? []).length, 1, '应紧邻 MV 音频回退设置');
+
+  // 弹窗按需异步加载，首次打开设置页不加载弹窗组件
+  assert.match(
+    descriptor.scriptSetup.content,
+    /defineAsyncComponent\(\s*\(\)\s*=>\s*import\('\.\/DomainAffinityScoresDialog\.vue'\)/,
+  );
+  assert.match(
+    descriptor.scriptSetup.content,
+    /defineAsyncComponent\(\s*\(\)\s*=>\s*import\('\.\/DomainAffinityPermissionDialog\.vue'\)/,
+  );
+  assert.match(descriptor.scriptSetup.content, /const showDomainAffinityScores = ref\(false\)/);
+  assert.match(
+    content,
+    /<DomainAffinityScoresDialog\s+v-if="showDomainAffinityScores"\s+v-model:open="showDomainAffinityScores"\s*\/>/,
+  );
+  assert.match(
+    content,
+    /<DomainAffinityPermissionDialog[\s\S]*?v-if="showDomainAffinityPermission"[\s\S]*?@granted="handleDomainAffinityPermissionGranted"/,
+  );
+
+  // 单独编译真实设置项，验证按钮与开关绑定，不运行播放器或网络依赖。
+  const template = compileTemplate({
+    source: row,
+    filename: 'PlaybackSettingsSection.vue',
+    id: 'affinity-test',
+  });
+  assert.deepEqual(template.errors, []);
+  const module = { exports: {} };
+  new Function(
+    'require',
+    'module',
+    'exports',
+    transformSync(template.code, { format: 'cjs' }).code,
+  )(() => ({ ...vue, resolveComponent: (name) => name }), module, module.exports);
+  const findAll = (node, predicate, found = []) => {
+    if (!node || typeof node !== 'object') return found;
+    if (Array.isArray(node)) {
+      for (const child of node) findAll(child, predicate, found);
+      return found;
+    }
+    if (predicate(node)) found.push(node);
+    const children = node.children;
+    if (Array.isArray(children)) {
+      findAll(children, predicate, found);
+    } else if (children && typeof children === 'object') {
+      for (const slot of Object.values(children)) {
+        if (typeof slot === 'function') findAll(slot(), predicate, found);
+      }
+    }
+    return found;
+  };
+  const settingStore = vue.reactive({ domainAffinityEnabled: true, mvAudioFallbackEnabled: false });
+  let openCalls = 0;
+  let guideCalls = 0;
+  const context = {
+    settingStore,
+    domainAffinityPermissionChecking: false,
+    showMacDomainAffinityPermissionWarning: false,
+    openDomainAffinityScores: () => {
+      openCalls++;
+    },
+    openDomainAffinityPermissionGuide: () => {
+      guideCalls++;
+    },
+    handleDomainAffinityToggle: (enabled) => {
+      settingStore.domainAffinityEnabled = enabled;
+    },
+  };
+  const renderRow = () => module.exports.render(context, []);
+  const findSwitch = () =>
+    findAll(
+      renderRow(),
+      (node) => node.type === 'Switch' && node.props?.['aria-label'] === '域名亲和性',
+    )[0];
+  const findViewButton = () =>
+    findAll(
+      renderRow(),
+      (node) => node.type === 'Button' && node.props?.['aria-label'] === '查看域名亲和性分数',
+    )[0];
+
+  const switchNode = findSwitch();
+  assert.ok(switchNode, '应能递归找到嵌套在 flex 容器中的开关');
+  const readSwitchValue = (node) => node.props.modelValue ?? node.props['model-value'];
+  assert.equal(readSwitchValue(switchNode), true);
+  switchNode.props['onUpdate:modelValue'](false);
+  assert.equal(settingStore.domainAffinityEnabled, false);
+  assert.equal(readSwitchValue(findSwitch()), false);
+  switchNode.props['onUpdate:modelValue'](true);
+  assert.equal(settingStore.domainAffinityEnabled, true);
+  assert.equal(settingStore.mvAudioFallbackEnabled, false);
+
+  // macOS 已开启但权限缺失时显示权限提示及快捷引导按钮
+  context.showMacDomainAffinityPermissionWarning = true;
+  const guideButton = findAll(renderRow(), (node) => node.type === 'button')[0];
+  assert.ok(guideButton, 'macOS 权限缺失时应展示查看开启指引按钮');
+  guideButton.props.onClick();
+  assert.equal(guideCalls, 1);
+
+  // 开关关闭时查看按钮仍可独立打开分数弹窗
+  context.showMacDomainAffinityPermissionWarning = false;
+  settingStore.domainAffinityEnabled = false;
+  const buttonNode = findViewButton();
+  assert.ok(buttonNode, '开关关闭时也应提供查看分数按钮');
+  assert.equal(buttonNode.props.variant, 'outline');
+  assert.match(String(buttonNode.props.class), /settings-action/);
+  buttonNode.props.onClick();
+  assert.equal(openCalls, 1, '点击查看按钮应打开弹窗且不应重置分数');
+  assert.equal(settingStore.domainAffinityEnabled, false, '查看分数不应改变开关状态');
+  assert.equal(settingStore.mvAudioFallbackEnabled, false);
+});
+
+test('macOS 开启域名亲和性时先检查定位权限，未授权弹出引导，授权后自动开启开关', async () => {
+  const source = readFileSync(
+    new URL(
+      '../src/renderer/views/settings/components/PlaybackSettingsSection.vue',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const { descriptor } = parse(source);
+  const script = descriptor.scriptSetup.content;
+  const toggleStart = script.indexOf('const handleDomainAffinityToggle =');
+  const toggleEnd = script.indexOf('onMounted(', toggleStart);
+  const toggleCode = transformSync(script.slice(toggleStart, toggleEnd), { loader: 'ts' }).code;
+
+  let permissionState = {
+    status: 'not-determined',
+    requiresPermission: true,
+    canRequest: true,
+    canOpenSettings: true,
+  };
+  let permissionChecks = 0;
+  const createHarness = (platform) => {
+    const settingStore = vue.reactive({ domainAffinityEnabled: false });
+    const showDomainAffinityPermission = vue.ref(false);
+    const domainAffinityPermissionChecking = vue.ref(false);
+    const domainAffinityPermissionState = vue.ref(null);
+    const isMacPlatform = vue.computed(() => platform === 'darwin');
+    const win = {
+      electron: {
+        platform,
+        network: {
+          getIdentityPermission: async () => {
+            permissionChecks++;
+            return permissionState;
+          },
+        },
+      },
+    };
+    const handleDomainAffinityToggle = new Function(
+      'settingStore',
+      'isMacPlatform',
+      'domainAffinityPermissionChecking',
+      'domainAffinityPermissionState',
+      'showDomainAffinityPermission',
+      'window',
+      `${toggleCode}; return handleDomainAffinityToggle;`,
+    )(
+      settingStore,
+      isMacPlatform,
+      domainAffinityPermissionChecking,
+      domainAffinityPermissionState,
+      showDomainAffinityPermission,
+      win,
+    );
+    return {
+      settingStore,
+      showDomainAffinityPermission,
+      domainAffinityPermissionState,
+      handleDomainAffinityToggle,
+    };
+  };
+
+  // 非 macOS 直接开启，不查权限
+  const winHarness = createHarness('win32');
+  await winHarness.handleDomainAffinityToggle(true);
+  assert.equal(winHarness.settingStore.domainAffinityEnabled, true);
+  assert.equal(winHarness.showDomainAffinityPermission.value, false);
+  assert.equal(permissionChecks, 0);
+
+  // macOS 未授权时保持关闭并打开引导弹窗
+  const macHarness = createHarness('darwin');
+  await macHarness.handleDomainAffinityToggle(true);
+  assert.equal(permissionChecks, 1);
+  assert.equal(macHarness.settingStore.domainAffinityEnabled, false, '未授权时不得开启假开关');
+  assert.equal(macHarness.showDomainAffinityPermission.value, true, '未授权时弹出引导弹窗');
+  assert.equal(macHarness.domainAffinityPermissionState.value.status, 'not-determined');
+
+  // macOS 授权后开启直接生效
+  permissionState = {
+    status: 'authorized',
+    requiresPermission: false,
+    canRequest: false,
+    canOpenSettings: false,
+  };
+  macHarness.showDomainAffinityPermission.value = false;
+  await macHarness.handleDomainAffinityToggle(true);
+  assert.equal(macHarness.settingStore.domainAffinityEnabled, true);
+  assert.equal(macHarness.showDomainAffinityPermission.value, false);
+
+  // 关闭开关直接生效，不再检查权限
+  const checksBeforeDisable = permissionChecks;
+  await macHarness.handleDomainAffinityToggle(false);
+  assert.equal(macHarness.settingStore.domainAffinityEnabled, false);
+  assert.equal(permissionChecks, checksBeforeDisable);
+
+  // 引导弹窗包含核心交互按钮与说明文案
+  const dialogSource = readFileSync(
+    new URL(
+      '../src/renderer/views/settings/components/DomainAffinityPermissionDialog.vue',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  assert.match(dialogSource, /请求定位权限/);
+  assert.match(dialogSource, /打开系统设置/);
+  assert.match(dialogSource, /我已开启，重新检查/);
+  assert.match(dialogSource, /不会收集或上传您的地理位置/);
+  assert.match(dialogSource, /requestIdentityPermission/);
+  assert.match(dialogSource, /openIdentityPermissionSettings/);
 });
 
 test('provider presets stay selectable after playback format is known', () => {
@@ -899,4 +1162,87 @@ test('project Select respects disabled state and keeps numeric values', (t) => {
   props.disabled = false;
   api.handleSelect(props.options[0]);
   assert.deepEqual(events, [['update:modelValue', 1930]]);
+});
+
+test('歌曲音效面板将原声、人声、伴奏合并为伴唱开关与无级混音滑块', async (t) => {
+  const store = vue.reactive({
+    dspProviderEnabled: false,
+    dspProviderPath: '',
+    dspProviderMode: 'speaker',
+    dspProviderPresetJson: '',
+    impulseResponseEnabled: false,
+    selectedImpulseResponseId: '',
+    impulseResponseFiles: [],
+    showAudioEffectBadge: true,
+    stemMixingEnabled: false,
+    stemBalance: 0,
+    getSelectedImpulseResponse: () => null,
+    getDspProviderPreset: () => '',
+  });
+  const calls = [];
+  const player = vue.reactive({
+    playbackDiagnostics: { graph: null },
+    audioEffect: 'none',
+    audioEffectApplying: false,
+    isLoading: false,
+    getSpatialAudioEffectSupport: () => ({ status: 'supported', reason: '' }),
+    setStemMixingEnabled: (value) => calls.push(['enabled', value]),
+    setStemBalance: (value) => calls.push(['balance', value]),
+    previewStemBalance: (value) => calls.push(['preview', value]),
+    setAudioEffect: (value) => calls.push(['effect', value]),
+  });
+  const { api, descriptor } = setupComponent(
+    t,
+    '../src/renderer/components/player/EffectPopover.vue',
+    {},
+    {
+      '@/composables/usePlayerControls': {
+        usePlayerControls: () => ({
+          player,
+          settingStore: store,
+          currentTrack: vue.computed(() => ({ id: 'a' })),
+          isResolvedCloudSource: vue.computed(() => false),
+          isAudioEffectPresetSelectionDisabled: vue.computed(() => false),
+          setAudioEffect: (value) => player.setAudioEffect(value),
+        }),
+      },
+      '@/composables/useAudioEffectPlaza': { useAudioEffectPlaza: () => ({}) },
+    },
+  );
+  assert.deepEqual(
+    api.audioEffectOptions.map((option) => option.label),
+    ['钢琴', '骨笛', '尤克里里', '唢呐', 'DJ'],
+  );
+  assert.equal(api.stemMixingEnabled.value, false, '伴唱混音默认关闭');
+  assert.equal(api.stemBalance.value, 0, '默认居中在原声');
+  assert.equal(api.stemBalanceLabel.value, '原声');
+  api.toggleStemMixing(true);
+  assert.deepEqual(calls, [['enabled', true]]);
+  store.stemMixingEnabled = true;
+  api.previewStemBalance(-0.5);
+  assert.deepEqual(calls.at(-1), ['preview', -0.5]);
+  assert.equal(api.stemBalanceLabel.value, '人声 50%');
+  api.commitStemBalance(0.25);
+  assert.deepEqual(calls.at(-1), ['balance', 0.25]);
+  assert.equal(api.stemBalance.value, 0.25);
+  assert.equal(api.stemBalanceLabel.value, '伴奏 25%');
+  store.stemMixingEnabled = false;
+  player.audioEffect = 'none';
+  api.selectAudioEffectPreset('piano');
+  assert.deepEqual(calls.at(-1), ['effect', 'piano']);
+  player.audioEffect = 'piano';
+  api.selectAudioEffectPreset('piano');
+  assert.deepEqual(calls.at(-1), ['effect', 'none'], '再次点击当前预设恢复原声');
+  store.stemMixingEnabled = true;
+  api.commitStemBalance(0.5);
+  store.stemMixingEnabled = false;
+  assert.equal(api.displayedStemBalance.value, 0, '关闭混音时滑杆显示在原声挡');
+  assert.equal(api.stemBalanceLabel.value, '原声');
+  store.stemMixingEnabled = true;
+  assert.equal(api.displayedStemBalance.value, 0.5, '重新开启时恢复记忆的比例');
+  assert.match(descriptor.template.content, /aria-label="伴唱混音"/);
+  assert.match(descriptor.template.content, />人声</);
+  assert.match(descriptor.template.content, />原声</);
+  assert.match(descriptor.template.content, />伴奏</);
+  assert.match(descriptor.template.content, /:disabled="effectPresetDisabled"/);
 });

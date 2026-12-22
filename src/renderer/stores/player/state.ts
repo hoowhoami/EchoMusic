@@ -1,4 +1,5 @@
 import type { Song } from '@/models/song';
+import type { DomainAffinityContext } from '../../../shared/domainAffinity';
 import type { TrackLoudness } from '@/utils/player';
 import type { AudioEffectValue, AudioQualityValue, PlayMode } from '../../types';
 import type {
@@ -9,6 +10,7 @@ import type {
   PlaybackNotice,
   PlaybackSource,
   PlaybackSourceKind,
+  StemMixStreamState,
 } from './types';
 import { DEFAULT_PLAYER_VOLUME } from '../../../shared/playback';
 import { createSleepTimerState } from './sleepTimer';
@@ -86,6 +88,8 @@ export const createPlayerState = () => ({
   volume: DEFAULT_PLAYER_VOLUME,
   lastNonZeroVolume: DEFAULT_PLAYER_VOLUME,
   currentTime: 0,
+  /** AB 循环：当前歌曲一条区间，startMs/endMs 为 -1 表示未设置。 */
+  abLoop: { available: false, enabled: false, startMs: -1, endMs: -1 },
   /**
    * 续播进度：曲目 id → 记录线（entry）→ 进度；同一首在不同卡上各记各的。
    * 旧快照里这一层只有「曲目 → 进度」，读到时由 resume.ts 就地升级成两层，
@@ -128,9 +132,14 @@ export const createPlayerState = () => ({
   currentResolvedAudioEffect: 'none' as AudioEffectValue,
   currentResolvedAudioLoudness: null as TrackLoudness | null,
   currentResolvedSourceKind: 'catalog' as PlaybackSourceKind,
+  currentDomainAffinity: null as DomainAffinityContext | null,
+  // 每次原生加载独立计数，错误事件与加载拒绝共享本次代次。
+  domainAffinityAttemptSeq: 0,
   nativeTrackSeq: null as number | null,
   supersededNativeTrackSeq: null as number | null,
   audioEffect: 'none' as AudioEffectValue,
+  /** 伴唱混音运行时状态：非空表示当前音源以人声 + 原声 + 伴奏三路同时加载。 */
+  stemMixStream: null as StemMixStreamState | null,
   recentSeekIgnoreEnd: false,
   settingsWatcherRegistered: false,
   pendingSettingRefresh: false,
@@ -176,6 +185,8 @@ export const createPlayerState = () => ({
   // 直播流时间轴（HLS live 等）：引擎 file-loaded 上报 capabilities.timelineKind==='live' 时置 true。
   // 直播不可 seek、无时长；暂停恢复按"重新加入直播"语义重走解析加载。
   isLiveStream: false,
+  // 引擎随 file-loaded 上报的 seekable 能力；换源开始先按可 seek 回落（与 Next m_seekable 默认 true 一致）。
+  isSeekable: true,
   // 卡死恢复：恢复期间 UI 停在断点位置，忽略 reload 过程中 player 回报的归零/回跳值，避免进度条跳动
   stallRecovering: false,
   stallRecoverTarget: 0,

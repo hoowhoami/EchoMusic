@@ -1,6 +1,6 @@
 {
   "name": "echo-music",
-  "version": "2.3.4-beta.3",
+  "version": "2.3.4-beta.4",
   "description": "EchoMusic desktop client.",
   "license": "GPL-3.0-only",
   "author": {
@@ -229,6 +229,8 @@
         "NSAppleEventsUsageDescription": "EchoMusic 需要通过系统事件执行您设置的定时关机动作。",
         "NSMicrophoneUsageDescription": "EchoMusic 需要访问麦克风以识别正在播放的歌曲",
         "NSAudioCaptureUsageDescription": "EchoMusic 需要捕获系统音频以识别正在播放的歌曲",
+        "NSLocationUsageDescription": "EchoMusic 仅在开启域名亲和性时读取当前 Wi-Fi 名称，用于按不同网络独立统计 CDN 域名分数，不会收集您的位置信息。",
+        "NSLocationWhenInUseUsageDescription": "EchoMusic 仅在开启域名亲和性时读取当前 Wi-Fi 名称，用于按不同网络独立统计 CDN 域名分数，不会收集您的位置信息。",
         "NSLocalNetworkUsageDescription": "EchoMusic 需要访问本地网络，以发现并控制 DLNA 和 AirPlay 播放设备。",
         "NSBonjourServices": [
           "_airplay._tcp",

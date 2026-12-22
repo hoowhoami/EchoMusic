@@ -11,6 +11,7 @@ import PlayModePopover from '@/components/player/PlayModePopover.vue';
 import SleepTimerPopover from '@/components/player/SleepTimerPopover.vue';
 import QualityPopover from '@/components/player/QualityPopover.vue';
 import EffectPopover from '@/components/player/EffectPopover.vue';
+import AbLoopPopover from '@/components/player/AbLoopPopover.vue';
 import VolumePopover from '@/components/player/VolumePopover.vue';
 import CastPopover from '@/components/player/CastPopover.vue';
 import PlayerProgress from '@/components/player/PlayerProgress.vue';
@@ -44,6 +45,7 @@ import {
   iconMoon,
   iconSpeedometer,
   iconSlidersHorizontal,
+  iconRepeat,
   iconCast,
   iconBrandYoutube,
 } from '@/icons';
@@ -366,6 +368,22 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     onClick: () => {},
   },
   {
+    id: 'ab-loop',
+    title: 'AB 循环',
+    icon: iconRepeat as IconifyIcon,
+    component: 'ab-loop',
+    trigger: 'click',
+    defaultPlacement: 'more',
+    order: 45,
+    visible: true,
+    active: player.abLoop.enabled,
+    disabled: !player.abLoop.available,
+    badge: player.abLoop.enabled ? 'ON' : 'OFF',
+    badgeTitle: 'AB 循环',
+    badgeDefaultVisible: true,
+    onClick: () => {},
+  },
+  {
     id: 'desktop-lyric',
     title: '桌面歌词',
     icon: iconTypography as IconifyIcon,
@@ -684,6 +702,10 @@ onUnmounted(() => {
               <SpeedPopover v-else-if="item.component === 'speed'" />
               <QualityPopover v-else-if="item.component === 'quality'" />
               <EffectPopover v-else-if="item.component === 'effect'" />
+              <AbLoopPopover
+                v-else-if="item.component === 'ab-loop'"
+                :show-badge="Boolean(item.visibleBadge)"
+              />
               <CastPopover
                 v-else-if="item.component === 'cast'"
                 :show-badge="Boolean(item.visibleBadge)"
@@ -736,6 +758,10 @@ onUnmounted(() => {
             <SpeedPopover v-else-if="item.component === 'speed'" />
             <QualityPopover v-else-if="item.component === 'quality'" />
             <EffectPopover v-else-if="item.component === 'effect'" />
+            <AbLoopPopover
+              v-else-if="item.component === 'ab-loop'"
+              :show-badge="Boolean(item.visibleBadge)"
+            />
             <CastPopover
               v-else-if="item.component === 'cast'"
               :show-badge="Boolean(item.visibleBadge)"
@@ -802,6 +828,10 @@ onUnmounted(() => {
           <SpeedPopover v-else-if="item.component === 'speed'" />
           <QualityPopover v-else-if="item.component === 'quality'" />
           <EffectPopover v-else-if="item.component === 'effect'" />
+          <AbLoopPopover
+            v-else-if="item.component === 'ab-loop'"
+            :show-badge="Boolean(item.visibleBadge)"
+          />
           <CastPopover
             v-else-if="item.component === 'cast'"
             :show-badge="Boolean(item.visibleBadge)"

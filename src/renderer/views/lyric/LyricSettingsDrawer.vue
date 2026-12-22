@@ -29,7 +29,7 @@ import {
   type LyricPageBackgroundStyle,
 } from '../../../shared/lyricPageBackground';
 
-type LyricViewMode = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover';
+type LyricViewMode = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover' | 'ktv';
 
 interface SkinGroup {
   label: string;
@@ -90,11 +90,14 @@ const settingsSkin = computed(() => {
 });
 const settingsScrollbar = ref<{ scrollTo?: (options: { top?: number }) => void } | null>(null);
 
-/** 与 next 一致：换肤面板只给内置且非写真皮肤提供背景样式入口。 */
+/** 与 next 一致：换肤面板只给内置且非写真/背景视频皮肤提供背景样式入口。 */
 const showBackgroundStyleRow = computed(() => {
   const skin = activeSkin.value;
   return (
-    !!skin && skin.key.startsWith(HOST_SKIN_PREFIX) && skin.key !== `${HOST_SKIN_PREFIX}portrait`
+    !!skin &&
+    skin.key.startsWith(HOST_SKIN_PREFIX) &&
+    skin.key !== `${HOST_SKIN_PREFIX}portrait` &&
+    skin.key !== `${HOST_SKIN_PREFIX}ktv`
   );
 });
 
@@ -307,6 +310,12 @@ const cardStyle = (skin: LyricSkin, index: number) => {
                               <span></span>
                               <span></span>
                               <span></span>
+                            </div>
+                          </template>
+                          <template v-else-if="skin.id === 'ktv'">
+                            <div class="thumb-ktv-lines">
+                              <span class="is-current"></span>
+                              <span class="is-next"></span>
                             </div>
                           </template>
                         </div>
@@ -756,6 +765,35 @@ const cardStyle = (skin: LyricSkin, index: number) => {
 }
 .thumb-full-cover-lines span:nth-child(3) {
   width: 65%;
+}
+
+/* KTV 模式：深色视频舞台底 + 左下蓝白划词当前句 + 右下预告句 */
+.skin-thumb--ktv {
+  position: relative;
+  background:
+    radial-gradient(circle at 30% 20%, rgba(56, 86, 160, 0.55), transparent 55%),
+    linear-gradient(160deg, #1b2238, #090b12 70%);
+}
+.thumb-ktv-lines span {
+  position: absolute;
+  height: 7px;
+  border-radius: 2px;
+}
+.thumb-ktv-lines .is-current {
+  left: 10px;
+  bottom: 16px;
+  width: 44px;
+  background: linear-gradient(90deg, #3d5cff 0 52%, #ffffff 52% 100%);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.4),
+    0 2px 6px rgba(0, 0, 0, 0.5);
+}
+.thumb-ktv-lines .is-next {
+  right: 10px;
+  bottom: 7px;
+  width: 30px;
+  background: rgba(255, 255, 255, 0.85);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
 }
 
 .skin-card-check {

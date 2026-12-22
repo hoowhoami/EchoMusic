@@ -11,8 +11,10 @@ import {
   LYRIC_SKIN_AMLL_DEFAULTS,
   LYRIC_SKIN_COVER_DEFAULTS,
   LYRIC_SKIN_FULL_COVER_DEFAULTS,
+  LYRIC_SKIN_KTV_DEFAULTS,
   LYRIC_SKIN_LYRIC_DEFAULTS,
   LYRIC_SKIN_PORTRAIT_DEFAULTS,
+  validateKtvSettings,
 } from './skins/config';
 
 /**
@@ -24,6 +26,8 @@ const amllMode = defineAsyncComponent(() => import('./AmllMode.vue'));
 const amllSettings = defineAsyncComponent(() => import('./skins/AmllSkinSettings.vue'));
 const fullCoverMode = defineAsyncComponent(() => import('./FullCoverMode.vue'));
 const fullCoverSettings = defineAsyncComponent(() => import('./skins/FullCoverSkinSettings.vue'));
+const ktvMode = defineAsyncComponent(() => import('./KtvMode.vue'));
+const ktvSettings = defineAsyncComponent(() => import('./skins/KtvSkinSettings.vue'));
 
 const validateAmllSettings = (values: Record<string, unknown>) => {
   const align = Number(values.alignPosition);
@@ -109,6 +113,21 @@ export const builtinLyricSkins: BuiltinLyricSkin[] = [
       defaults: LYRIC_SKIN_FULL_COVER_DEFAULTS,
       validate: validateAmllSettings,
       component: fullCoverSettings,
+    },
+  },
+  {
+    pluginId: 'host',
+    id: 'ktv',
+    key: HOST_SKIN_KEYS.ktv,
+    title: 'KTV',
+    component: ktvMode,
+    titlebar: 'host',
+    tools: 'host',
+    category: 'effect',
+    settings: {
+      defaults: LYRIC_SKIN_KTV_DEFAULTS,
+      validate: validateKtvSettings,
+      component: ktvSettings,
     },
   },
 ];

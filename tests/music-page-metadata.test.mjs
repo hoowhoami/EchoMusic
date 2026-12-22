@@ -19,6 +19,7 @@ const bundle = (path) => {
 };
 const mappers = bundle('src/renderer/utils/mappers/playlist.ts');
 const extractors = bundle('src/renderer/utils/extractors.ts');
+const sharedObject = bundle('src/shared/object.ts');
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((a, b) => {
@@ -40,13 +41,21 @@ const fixture = (t, name, api) => {
     '@/api/music': api,
     '@/utils/mappers': { ...mappers, mapRankSong: (row) => row, mapTopSong: (row) => row },
     '@/utils/extractors': extractors,
+    '../../shared/object': sharedObject,
     '@/stores/playlist': { usePlaylistStore: () => ({}) },
     '@/stores/player': { usePlayerStore: () => ({}) },
     '@/stores/setting': { useSettingStore: () => ({}) },
     '@/stores/theme': { useThemeStore: () => ({ sourceColor: '#cc6644' }) },
-    '@/stores/toast': { useToastStore: () => ({ loadFailed: (label) => messages.push(label) }) },
+    '@/stores/user': { useUserStore: () => ({}) },
+    '@/stores/toast': {
+      useToastStore: () => ({
+        loadFailed: (label) => messages.push(label),
+        warning: (label) => messages.push(label),
+      }),
+    },
     '@/utils/cover': { createThemedIconCoverUrl: () => '' },
     '@/utils/themedCover': { createThemedDateCoverUrl: (_, day) => String(day) },
+    '@/utils/watchUserSession': { watchUserSession: () => {} },
     '@/composables/useStickyTabsLayout': { useStickyTabsLayout: () => ({}) },
     '@/composables/useTabDoubleClickTop': {
       useTabDoubleClickTop: () => ({ onTabPointerDown: () => {}, onTabDoubleClick: () => {} }),
@@ -96,12 +105,12 @@ test('daily recommendation uses response date for metadata and cover, without in
     },
   };
   const { view } = fixture(t, 'RecommendSongs', { getEverydayRecommend: async () => response });
-  await view.fetchRecommendSongs();
+  await view.fetchTodayRecommend();
   assert.equal(view.recommendDate.value, '2026-10-08');
   assert.equal(view.recommendCoverUrl.value, '8');
   assert.equal(view.songs.value.length, 2);
   response = { data: { song_list: [], sub_title: '今日发现' } };
-  await view.fetchRecommendSongs();
+  await view.fetchTodayRecommend();
   assert.equal(view.recommendDate.value, '');
   assert.equal(view.recommendSubtitle.value, '今日发现');
 });

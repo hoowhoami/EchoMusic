@@ -1,6 +1,15 @@
 import type { PlaylistMeta } from '@/models/playlist';
-import type { AlbumMeta } from '@/models/album';
-import type { ArtistMeta } from '@/models/artist';
+import type { AlbumMeta, AlbumTag } from '@/models/album';
+import type {
+  ArtistCooperateAuthor,
+  ArtistHotwordItem,
+  ArtistHotwordMeta,
+  ArtistIntroSection,
+  ArtistListenerIndex,
+  ArtistMemory,
+  ArtistMemorySong,
+  ArtistMeta,
+} from '@/models/artist';
 import type { RankMeta } from '@/models/rank';
 import type { Comment, CommentImage } from '@/models/comment';
 import type { Song } from '@/models/song';
@@ -354,9 +363,52 @@ export const mapAlbumMeta = (json: unknown): AlbumMeta => {
   };
 };
 
+const mapAlbumTags = (value: unknown): AlbumTag[] => {
+  const list = getArray(value);
+  if (!list) return [];
+  const tags: AlbumTag[] = [];
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const desc = readString(item.desc, '').trim();
+    if (!desc) continue;
+    const tag: AlbumTag = { desc };
+    const type = parseOptionalInt(item.type);
+    if (type !== undefined) tag.type = type;
+    const ipId = parseOptionalInt(pickValue(item.ip_id, item.ipId));
+    if (ipId !== undefined) tag.ipId = ipId;
+    const pid = parseOptionalInt(item.pid);
+    if (pid !== undefined) tag.pid = pid;
+    const isThemePublish = parseOptionalInt(pickValue(item.is_theme_publish, item.isThemePublish));
+    if (isThemePublish !== undefined) tag.isThemePublish = isThemePublish;
+    // 保持接口返回顺序，不做排序或重排
+    tags.push(tag);
+  }
+  return tags;
+};
+
+const parseOptionalNumber = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+};
+
 export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
-  const record = toRecord(json);
-  const extra = getRecord(record, 'extra') ?? EMPTY_RECORD;
+  const rawRecord = toRecord(json);
+  const nestedAlbum = getRecord(rawRecord, 'album_info');
+  const record =
+    nestedAlbum && (nestedAlbum.album_id !== undefined || nestedAlbum.album_name !== undefined)
+      ? nestedAlbum
+      : rawRecord;
+  const songData =
+    getRecord(rawRecord, 'song_data') ?? getRecord(record, 'song_data') ?? EMPTY_RECORD;
+  const totalFromSongData = parseIntSafe(pickValue(songData.total, 0));
+  const extra = getRecord(record, 'extra') ?? getRecord(rawRecord, 'extra') ?? EMPTY_RECORD;
+  const totalDurationMs = parseOptionalNumber(
+    pickValue(record.album_audios_timelength, record.audios_timelength),
+  );
+  const publishCompany = readString(
+    pickValue(record.publish_company, record.company, record.publisher, ''),
+  ).trim();
   return {
     id: parseIntSafe(pickValue(record.album_id, record.albumid, record.id, extra.album_id, 0)),
     albumid: parseIntSafe(pickValue(record.album_id, record.albumid, record.id, extra.album_id, 0)),
@@ -387,6 +439,16 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
       ),
     ),
     intro: readString(pickValue(record.intro, record.album_intro, extra.intro, '')),
+    shortIntroV2:
+      readString(pickValue(record.short_intro_v2, record.shortIntroV2, ''), '').trim() || undefined,
+    styleTag: readString(pickValue(record.style_tag, record.styleTag, ''), '').trim() || undefined,
+    tags: mapAlbumTags(pickValue(record.album_tags, record.tags)),
+    grade: parseOptionalNumber(pickValue(record.grade, record.score)),
+    gradeCount: parseOptionalInt(pickValue(record.grade_count, record.gradeCount)),
+    publishCompany: publishCompany || undefined,
+    totalDuration:
+      totalDurationMs !== undefined && totalDurationMs > 0 ? totalDurationMs / 1000 : undefined,
+    category: readString(pickValue(record.category, ''), ''),
     singerName: readString(
       pickValue(
         record.author_name,
@@ -432,6 +494,7 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
         record.total_count,
         extra.song_count,
         extra.count,
+        totalFromSongData > 0 ? totalFromSongData : undefined,
         0,
       ),
     ),
@@ -441,7 +504,7 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
     heat: parseIntSafe(pickValue(record.heat, record.collect_count, record.collectcount, 0)),
     language: readString(record.language, ''),
     type: readString(record.type, ''),
-    company: readString(record.company, ''),
+    company: publishCompany || readString(record.company, ''),
     imgurl:
       formatPic(
         pickValue(
@@ -515,6 +578,7 @@ export const mapAlbumDetailMeta = (json: unknown): AlbumMeta => {
         record.total_count,
         extra.song_count,
         extra.count,
+        totalFromSongData > 0 ? totalFromSongData : undefined,
         0,
       ),
     ),
@@ -606,8 +670,184 @@ export const mapArtistMeta = (json: unknown): ArtistMeta => {
   };
 };
 
+// long_intro 分段介绍：按接口返回顺序保留标题与正文，不重排
+const mapArtistIntroSections = (value: unknown): ArtistIntroSection[] => {
+  const list = getArray(value);
+  if (!list) return [];
+  const sections: ArtistIntroSection[] = [];
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const content = readString(item.content, '').trim();
+    if (!content) continue;
+    sections.push({
+      title: readString(item.title, '').trim(),
+      content,
+    });
+  }
+  return sections;
+};
+
+// month_listener_list：保持接口返回顺序，每个身份一条月听众记录
+const mapArtistListenerList = (value: unknown): ArtistListenerIndex[] => {
+  const list = getArray(value);
+  if (!list) return [];
+  const entries: ArtistListenerIndex[] = [];
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const text = readString(item.text, '').trim();
+    const listener = parseIntSafe(pickValue(item.listener, item.listener_count, 0));
+    if (!text && listener <= 0) continue;
+    const entry: ArtistListenerIndex = { text, listener };
+    const identity = parseOptionalInt(item.identity);
+    if (identity !== undefined) entry.identity = identity;
+    entries.push(entry);
+  }
+  return entries;
+};
+
+// author_cooperate：合作歌手列表，保持接口返回顺序
+const mapArtistCooperateAuthors = (value: unknown): ArtistCooperateAuthor[] => {
+  const list = getArray(value);
+  if (!list) return [];
+  const entries: ArtistCooperateAuthor[] = [];
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const base = getRecord(item, 'base') ?? EMPTY_RECORD;
+    const other = getRecord(item, 'other') ?? EMPTY_RECORD;
+    const id = parseIntSafe(pickValue(base.author_id, base.authorId, base.id, 0));
+    const name = readString(pickValue(base.author_name, base.authorName, base.name, ''), '').trim();
+    if (!id && !name) continue;
+    const entry: ArtistCooperateAuthor = { id, name };
+    const pic = formatPic(pickValue(base.avatar, base.pic, ''));
+    if (pic) entry.pic = pic;
+    const identity = parseOptionalInt(base.identity);
+    if (identity !== undefined) entry.identity = identity;
+    const type = parseOptionalInt(base.type);
+    if (type !== undefined) entry.type = type;
+    const cooperateCount = parseIntSafe(pickValue(other.cooperate_audio_total, 0));
+    if (cooperateCount > 0) entry.cooperateCount = cooperateCount;
+    const cooperateDesc = readString(other.cooperate_audio_total_desc, '').trim();
+    if (cooperateDesc) entry.cooperateDesc = cooperateDesc;
+    const identityDesc = readString(other.identity_desc, '').trim();
+    if (identityDesc) entry.identityDesc = identityDesc;
+    entries.push(entry);
+  }
+  return entries;
+};
+
+// 歌手主页详情（/artist/author）：只输出接口实际存在的字段，未返回的字段不覆盖已有数据
+export const mapArtistAuthorMeta = (json: unknown): Partial<ArtistMeta> => {
+  const record = toRecord(json);
+  const base = getRecord(record, 'base') ?? record;
+  const extra = getRecord(record, 'extra') ?? EMPTY_RECORD;
+  const other = getRecord(record, 'other') ?? EMPTY_RECORD;
+  const meta: Partial<ArtistMeta> = {};
+
+  const id = parseIntSafe(pickValue(base.author_id, base.authorId, base.id, 0));
+  if (id > 0) {
+    meta.id = id;
+    meta.singerid = id;
+    meta.author_id = id;
+  }
+  const name = readString(pickValue(base.author_name, base.authorName, base.name, ''), '').trim();
+  if (name) {
+    meta.name = name;
+    meta.author_name = name;
+    meta.singername = name;
+  }
+  const pic = formatPic(pickValue(base.avatar, base.pic, ''));
+  if (pic) {
+    meta.pic = pic;
+    meta.imgurl = pic;
+    meta.avatar = pic;
+  }
+  const birthday = readString(pickValue(base.birthday, record.birthday, ''), '').trim();
+  if (birthday) meta.birthday = birthday;
+  const constellation = readString(
+    pickValue(other.constellation, record.constellation, ''),
+    '',
+  ).trim();
+  if (constellation) meta.constellation = constellation;
+  const debut = readString(pickValue(other.debut, record.debut, ''), '').trim();
+  if (debut) meta.debut = debut;
+  const othername = readString(pickValue(extra.othername, extra.other_name, ''), '').trim();
+  if (othername) meta.othername = othername;
+  const shortIntro = readString(pickValue(extra.short_intro, extra.shortIntro, ''), '').trim();
+  if (shortIntro) meta.shortIntro = shortIntro;
+  const identity = parseOptionalInt(pickValue(base.identity, record.identity));
+  if (identity !== undefined) meta.identity = identity;
+  const style = parseOptionalInt(pickValue(extra.style, record.style));
+  if (style !== undefined) meta.style = style;
+  const grade = parseOptionalInt(pickValue(extra.grade, record.grade));
+  if (grade !== undefined) meta.grade = grade;
+  const cooperateAuthors = mapArtistCooperateAuthors(record.author_cooperate);
+  if (cooperateAuthors.length > 0) meta.cooperateAuthors = cooperateAuthors;
+  const cooperateAuthorTotal = parseIntSafe(record.cooperate_author_total);
+  if (cooperateAuthorTotal > 0) meta.cooperateAuthorTotal = cooperateAuthorTotal;
+  return meta;
+};
+
+// 歌手歌曲热词：保持接口返回顺序，不按频次重排
+export const mapArtistHotwordMeta = (json: unknown): ArtistHotwordMeta => {
+  const record = toRecord(json);
+  const singer = getRecord(record, 'singer') ?? EMPTY_RECORD;
+  const rawList = getArray(record.list) ?? [];
+  const list: ArtistHotwordItem[] = [];
+  for (const item of rawList) {
+    if (!isRecord(item)) continue;
+    const word = readString(item.word, '').trim();
+    if (!word) continue;
+    list.push({ word, freq: parseIntSafe(pickValue(item.freq, 0)) });
+  }
+  return {
+    singerName: readString(pickValue(singer.name, record.name, ''), '').trim(),
+    cover: formatPic(pickValue(singer.cover, '')),
+    sourceCount: parseIntSafe(pickValue(singer.source_cnt, 0)),
+    list,
+  };
+};
+
+// 歌手记忆歌曲列表：兼容数组或 { data/list/songs } 形态，保留接口顺序
+export const mapArtistMemorySongs = (value: unknown): ArtistMemorySong[] => {
+  const list = getArray(value);
+  if (!list) return [];
+  const songs: ArtistMemorySong[] = [];
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const id = parseIntSafe(pickValue(item.mixsongid, item.mixSongId, item.id, 0));
+    const name = readString(pickValue(item.name, item.songname, ''), '').trim();
+    const hash = readString(pickValue(item.hash, ''), '').trim();
+    if (!id && !hash && !name) continue;
+    const listenedRaw = pickValue(item.listened, item.is_listened, false);
+    const listened =
+      listenedRaw === true || listenedRaw === 1 || listenedRaw === '1' || listenedRaw === 'true';
+    songs.push({ id, name, hash, listened });
+  }
+  return songs;
+};
+
+// 歌手记忆（听歌足迹）统计信息与首页歌曲列表
+export const mapArtistMemoryMeta = (json: unknown): ArtistMemory => {
+  const record = toRecord(json);
+  const singerInfo = getRecord(record, 'singer_info') ?? EMPTY_RECORD;
+  const listenPercentRaw = Number(pickValue(record.listen_percent, 0));
+  return {
+    singerId: parseIntSafe(pickValue(singerInfo.singer_id, record.singer_id, 0)),
+    singerName: readString(pickValue(singerInfo.name, record.name, ''), '').trim(),
+    singerAvatar: formatPic(pickValue(singerInfo.avatar, '')),
+    fansNum: parseIntSafe(pickValue(record.fans_num, 0)),
+    listenPercent: Number.isFinite(listenPercentRaw) ? listenPercentRaw : 0,
+    followDay: parseIntSafe(pickValue(record.follow_day, 0)),
+    listenTotal: parseIntSafe(pickValue(record.listen_total, 0)),
+    songTotal: parseIntSafe(pickValue(record.song_total, 0)),
+    listenDuration: parseIntSafe(pickValue(record.listen_duration, 0)),
+    songs: mapArtistMemorySongs(record.listened_song_infos),
+  };
+};
+
 export const mapArtistDetailMeta = (json: unknown): ArtistMeta => {
   const record = toRecord(json);
+  const introSections = mapArtistIntroSections(record.long_intro);
   let introStr = '';
   if (Array.isArray(record.long_intro)) {
     introStr = record.long_intro
@@ -616,6 +856,12 @@ export const mapArtistDetailMeta = (json: unknown): ArtistMeta => {
   } else {
     introStr = readString(pickValue(record.long_intro, record.intro, record.profile, ''), '');
   }
+  // 新接口 profile 单独保留，兼容旧接口：没有 profile 时由调用方回退 intro
+  const profile = readString(pickValue(record.profile, ''), '').trim();
+  const alias = readString(pickValue(record.alias, ''), '').trim();
+  const monthListener = parseIntSafe(pickValue(record.month_listener, 0));
+  const yearListener = parseIntSafe(pickValue(record.year_listener, 0));
+  const monthListenerList = mapArtistListenerList(record.month_listener_list);
 
   const id = parseIntSafe(
     pickValue(record.AuthorId, record.author_id, record.singerid, record.singer_id, record.id, 0),
@@ -685,6 +931,12 @@ export const mapArtistDetailMeta = (json: unknown): ArtistMeta => {
     imgurl: pic || undefined,
     avatar: pic || undefined,
     intro: introStr,
+    introSections,
+    profile: profile || undefined,
+    alias: alias || undefined,
+    monthListener: monthListener > 0 ? monthListener : undefined,
+    yearListener: yearListener > 0 ? yearListener : undefined,
+    monthListenerList: monthListenerList.length > 0 ? monthListenerList : undefined,
     songCount,
     songcount: songCount,
     albumCount,
