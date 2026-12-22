@@ -3,6 +3,22 @@
  * 服务端会按请求的 quality 在 tracker_info 里返回 h264 / h265 播放信息，
  * 无正式 MV 的歌曲返回的服务端兜底背景视频也走同一结构。
  */
+/**
+ * 正式 MV 与歌曲音频的区间对应关系，来自接口返回的 step_info。
+ * 接口没有整体偏移字段，但 step_info 给出同一段内容在歌曲音频与 HMV 中的起止位置，
+ * 两段长度相等，可用 videoStartMs - audioStartMs 得到视频相对歌曲的偏移（MV 片头时长）。
+ */
+export interface KtvVideoAlignment {
+  /** 歌曲位置映射到视频位置的偏移（毫秒）：视频位置 = 歌曲位置 + offsetMs */
+  offsetMs: number;
+  /** 歌曲侧区间（毫秒） */
+  audioStartMs: number;
+  audioEndMs: number;
+  /** 视频侧区间（毫秒），与歌曲侧区间等长 */
+  videoStartMs: number;
+  videoEndMs: number;
+}
+
 export interface KtvBgVideoResource {
   albumAudioId: string;
   /** 按可用性排序的播放地址（主地址在前，备用 CDN 在后） */
@@ -13,6 +29,57 @@ export interface KtvBgVideoResource {
   isBackupVideo: boolean;
   /** MV 时长（毫秒），兜底视频或缺失时为 0 */
   durationMs: number;
+  /** 正式 MV 与歌曲的区间映射；兜底视频、接口未给出或无有效数据时为 null */
+  alignment: KtvVideoAlignment | null;
+}
+
+/** 音频区间与视频区间的长度容差（毫秒），超出视为脏数据 */
+const ALIGNMENT_LENGTH_TOLERANCE_MS = 1000;
+
+/**
+ * 从 step_info 解析音频与 HMV 的区间映射。
+ * 四个时间字段必须齐全闭合，且两段区间等长，否则视为没有对齐信息。
+ */
+const parseAlignment = (stepInfo: unknown, isBackupVideo: boolean): KtvVideoAlignment | null => {
+  // 兜底背景视频是循环画面，与歌曲没有时间对应关系
+  if (isBackupVideo) return null;
+  const step = record(stepInfo);
+  const audioStartMs = Number(step.audio_start_time);
+  const audioEndMs = Number(step.audio_end_time);
+  const videoStartMs = Number(step.hmv_start_time);
+  const videoEndMs = Number(step.hmv_end_time);
+  if (![audioStartMs, audioEndMs, videoStartMs, videoEndMs].every(Number.isFinite)) return null;
+  if (audioStartMs < 0 || videoStartMs < 0) return null;
+  if (audioEndMs <= audioStartMs || videoEndMs <= videoStartMs) return null;
+  const audioLength = audioEndMs - audioStartMs;
+  const videoLength = videoEndMs - videoStartMs;
+  if (Math.abs(audioLength - videoLength) > ALIGNMENT_LENGTH_TOLERANCE_MS) return null;
+  return {
+    offsetMs: videoStartMs - audioStartMs,
+    audioStartMs,
+    audioEndMs,
+    videoStartMs,
+    videoEndMs,
+  };
+};
+
+/**
+ * 计算背景视频应对齐到的秒数。
+ * 正式 MV 按对齐偏移平移（跳过片头），偏移后超出视频范围时取模循环；
+ * 没有对齐信息时按视频时长对歌曲位置取模。
+ */
+export function resolveKtvVideoTargetSec(
+  positionMs: number,
+  videoDurationSec: number,
+  alignment: KtvVideoAlignment | null = null,
+): number {
+  if (!Number.isFinite(videoDurationSec) || videoDurationSec <= 0) return 0;
+  const positionSec = (Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0) / 1000;
+  const offsetSec =
+    alignment && Number.isFinite(alignment.offsetMs) ? alignment.offsetMs / 1000 : 0;
+  const mappedSec = positionSec + offsetSec;
+  if (mappedSec <= 0) return 0;
+  return mappedSec % videoDurationSec;
 }
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -74,12 +141,14 @@ export function mapKtvBgVideo(
 
   const songBase = record(record(matched.song_info).base);
   const mvBase = record(record(matched.mv_info).base);
+  const isBackupVideo = Number(matched.is_backup_video) === 1;
   return {
     albumAudioId: String(songBase.album_audio_id ?? target ?? ''),
     urls,
     videoId: String(mvBase.video_id ?? ''),
     mvName: String(mvBase.mv_name || songBase.songname || ''),
-    isBackupVideo: Number(matched.is_backup_video) === 1,
+    isBackupVideo,
     durationMs: Number(mvBase.duration) || 0,
+    alignment: parseAlignment(matched.step_info, isBackupVideo),
   };
 }

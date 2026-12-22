@@ -5,14 +5,15 @@ import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useLyricSkin } from './composables/useLyricSkin';
 import { HOST_SKIN_KEYS, LYRIC_SKIN_KTV_DEFAULTS, type LyricSkinConfigKtv } from './skins/config';
 import { loadKtvBgVideo } from '@/services/ktvBgVideo';
+import { resolveKtvVideoTargetSec, type KtvBgVideoResource } from '@/utils/ktvBgVideo';
 import { normalizeAlbumCoverId } from '@/utils/albumDynamicCover';
 import { isPageFrozen, onPageFreezeChange } from '@/utils/pageFreeze';
 
 /**
  * KTV 模式背景视频层：按当前歌曲的 album_audio_id 请求 /ktv/bg/video，
  * 无正式 MV 时播放服务端返回的兜底背景视频。
- * 视频静音播放并与播放器进度保持同步；失败或无资源时保持透明，
- * 由下方普通歌词页背景兜底。
+ * 视频静音播放并与播放器进度保持同步；正式 MV 按接口 step_info 的区间偏移跳过片头对齐，
+ * 兜底背景视频按视频时长循环。失败或无资源时保持透明，由下方普通歌词页背景兜底。
  */
 const playerStore = usePlayerStore();
 const { currentTrack } = usePlayerControls();
@@ -20,6 +21,7 @@ const { settings } = useLyricSkin<LyricSkinConfigKtv>(HOST_SKIN_KEYS.ktv, LYRIC_
 
 const videoRef = ref<HTMLVideoElement | null>(null);
 const urls = ref<string[]>([]);
+const videoResource = ref<KtvBgVideoResource | null>(null);
 const sourceIndex = ref(0);
 const ready = ref(false);
 
@@ -65,6 +67,7 @@ watch(
   async (key, _previous, onCleanup) => {
     const seq = ++loadSeq;
     urls.value = [];
+    videoResource.value = null;
     sourceIndex.value = 0;
     ready.value = false;
     if (!key) return;
@@ -74,6 +77,7 @@ watch(
     });
     const resource = await loadKtvBgVideo(albumAudioId.value, videoQuality.value);
     if (canceled || seq !== loadSeq) return;
+    videoResource.value = resource ?? null;
     urls.value = resource?.urls ?? [];
   },
   { immediate: true },
@@ -99,14 +103,18 @@ const syncVideo = () => {
   const positionMs = Number(
     playerStore.playbackClock?.positionMs ?? playerStore.currentTime * 1000,
   );
-  const targetSec = Math.max(0, Number.isFinite(positionMs) ? positionMs / 1000 : 0);
   // 跟随播放器倍速，避免变速播放时反复修正进度造成画面卡顿
   const rate = Number(playerStore.playbackRate) || 1;
   const safeRate = Math.min(4, Math.max(0.25, rate));
   if (video.playbackRate !== safeRate) video.playbackRate = safeRate;
   const duration = Number(video.duration);
   if (Number.isFinite(duration) && duration > 0) {
-    const target = targetSec % duration;
+    // 正式 MV 按 step_info 偏移对齐歌曲进度；兜底视频或缺失对齐信息时按视频时长循环
+    const target = resolveKtvVideoTargetSec(
+      positionMs,
+      duration,
+      videoResource.value?.alignment ?? null,
+    );
     if (Math.abs(video.currentTime - target) > 0.6) {
       try {
         video.currentTime = target;

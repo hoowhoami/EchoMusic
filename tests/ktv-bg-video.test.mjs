@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mapKtvBgVideo } from '../src/renderer/utils/ktvBgVideo.ts';
+import { mapKtvBgVideo, resolveKtvVideoTargetSec } from '../src/renderer/utils/ktvBgVideo.ts';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -208,6 +208,7 @@ const makeEntry = ({
   videoId = 0,
   mvName = '',
   duration = 0,
+  stepInfo,
 } = {}) => ({
   song_info: {
     base: { album_audio_id: albumAudioId, songname: `歌曲${albumAudioId}` },
@@ -219,6 +220,7 @@ const makeEntry = ({
       duration,
     },
   },
+  ...(stepInfo ? { step_info: stepInfo } : {}),
   is_backup_video: backup,
   tracker_info: {
     ...(h264 ? { h264: { quality: 2, info: h264 } } : {}),
@@ -262,6 +264,7 @@ test('匹配目标歌曲并优先收集 h264 主/备用地址', () => {
     mvName: '目标 MV',
     isBackupVideo: false,
     durationMs: 303680,
+    alignment: null,
   });
 });
 
@@ -283,6 +286,7 @@ test('没有 h264 时回退 h265，并保留兜底背景视频标记', () => {
     mvName: '歌曲245296580',
     isBackupVideo: true,
     durationMs: 0,
+    alignment: null,
   });
 });
 
@@ -433,4 +437,104 @@ test('目标 ID 不存在时回退第一条结果', () => {
     data: [makeEntry({ albumAudioId: 1, h264: { downurl: 'http://cdn.example/1.mp4' } })],
   };
   assert.equal(mapKtvBgVideo(payload, '999')?.albumAudioId, '1');
+});
+
+test('解析 step_info 得到正式 MV 与歌曲的区间偏移', () => {
+  const payload = {
+    data: [
+      makeEntry({
+        albumAudioId: 51942177,
+        h264: { downurl: 'http://cdn.example/end.mp4' },
+        videoId: 1083020,
+        duration: 321080,
+        stepInfo: {
+          audio_start_time: 1600,
+          audio_end_time: 256640,
+          hmv_start_time: 20224,
+          hmv_end_time: 275264,
+          not_minitv: false,
+          is_aitv: false,
+        },
+      }),
+    ],
+  };
+  assert.deepEqual(mapKtvBgVideo(payload, '51942177')?.alignment, {
+    offsetMs: 18624,
+    audioStartMs: 1600,
+    audioEndMs: 256640,
+    videoStartMs: 20224,
+    videoEndMs: 275264,
+  });
+});
+
+test('兜底视频或无效 step_info 不产生对齐信息', () => {
+  const base = { h264: { downurl: 'http://cdn.example/a.mp4' }, videoId: 1 };
+  const validStep = {
+    audio_start_time: 1000,
+    audio_end_time: 9000,
+    hmv_start_time: 3000,
+    hmv_end_time: 11000,
+  };
+  // 兜底背景视频即使携带 step_info 也不对齐
+  const backup = mapKtvBgVideo(
+    { data: [makeEntry({ ...base, backup: 1, stepInfo: validStep })] },
+    '64656859',
+  );
+  assert.equal(backup?.alignment, null);
+  // 区间全为 0
+  const zeroStep = mapKtvBgVideo(
+    {
+      data: [
+        makeEntry({
+          ...base,
+          stepInfo: { audio_start_time: 0, audio_end_time: 0, hmv_start_time: 0, hmv_end_time: 0 },
+        }),
+      ],
+    },
+    '64656859',
+  );
+  assert.equal(zeroStep?.alignment, null);
+  // 两段区间长度明显不一致
+  const mismatched = mapKtvBgVideo(
+    { data: [makeEntry({ ...base, stepInfo: { ...validStep, hmv_end_time: 20000 } })] },
+    '64656859',
+  );
+  assert.equal(mismatched?.alignment, null);
+});
+
+test('resolveKtvVideoTargetSec 按偏移平移，负偏移钳到 0，无对齐时循环', () => {
+  const alignment = {
+    offsetMs: 18624,
+    audioStartMs: 1600,
+    audioEndMs: 256640,
+    videoStartMs: 20224,
+    videoEndMs: 275264,
+  };
+  assert.equal(resolveKtvVideoTargetSec(3000, 321, alignment), 21.624);
+  assert.equal(resolveKtvVideoTargetSec(0, 321, alignment), 18.624);
+  assert.equal(
+    resolveKtvVideoTargetSec(1000, 100, { ...alignment, offsetMs: -5000 }),
+    0,
+    '负偏移不能得到负时间',
+  );
+  assert.equal(resolveKtvVideoTargetSec(3000, 10, null), 3);
+  assert.equal(resolveKtvVideoTargetSec(17000, 10), 7, '无对齐时按视频时长取模');
+  assert.equal(resolveKtvVideoTargetSec(3000, 0, alignment), 0, '视频时长未知时返回 0');
+  assert.equal(resolveKtvVideoTargetSec(-100, 10, null), 0);
+});
+
+test('正式 MV 按区间偏移对齐视频进度', async (t) => {
+  const { tree } = setup(t, async () => ({
+    urls: ['https://example.com/a.mp4'],
+    alignment: {
+      offsetMs: 2000,
+      audioStartMs: 1000,
+      audioEndMs: 9000,
+      videoStartMs: 3000,
+      videoEndMs: 11000,
+    },
+  }));
+  await flush();
+  const video = await readyVideo(tree);
+  assert.equal(video.currentTime, 5, '歌曲 3 秒加上偏移 2 秒应对齐到视频第 5 秒');
 });
