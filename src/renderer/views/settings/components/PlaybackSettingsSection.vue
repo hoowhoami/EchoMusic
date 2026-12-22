@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, defineAsyncComponent, ref } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import { usePlayerStore } from '@/stores/player';
 import { clampPreferredAudioQuality, isViperAudioQuality } from '@/utils/song';
 import type { AudioQualityValue } from '@/types';
 import Switch from '@/components/ui/Switch.vue';
+import Button from '@/components/ui/Button.vue';
 import Slider from '@/components/ui/Slider.vue';
 import InputNumber from '@/components/ui/InputNumber.vue';
 import Select from '@/components/ui/Select.vue';
@@ -22,6 +23,15 @@ import {
 
 const settingStore = useSettingStore();
 const playerStore = usePlayerStore();
+
+// 弹窗按需加载，避免首次打开设置页就加载弹窗代码
+const DomainAffinityScoresDialog = defineAsyncComponent(
+  () => import('./DomainAffinityScoresDialog.vue'),
+);
+const showDomainAffinityScores = ref(false);
+const openDomainAffinityScores = () => {
+  showDomainAffinityScores.value = true;
+};
 
 const playbackQueueModeOptions = [
   { label: '当前歌曲所在列表', value: 'context' },
@@ -347,7 +357,18 @@ const volumeNormalizationStatus = computed(() => {
           分；成功后重置失败标记。开关只控制排序，关闭或分数不足时仍正常计分
         </p>
       </div>
-      <Switch v-model="settingStore.domainAffinityEnabled" aria-label="域名亲和性" />
+      <div class="flex shrink-0 items-center gap-3">
+        <Button
+          variant="outline"
+          size="default"
+          class="settings-action"
+          aria-label="查看域名亲和性分数"
+          @click="openDomainAffinityScores"
+        >
+          查看分数
+        </Button>
+        <Switch v-model="settingStore.domainAffinityEnabled" aria-label="域名亲和性" />
+      </div>
     </div>
     <div class="settings-divider"></div>
     <div class="settings-item">
@@ -418,6 +439,11 @@ const volumeNormalizationStatus = computed(() => {
       </div>
       <Switch v-model="settingStore.preventSleep" />
     </div>
+
+    <DomainAffinityScoresDialog
+      v-if="showDomainAffinityScores"
+      v-model:open="showDomainAffinityScores"
+    />
   </SettingsSectionShell>
 </template>
 

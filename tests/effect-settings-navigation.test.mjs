@@ -112,23 +112,53 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
     'utf8',
   );
   const { descriptor } = parse(source);
-  const row = descriptor.template.content.match(
-    /<div class="settings-item">\s*<div class="space-y-1">\s*<h3[^>]*>域名亲和性<\/h3>[\s\S]*?<\/div>\s*<Switch[^>]*\/>\s*<\/div>/,
-  )?.[0];
-  assert.ok(row, '域名亲和性应有独立设置项');
+  const content = descriptor.template.content;
+  const headingIndex = content.indexOf('<h3 class="font-semibold">域名亲和性</h3>');
+  assert.ok(headingIndex >= 0, '域名亲和性应有独立设置项');
+  const rowStart = content.lastIndexOf('<div class="settings-item">', headingIndex);
+  const dividerIndex = content.indexOf('<div class="settings-divider"></div>', headingIndex);
+  assert.ok(rowStart >= 0 && dividerIndex > headingIndex);
+  const row = content.slice(rowStart, dividerIndex);
   assert.match(row, /当前网络累计 CDN 成功播放分数/);
   assert.match(row, /超过 100 分后优先使用高分域名/);
   assert.match(row, /不同 Wi-Fi\s+单独统计/);
   assert.match(row, /仅对酷狗非云盘音乐生效/);
   assert.match(row, /开关只控制排序，关闭或分数不足时仍正常计分/);
-  const between = descriptor.template.content.slice(
-    descriptor.template.content.indexOf(row) + row.length,
-    descriptor.template.content.indexOf('音频播放失败时尝试 MV 音频'),
+  // 查看按钮与原开关包在同一个横向 flex 容器中
+  assert.match(row, /<div class="flex shrink-0 items-center gap-3">/);
+  const viewButton = row.match(/<Button[\s\S]*?<\/Button>/)?.[0];
+  assert.ok(viewButton, '应提供查看分数按钮');
+  assert.match(viewButton, /aria-label="查看域名亲和性分数"/);
+  assert.match(viewButton, /class="settings-action"/);
+  assert.match(viewButton, />\s*查看分数\s*</);
+  assert.match(viewButton, /@click="openDomainAffinityScores"/);
+  assert.match(
+    row,
+    /<Switch v-model="settingStore\.domainAffinityEnabled" aria-label="域名亲和性" \/>/,
   );
+  assert.ok(
+    row.indexOf(viewButton) < row.indexOf('<Switch v-model="settingStore.domainAffinityEnabled"'),
+    '查看按钮应与开关并排且位于开关前',
+  );
+  // 打开分数弹窗不应触发数据重置
+  assert.doesNotMatch(source, /resetScores/);
+
+  const between = content.slice(dividerIndex, content.indexOf('音频播放失败时尝试 MV 音频'));
   assert.match(between, /class="settings-divider"/);
   assert.equal((between.match(/<h3/g) ?? []).length, 1, '应紧邻 MV 音频回退设置');
 
-  // 单独编译真实设置项，验证开关绑定，不运行播放器或网络依赖。
+  // 弹窗按需异步加载，首次打开设置页不加载弹窗组件
+  assert.match(
+    descriptor.scriptSetup.content,
+    /defineAsyncComponent\(\s*\(\)\s*=>\s*import\('\.\/DomainAffinityScoresDialog\.vue'\)/,
+  );
+  assert.match(descriptor.scriptSetup.content, /const showDomainAffinityScores = ref\(false\)/);
+  assert.match(
+    content,
+    /<DomainAffinityScoresDialog\s+v-if="showDomainAffinityScores"\s+v-model:open="showDomainAffinityScores"\s*\/>/,
+  );
+
+  // 单独编译真实设置项，验证按钮与开关绑定，不运行播放器或网络依赖。
   const template = compileTemplate({
     source: row,
     filename: 'PlaybackSettingsSection.vue',
@@ -142,18 +172,62 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
     'exports',
     transformSync(template.code, { format: 'cjs' }).code,
   )(() => ({ ...vue, resolveComponent: (name) => name }), module, module.exports);
+  const findAll = (node, predicate, found = []) => {
+    if (!node || typeof node !== 'object') return found;
+    if (Array.isArray(node)) {
+      for (const child of node) findAll(child, predicate, found);
+      return found;
+    }
+    if (predicate(node)) found.push(node);
+    const children = node.children;
+    if (Array.isArray(children)) {
+      findAll(children, predicate, found);
+    } else if (children && typeof children === 'object') {
+      for (const slot of Object.values(children)) {
+        if (typeof slot === 'function') findAll(slot(), predicate, found);
+      }
+    }
+    return found;
+  };
   const settingStore = vue.reactive({ domainAffinityEnabled: true, mvAudioFallbackEnabled: false });
-  const switchNode = () =>
-    module.exports
-      .render({ settingStore }, [])
-      .children.find((node) => node.props?.['aria-label'] === '域名亲和性');
-  assert.equal(switchNode().type, 'Switch');
-  assert.equal(switchNode().props.modelValue, true);
-  switchNode().props['onUpdate:modelValue'](false);
+  let openCalls = 0;
+  const context = {
+    settingStore,
+    openDomainAffinityScores: () => {
+      openCalls++;
+    },
+  };
+  const renderRow = () => module.exports.render(context, []);
+  const findSwitch = () =>
+    findAll(
+      renderRow(),
+      (node) => node.type === 'Switch' && node.props?.['aria-label'] === '域名亲和性',
+    )[0];
+  const findViewButton = () =>
+    findAll(
+      renderRow(),
+      (node) => node.type === 'Button' && node.props?.['aria-label'] === '查看域名亲和性分数',
+    )[0];
+
+  const switchNode = findSwitch();
+  assert.ok(switchNode, '应能递归找到嵌套在 flex 容器中的开关');
+  assert.equal(switchNode.props.modelValue, true);
+  switchNode.props['onUpdate:modelValue'](false);
   assert.equal(settingStore.domainAffinityEnabled, false);
-  assert.equal(switchNode().props.modelValue, false);
-  switchNode().props['onUpdate:modelValue'](true);
+  assert.equal(findSwitch().props.modelValue, false);
+  switchNode.props['onUpdate:modelValue'](true);
   assert.equal(settingStore.domainAffinityEnabled, true);
+  assert.equal(settingStore.mvAudioFallbackEnabled, false);
+
+  // 开关关闭时查看按钮仍可独立打开分数弹窗
+  settingStore.domainAffinityEnabled = false;
+  const buttonNode = findViewButton();
+  assert.ok(buttonNode, '开关关闭时也应提供查看分数按钮');
+  assert.equal(buttonNode.props.variant, 'outline');
+  assert.match(String(buttonNode.props.class), /settings-action/);
+  buttonNode.props.onClick();
+  assert.equal(openCalls, 1, '点击查看按钮应打开弹窗且不应重置分数');
+  assert.equal(settingStore.domainAffinityEnabled, false, '查看分数不应改变开关状态');
   assert.equal(settingStore.mvAudioFallbackEnabled, false);
 });
 

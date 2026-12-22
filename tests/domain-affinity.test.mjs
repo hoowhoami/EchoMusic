@@ -6,6 +6,7 @@ import {
   applyDomainAffinityFailure,
   createDomainAffinityFailureRecorder,
   createDomainAffinitySuccessRecorder,
+  getDomainAffinityScoreEntries,
   isDomainAffinityPlaybackFailure,
   parseDomainAffinityUrl,
   rankDomainAffinityUrls,
@@ -16,6 +17,43 @@ const urls = [
   'https://second.cdn.test/song.mp3?key=ABC',
   'https://third.cdn.test/song.mp3?key=ABC',
 ];
+
+test('积分列表包含每个网络域名且始终高分在前，零分和即将扣分状态也展示', () => {
+  const entries = getDomainAffinityScoreEntries(
+    {
+      'wifi-a': { 'low.test': 3, 'same.test': 8 },
+      'wifi-b': { 'high.test': 20, 'same.test': 9, 'zero.test': 0, 'invalid.test': -1 },
+    },
+    {
+      'wifi-a': { 'low.test': 1 },
+      'wifi-b': { 'zero.test': 2 },
+      'wifi-c': { 'failure-only.test': 1 },
+    },
+  );
+  assert.deepEqual(
+    entries.map((entry) => entry.score),
+    [20, 9, 8, 3, 0, 0, 0],
+  );
+  assert.equal(
+    entries.filter((entry) => entry.domain === 'same.test').length,
+    2,
+    '不同网络不能合并积分',
+  );
+  assert.deepEqual(entries[0], {
+    networkKey: 'wifi-b',
+    domain: 'high.test',
+    score: 20,
+    failures: 0,
+    willDeduct: false,
+  });
+  assert.equal(entries.find((entry) => entry.domain === 'low.test').willDeduct, true);
+  assert.deepEqual(
+    entries.find((entry) => entry.domain === 'zero.test'),
+    { networkKey: 'wifi-b', domain: 'zero.test', score: 0, failures: 2, willDeduct: true },
+  );
+  assert.equal(entries.find((entry) => entry.domain === 'failure-only.test').willDeduct, true);
+  assert.deepEqual(getDomainAffinityScoreEntries({}, {}), []);
+});
 
 test('域名首次失败只记录，之后每次扣1分，最低0分且非法旧分数安全归零', () => {
   assert.deepEqual(applyDomainAffinityFailure(5, undefined), { score: 5, failures: 1 });
@@ -208,6 +246,131 @@ const compile = (path, mocks = {}, window = {}) => {
   );
   return module.exports;
 };
+
+const flushScoreTasks = async () => {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+};
+
+const scoreResetFixture = async ({
+  clear = async () => {},
+  network = async () => 'wifi-a',
+} = {}) => {
+  let options;
+  let store;
+  let clearCalls = 0;
+  const api = compile(
+    '../src/renderer/stores/domainAffinity.ts',
+    {
+      pinia: {
+        defineStore: (_id, value) => {
+          options = value;
+          return () => store;
+        },
+      },
+      './setting': { useSettingStore: () => ({ domainAffinityEnabled: true }) },
+      './sqlitePersist': { waitForSqlitePersistHydration: async () => {} },
+      '../../shared/domainAffinity': await import('../src/shared/domainAffinity.ts'),
+    },
+    { electron: { network: { getIdentity: network } } },
+  );
+  store = {
+    ...options.state(),
+    ...options.actions,
+    $clearPersistedState: async () => {
+      clearCalls += 1;
+      await clear();
+    },
+  };
+  return { api, options, store, clearCalls: () => clearCalls };
+};
+
+test('重置全部网络分数及失败记录，列表立即清空并显式删除持久化数据', async () => {
+  const e = await scoreResetFixture();
+  e.store.networks = { 'wifi-a': { 'a.test': 120 }, 'wifi-b': { 'b.test': 30 } };
+  e.store.failureCounts = { 'wifi-a': { 'a.test': 1 }, 'wifi-b': { 'b.test': 3 } };
+  assert.equal(e.options.getters.scoreEntries(e.store).length, 2);
+  await e.store.resetScores();
+  assert.deepEqual(e.store.networks, {});
+  assert.deepEqual(e.store.failureCounts, {});
+  assert.deepEqual(e.options.getters.scoreEntries(e.store), []);
+  assert.equal(e.clearCalls(), 1);
+  e.store.addSuccess('wifi-a', 'a.test');
+  e.store.recordFailure('wifi-a', 'a.test');
+  assert.equal(e.store.networks['wifi-a']['a.test'], 1, '重置后继续计分且首次失败重新豁免');
+});
+
+test('重置持久化失败时恢复原记录并允许再次重试', async () => {
+  let rejectClear = true;
+  const e = await scoreResetFixture({
+    clear: async () => {
+      if (rejectClear) throw new Error('SQLite 不可用');
+    },
+  });
+  e.store.networks = { 'wifi-a': { 'a.test': 120 } };
+  e.store.failureCounts = { 'wifi-a': { 'a.test': 1 } };
+  await assert.rejects(e.store.resetScores(), /SQLite/);
+  assert.deepEqual(e.store.networks, { 'wifi-a': { 'a.test': 120 } });
+  assert.deepEqual(e.store.failureCounts, { 'wifi-a': { 'a.test': 1 } });
+  rejectClear = false;
+  await e.store.resetScores();
+  assert.deepEqual(e.store.networks, {});
+  assert.deepEqual(e.store.failureCounts, {});
+  assert.equal(e.clearCalls(), 2);
+});
+
+test('重置期间重复调用只删除一次，期间新计分等待删除完成后正常累计', async () => {
+  let finishClear;
+  const e = await scoreResetFixture({
+    clear: () =>
+      new Promise((resolve) => {
+        finishClear = resolve;
+      }),
+  });
+  e.store.networks = { 'wifi-a': { 'first.cdn.test': 120 } };
+  const first = e.store.resetScores();
+  const second = e.store.resetScores();
+  await flushScoreTasks();
+  assert.equal(e.clearCalls(), 1);
+  const success = e.api.createPlayerDomainAffinityRecorder();
+  const freshScore = success({ networkKey: 'wifi-a', urls }, urls[0], 'fresh');
+  await flushScoreTasks();
+  assert.deepEqual(e.store.networks, {});
+  finishClear();
+  await Promise.all([first, second, freshScore]);
+  assert.equal(e.store.networks['wifi-a']['first.cdn.test'], 1);
+  assert.equal(e.clearCalls(), 1);
+});
+
+test('重置前已经在途的成功和失败不能在重置完成后重新填回积分', async () => {
+  let holdNetwork = false;
+  const pendingNetworks = [];
+  const e = await scoreResetFixture({
+    network: () =>
+      holdNetwork
+        ? new Promise((resolve) => pendingNetworks.push(resolve))
+        : Promise.resolve('wifi-a'),
+  });
+  const success = e.api.createPlayerDomainAffinityRecorder();
+  const failure = e.api.createPlayerDomainAffinityFailureRecorder();
+  await flushScoreTasks();
+  e.store.networks = { 'wifi-a': { 'first.cdn.test': 120 } };
+  e.store.failureCounts = { 'wifi-a': { 'first.cdn.test': 1 } };
+  holdNetwork = true;
+  const context = { networkKey: 'wifi-a', urls };
+  const oldSuccess = success(context, urls[0], 'old');
+  const oldFailure = failure(context, urls[0], 'load:old', new Error('HTTP 403'));
+  await flushScoreTasks();
+  assert.equal(pendingNetworks.length, 2);
+  await e.store.resetScores();
+  pendingNetworks.forEach((resolve) => resolve('wifi-a'));
+  await Promise.all([oldSuccess, oldFailure]);
+  assert.deepEqual(e.store.networks, {});
+  assert.deepEqual(e.store.failureCounts, {});
+  holdNetwork = false;
+  await success(context, urls[0], 'new');
+  assert.equal(e.store.networks['wifi-a']['first.cdn.test'], 1);
+  assert.equal(e.store.failureCounts['wifi-a']['first.cdn.test'], 0);
+});
 
 test('关闭排序或总分不足时真实计分入口仍加扣分、重置失败标记并持久化', async () => {
   const shared = await import('../src/shared/domainAffinity.ts');

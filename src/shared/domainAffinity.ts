@@ -10,6 +10,43 @@ export interface DomainAffinityContext {
 
 export type DomainAffinityScores = Record<string, Record<string, number>>;
 
+export interface DomainAffinityScoreEntry {
+  networkKey: string;
+  domain: string;
+  score: number;
+  failures: number;
+  willDeduct: boolean;
+}
+
+/** 列表展示始终高分在前，保留不同网络的独立记录，不受播放排序阈值影响。 */
+export const getDomainAffinityScoreEntries = (
+  networks: DomainAffinityScores,
+  failureCounts: DomainAffinityScores,
+): DomainAffinityScoreEntry[] => {
+  const entries: DomainAffinityScoreEntry[] = [];
+  const networkKeys = new Set([...Object.keys(networks), ...Object.keys(failureCounts)]);
+  for (const networkKey of networkKeys) {
+    const scores = networks[networkKey] ?? {};
+    const counts = failureCounts[networkKey] ?? {};
+    for (const domain of new Set([...Object.keys(scores), ...Object.keys(counts)])) {
+      const failures = readScore(counts[domain]);
+      entries.push({
+        networkKey,
+        domain,
+        score: readScore(scores[domain]),
+        failures,
+        willDeduct: failures > 0,
+      });
+    }
+  }
+  return entries.sort(
+    (left, right) =>
+      right.score - left.score ||
+      left.domain.localeCompare(right.domain) ||
+      left.networkKey.localeCompare(right.networkKey),
+  );
+};
+
 export type DomainAffinityFailureRecorder = (
   context: DomainAffinityContext | null | undefined,
   url: string,
