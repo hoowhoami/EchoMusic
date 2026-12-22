@@ -2121,10 +2121,13 @@ export const createPlaybackManager = (
       }
       engine.applyTrackLoudness(resolved.loudness);
       engine.setLoopFile(false);
+      // 开始播放淡入时长对齐 EchoMusicNext：0–3000 ms，默认 400 ms；设为 0 直接播放不走淡入
+      const volumeFadeMs = settingStore.volumeFade
+        ? clampNumber(settingStore.volumeFadeTime ?? 400, 0, 3000)
+        : 0;
       if (autoPlay) {
-        if (settingStore.volumeFade) {
-          const fadeMs = clampNumber(settingStore.volumeFadeTime ?? 1000, 500, 3000);
-          await engine.play({ fadeIn: true, fadeDurationMs: fadeMs });
+        if (volumeFadeMs > 0) {
+          await engine.play({ fadeIn: true, fadeDurationMs: volumeFadeMs });
         } else {
           await engine.play();
         }
@@ -2140,7 +2143,8 @@ export const createPlaybackManager = (
       state.autoNextSourceTrackId = String(track.id);
       clearAutoNextTimer();
       if (!state.duration && !engine.duration && track.duration) state.duration = track.duration;
-      if (!autoPlay || !settingStore.volumeFade) engine.setVolume(state.volume);
+      // 关闭淡入或时长为 0 时没有 playWithFade 负责写入目标音量，这里补齐当前音量
+      if (!autoPlay || volumeFadeMs <= 0) engine.setVolume(state.volume);
       if (!autoPlay) {
         completePlaybackIntent(state, requestSeq, { isPlaying: false });
         setEnginePlaybackStatus(state, 'paused', resolvedId);

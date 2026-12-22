@@ -194,7 +194,8 @@ export const useSettingStore = defineStore('setting', {
     /** 续播卡贴多久自己收走（秒） */
     resumeHintVisibleSecs: 10,
     volumeFade: true,
-    volumeFadeTime: 1000,
+    /** 开始播放时淡入时长（ms），对齐 EchoMusicNext：0–3000 ms，默认 400 ms，0 表示直接播放。 */
+    volumeFadeTime: 400,
     /** 歌曲过渡设置：无缝 / 淡入淡出 / 智能混音基础 / 智能混音进阶 / 关闭。 */
     trackTransitionMode: DEFAULT_TRACK_TRANSITION_MODE as TrackTransitionMode,
     /** 淡入淡出播放时长，0~15 秒。 */

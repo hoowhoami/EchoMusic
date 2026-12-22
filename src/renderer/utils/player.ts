@@ -938,7 +938,8 @@ export class PlayerEngine {
         throw new Error('Play deferred: audio source load not settled');
       }
     }
-    const durationMs = options?.fadeIn ? (options.fadeDurationMs ?? 500) : 0;
+    // 淡入时长默认对齐 EchoMusicNext 的 400 ms；传 0 表示直接播放不走淡入
+    const durationMs = options?.fadeIn ? (options.fadeDurationMs ?? 400) : 0;
     if (durationMs > 0) {
       logger.info('PlayerEngine', 'Fade in requested', {
         targetVolume: this.volumeValue,

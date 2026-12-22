@@ -364,15 +364,15 @@ const volumeNormalizationStatus = computed(() => {
       <div class="settings-item">
         <div class="space-y-1">
           <h3 class="font-semibold">淡入时长</h3>
-          <p class="text-sm text-text-secondary">调整开始播放时的音量渐起时长</p>
+          <p class="text-sm text-text-secondary">调整开始播放时的音量渐起时长，0 毫秒表示直接播放</p>
         </div>
         <Slider
           class="w-48"
           :model-value="settingStore.volumeFadeTime"
           aria-label="淡入时长"
-          :min="500"
+          :min="0"
           :max="3000"
-          :step="100"
+          :step="50"
           show-value
           :value-suffix="'ms'"
           @update:model-value="settingStore.volumeFadeTime = $event"
