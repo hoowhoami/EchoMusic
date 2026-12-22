@@ -36,6 +36,8 @@ export interface AbLoopController {
 }
 
 const MAX_SCHEDULE_HORIZON_MS = 1000;
+/** 投影时钟已触及外推上限且暂未收到新样本时的最小退避间隔，避免 1ms 级自激空转。 */
+const STALLED_RESCHEDULE_DELAY_MS = 50;
 
 /**
  * AB 循环控制器，按 EchoMusicNext PlaybackAbLoop 的交互与边界语义复刻：
@@ -110,34 +112,47 @@ export const createAbLoopController = (
     if (!state.available) return;
     // 刚松开的进度条即使解码器尚未确认 seek，也已经拥有吸附后的目标位置；微调时间不做二次吸附。
     const checkpoint = host.getSeekCheckpointMs?.() ?? null;
-    const position =
+    const rawPosition =
       checkpoint !== null && checkpoint >= 0 ? checkpoint : Math.round(host.getPositionMs());
+    const duration = durationMs();
+    // 起点最大为 duration - 1（与弹窗微调上限一致），避免在歌曲物理结尾点击起点「设为当前」静默失败。
+    const maxPosition = end ? duration : Math.max(0, duration - 1);
+    const position = Math.min(maxPosition, Math.max(0, rawPosition));
     const start = end ? state.startMs : position;
     const endMs = end ? position : state.endMs;
     configure(start, endMs, state.enabled && start >= 0 && endMs > start);
   };
 
-  const schedule = () => {
+  const scheduleWithMinDelay = (minDelayMs = 0) => {
     stopTimer();
     if (!state.enabled || !state.available || !host.isPlaying() || !host.isAdvancing()) return;
     const rate = host.getPlaybackRate();
     const speed = Number.isFinite(rate) && rate > 0 ? rate : 1;
-    const delay = (state.endMs - host.getPositionMs()) / speed;
+    const scheduledPosition = host.getPositionMs();
+    const delay = (state.endMs - scheduledPosition) / speed;
     if (delay <= MAX_SCHEDULE_HORIZON_MS) {
       deadlineTimer = scheduleTimer(
         () => {
           deadlineTimer = null;
           if (!state.enabled || !state.available || !host.isPlaying() || !host.isAdvancing())
             return;
-          if (host.getPositionMs() >= state.endMs) {
+          const currentPosition = host.getPositionMs();
+          if (currentPosition >= state.endMs) {
             host.seek(state.startMs);
           } else {
-            schedule();
+            // 若经过本次定时等待后位置完全未推进（例如投影外推触及 1000ms 上限），退避重排避免高频空转；
+            // 一旦新时钟样本到达，外部 schedule() 会立即覆盖该定时器。
+            const stalled = currentPosition <= scheduledPosition;
+            scheduleWithMinDelay(stalled ? STALLED_RESCHEDULE_DELAY_MS : 0);
           }
         },
-        Math.max(0, Math.ceil(delay)),
+        Math.max(minDelayMs, Math.ceil(delay)),
       );
     }
+  };
+
+  const schedule = () => {
+    scheduleWithMinDelay(0);
   };
 
   const refresh = () => {
@@ -162,6 +177,7 @@ export const createAbLoopController = (
 
   const restartAtEnd = () => {
     if (!state.enabled || !state.available || !host.isAutoplay()) return false;
+    stopTimer();
     if (!host.isSeeking()) host.seek(state.startMs);
     host.play();
     return true;

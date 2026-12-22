@@ -291,6 +291,15 @@ test('打点优先使用尚未确认的 seek 目标，否则取投影位置', ()
   host.checkpointMs = 1000;
   controller.configure(10000, 30000, true);
   assert.deepEqual(seeks, [10000]);
+
+  // 处于歌曲物理结尾时点击起点「设为当前」，自动钳制到 duration - 1 而不静默失效。
+  host.checkpointMs = null;
+  host.positionMs = 60000;
+  controller.configure(-1, -1, false);
+  controller.mark(false);
+  assert.equal(state.startMs, 59999);
+  controller.mark(true);
+  assert.equal(state.endMs, 60000);
 });
 
 test('定时器在 B 点 1 秒投影范围内调度并到点回到 A 点', () => {
@@ -314,6 +323,14 @@ test('定时器在 B 点 1 秒投影范围内调度并到点回到 A 点', () =>
   host.positionMs = 5001;
   fireNextTimer();
   assert.deepEqual(seeks, [1000, 1000]);
+
+  // 投影时钟触及外推上限（位置停滞）且距离 B 仅剩 1ms 时，重排按最小退避间隔防自激空转。
+  host.positionMs = 4999;
+  controller.schedule();
+  assert.equal(pendingTimers()[0].delay, 1);
+  assert.equal(fireNextTimer(), 1);
+  assert.equal(pendingTimers().length, 1);
+  assert.equal(pendingTimers()[0].delay, 50);
 
   // 倍速时按播放速率折算延迟。
   host.positionMs = 4000;
@@ -353,6 +370,7 @@ test('物理结尾由 restartAtEnd 接管，且会取消已挂的截止定时器
   assert.equal(pendingTimers().length, 1);
 
   assert.equal(controller.restartAtEnd(), true);
+  assert.equal(pendingTimers().length, 0, 'restartAtEnd 必须取消已挂的截止定时器');
   assert.deepEqual(seeks, [1000, 1000]);
   assert.deepEqual(plays, ['play']);
 
@@ -392,10 +410,7 @@ test('播放器接线：重置时机、过渡暂停、EOF 接管与能力刷新'
     player,
     /state\.isLiveStream = liveFromPayload\(\);\n\s*state\.isSeekable = seekableFromPayload\(\);/,
   );
-  assert.match(
-    player,
-    /if \(isCurrentSourceEvent\(\)\) state\.isSeekable = seekableFromPayload\(\);/,
-  );
+  assert.match(player, /if \(isCurrentSourceEvent\(\)\) applySourceCapabilities\(\);/);
   assert.match(player, /normalizeAbLoopSnapshot\(playback\.abLoop\)/);
   assert.match(player, /configureAbLoop,\n\s*markAbLoop,\n\s*resetAbLoop,/);
   assert.match(playback, /!state\.abLoop\.enabled &&\n\s*canPrepareGaplessForQueue/);

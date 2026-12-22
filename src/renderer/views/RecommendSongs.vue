@@ -96,7 +96,9 @@ const historyOptions = computed(() => {
   const options: Array<{ label: string; value: string; disabled?: boolean }> = [
     { label: '今天', value: '' },
   ];
+  const todayDate = recommendDate.value;
   for (const date of historyDates.value) {
+    if (todayDate && date === todayDate) continue;
     options.push({ label: date, value: date });
   }
   if (options.length === 1) {
@@ -232,12 +234,27 @@ const fetchTodayRecommend = async () => {
   try {
     const res = await getEverydayRecommend();
     if (requestId !== todayRequestId) return;
+    assertApiSuccess(res, '每日推荐加载失败，请稍后重试');
     todaySongs.value = extractList(res).map((item) => mapTopSong(item));
     const data = extractObject(res);
     const date = String(data?.creation_date ?? '');
-    recommendDate.value = /^\d{8}$/.test(date)
+    const resolvedDate = /^\d{8}$/.test(date)
       ? `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`
       : '';
+    recommendDate.value = resolvedDate;
+    // 若历史目录先于当天推荐返回，当天日期落定后需从历史目录中剔除重复项
+    if (resolvedDate && historyNames.has(resolvedDate)) {
+      historyNames.delete(resolvedDate);
+      historyDates.value = historyDates.value.filter((item) => item !== resolvedDate);
+      if (selectedHistoryDate.value === resolvedDate) {
+        ++historySongsRequestId;
+        historySongsState.value = 'idle';
+        historySongsError.value = '';
+        historySongs.value = [];
+        selectedHistoryDate.value = '';
+        showBatchDrawer.value = false;
+      }
+    }
     recommendSubtitle.value = typeof data?.sub_title === 'string' ? data.sub_title.trim() : '';
     todayState.value = 'ready';
   } catch (error) {
@@ -324,6 +341,7 @@ const selectDailyDate = (date: string) => {
   }
   // 作废旧的历史歌曲请求并立即清空列表，避免迟到响应写入或展示上一日期内容
   ++historySongsRequestId;
+  showBatchDrawer.value = false;
   historySongsState.value = 'idle';
   historySongsError.value = '';
   historySongs.value = [];
@@ -339,6 +357,7 @@ const selectDailyDate = (date: string) => {
 const resetDailyHistory = () => {
   ++historyDatesRequestId;
   ++historySongsRequestId;
+  showBatchDrawer.value = false;
   historyDatesState.value = 'idle';
   historySongsState.value = 'idle';
   historySongsError.value = '';
@@ -348,8 +367,9 @@ const resetDailyHistory = () => {
   historySongs.value = [];
 };
 
-// 展开下拉时按需拉取历史日期目录（仅在 idle / error 状态发起请求）
-const handleHistorySelectOpen = () => {
+// 仅在下拉展开时按需拉取历史日期目录（关闭时不触发重试），且仅在 idle / error 状态发起请求
+const handleHistorySelectOpen = (open = true) => {
+  if (!open) return;
   void loadDailyHistory();
 };
 
@@ -419,23 +439,17 @@ watchUserSession(
               @play="handlePlayAll"
               @batch="openBatchDrawer"
             />
-            <div
-              class="shrink-0"
-              @click="handleHistorySelectOpen"
-              @keydown.enter="handleHistorySelectOpen"
-              @keydown.space="handleHistorySelectOpen"
-            >
-              <Select
-                class="w-[140px] shrink-0"
-                :model-value="selectedHistoryDate"
-                :options="historyOptions"
-                :display-text="historySelectDisplayText"
-                placeholder="历史推荐"
-                aria-label="历史推荐"
-                content-align="end"
-                @update:model-value="(value) => selectDailyDate(String(value))"
-              />
-            </div>
+            <Select
+              class="w-[140px] shrink-0"
+              :model-value="selectedHistoryDate"
+              :options="historyOptions"
+              :display-text="historySelectDisplayText"
+              placeholder="历史推荐"
+              aria-label="历史推荐"
+              content-align="end"
+              @update:open="handleHistorySelectOpen"
+              @update:model-value="(value) => selectDailyDate(String(value))"
+            />
           </div>
         </template>
 
@@ -458,23 +472,18 @@ watchUserSession(
           >
             <Icon :icon="iconList" width="18" height="18" />
           </Button>
-          <div
-            class="shrink-0"
-            @click="handleHistorySelectOpen"
-            @keydown.enter="handleHistorySelectOpen"
-            @keydown.space="handleHistorySelectOpen"
-          >
-            <Select
-              class="w-[140px] shrink-0"
-              :model-value="selectedHistoryDate"
-              :options="historyOptions"
-              :display-text="historySelectDisplayText"
-              placeholder="历史推荐"
-              aria-label="历史推荐"
-              content-align="end"
-              @update:model-value="(value) => selectDailyDate(String(value))"
-            />
-          </div>
+          <Select
+            class="w-[120px] shrink-0"
+            size="compact"
+            :model-value="selectedHistoryDate"
+            :options="historyOptions"
+            :display-text="historySelectDisplayText"
+            placeholder="历史推荐"
+            aria-label="历史推荐"
+            content-align="end"
+            @update:open="handleHistorySelectOpen"
+            @update:model-value="(value) => selectDailyDate(String(value))"
+          />
         </template>
       </SliverHeader>
 

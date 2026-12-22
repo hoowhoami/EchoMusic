@@ -36,6 +36,18 @@ export interface KtvBgVideoResource {
 /** 音频区间与视频区间的长度容差（毫秒），超出视为脏数据 */
 const ALIGNMENT_LENGTH_TOLERANCE_MS = 1000;
 
+/** 严格解析有限数字，拒绝 null、空字符串、布尔值等会被 Number() 隐式转为 0 的脏值 */
+const parseStrictFiniteNumber = (value: unknown): number => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return Number.NaN;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+};
+
 /**
  * 从 step_info 解析音频与 HMV 的区间映射。
  * 四个时间字段必须齐全闭合，且两段区间等长，否则视为没有对齐信息。
@@ -44,10 +56,10 @@ const parseAlignment = (stepInfo: unknown, isBackupVideo: boolean): KtvVideoAlig
   // 兜底背景视频是循环画面，与歌曲没有时间对应关系
   if (isBackupVideo) return null;
   const step = record(stepInfo);
-  const audioStartMs = Number(step.audio_start_time);
-  const audioEndMs = Number(step.audio_end_time);
-  const videoStartMs = Number(step.hmv_start_time);
-  const videoEndMs = Number(step.hmv_end_time);
+  const audioStartMs = parseStrictFiniteNumber(step.audio_start_time);
+  const audioEndMs = parseStrictFiniteNumber(step.audio_end_time);
+  const videoStartMs = parseStrictFiniteNumber(step.hmv_start_time);
+  const videoEndMs = parseStrictFiniteNumber(step.hmv_end_time);
   if (![audioStartMs, audioEndMs, videoStartMs, videoEndMs].every(Number.isFinite)) return null;
   if (audioStartMs < 0 || videoStartMs < 0) return null;
   if (audioEndMs <= audioStartMs || videoEndMs <= videoStartMs) return null;

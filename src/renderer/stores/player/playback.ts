@@ -2359,10 +2359,14 @@ export const createPlaybackManager = (
     state.currentTime = targetTime;
     state.currentTimeUpdatedAt = state.seekTimestamp;
 
-    // 当 seek 目标接近结尾时（距结尾 < 2 秒），不忽略 EOF 事件，
-    // 否则播放完毕后不会自动切下一首
+    // 当 seek 目标接近结尾时（按当前倍速折算后距结尾 < 2 秒），不忽略 EOF 事件，
+    // 否则高倍速下或常规临近结尾播放完毕后不会触发 AB 循环重播或自动切下一首
     const remaining = effectiveDuration - targetTime;
-    const nearEnd = effectiveDuration > 0 && remaining < GAPLESS_SEEK_REGISTRATION_WINDOW_SECS;
+    const playbackRate =
+      Number.isFinite(state.playbackRate) && state.playbackRate > 0 ? state.playbackRate : 1;
+    const remainingWallSecs = remaining / playbackRate;
+    const nearEnd =
+      effectiveDuration > 0 && remainingWallSecs < GAPLESS_SEEK_REGISTRATION_WINDOW_SECS;
     state.recentSeekIgnoreEnd = !nearEnd;
     if (!nearEnd) {
       window.setTimeout(() => {

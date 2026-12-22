@@ -107,15 +107,21 @@ const syncVideo = () => {
   const rate = Number(playerStore.playbackRate) || 1;
   const safeRate = Math.min(4, Math.max(0.25, rate));
   if (video.playbackRate !== safeRate) video.playbackRate = safeRate;
+  const alignment = videoResource.value?.alignment ?? null;
+  const safePositionMs = Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
+  // 负偏移表示音频片头长于 MV：在歌曲走到 MV 起点前停留在首帧，避免播放越过 0.6s 后反复回跳
+  const waitingForVideoStart =
+    alignment !== null &&
+    Number.isFinite(alignment.offsetMs) &&
+    safePositionMs + alignment.offsetMs < 0;
   const duration = Number(video.duration);
   if (Number.isFinite(duration) && duration > 0) {
     // 正式 MV 按 step_info 偏移对齐歌曲进度；兜底视频或缺失对齐信息时按视频时长循环
-    const target = resolveKtvVideoTargetSec(
-      positionMs,
-      duration,
-      videoResource.value?.alignment ?? null,
-    );
-    if (Math.abs(video.currentTime - target) > 0.6) {
+    const target = resolveKtvVideoTargetSec(safePositionMs, duration, alignment);
+    if (
+      Math.abs(video.currentTime - target) > 0.6 ||
+      (waitingForVideoStart && video.currentTime > 0)
+    ) {
       try {
         video.currentTime = target;
       } catch {
@@ -123,7 +129,7 @@ const syncVideo = () => {
       }
     }
   }
-  if (shouldPlay()) {
+  if (!waitingForVideoStart && shouldPlay()) {
     if (video.paused) void video.play().catch(() => {});
   } else if (!video.paused) {
     video.pause();

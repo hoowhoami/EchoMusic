@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { resolveAbLoopOverlayGeometry, type AbLoopSnapshot } from '../../../shared/abLoop';
 
 const props = withDefaults(
@@ -19,10 +19,9 @@ const props = withDefaults(
 
 const rootRef = ref<HTMLElement | null>(null);
 const width = ref(0);
-let observer: ResizeObserver | null = null;
 
-const measure = () => {
-  width.value = rootRef.value?.clientWidth ?? 0;
+const measure = (el: HTMLElement | null = rootRef.value) => {
+  width.value = el?.clientWidth ?? 0;
 };
 
 const active = computed(() => {
@@ -56,17 +55,20 @@ const endStyle = computed(() => ({
   left: `${geometry.value.end.x}px`,
 }));
 
-onMounted(() => {
-  measure();
-  if (typeof ResizeObserver === 'undefined' || !rootRef.value) return;
-  observer = new ResizeObserver(measure);
-  observer.observe(rootRef.value);
-});
-
-onBeforeUnmount(() => {
-  observer?.disconnect();
-  observer = null;
-});
+// 根节点受 v-if="active" 控制，初始挂载常为 null；通过监听 rootRef 在出现/重建时重新测量并绑定观测器。
+watch(
+  rootRef,
+  (el, _prev, onCleanup) => {
+    measure(el);
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => measure(el));
+    observer.observe(el);
+    onCleanup(() => {
+      observer.disconnect();
+    });
+  },
+  { flush: 'post', immediate: true },
+);
 </script>
 
 <template>

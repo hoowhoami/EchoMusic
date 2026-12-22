@@ -1,3 +1,4 @@
+// 仅使用 import type，保持本模块在 Node --experimental-strip-types 直接 ESM 导入时零运行时相对依赖。
 import type { LyricLinePayload } from './lyrics';
 import type { LyricTextConversionMode } from './opencc';
 import type { AbLoopSnapshot } from './abLoop';

@@ -500,6 +500,26 @@ test('兜底视频或无效 step_info 不产生对齐信息', () => {
     '64656859',
   );
   assert.equal(mismatched?.alignment, null);
+  // null 或空字符串不能隐式转为 0ms
+  for (const dirty of [null, '', '   ', false]) {
+    const dirtyStep = mapKtvBgVideo(
+      {
+        data: [
+          makeEntry({
+            ...base,
+            stepInfo: {
+              audio_start_time: dirty,
+              audio_end_time: 10000,
+              hmv_start_time: 0,
+              hmv_end_time: 10000,
+            },
+          }),
+        ],
+      },
+      '64656859',
+    );
+    assert.equal(dirtyStep?.alignment, null);
+  }
 });
 
 test('resolveKtvVideoTargetSec 按偏移平移，负偏移钳到 0，无对齐时循环', () => {
@@ -537,4 +557,27 @@ test('正式 MV 按区间偏移对齐视频进度', async (t) => {
   await flush();
   const video = await readyVideo(tree);
   assert.equal(video.currentTime, 5, '歌曲 3 秒加上偏移 2 秒应对齐到视频第 5 秒');
+});
+
+test('正式 MV 负偏移片头区间暂停在首帧，到达 MV 起点后自动起播', async (t) => {
+  const { tree } = setup(t, async () => ({
+    urls: ['https://example.com/a.mp4'],
+    alignment: {
+      offsetMs: -5000,
+      audioStartMs: 6000,
+      audioEndMs: 16000,
+      videoStartMs: 1000,
+      videoEndMs: 11000,
+    },
+  }));
+  await flush();
+  const video = await readyVideo(tree);
+  // 初始歌曲在 3 秒，加偏移 -5 秒 < 0，应停留在 0 秒且暂停，不反复起播回跳
+  assert.equal(video.currentTime, 0);
+  assert.equal(video.paused, true);
+  // 推进到 6 秒后进入 MV 有效区间（目标 1 秒），自动起播并精准对齐
+  fixture.player.playbackClock = { positionMs: 6000, isAdvancing: true };
+  await flush();
+  assert.equal(video.currentTime, 1);
+  assert.equal(video.paused, false);
 });

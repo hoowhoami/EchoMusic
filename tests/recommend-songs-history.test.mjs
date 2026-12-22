@@ -387,18 +387,82 @@ test('历史推荐：空目录显示「暂无历史推荐」禁用项；status �
   });
   await flush();
 
-  p.api.handleHistorySelectOpen();
+  p.api.handleHistorySelectOpen(true);
   p.historyCalls[0].resolve({ status: 0, error_code: 123 });
   await flush();
   assert.equal(p.api.historyDatesState.value, 'error');
   assert.equal(p.warnings.length, 1);
 
-  p.api.handleHistorySelectOpen();
+  // 错误态下关闭下拉菜单（open=false）不会误触发重试与重复提示
+  p.api.handleHistorySelectOpen(false);
+  assert.equal(p.historyCalls.length, 1);
+  assert.equal(p.warnings.length, 1);
+
+  p.api.handleHistorySelectOpen(true);
   p.historyCalls[1].resolve({ status: 1, data: { lists: [] } });
   await flush();
   assert.equal(p.api.historyOptions.value.length, 2);
   assert.equal(p.api.historyOptions.value[1].label, '暂无历史推荐');
   assert.equal(p.api.historyOptions.value[1].disabled, true);
+});
+
+test('历史推荐：先于当天推荐返回时在当天日期落定后动态去重；当天业务错误进入错误态；切日期和切号收口批量抽屉', async (t) => {
+  const p = createPage();
+  t.after(() => p.stop());
+  p.mount();
+
+  // 当天推荐尚未返回时先展开历史目录
+  p.api.handleHistorySelectOpen(true);
+  p.historyCalls[0].resolve({
+    status: 1,
+    data: {
+      lists: [
+        { date: '20261222', history_name: 'today_key' },
+        { date: '20261221', history_name: 'yesterday_key' },
+      ],
+    },
+  });
+  await flush();
+  assert.deepEqual(p.api.historyDates.value, ['2026-12-22', '2026-12-21']);
+
+  // 当天推荐业务错误（status !== 1）进入错误态而非静默展示 0 首
+  p.dailyCalls[0].resolve({ status: 0, error_msg: '请先登录' });
+  await flush();
+  assert.equal(p.api.todayState.value, 'error');
+  assert.equal(p.api.currentErrorMessage.value, '请先登录');
+
+  // 重试当天推荐成功后，已加载的历史目录自动剔除重复的当天日期
+  p.api.retryCurrentSongs();
+  p.dailyCalls[1].resolve({
+    status: 1,
+    data: {
+      creation_date: '20261222',
+      song_list: [songItem(1, '今日歌曲')],
+    },
+  });
+  await flush();
+  assert.equal(p.api.todayState.value, 'ready');
+  assert.deepEqual(p.api.historyDates.value, ['2026-12-21']);
+  assert.deepEqual(
+    p.api.historyOptions.value.map((option) => option.value),
+    ['', '2026-12-21'],
+  );
+
+  // 打开批量操作抽屉后切换日期或切换账号会自动关闭抽屉
+  p.api.openBatchDrawer();
+  assert.equal(p.api.showBatchDrawer.value, true);
+  p.api.selectDailyDate('2026-12-21');
+  assert.equal(p.api.showBatchDrawer.value, false);
+
+  p.historyCalls[1].resolve({
+    status: 1,
+    data: { lists: [{ song_list: [songItem(2, '历史歌曲')] }] },
+  });
+  await flush();
+  p.api.openBatchDrawer();
+  assert.equal(p.api.showBatchDrawer.value, true);
+  p.sessionCallback();
+  assert.equal(p.api.showBatchDrawer.value, false);
 });
 
 test('Select：displayText 覆盖触发器显示但保留 modelValue 对应选项选中态', async () => {

@@ -1981,8 +1981,7 @@ export const usePlayerStore = defineStore(
             )
           ) {
             // gapless commit 不经过 bindNativeTrackLoad，能力上报在此补消费
-            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
-            if (isCurrentSourceEvent()) state.isSeekable = seekableFromPayload();
+            if (isCurrentSourceEvent()) applySourceCapabilities();
             return;
           }
           if (

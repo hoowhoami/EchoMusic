@@ -56,6 +56,7 @@ const props = withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: SelectValueType | SelectValueType[]): void;
+  (e: 'update:open', open: boolean): void;
 }>();
 
 const open = ref(false);
@@ -229,6 +230,7 @@ const removeTag = (value: SelectValueType, e: Event) => {
 };
 
 watch(open, (val) => {
+  emit('update:open', val);
   searchTerm.value = '';
   if (val) {
     setListScrollTop(0);

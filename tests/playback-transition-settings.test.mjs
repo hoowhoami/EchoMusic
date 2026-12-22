@@ -1268,6 +1268,17 @@ test('a rapid seek to EOF does not inherit the previous seek end-suppression fla
   assert.equal(e.state.recentSeekIgnoreEnd, false);
 });
 
+test('high playback rate scales remaining wall time so near-EOF seeks do not suppress ended', async () => {
+  const e = setup({ timers: manualTimers() });
+  e.state.playbackRate = 4;
+  // 总时长 100s，seek 到 97.9s 仅剩 2.1s 曲目时长；4x 倍速下墙钟仅剩 0.525s，不可吞掉 EOF
+  await e.manager.seek(97.9);
+  assert.equal(e.state.recentSeekIgnoreEnd, false);
+  // 4x 倍速下距结尾 10s（墙钟 2.5s >= 2s）仍保留防抖窗口
+  await e.manager.seek(90);
+  assert.equal(e.state.recentSeekIgnoreEnd, true);
+});
+
 test('seek rejection ends the UI lifecycle without launching background preparation', async () => {
   const e = setup({ timers: manualTimers(), seek: () => Promise.reject(new Error('seek failed')) });
   await assert.rejects(e.manager.seek(80), /seek failed/);

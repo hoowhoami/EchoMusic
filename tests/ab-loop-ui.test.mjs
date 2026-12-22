@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import { parse, compileScript } from 'vue/compiler-sfc';
-import { createSSRApp, defineComponent, h, reactive } from 'vue';
+import { createRenderer, createSSRApp, defineComponent, h, markRaw, nextTick, reactive } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 
 const require = createRequire(import.meta.url);
@@ -108,6 +108,116 @@ test('进度条 AB 循环装饰按可用性、开关与预览态展示', async (
   assert.match(startOnly, /progress-ab-start/);
   assert.doesNotMatch(startOnly, /progress-ab-end/);
   assert.doesNotMatch(startOnly, /progress-ab-span/);
+});
+
+test('进度条 AB 循环装饰在客户端从非激活切换为激活后正确测量宽度并响应尺寸变化', async (t) => {
+  const oldResizeObserver = globalThis.ResizeObserver;
+  const observers = [];
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = [];
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(el) {
+      this.observed.push(el);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger() {
+      this.callback();
+    }
+  };
+  t.after(() => {
+    globalThis.ResizeObserver = oldResizeObserver;
+  });
+
+  const makeNode = (type, text = '') =>
+    markRaw({
+      type,
+      text,
+      children: [],
+      props: {},
+      style: {},
+      parent: null,
+      clientWidth: 400,
+    });
+  const clientRenderer = createRenderer({
+    createElement: makeNode,
+    createText: (text) => makeNode('#text', text),
+    createComment: (text) => makeNode('#comment', text),
+    setText: (el, text) => {
+      el.text = text;
+    },
+    setElementText: (el, text) => {
+      el.text = text;
+      el.children = [];
+    },
+    parentNode: (el) => el.parent,
+    nextSibling: (el) => el.parent?.children[el.parent.children.indexOf(el) + 1] ?? null,
+    patchProp: (el, key, _prev, value) => {
+      el.props[key] = value;
+      if (key === 'style') el.style = value || {};
+    },
+    insert(el, parent, anchor = null) {
+      if (el.parent) el.parent.children.splice(el.parent.children.indexOf(el), 1);
+      el.parent = parent;
+      const at = anchor ? parent.children.indexOf(anchor) : -1;
+      parent.children.splice(at < 0 ? parent.children.length : at, 0, el);
+    },
+    remove(el) {
+      if (el.parent) el.parent.children.splice(el.parent.children.indexOf(el), 1);
+      el.parent = null;
+    },
+  });
+  const flatten = (node) => [node, ...node.children.flatMap(flatten)];
+  const findByClass = (tree, className) =>
+    flatten(tree).find((item) => item.props.class === className);
+
+  const state = reactive({
+    loop: { available: true, enabled: false, startMs: -1, endMs: -1 },
+    duration: 60,
+    preview: false,
+  });
+  const tree = makeNode('root');
+  const app = clientRenderer.createApp({
+    render: () =>
+      h(Overlay, { loop: state.loop, duration: state.duration, preview: state.preview }),
+  });
+  app.mount(tree);
+  t.after(() => app.unmount());
+  await nextTick();
+
+  // 初始挂载时 active 为 false，不渲染也不绑定观测器
+  assert.equal(findByClass(tree, 'progress-ab-loop'), undefined);
+  assert.equal(observers.length, 0);
+
+  // 后续激活后，立即按真实 clientWidth(400) 计算几何并绑定 ResizeObserver
+  state.loop = { available: true, enabled: true, startMs: 15000, endMs: 45000 };
+  await nextTick();
+  await nextTick();
+  const rootEl = findByClass(tree, 'progress-ab-loop');
+  assert.ok(rootEl);
+  assert.equal(observers.length, 1);
+  assert.equal(observers[0].observed[0], rootEl);
+  assert.equal(findByClass(tree, 'progress-ab-span')?.style.left, '100px');
+  assert.equal(findByClass(tree, 'progress-ab-span')?.style.width, '200px');
+  assert.equal(findByClass(tree, 'progress-ab-start')?.style.left, '99px');
+  assert.equal(findByClass(tree, 'progress-ab-end')?.style.left, '299px');
+
+  // 容器缩放后 ResizeObserver 回调同步更新几何
+  rootEl.clientWidth = 200;
+  observers[0].trigger();
+  await nextTick();
+  assert.equal(findByClass(tree, 'progress-ab-span')?.style.left, '50px');
+  assert.equal(findByClass(tree, 'progress-ab-span')?.style.width, '100px');
+
+  // 关闭循环移除节点时断开观测器，避免泄漏
+  state.loop = { available: true, enabled: false, startMs: 15000, endMs: 45000 };
+  await nextTick();
+  assert.equal(observers[0].disconnected, true);
 });
 
 test('AB 循环弹窗按 Next 文案展示状态、打点与操作按钮', async () => {
