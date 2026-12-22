@@ -55,6 +55,7 @@ import { applyLogSettings, getLogSettings } from '../logger';
 import { getPlaybackQueueStorage } from '../storage/playbackQueues';
 import { setMainAppSetting } from '../storage/settings';
 import { getNetworkSettingsState, updateNetworkSettings } from '../networkSettings';
+import { getCurrentNetworkIdentity } from '../networkIdentity';
 import {
   COMMUNITY_AUDIO_SESSION_PARTITION,
   attachProxyLoginHandler,
@@ -1387,6 +1388,7 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
     },
   );
 
+  ipcRegistry.registerHandler('network:get-identity', () => getCurrentNetworkIdentity());
   ipcRegistry.registerHandler('network:get-settings', () => getNetworkSettingsState());
 
   ipcRegistry.registerHandler(

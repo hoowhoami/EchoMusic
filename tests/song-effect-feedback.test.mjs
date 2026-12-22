@@ -272,6 +272,39 @@ test('seamless switch binds the new native sequence so progress ticks are accept
   assert.equal(state.currentAudioUrl, 'new');
   assert.equal(state.currentTime, 20);
 });
+test('音质换源同步域名亲和性上下文，失败保留旧上下文，云盘清空', async () => {
+  const oldContext = { networkKey: 'old-wifi', urls: ['old'] };
+  const context = { networkKey: 'wifi-a', urls: ['new', 'backup'] };
+  for (const sourceKind of ['catalog', 'cloud']) {
+    const { state, refresh } = refreshHarness(
+      async () => 11,
+      async () => ({
+        url: 'new',
+        effect: 'vocal',
+        sourceKind,
+        domainAffinity: context,
+      }),
+    );
+    state.currentDomainAffinity = oldContext;
+    await refresh({ seamless: true });
+    assert.deepEqual(state.currentDomainAffinity, sourceKind === 'catalog' ? context : null);
+  }
+  const { state, refresh } = refreshHarness(
+    async () => {
+      throw new Error('加载失败');
+    },
+    async () => ({
+      url: 'new',
+      effect: 'vocal',
+      sourceKind: 'catalog',
+      domainAffinity: context,
+    }),
+  );
+  state.currentDomainAffinity = oldContext;
+  await refresh({ seamless: true });
+  assert.deepEqual(state.currentDomainAffinity, oldContext);
+});
+
 test('superseded failed switch does not retry backup sources or overwrite the new track', async () => {
   let rejectSwitch;
   let calls = 0;

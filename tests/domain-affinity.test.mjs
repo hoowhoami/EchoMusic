@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { transformSync } from 'esbuild';
+import {
+  createDomainAffinitySuccessRecorder,
+  parseDomainAffinityUrl,
+  rankDomainAffinityUrls,
+} from '../src/shared/domainAffinity.ts';
+
+const urls = [
+  'https://first.cdn.test/song.mp3?key=ABC',
+  'https://second.cdn.test/song.mp3?key=ABC',
+  'https://third.cdn.test/song.mp3?key=ABC',
+];
+
+test('总分严格超过100才启用，高分优先，同分保留API顺序', () => {
+  for (const score of [0, 99, 100]) {
+    assert.deepEqual(rankDomainAffinityUrls(urls, { 'second.cdn.test': score }), urls);
+  }
+  assert.deepEqual(rankDomainAffinityUrls(urls, { 'second.cdn.test': 101 }), [
+    urls[1],
+    urls[0],
+    urls[2],
+  ]);
+  assert.deepEqual(
+    rankDomainAffinityUrls(urls, {
+      'first.cdn.test': 51,
+      'second.cdn.test': 52,
+      'third.cdn.test': 51,
+    }),
+    [urls[1], urls[0], urls[2]],
+  );
+  assert.deepEqual(rankDomainAffinityUrls(urls, { 'unused.cdn.test': 101 }), urls);
+});
+
+test('域名之后完整后缀必须完全一致，不同路径参数签名不改序', () => {
+  const scores = { 'second.cdn.test': 101 };
+  for (const suffix of [
+    '/other.mp3?key=ABC',
+    '/song.flac?key=ABC',
+    '/song.mp3?key=abc',
+    '/song.mp3?key=ABC&x=1',
+    '/song.mp3?key=ABC#part',
+  ]) {
+    const candidates = [urls[0], `https://second.cdn.test${suffix}`];
+    assert.deepEqual(rankDomainAffinityUrls(candidates, scores), candidates);
+  }
+  assert.deepEqual(rankDomainAffinityUrls(['invalid', urls[1]], scores), ['invalid', urls[1]]);
+  assert.deepEqual(rankDomainAffinityUrls(urls, { 'second.cdn.test': NaN }), urls);
+  assert.equal(parseDomainAffinityUrl('file:///song.mp3'), null);
+  assert.equal(parseDomainAffinityUrl('https://127.0.0.1/song.mp3'), null);
+  assert.deepEqual(parseDomainAffinityUrl('https://SECOND.cdn.test/song.mp3?x=%2f'), {
+    domain: 'second.cdn.test',
+    suffix: '/song.mp3?x=%2f',
+  });
+});
+
+test('每次起播成功加一分，重复进度暂停恢复不重复，备用源仅为实际成功域名加分', async () => {
+  const scores = {};
+  const record = createDomainAffinitySuccessRecorder(
+    async () => 'wifi-a',
+    (network, domain) => {
+      scores[network] ??= {};
+      scores[network][domain] = (scores[network][domain] ?? 0) + 1;
+    },
+  );
+  const context = { networkKey: 'wifi-a', urls };
+  await record(context, urls[1], '1', () => true);
+  await record(context, urls[1], '1', () => true);
+  await record(context, urls[1], '2', () => true);
+  assert.deepEqual(scores, { 'wifi-a': { 'second.cdn.test': 2 } });
+  const restored = createDomainAffinitySuccessRecorder(
+    async () => 'wifi-a',
+    (network, domain) => {
+      scores[network][domain] += 1;
+    },
+  );
+  await restored(structuredClone(context), urls[1], '2', () => true);
+  assert.equal(scores['wifi-a']['second.cdn.test'], 2, '主窗口刷新不重复计分');
+});
+
+test('不同Wi-Fi分开记分，切网期间的旧源与关闭开关、云盘和插件地址均不记分', async () => {
+  let network = 'wifi-b';
+  let enabled = true;
+  const scores = {};
+  const record = createDomainAffinitySuccessRecorder(
+    async () => network,
+    (key, domain) => {
+      scores[key] ??= {};
+      scores[key][domain] = (scores[key][domain] ?? 0) + 1;
+    },
+  );
+  await record({ networkKey: 'wifi-a', urls }, urls[0], '1', () => true);
+  await record(null, urls[0], '2', () => true);
+  await record({ networkKey: network, urls }, 'https://plugin.cdn.test/other.mp3', '3', () => true);
+  await record({ networkKey: network, urls }, urls[0], '4', () => false);
+  assert.deepEqual(scores, {});
+  await record({ networkKey: network, urls }, urls[0], '5', () => true);
+  network = 'wifi-a';
+  await record({ networkKey: network, urls }, urls[0], '6', () => true);
+  assert.deepEqual(scores, {
+    'wifi-b': { 'first.cdn.test': 1 },
+    'wifi-a': { 'first.cdn.test': 1 },
+  });
+  const pending = record({ networkKey: network, urls }, urls[0], '7', () => enabled);
+  enabled = false;
+  await pending;
+  assert.equal(scores['wifi-a']['first.cdn.test'], 1);
+});
+
+const compile = (path, mocks = {}, window = {}) => {
+  const module = { exports: {} };
+  const code = transformSync(readFileSync(new URL(path, import.meta.url), 'utf8'), {
+    loader: 'ts',
+    format: 'cjs',
+  }).code;
+  new Function('require', 'module', 'exports', 'window', code)(
+    (name) => {
+      assert.ok(name in mocks, name);
+      return mocks[name];
+    },
+    module,
+    module.exports,
+    window,
+  );
+  return module.exports;
+};
+
+test('计分store持久化，排序同步更新主备源和MKV音轨且关闭不识别网络', async () => {
+  let enabled = true;
+  let networkKey = 'wifi-a';
+  let requests = 0;
+  let hydration = 0;
+  let options;
+  const shared = await import('../src/shared/domainAffinity.ts');
+  compile(
+    '../src/renderer/stores/domainAffinity.ts',
+    {
+      pinia: {
+        defineStore: (_id, value) => {
+          options = value;
+          return () => ({});
+        },
+      },
+      './setting': { useSettingStore: () => ({ domainAffinityEnabled: enabled }) },
+      './sqlitePersist': {
+        waitForSqlitePersistHydration: async () => {
+          hydration += 1;
+        },
+      },
+      '../../shared/domainAffinity': shared,
+    },
+    {
+      electron: {
+        network: {
+          getIdentity: async () => {
+            requests += 1;
+            return networkKey;
+          },
+        },
+      },
+    },
+  );
+  assert.equal(options.persist, true);
+  const store = { ...options.state(), ...options.actions };
+  for (let i = 0; i < 101; i++) store.addSuccess('wifi-a', 'second.cdn.test');
+  const source = {
+    url: urls[0],
+    urls,
+    source: { url: urls[0], audioTrackId: 2 },
+    sources: urls.map((url) => ({ url, audioTrackId: 2 })),
+    quality: '128',
+    effect: 'vocal',
+    loudness: null,
+  };
+  const ranked = await store.rankSource(source);
+  assert.equal(ranked.url, urls[1]);
+  assert.equal(ranked.source.url, urls[1]);
+  assert.equal(ranked.source.audioTrackId, 2);
+  assert.equal(ranked.audioTrackId, 2);
+  assert.deepEqual(
+    ranked.sources.map((item) => item.url),
+    ranked.urls,
+  );
+  assert.equal(ranked.domainAffinity.networkKey, 'wifi-a');
+  assert.deepEqual(source.urls, urls);
+  enabled = false;
+  assert.equal(await store.rankSource(source), source);
+  assert.equal(requests, 1);
+  assert.equal(hydration, 1);
+  enabled = true;
+  networkKey = 'wifi-b';
+  const anotherWifi = await store.rankSource(source);
+  assert.equal(anotherWifi.url, urls[0], '新Wi-Fi不能沿用旧Wi-Fi的高分域名');
+  assert.equal(anotherWifi.domainAffinity.networkKey, 'wifi-b');
+  networkKey = null;
+  assert.equal(
+    await store.rankSource(source),
+    source,
+    '无法识别网络时保持API顺序且不绑定计分上下文',
+  );
+});
+
+test('执行真实播放进度回调：加载暂停失败seek和云盘不加分，实际播放只加一次', async () => {
+  const source = readFileSync(new URL('../src/renderer/stores/player.ts', import.meta.url), 'utf8');
+  const block = source.slice(
+    source.indexOf('timeUpdate: (currentTime, payload)'),
+    source.indexOf('durationChange:'),
+  );
+  const state = {
+    currentTime: 0,
+    nativeTrackSeq: 1,
+    awaitingTrackLoad: true,
+    nativeSeekActive: false,
+    seekTargetTime: null,
+    currentResolvedSourceKind: 'catalog',
+    currentDomainAffinity: { networkKey: 'wifi-a', urls },
+    currentAudioUrl: urls[0],
+    nativePlaybackEventRevision: 0,
+  };
+  let failed = false;
+  let playing = true;
+  const scores = [];
+  const mocks = {
+    state,
+    getPlaybackHasFailed: () => failed,
+    getPlaybackIsPlaying: () => playing,
+    isCurrentNativePlaybackContext: (payload) => payload?.trackSeq === state.nativeTrackSeq,
+    matchesPendingSeekTarget: () => true,
+    recordDomainAffinitySuccess: createDomainAffinitySuccessRecorder(
+      async () => 'wifi-a',
+      (network, domain) => scores.push([network, domain]),
+    ),
+    settingStore: { domainAffinityEnabled: true },
+    listeningTimeManager: { tick() {} },
+    localListenHistory: { tick() {} },
+    playbackManager: { prepareGaplessNext() {} },
+    emitPlayerEvent() {},
+    engine: { updateMediaPlaybackState() {} },
+    buildMediaState: () => ({}),
+  };
+  const code = transformSync(
+    `
+    let lastEventTimeUpdate = 0, lastMediaSessionSync = 0;
+    const EVENT_TIMEUPDATE_MS = 1000, MEDIA_SESSION_SYNC_MS = 2000;
+    return { ${block} };
+  `,
+    { loader: 'ts' },
+  ).code;
+  const events = new Function(...Object.keys(mocks), code)(...Object.values(mocks));
+  const tick = async (time, payload = { trackSeq: 1 }) => {
+    events.timeUpdate(time, payload);
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  await tick(1);
+  state.awaitingTrackLoad = false;
+  playing = false;
+  await tick(2);
+  playing = true;
+  failed = true;
+  await tick(3);
+  failed = false;
+  state.nativeSeekActive = true;
+  await tick(4);
+  state.nativeSeekActive = false;
+  state.currentResolvedSourceKind = 'cloud';
+  await tick(5);
+  state.currentResolvedSourceKind = 'catalog';
+  await tick(6, {});
+  await tick(7, { trackSeq: 2 });
+  assert.deepEqual(scores, []);
+  await tick(8);
+  await tick(9);
+  assert.deepEqual(scores, [['wifi-a', 'first.cdn.test']]);
+});
+
+test('播放确认点仅接受实际原生时间推进，云盘插件MV无计分入口', () => {
+  const source = readFileSync(new URL('../src/renderer/stores/player.ts', import.meta.url), 'utf8');
+  const block = source.slice(
+    source.indexOf('timeUpdate: (currentTime, payload)'),
+    source.indexOf('durationChange:'),
+  );
+  assert.match(block, /contextualTrackSeq > 0/);
+  assert.match(block, /currentTime > previousTime \+ 0\.001/);
+  assert.match(block, /getPlaybackIsPlaying\(state\)/);
+  assert.match(block, /state\.currentResolvedSourceKind === 'catalog'/);
+  assert.match(block, /recordDomainAffinitySuccess\(/);
+  const resolver = readFileSync(
+    new URL('../src/renderer/stores/player/resolver.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(resolver, /stage === 'catalog'\s*&&\s*candidate\.sourceKind === 'catalog'/);
+  assert.match(resolver, /track\.source !== 'cloud'\s*&&\s*rankCatalogSource/);
+});

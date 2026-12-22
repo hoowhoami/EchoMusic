@@ -3,6 +3,7 @@ import { computed, onScopeDispose, reactive, toRefs, watch } from 'vue';
 import { DISCOVER_QUEUE_ID, PERSONAL_FM_QUEUE_ID, usePlaylistStore } from './playlist';
 import { useLyricStore } from './lyric';
 import { useSettingStore } from './setting';
+import { createPlayerDomainAffinityRecorder, useDomainAffinityStore } from './domainAffinity';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
 import logger from '@/utils/logger';
@@ -123,11 +124,14 @@ export const usePlayerStore = defineStore(
       resolveInitialization = resolve;
     });
 
+    const domainAffinityStore = useDomainAffinityStore();
+    const recordDomainAffinitySuccess = createPlayerDomainAffinityRecorder();
     const resolver = createResolver(
       state,
       playlistStore,
       settingStore,
       useSongQualityAccessStore(),
+      (source) => domainAffinityStore.rankSource(source),
     );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
@@ -621,6 +625,8 @@ export const usePlayerStore = defineStore(
 
         state.currentResolvedAudioLoudness = resolved.loudness;
         state.currentResolvedSourceKind = resolved.sourceKind ?? 'catalog';
+        state.currentDomainAffinity =
+          resolved.sourceKind === 'catalog' ? (resolved.domainAffinity ?? null) : null;
         track.audioUrl = playbackSource.url;
         if (!state.duration && !engine.duration && savedDuration) state.duration = savedDuration;
         engine.applyTrackLoudness(resolved.loudness);
@@ -1372,6 +1378,7 @@ export const usePlayerStore = defineStore(
       state.currentResolvedAudioEffect = 'none';
       state.currentResolvedAudioLoudness = null;
       state.currentResolvedSourceKind = 'catalog';
+      state.currentDomainAffinity = null;
       state.stemMixStream = null;
       state.currentAudioQualityOverride = null;
       state.currentCatalogSourceOverrideTrackId = null;
@@ -1658,6 +1665,20 @@ export const usePlayerStore = defineStore(
           ) {
             state.nativePlaybackEventRevision += 1;
             state.nativePlaybackProgressRevision = state.nativePlaybackEventRevision;
+            // 原生时间推进证明实际出声，seek 的合成进度、加载成功和暂停恢复均不计分。
+            if (
+              getPlaybackIsPlaying(state) &&
+              !state.nativeSeekActive &&
+              state.seekTargetTime === null &&
+              state.currentResolvedSourceKind === 'catalog'
+            ) {
+              void recordDomainAffinitySuccess(
+                state.currentDomainAffinity,
+                state.currentAudioUrl,
+                String(contextualTrackSeq),
+                () => settingStore.domainAffinityEnabled,
+              );
+            }
           }
           state.currentTime = currentTime;
           state.currentTimeUpdatedAt = payload?.sampledAt ?? now;

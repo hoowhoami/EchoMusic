@@ -121,6 +121,22 @@ for (const queueId of ['queue:home-discover', 'queue:personal-fm', 'queue:playli
   });
 }
 
+test('主窗口刷新恢复域名亲和性上下文，旧桥接快照缺失字段时清空', () => {
+  const { state, session, transport } = fixture();
+  state.currentDomainAffinity = {
+    networkKey: 'wifi-a',
+    urls: [state.currentAudioUrl],
+    successfulPlaybackKeys: ['13'],
+  };
+  const captured = renderer.capturePlayerSession(state, null);
+  const fresh = defaults.createPlayerState();
+  assert.equal(renderer.restorePlayerSession(fresh, { session: captured, transport }), true);
+  assert.deepEqual(fresh.currentDomainAffinity, state.currentDomainAffinity);
+  delete session.player.currentDomainAffinity;
+  assert.equal(renderer.restorePlayerSession(fresh, { session, transport }), true);
+  assert.equal(fresh.currentDomainAffinity, null);
+});
+
 test('cold startup, stopped playback and replacement engines do not restore transient sessions', () => {
   const { session, transport, cache, owner } = fixture();
   assert.equal(cache.get(owner, transport), null);
@@ -325,6 +341,10 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
       },
       './lyric': { useLyricStore: () => lyric },
       './setting': { useSettingStore: () => settings },
+      './domainAffinity': {
+        useDomainAffinityStore: () => ({ rankSource: async (source) => source }),
+        createPlayerDomainAffinityRecorder: () => async () => {},
+      },
       './toast': { useToastStore: () => manager },
       './historyStore': { useHistoryStore: () => ({ addListenTime: async () => {} }) },
       './user': { useUserStore: () => ({}) },

@@ -4,6 +4,9 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { transformSync } from 'esbuild';
+import * as pinia from 'pinia';
+import * as vue from 'vue';
+import * as persistence from '../src/shared/storePersistence.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const compile = (path) =>
@@ -21,6 +24,7 @@ const compiled = {
   persistence: compile('../src/shared/storePersistence.ts'),
   logging: compile('../src/shared/logging.ts'),
   renderer: compile('../src/renderer/stores/setting.ts'),
+  sqlitePersist: compile('../src/renderer/stores/sqlitePersist.ts'),
 };
 
 function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
@@ -116,8 +120,135 @@ function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
   mocks['../shared/settingsBackup'] = evaluate(compiled.portable);
   const storage = evaluate(compiled.storage);
   mocks['./storage/settings'] = storage;
-  return { storage, backup: evaluate(compiled.backup), data, writes };
+  return {
+    storage,
+    backup: evaluate(compiled.backup),
+    portable: mocks['../shared/settingsBackup'],
+    data,
+    writes,
+  };
 }
+
+function settingOptions() {
+  const module = { exports: {} };
+  const dependencies = {
+    pinia: { defineStore: (_id, options) => options },
+    '../plugins/titlebar': { emptyTitlebarLayout: () => ({}) },
+    '../layouts/playerBarActions': { emptyPlayerBarLayout: () => ({}) },
+    '../layouts/sidebarLayout': { emptySidebarLayout: () => ({}) },
+    '../../shared/miniPlayer': { DEFAULT_MINI_LYRIC_STYLE: {} },
+    '../../shared/network': { DEFAULT_NETWORK_SETTINGS: {} },
+  };
+  // 只替换无关依赖，使用真实设置默认值和持久化配置。
+  new Function('require', 'module', 'exports', compiled.renderer)(
+    (id) => dependencies[id] ?? {},
+    module,
+    module.exports,
+  );
+  return module.exports.useSettingStore;
+}
+
+test('域名亲和性默认开启且 MV 音频回退仍默认关闭', () => {
+  const defaults = settingOptions().state();
+  assert.equal(defaults.domainAffinityEnabled, true);
+  assert.equal(defaults.mvAudioFallbackEnabled, false);
+});
+
+test('域名亲和性兼容旧设置并持久化开关的两种状态', async (t) => {
+  let saved = { autoNext: true };
+  const timers = new Map();
+  const instances = [];
+  const scopes = [];
+  const window = {
+    setTimeout: (fn) => {
+      timers.set(1, fn);
+      return 1;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    electron: {
+      storage: {
+        getKv: async (key) => {
+          assert.equal(key, 'pinia:setting');
+          return saved;
+        },
+        setKv: async (key, value) => {
+          assert.equal(key, 'pinia:setting');
+          saved = value;
+        },
+      },
+    },
+  };
+  const dependencies = {
+    vue: {
+      ...vue,
+      effectScope: (detached) => {
+        const scope = vue.effectScope(detached);
+        scopes.push(scope);
+        return scope;
+      },
+    },
+    '../../shared/storePersistence': persistence,
+    '@/utils/logger': { warn() {} },
+    '@/utils/windowSurface': { isWallpaperSurface: () => false },
+  };
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', 'window', compiled.sqlitePersist)(
+    (id) => dependencies[id] ?? {},
+    module,
+    module.exports,
+    window,
+  );
+  const plugin = module.exports;
+  const useStore = pinia.defineStore('setting', settingOptions());
+  t.after(() => {
+    scopes.forEach((scope) => scope.stop());
+    instances.forEach((instance) => pinia.disposePinia(instance));
+  });
+  const restart = async () => {
+    const instance = pinia.createPinia().use(plugin.sqlitePersistPlugin);
+    instances.push(instance);
+    vue.createApp({}).use(instance);
+    const store = useStore(instance);
+    await plugin.waitForSqlitePersistHydration();
+    return store;
+  };
+  let store = await restart();
+  assert.equal(store.domainAffinityEnabled, true, '旧设置缺少新字段时保留默认开启');
+  assert.equal(store.autoNext, true, '保留旧设置');
+  for (const enabled of [false, true]) {
+    store.domainAffinityEnabled = enabled;
+    await vue.nextTick();
+    const pending = [...timers.values()];
+    timers.clear();
+    pending.forEach((fn) => fn());
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(saved.domainAffinityEnabled, enabled);
+    store = await restart();
+    assert.equal(store.domainAffinityEnabled, enabled, '重建设置存储后恢复用户选择');
+  }
+  store.domainAffinityEnabled = false;
+  store.$reset();
+  assert.equal(store.domainAffinityEnabled, true, '重置设置后恢复默认开启');
+});
+
+test('设置备份导出和导入保留域名亲和性开关', async () => {
+  for (const enabled of [false, true]) {
+    const e = setup({ imported: { domainAffinityEnabled: enabled } });
+    assert.deepEqual(e.portable.sanitizePortableAppSettings({ domainAffinityEnabled: enabled }), {
+      domainAffinityEnabled: enabled,
+    });
+    const inspection = await e.backup.inspectSettingsBackup();
+    assert.equal(inspection.ok, true, inspection.error);
+    const result = await e.backup.importSettingsBackup({
+      token: inspection.token,
+      settings: true,
+      plugins: false,
+    });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(e.data.get('pinia:setting').domainAffinityEnabled, enabled);
+  }
+});
 
 const pickPreferences = ({ closeBehavior, hideDockInBackground, hideMenuBarInBackground }) => ({
   closeBehavior,

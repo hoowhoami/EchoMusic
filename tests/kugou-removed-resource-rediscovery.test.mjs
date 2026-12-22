@@ -109,7 +109,7 @@ const track = {
   title: '星晴',
 };
 
-const setupResolver = ({ privilegesByUrl, getSongUrl }) => {
+const setupResolver = ({ privilegesByUrl, getSongUrl, rankCatalogSource }) => {
   const calls = [];
   const ensureCalls = [];
   const { createResolver, parseTrackMetadataFromPrivilege } = compile(
@@ -154,9 +154,34 @@ const setupResolver = ({ privilegesByUrl, getSongUrl }) => {
       membership: { concept: true, superVip: true },
       captureAccessRequest: () => () => true,
     },
+    rankCatalogSource,
   );
   return { resolver, calls, ensureCalls, parseTrackMetadataFromPrivilege };
 };
+
+test('域名亲和性覆盖资源重发现地址，并在云盘及插件阶段跳过排序', async () => {
+  const rankedCalls = [];
+  const urls = ['https://first.cdn.test/same.mp3', 'https://second.cdn.test/same.mp3'];
+  const context = { networkKey: 'wifi-a', urls };
+  const { resolver } = setupResolver({
+    privilegesByUrl: { default: removedPayload },
+    getSongUrl: async () => ({ status: 1, hash: OLD_HASH, url: urls }),
+    rankCatalogSource: async (source) => {
+      rankedCalls.push(source);
+      return { ...source, url: urls[1], urls: [urls[1], urls[0]], domainAffinity: context };
+    },
+  });
+  const result = await resolver.resolveAudioUrl({ ...track }, { forceReload: true });
+  assert.equal(result.url, urls[1]);
+  assert.deepEqual(result.domainAffinity, context);
+  assert.equal(rankedCalls.length, 1);
+  for (const stage of ['cloud', 'before-catalog', 'after-catalog', 'final-fallback']) {
+    const transformed = await resolver.transformAudioSource(track, result, stage);
+    assert.equal(transformed.url, result.url);
+  }
+  await resolver.transformAudioSource({ ...track, source: 'cloud' }, result, 'catalog');
+  assert.equal(rankedCalls.length, 1);
+});
 
 test('removed upstream resource is re-discovered through the tracker and playback proceeds', async () => {
   const { resolver, calls, ensureCalls } = setupResolver({

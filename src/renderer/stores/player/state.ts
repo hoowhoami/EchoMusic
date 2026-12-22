@@ -1,4 +1,5 @@
 import type { Song } from '@/models/song';
+import type { DomainAffinityContext } from '../../../shared/domainAffinity';
 import type { TrackLoudness } from '@/utils/player';
 import type { AudioEffectValue, AudioQualityValue, PlayMode } from '../../types';
 import type {
@@ -129,6 +130,7 @@ export const createPlayerState = () => ({
   currentResolvedAudioEffect: 'none' as AudioEffectValue,
   currentResolvedAudioLoudness: null as TrackLoudness | null,
   currentResolvedSourceKind: 'catalog' as PlaybackSourceKind,
+  currentDomainAffinity: null as DomainAffinityContext | null,
   nativeTrackSeq: null as number | null,
   supersededNativeTrackSeq: null as number | null,
   audioEffect: 'none' as AudioEffectValue,

@@ -340,6 +340,17 @@ const volumeNormalizationStatus = computed(() => {
     <div class="settings-divider"></div>
     <div class="settings-item">
       <div class="space-y-1">
+        <h3 class="font-semibold">域名亲和性</h3>
+        <p class="text-sm text-text-secondary">
+          按当前网络累计 CDN 成功播放分数，超过 100 分后优先使用高分域名；不同 Wi-Fi
+          单独统计，仅对酷狗非云盘音乐生效
+        </p>
+      </div>
+      <Switch v-model="settingStore.domainAffinityEnabled" aria-label="域名亲和性" />
+    </div>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
         <h3 class="font-semibold">音频播放失败时尝试 MV 音频</h3>
         <p class="text-sm text-text-secondary">
           普通音频获取或解码失败后，尝试曲库 MV 音轨并从头播放，可能与原曲版本不同

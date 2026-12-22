@@ -911,6 +911,7 @@ contextBridge.exposeInMainWorld('electron', {
       invokeWithPlainPayload<LogSettings>('logging:update-settings', settings),
   },
   network: {
+    getIdentity: () => ipcRenderer.invoke('network:get-identity') as Promise<string | null>,
     get: () => ipcRenderer.invoke('network:get-settings') as Promise<NetworkSettingsState>,
     update: (request: NetworkSettingsUpdateRequest) =>
       invokeWithPlainPayload<NetworkSettingsState>('network:update-settings', request),

@@ -496,6 +496,7 @@ export interface IElectronAPI {
     update: (settings: Partial<LogSettings>) => Promise<LogSettings>;
   };
   network?: {
+    getIdentity: () => Promise<string | null>;
     get: () => Promise<NetworkSettingsState>;
     update: (request: NetworkSettingsUpdateRequest) => Promise<NetworkSettingsState>;
   };

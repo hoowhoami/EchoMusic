@@ -285,6 +285,7 @@ export const createPlaybackManager = (
       state.currentResolvedAudioEffect = 'none';
       state.currentResolvedAudioLoudness = null;
       state.currentResolvedSourceKind = 'catalog';
+      state.currentDomainAffinity = null;
     }
     engine.updateMediaPlaybackState(buildStoppedPlaybackState(state));
   };
@@ -347,6 +348,8 @@ export const createPlaybackManager = (
     state.currentResolvedAudioEffect = resolved.effect;
     state.currentResolvedAudioLoudness = resolved.loudness;
     state.currentResolvedSourceKind = resolved.sourceKind ?? 'catalog';
+    state.currentDomainAffinity =
+      resolved.sourceKind === 'catalog' ? (resolved.domainAffinity ?? null) : null;
     // MV is a runtime fallback, not the song's regular audio address.
     if (resolved.sourceKind !== 'mv') track.audioUrl = primarySource?.url ?? resolved.url;
     if (state.currentTrackSnapshot && String(state.currentTrackSnapshot.id) === String(track.id)) {
@@ -1885,6 +1888,7 @@ export const createPlaybackManager = (
     state.currentResolvedAudioEffect = 'none';
     state.currentResolvedAudioLoudness = null;
     state.currentResolvedSourceKind = track.source === 'cloud' ? 'cloud' : 'catalog';
+    state.currentDomainAffinity = null;
     // 记录线归属：只有「这次播放的列表就是这个队列」时才算该队列对应的详情页，
     // 否则一律按单曲播放。以前从 activeQueue 兜底推断，导致在搜索里播一首歌会沿用
     // 上次打开过的有声/专辑页队列，把这单曲顶到那条记录线上。
@@ -2657,6 +2661,7 @@ export const createPlaybackManager = (
     state.currentResolvedAudioEffect = 'none';
     state.currentResolvedAudioLoudness = null;
     state.currentResolvedSourceKind = 'catalog';
+    state.currentDomainAffinity = null;
     state.currentAudioQualityOverride = null;
     state.currentCatalogSourceOverrideTrackId = null;
     state.currentCloudSourceOverrideTrackId = null;

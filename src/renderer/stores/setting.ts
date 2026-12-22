@@ -230,6 +230,7 @@ export const useSettingStore = defineStore('setting', {
     lyricSnapToLyric: true,
     autoNext: false,
     mvAudioFallbackEnabled: false,
+    domainAffinityEnabled: true,
     autoNextDelaySeconds: 3,
     autoNextMaxAttempts: 10,
     preventSleep: true,

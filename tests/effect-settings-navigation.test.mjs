@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
-import { compileScript, parse } from 'vue/compiler-sfc';
+import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc';
 import * as settings from '../src/shared/dspProviderSettings.ts';
 import * as audio from '../src/shared/audio.ts';
 import * as audioSupport from '../src/shared/audioEffectSupport.ts';
@@ -101,6 +101,59 @@ test('playback settings hide viper choices while preserving their saved preferen
   settingStore.viperQualityEnabled = true;
   assert.equal(api.defaultAudioQuality.value, 'viper_tape');
   assert.equal(api.availableAudioQualityOptions.value.length, 7);
+});
+
+test('域名亲和性显示适用范围并通过开关双向更新设置', () => {
+  const source = readFileSync(
+    new URL(
+      '../src/renderer/views/settings/components/PlaybackSettingsSection.vue',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const { descriptor } = parse(source);
+  const row = descriptor.template.content.match(
+    /<div class="settings-item">\s*<div class="space-y-1">\s*<h3[^>]*>域名亲和性<\/h3>[\s\S]*?<\/div>\s*<Switch[^>]*\/>\s*<\/div>/,
+  )?.[0];
+  assert.ok(row, '域名亲和性应有独立设置项');
+  assert.match(row, /当前网络累计 CDN 成功播放分数/);
+  assert.match(row, /超过 100 分后优先使用高分域名/);
+  assert.match(row, /不同 Wi-Fi\s+单独统计/);
+  assert.match(row, /仅对酷狗非云盘音乐生效/);
+  const between = descriptor.template.content.slice(
+    descriptor.template.content.indexOf(row) + row.length,
+    descriptor.template.content.indexOf('音频播放失败时尝试 MV 音频'),
+  );
+  assert.match(between, /class="settings-divider"/);
+  assert.equal((between.match(/<h3/g) ?? []).length, 1, '应紧邻 MV 音频回退设置');
+
+  // 单独编译真实设置项，验证开关绑定，不运行播放器或网络依赖。
+  const template = compileTemplate({
+    source: row,
+    filename: 'PlaybackSettingsSection.vue',
+    id: 'affinity-test',
+  });
+  assert.deepEqual(template.errors, []);
+  const module = { exports: {} };
+  new Function(
+    'require',
+    'module',
+    'exports',
+    transformSync(template.code, { format: 'cjs' }).code,
+  )(() => ({ ...vue, resolveComponent: (name) => name }), module, module.exports);
+  const settingStore = vue.reactive({ domainAffinityEnabled: true, mvAudioFallbackEnabled: false });
+  const switchNode = () =>
+    module.exports
+      .render({ settingStore }, [])
+      .children.find((node) => node.props?.['aria-label'] === '域名亲和性');
+  assert.equal(switchNode().type, 'Switch');
+  assert.equal(switchNode().props.modelValue, true);
+  switchNode().props['onUpdate:modelValue'](false);
+  assert.equal(settingStore.domainAffinityEnabled, false);
+  assert.equal(switchNode().props.modelValue, false);
+  switchNode().props['onUpdate:modelValue'](true);
+  assert.equal(settingStore.domainAffinityEnabled, true);
+  assert.equal(settingStore.mvAudioFallbackEnabled, false);
 });
 
 test('provider presets stay selectable after playback format is known', () => {

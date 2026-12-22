@@ -1,4 +1,5 @@
 import type { AudioEffectValue, AudioQualityValue } from '../../types';
+import type { DomainAffinityContext } from '../../../shared/domainAffinity';
 import type {
   PlayerAudioOutputStats,
   PlayerAudioGraphSnapshot,
@@ -65,6 +66,8 @@ export type ResolvedAudioSource = {
   effect: AudioEffectValue;
   loudness: TrackLoudness | null;
   sourceKind?: PlaybackSourceKind;
+  /** 本次 API 候选所属网络，云盘及插件音源不参与域名亲和性。 */
+  domainAffinity?: DomainAffinityContext;
   noticeCode?: string;
   /** Cause of a rejected requested quality, even when a lower-quality source is available. */
   qualityFailureReason?: string;

@@ -208,6 +208,7 @@ export const createResolver = (
     ReturnType<typeof useSongQualityAccessStore>,
     'ensure' | 'membership' | 'captureAccessRequest'
   >,
+  rankCatalogSource?: (source: ResolvedAudioSource) => Promise<ResolvedAudioSource>,
 ) => {
   const getEffectiveAudioQuality = (track?: Pick<Song, 'id'>): AudioQualityValue => {
     const isCurrentTrack = !track || String(track.id) === String(state.currentTrackId);
@@ -245,14 +246,25 @@ export const createResolver = (
     options?: { forceReload?: boolean; effect?: AudioEffectValue },
   ) => {
     const sourceKind = stage === 'catalog' || stage === 'cloud' ? stage : 'plugin';
-    return transformPluginAudioSource(
+    const candidate = { ...source, sourceKind: source.sourceKind ?? sourceKind };
+    // 在插件加工前只排序酷狗曲库的原始候选，云盘歌曲与替换源均不参与。
+    const ranked =
+      stage === 'catalog' &&
+      candidate.sourceKind === 'catalog' &&
+      track.source !== 'cloud' &&
+      rankCatalogSource
+        ? await rankCatalogSource(candidate)
+        : candidate;
+    const transformed = await transformPluginAudioSource(
       createPluginAudioSourceContext(track, Boolean(options?.forceReload), options?.effect),
-      {
-        ...source,
-        sourceKind: source.sourceKind ?? sourceKind,
-      },
+      ranked,
       stage,
     );
+    if (!transformed || !ranked.domainAffinity) return transformed;
+    return {
+      ...transformed,
+      domainAffinity: transformed.sourceKind === 'catalog' ? ranked.domainAffinity : undefined,
+    };
   };
 
   const ensureTrackRelateGoods = async (
@@ -420,6 +432,7 @@ export const createResolver = (
         quality: state.currentResolvedAudioQuality,
         effect: state.currentResolvedAudioEffect,
         sourceKind: state.currentResolvedSourceKind,
+        domainAffinity: state.currentDomainAffinity ?? undefined,
         loudness: state.currentResolvedAudioLoudness,
       };
     }
