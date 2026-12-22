@@ -120,6 +120,7 @@ test('域名亲和性显示适用范围并通过开关双向更新设置', () =>
   assert.match(row, /超过 100 分后优先使用高分域名/);
   assert.match(row, /不同 Wi-Fi\s+单独统计/);
   assert.match(row, /仅对酷狗非云盘音乐生效/);
+  assert.match(row, /开关只控制排序，关闭或分数不足时仍正常计分/);
   const between = descriptor.template.content.slice(
     descriptor.template.content.indexOf(row) + row.length,
     descriptor.template.content.indexOf('音频播放失败时尝试 MV 音频'),

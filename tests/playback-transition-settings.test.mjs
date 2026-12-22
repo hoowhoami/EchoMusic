@@ -436,7 +436,6 @@ test('主备回退使用真实扣分器，同域名两个失败首次豁免、�
       score = next.score;
       failures = next.failures;
     },
-    () => true,
   );
   const e = setup({
     onDomainAffinityFailure: recorder,

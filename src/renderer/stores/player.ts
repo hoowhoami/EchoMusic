@@ -1717,7 +1717,6 @@ export const usePlayerStore = defineStore(
                 state.currentDomainAffinity,
                 state.currentAudioUrl,
                 String(contextualTrackSeq),
-                () => settingStore.domainAffinityEnabled,
               );
             }
           }

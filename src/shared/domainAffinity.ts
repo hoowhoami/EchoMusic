@@ -85,9 +85,8 @@ export const createDomainAffinitySuccessRecorder = (
     context: DomainAffinityContext | null | undefined,
     url: string,
     playbackKey: string,
-    isEnabled: () => boolean,
   ): Promise<void> => {
-    if (!context || !playbackKey || !isEnabled() || !context.urls.includes(url)) return;
+    if (!context || !playbackKey || !context.urls.includes(url)) return;
     const parsed = parseDomainAffinityUrl(url);
     if (!parsed) return;
     const key = JSON.stringify([context.networkKey, playbackKey, url]);
@@ -96,7 +95,7 @@ export const createDomainAffinitySuccessRecorder = (
     if (observed.size > 512) observed.delete(observed.values().next().value!);
     try {
       // 网络在取地址与起播之间发生变化时，不把旧源的结果写到任意一个网络。
-      if ((await getNetworkKey()) !== context.networkKey || !isEnabled()) return;
+      if ((await getNetworkKey()) !== context.networkKey) return;
       if (context.successfulPlaybackKeys?.includes(key)) return;
       addScore(context.networkKey, parsed.domain);
       context.successfulPlaybackKeys = [...(context.successfulPlaybackKeys ?? []), key];
@@ -110,14 +109,12 @@ export const createDomainAffinitySuccessRecorder = (
 export const createDomainAffinityFailureRecorder = (
   getNetworkKey: () => Promise<string | null>,
   recordFailure: (networkKey: string, domain: string) => void,
-  isEnabled: () => boolean,
 ): DomainAffinityFailureRecorder => {
   const observed = new Set<string>();
   return async (context, url, playbackKey, error) => {
     if (
       !context ||
       !playbackKey ||
-      !isEnabled() ||
       !context.urls.includes(url) ||
       !isDomainAffinityPlaybackFailure(error)
     )
@@ -129,7 +126,7 @@ export const createDomainAffinityFailureRecorder = (
     observed.add(key);
     if (observed.size > 512) observed.delete(observed.values().next().value!);
     try {
-      if ((await getNetworkKey()) !== context.networkKey || !isEnabled()) return;
+      if ((await getNetworkKey()) !== context.networkKey) return;
       if (context.failedPlaybackKeys?.includes(key)) return;
       recordFailure(context.networkKey, parsed.domain);
       context.failedPlaybackKeys = [...(context.failedPlaybackKeys ?? []), key];

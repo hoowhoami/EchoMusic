@@ -25,11 +25,11 @@ export const useDomainAffinityStore = defineStore('domainAffinity', {
   }),
   actions: {
     async rankSource(source: ResolvedAudioSource): Promise<ResolvedAudioSource> {
-      if (!useSettingStore().domainAffinityEnabled) return source;
+      // 无论开关或分数是否满足排序条件，都要建立网络上下文以持续计分。
       // 首次创建 store 的 SQLite 恢复必须完成，避免用空分数排序或覆盖历史计分。
       await waitForSqlitePersistHydration();
       const networkKey = await getNetworkKey();
-      if (!networkKey || !useSettingStore().domainAffinityEnabled) return source;
+      if (!networkKey) return source;
       const fallbackTrackId = source.source?.audioTrackId ?? source.audioTrackId ?? null;
       const candidates: PlaybackSource[] = [];
       const append = (candidate: PlaybackSource) => {
@@ -46,7 +46,9 @@ export const useDomainAffinityStore = defineStore('domainAffinity', {
       source.sources?.forEach(append);
       source.urls?.forEach((url) => append({ url, audioTrackId: fallbackTrackId }));
       const urls = [...new Set(candidates.map((item) => item.url))];
-      const ranked = rankDomainAffinityUrls(urls, this.networks[networkKey]);
+      const ranked = useSettingStore().domainAffinityEnabled
+        ? rankDomainAffinityUrls(urls, this.networks[networkKey])
+        : urls;
       const order = new Map(ranked.map((url, index) => [url, index]));
       candidates.sort((left, right) => order.get(left.url)! - order.get(right.url)!);
       const primary = candidates[0];
@@ -83,7 +85,7 @@ export const useDomainAffinityStore = defineStore('domainAffinity', {
   persist: true,
 });
 
-/** 与成功积分使用相同的网络隔离与开关，连续失败记录由 SQLite 持久化。 */
+/** 计分始终使用网络隔离，不受排序开关或分数阈值影响，连续失败记录持久化。 */
 export const createPlayerDomainAffinityFailureRecorder = () =>
   createDomainAffinityFailureRecorder(
     async () => {
@@ -91,14 +93,13 @@ export const createPlayerDomainAffinityFailureRecorder = () =>
       return getNetworkKey();
     },
     (networkKey, domain) => useDomainAffinityStore().recordFailure(networkKey, domain),
-    () => useSettingStore().domainAffinityEnabled,
   );
 
 /** 只在播放器确认原生输出进度增长后调用，不在 URL 获取或文件打开时计分。 */
 export const createPlayerDomainAffinityRecorder = () => {
   // 与界面初始化并行预热系统查询进程；不复用结果，每次排序与计分仍查询实时网络。
   void waitForSqlitePersistHydration()
-    .then(() => (useSettingStore().domainAffinityEnabled ? getNetworkKey() : null))
+    .then(getNetworkKey)
     .catch(() => null);
   return createDomainAffinitySuccessRecorder(getNetworkKey, (networkKey, domain) =>
     useDomainAffinityStore().addSuccess(networkKey, domain),
