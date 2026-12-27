@@ -1,0 +1,295 @@
+import { BrowserWindow, screen, type Point, type Rectangle } from 'electron';
+import { release } from 'node:os';
+import log from '../logger';
+import { ipcRegistry } from '../ipc/registry';
+import {
+  getNativeWindowCaption,
+  type NativeWindowCaption,
+  type NativeWindowCaptionRect,
+} from '../native/platform';
+import { nativeWindowHandle } from '../native/handle';
+import { supportsWindowSnapLayouts } from '../../shared/windowFrame';
+
+export interface CssCaptionRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface CaptionSnapRendererPayload {
+  rects: CssCaptionRect[];
+  interactionSuspended: boolean;
+}
+
+export interface WindowCaptionSupportOptions {
+  /** 测试或注入用；默认从 echo-platform-adaptor 加载。 */
+  native?: NativeWindowCaption | null;
+  /** 主窗口全屏（含模拟全屏）判定，默认 win.isFullScreen()。 */
+  isFullscreen?: () => boolean;
+  /** Win11 贴靠布局开关，默认按平台与 build >= 22000 计算。 */
+  snapLayouts?: boolean;
+}
+
+export interface WindowCaptionSupportController {
+  updateFromRenderer(payload: unknown): void;
+  syncNow(): void;
+  dispose(): void;
+}
+
+const MAX_SNAP_BUTTON_RECTS = 16;
+const controllers = new Map<number, WindowCaptionSupportController>();
+let ipcListenerRegistered = false;
+
+const getOsBuildNumber = () => Number(release().split('.')[2]);
+
+export function sanitizeCaptionSnapPayload(value: unknown): CaptionSnapRendererPayload | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.rects)) return null;
+  const rects: CssCaptionRect[] = [];
+  for (const item of record.rects) {
+    if (rects.length >= MAX_SNAP_BUTTON_RECTS) break;
+    if (!item || typeof item !== 'object') continue;
+    const rect = item as Record<string, unknown>;
+    const { left, top, right, bottom } = rect as Record<
+      'left' | 'top' | 'right' | 'bottom',
+      unknown
+    >;
+    if (
+      typeof left !== 'number' ||
+      typeof top !== 'number' ||
+      typeof right !== 'number' ||
+      typeof bottom !== 'number' ||
+      !Number.isFinite(left) ||
+      !Number.isFinite(top) ||
+      !Number.isFinite(right) ||
+      !Number.isFinite(bottom) ||
+      right <= left ||
+      bottom <= top
+    )
+      continue;
+    rects.push({ left, top, right, bottom });
+  }
+  return { rects, interactionSuspended: record.interactionSuspended === true };
+}
+
+/**
+ * 将渲染层 CSS 像素矩形换算为屏幕物理像素矩形，与 window/pointer.ts 的坐标约定互为逆运算：
+ * screenDip = contentOrigin + css * zoomFactor，再经 screen.dipToScreenPoint 转物理像素。
+ */
+export function computeCaptionPhysicalRects(
+  contentBounds: Rectangle,
+  zoomFactor: number,
+  cssRects: ReadonlyArray<CssCaptionRect>,
+  dipToScreenPoint: (point: Point) => Point,
+): NativeWindowCaptionRect[] {
+  const zoom = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
+  const result: NativeWindowCaptionRect[] = [];
+  for (const rect of cssRects) {
+    const topLeft = dipToScreenPoint({
+      x: contentBounds.x + rect.left * zoom,
+      y: contentBounds.y + rect.top * zoom,
+    });
+    const bottomRight = dipToScreenPoint({
+      x: contentBounds.x + rect.right * zoom,
+      y: contentBounds.y + rect.bottom * zoom,
+    });
+    if (bottomRight.x > topLeft.x && bottomRight.y > topLeft.y) {
+      result.push({
+        left: topLeft.x,
+        top: topLeft.y,
+        right: bottomRight.x,
+        bottom: bottomRight.y,
+      });
+    }
+  }
+  return result;
+}
+
+/**
+ * 菜单来源的 SC_MAXIMIZE / SC_RESTORE 统一走 Electron 的 maximize()/unmaximize()：
+ * 与 Vue 按钮的 windowControl('maximize') 同一 API，兼容透明窗口的模拟最大化。
+ */
+export function runCaptionMaximizeCommand(
+  win: Pick<
+    BrowserWindow,
+    'isDestroyed' | 'isMaximized' | 'isMaximizable' | 'maximize' | 'unmaximize'
+  >,
+  restore: boolean,
+) {
+  if (win.isDestroyed()) return;
+  if (restore) {
+    if (win.isMaximized()) win.unmaximize();
+    return;
+  }
+  if (!win.isMaximized() && win.isMaximizable()) win.maximize();
+}
+
+const noopController: WindowCaptionSupportController = {
+  updateFromRenderer() {},
+  syncNow() {},
+  dispose() {},
+};
+
+export function installWindowCaptionSupport(
+  win: BrowserWindow,
+  options: WindowCaptionSupportOptions = {},
+): WindowCaptionSupportController {
+  const native =
+    options.native !== undefined
+      ? options.native
+      : process.platform === 'win32'
+        ? getNativeWindowCaption()
+        : null;
+  if (!native) return noopController;
+
+  const handle = nativeWindowHandle(win);
+  // closed 阶段 Electron 的原生窗口与 webContents 包装可能已失效，提前缓存引用并在使用时判空捕获。
+  const windowId = win.id;
+  const webContents = win.webContents;
+  const snapLayouts =
+    options.snapLayouts ?? supportsWindowSnapLayouts(process.platform, getOsBuildNumber());
+  const isFullscreen = () => (options.isFullscreen ? options.isFullscreen() : win.isFullScreen());
+
+  let disposed = false;
+  let nativeUninstalled = false;
+  let cssRects: CssCaptionRect[] = [];
+  let interactionSuspended = false;
+
+  const syncNow = () => {
+    try {
+      if (disposed || win.isDestroyed() || webContents.isDestroyed()) return;
+      const rects = computeCaptionPhysicalRects(
+        win.getContentBounds(),
+        webContents.getZoomFactor(),
+        cssRects,
+        (point) => screen.dipToScreenPoint(point),
+      );
+      native.updateWindowCaption(
+        handle,
+        rects,
+        win.isMaximized(),
+        isFullscreen(),
+        interactionSuspended,
+      );
+    } catch (error) {
+      log.warn('[WindowCaption] 同步最大化按钮命中区域失败:', error);
+    }
+  };
+
+  const installed = (() => {
+    try {
+      return native.installWindowCaption(handle, snapLayouts, (error, restore) => {
+        if (error) {
+          log.warn('[WindowCaption] 原生菜单最大化命令回调异常:', error);
+          return;
+        }
+        try {
+          runCaptionMaximizeCommand(win, Boolean(restore));
+        } catch (commandError) {
+          // 菜单关闭到异步回调执行之间窗口可能已销毁，退出路径绝不向外抛异常。
+          log.warn('[WindowCaption] 菜单最大化命令执行失败:', commandError);
+        }
+      });
+    } catch (error) {
+      log.warn('[WindowCaption] 安装原生标题栏子类失败:', error);
+      return false;
+    }
+  })();
+  if (!installed) return noopController;
+
+  const reSyncEvents: string[] = [
+    'move',
+    'resize',
+    'maximize',
+    'unmaximize',
+    'restore',
+    'enter-full-screen',
+    'leave-full-screen',
+  ];
+  for (const eventName of reSyncEvents) win.on(eventName as never, syncNow);
+
+  const onLoading = () => {
+    cssRects = [];
+    interactionSuspended = false;
+    syncNow();
+  };
+  webContents.on('did-start-loading', onLoading);
+
+  const controller: WindowCaptionSupportController = {
+    updateFromRenderer(payload: unknown) {
+      if (disposed) return;
+      const parsed = sanitizeCaptionSnapPayload(payload);
+      if (!parsed) return;
+      cssRects = parsed.rects;
+      interactionSuspended = parsed.interactionSuspended;
+      syncNow();
+    },
+    syncNow,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const eventName of reSyncEvents) {
+        try {
+          win.off(eventName as never, syncNow);
+        } catch {
+          // 窗口销毁阶段忽略解绑失败
+        }
+      }
+      try {
+        if (!win.isDestroyed() && !webContents.isDestroyed()) {
+          webContents.off('did-start-loading', onLoading);
+        }
+      } catch {
+        // closed 触发时原生 webContents 已销毁，无需也不能再调用 off
+      }
+      try {
+        win.off('closed', onClosed);
+      } catch {
+        // 同上
+      }
+      if (controllers.get(windowId) === controller) controllers.delete(windowId);
+      if (!nativeUninstalled) {
+        nativeUninstalled = true;
+        try {
+          // 原生 HWND 销毁时已通过 WM_NCDESTROY 自行释放子类与状态，存活窗口才主动卸载。
+          if (!win.isDestroyed()) native.uninstallWindowCaption(handle);
+        } catch (error) {
+          log.warn('[WindowCaption] 卸载原生标题栏子类失败:', error);
+        }
+      }
+    },
+  };
+
+  function onClosed() {
+    controller.dispose();
+  }
+
+  controllers.set(windowId, controller);
+  win.once('closed', onClosed);
+  ensureIpcListener();
+  syncNow();
+  return controller;
+}
+
+function ensureIpcListener() {
+  if (ipcListenerRegistered) return;
+  ipcListenerRegistered = true;
+  ipcRegistry.registerListener('window:caption-snap-state', (event, payload: unknown) => {
+    const browserWindow = BrowserWindow.fromWebContents(event.sender);
+    if (
+      !browserWindow ||
+      event.sender !== browserWindow.webContents ||
+      event.senderFrame !== browserWindow.webContents.mainFrame
+    )
+      return;
+    controllers.get(browserWindow.id)?.updateFromRenderer(payload);
+  });
+}
+
+/** 仅用于单元测试清理模块级注册表（不触碰 ipcRegistry 全局注册）。 */
+export function clearWindowCaptionControllersForTest() {
+  for (const controller of [...controllers.values()]) controller.dispose();
+  controllers.clear();
+}

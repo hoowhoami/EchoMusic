@@ -187,6 +187,7 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
     },
     './state': { trackMainWindowState: () => ({ flush: noop, dispose: noop }) },
     './pointer': { installWindowPointerEvents: noop },
+    './captionSupport': { installWindowCaptionSupport: noop },
     './windowsComposition': {},
     './macComposition': { applyMacWindowBackground: noop },
     './hyprlandBackground': {},

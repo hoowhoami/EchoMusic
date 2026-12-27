@@ -18,13 +18,14 @@ new Function(
 )(chromeModule);
 const { getMainWindowChrome } = chromeModule.exports;
 
-function setupComponent(filename, platform, props = {}, settings = {}) {
+function setupComponent(filename, platform, props = {}, settings = {}, electronExtras = {}) {
   const { descriptor } = parse(
     readFileSync(new URL(`../src/renderer/layouts/${filename}`, import.meta.url), 'utf8'),
   );
   const script = compileScript(descriptor, { id: filename, inlineTemplate: true });
   const { code } = transformSync(script.content, { loader: 'ts', format: 'cjs' });
   const calls = [];
+  const snapSync = { acquire: 0, release: 0 };
   const mounted = [],
     unmounted = [],
     listeners = new Map();
@@ -45,12 +46,22 @@ function setupComponent(filename, platform, props = {}, settings = {}) {
         ? { ...vue, onMounted: (fn) => mounted.push(fn), onUnmounted: (fn) => unmounted.push(fn) }
         : id === '@/stores/setting'
           ? { useSettingStore: () => settings }
-          : { default: { name: 'Stub' }, Icon: { name: 'Icon' } },
+          : id === './windowCaptionSnap'
+            ? {
+                acquireWindowCaptionSnapSync: () => {
+                  snapSync.acquire++;
+                  return () => {
+                    snapSync.release++;
+                  };
+                },
+              }
+            : { default: { name: 'Stub' }, Icon: { name: 'Icon' } },
     module,
     module.exports,
     {
       electron: {
         platform,
+        ...electronExtras,
         windowControl: (action) => calls.push(action),
         miniPlayer: { show: () => calls.push('mini') },
         ipcRenderer: {
@@ -83,6 +94,7 @@ function setupComponent(filename, platform, props = {}, settings = {}) {
   };
   return {
     calls,
+    snapSync,
     get buttons() {
       return collect();
     },
@@ -206,3 +218,28 @@ for (const platform of ['win32', 'linux']) {
     ui.unmount();
   });
 }
+
+test('maximize button carries snap marker and hides custom tooltip only when Win11 snap layouts are enabled', () => {
+  for (const [platform, supportsSnap] of [
+    ['win32', true],
+    ['win32', false],
+    ['linux', false],
+  ]) {
+    const ui = setupComponent(
+      'WindowControls.vue',
+      platform,
+      {},
+      {},
+      { supportsWindowSnapLayouts: supportsSnap },
+    );
+    const maximize = ui.control('最大化窗口');
+    assert.equal('data-window-maximize' in maximize.props, true);
+    assert.equal(maximize.props.tooltip, supportsSnap ? '' : '最大化');
+    ui.mount();
+    ui.emitFrame({ maximized: true });
+    assert.equal(ui.control('还原窗口').props.tooltip, supportsSnap ? '' : '还原');
+    assert.equal(ui.snapSync.acquire, 1);
+    ui.unmount();
+    assert.equal(ui.snapSync.release, 1);
+  }
+});

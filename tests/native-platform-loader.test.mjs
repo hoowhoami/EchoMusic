@@ -23,6 +23,9 @@ function setup({ platform = 'win32', packaged = false, valid = true } = {}) {
       'getMacNetworkIdentity',
       'getMacLocationPermissionStatus',
       'requestMacLocationPermission',
+      'installWindowCaption',
+      'updateWindowCaption',
+      'uninstallWindowCaption',
     ].map((name) => [name, () => {}]),
   );
   runInNewContext(code, {
@@ -48,6 +51,7 @@ function setup({ platform = 'win32', packaged = false, valid = true } = {}) {
     getLyric: module.exports.getNativeTaskbarLyric,
     getNetworkIdentity: module.exports.getNativeNetworkIdentity,
     getMacNetworkIdentity: module.exports.getNativeMacNetworkIdentity,
+    getCaption: module.exports.getNativeWindowCaption,
     paths,
     warnings,
     api,
@@ -108,4 +112,17 @@ test('macOS native network identity validates ABI independently and degrades onc
   assert.equal(missing.getMacNetworkIdentity(), null);
   assert.equal(missing.warnings.length, 1);
   assert.equal(setup({ platform: 'win32' }).getMacNetworkIdentity(), null);
+});
+
+test('window caption addon validates ABI independently and degrades once on Windows only', () => {
+  const e = setup();
+  assert.equal(e.getCaption(), e.api);
+  assert.equal(e.getCaption(), e.api);
+  assert.equal(e.paths.length, 1);
+  const missing = setup({ valid: false });
+  assert.equal(missing.getCaption(), null);
+  assert.equal(missing.getCaption(), null);
+  assert.equal(missing.warnings.length, 1);
+  assert.equal(setup({ platform: 'darwin' }).getCaption(), null);
+  assert.equal(setup({ platform: 'linux' }).getCaption(), null);
 });

@@ -12,13 +12,17 @@ import { Icon } from '@iconify/vue';
 import { useSettingStore } from '@/stores/setting';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import type { WindowFrameState } from '../../shared/windowFrame';
+import { acquireWindowCaptionSnapSync } from './windowCaptionSnap';
 withDefaults(defineProps<{ showMiniPlayer?: boolean }>(), { showMiniPlayer: false });
 const settings = useSettingStore();
+// Win11 贴靠布局开启时隐藏最大化按钮自定义 tooltip，避免遮挡系统贴靠面板（对齐 Next）。
+const snapLayouts = window.electron.supportsWindowSnapLayouts === true;
 const openMiniPlayer = () => {
   void window.electron.miniPlayer.show();
 };
 const toggleFullscreen = () => window.electron.windowControl('fullscreen');
 const isMac = window.electron.platform === 'darwin';
+let releaseCaptionSnapSync: (() => void) | undefined;
 const maximized = ref(false);
 const nativeFullscreen = ref(false);
 const htmlFullscreen = ref(false);
@@ -66,7 +70,12 @@ onMounted(() => {
     })
     .catch(() => {});
 });
+onMounted(() => {
+  releaseCaptionSnapSync = acquireWindowCaptionSnapSync();
+});
 onUnmounted(() => {
+  releaseCaptionSnapSync?.();
+  releaseCaptionSnapSync = undefined;
   disposed = true;
   if (!isMac) {
     window.electron.ipcRenderer.off('window:frame-state-changed', onFrameState);
@@ -122,7 +131,8 @@ onUnmounted(() => {
         variant="unstyled"
         size="none"
         class="titlebar-icon-action window-caption-button"
-        :tooltip="maximized ? '还原' : '最大化'"
+        data-window-maximize
+        :tooltip="snapLayouts ? '' : maximized ? '还原' : '最大化'"
         tooltip-side="bottom"
         :aria-label="maximized ? '还原窗口' : '最大化窗口'"
         @click="control('maximize')"

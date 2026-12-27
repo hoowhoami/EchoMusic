@@ -229,6 +229,7 @@ async function setup({
       },
     },
     './pointer': { installWindowPointerEvents: noop },
+    './captionSupport': { installWindowCaptionSupport: noop },
     './windowsComposition': { supportsWindowsAccent: () => false, applyWindowsComposition: noop },
     './macComposition': { applyMacWindowBackground: noop },
     './hyprlandBackground': {},

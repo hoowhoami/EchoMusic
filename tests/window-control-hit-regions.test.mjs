@@ -53,6 +53,7 @@ for (const platform of ['win32', 'linux']) {
           '@/icons': { iconX: {}, iconMinus: {} },
           '@/components/ui/Button.vue': { default: button },
           '@/stores/setting': { useSettingStore: () => ({ showFullscreenButton: false }) },
+          './windowCaptionSnap': { acquireWindowCaptionSnapSync: () => () => {} },
         },
         platform,
       );

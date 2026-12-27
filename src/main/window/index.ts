@@ -30,6 +30,7 @@ import { resolveMainWindowPlacement, resolveWaylandWindowSize } from '../windowS
 import { isWaylandWindowingBackend } from '../../shared/windowing';
 import { trackMainWindowState } from './state';
 import { installWindowPointerEvents } from './pointer';
+import { installWindowCaptionSupport } from './captionSupport';
 import {
   applyWindowsComposition,
   readWindowsCompositionDiagnostics,
@@ -575,6 +576,9 @@ export async function createWindow() {
   }
   installWindowPointerEvents(mainWindow, {
     emulatedMaximize: emulatedWindowChrome,
+    isFullscreen: () => isWindowFullscreen(mainWindow),
+  });
+  installWindowCaptionSupport(mainWindow, {
     isFullscreen: () => isWindowFullscreen(mainWindow),
   });
   windowStateTracker = trackMainWindowState(win, {

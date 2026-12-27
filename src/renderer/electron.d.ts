@@ -274,6 +274,8 @@ type PlayerCoreStateChangePayload = {
 export interface IElectronAPI {
   platform: string;
   isWayland?: boolean;
+  /** Win11 是否支持最大化按钮悬停贴靠布局；支持时隐藏最大化按钮自定义 tooltip。 */
+  supportsWindowSnapLayouts?: boolean;
   notifyPageMounted: () => void;
   ipcRenderer: {
     send: (channel: string, ...args: unknown[]) => void;

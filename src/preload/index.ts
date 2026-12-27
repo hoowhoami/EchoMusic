@@ -1,4 +1,5 @@
 import type { AudioLaneOptions } from '../shared/audio';
+import { supportsWindowSnapLayouts } from '../shared/windowFrame';
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import { pluginResourcesNative, managePluginGrants } from './pluginResources';
 import log from 'electron-log/renderer';
@@ -393,10 +394,17 @@ const sendWithPlainPayload = (channel: string, ...args: unknown[]) => {
 };
 
 const isWayland = isWaylandWindowingBackend();
+const getOsBuildNumber = () => {
+  const getSystemVersion = (process as NodeJS.Process & { getSystemVersion?: () => string })
+    .getSystemVersion;
+  return getSystemVersion ? Number(getSystemVersion().split('.')[2]) : NaN;
+};
+const snapLayoutsSupported = supportsWindowSnapLayouts(process.platform, getOsBuildNumber());
 
 contextBridge.exposeInMainWorld('electron', {
   platform: process.platform,
   isWayland,
+  supportsWindowSnapLayouts: snapLayoutsSupported,
   notifyPageMounted: () => ipcRenderer.send('main-window:page-mounted'),
   ipcRenderer: {
     send: (channel: string, ...args: any[]) => sendWithPlainPayload(channel, ...args),

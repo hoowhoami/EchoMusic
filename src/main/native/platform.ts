@@ -97,6 +97,50 @@ export function getWindowsDoubleClickMonitor(): NativeWindowsDoubleClick | null 
   return windowsDoubleClick;
 }
 
+export interface NativeWindowCaptionRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface NativeWindowCaption {
+  installWindowCaption(
+    handle: string,
+    snapLayouts: boolean,
+    onSysMaximize: (error: Error | null, restore: boolean) => void,
+  ): boolean;
+  updateWindowCaption(
+    handle: string,
+    rects: NativeWindowCaptionRect[],
+    maximized: boolean,
+    fullscreen: boolean,
+    interactionSuspended: boolean,
+  ): boolean;
+  uninstallWindowCaption(handle: string): boolean;
+}
+
+let windowCaption: NativeWindowCaption | null | undefined;
+export function getNativeWindowCaption(): NativeWindowCaption | null {
+  if (windowCaption !== undefined) return windowCaption;
+  windowCaption = null;
+  if (process.platform !== 'win32') return null;
+  try {
+    const candidate = loadAddon();
+    if (
+      typeof candidate.installWindowCaption !== 'function' ||
+      typeof candidate.updateWindowCaption !== 'function' ||
+      typeof candidate.uninstallWindowCaption !== 'function'
+    ) {
+      throw new Error('Rebuild echo-platform-adaptor for window caption support');
+    }
+    windowCaption = candidate as NativeWindowCaption;
+  } catch (error) {
+    log.warn('[NativePlatform] Window caption native support unavailable:', error);
+  }
+  return windowCaption;
+}
+
 export function getNativePlatform(): NativePlatform | null {
   if (native !== undefined) return native;
   native = null;
