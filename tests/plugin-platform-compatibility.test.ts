@@ -349,6 +349,9 @@ test('distribution 结构校验', () => {
     { targets: { windows: { x64: true } }, templateUrl: 'https://example.com/{$plugins.id}.zip' },
     { targets: { windows: { x64: true } }, extra: 1, checksums: { windows: { x64: 'abc' } } },
     { targets: { windows: { x64: true, ia32: true, arm: 'future' } } },
+    { targets: { windows: { x86: true } } }, // 仅启用未知架构：清单合法，本宿主视为该平台无适配包
+    { targets: { windows: { ia32: true } } },
+    { targets: { windows: { x64: false, riscv64: true } } },
     {
       targets: { windows: { x64: true, arm64: true } },
       templateUrl: 'https://example.com/{$plugins.id}-{$plugins.arch}.zip',
@@ -367,10 +370,9 @@ test('distribution 结构校验', () => {
     { targets: { win32: { x64: true } } },
     { targets: { windows: [] } },
     { targets: { windows: {} } },
-    { targets: { windows: { x86: true } } }, // 未知架构忽略后该平台没有任何可用架构
     { targets: { windows: { x64: 'true' } } },
     { targets: { windows: { x64: false, arm64: false } } },
-    { targets: { windows: { ia32: true } } },
+    { targets: { windows: { riscv64: false } } }, // 已知与未知架构全为 false 才是矛盾声明
     { targets: { windows: { x64: true } }, templateUrl: 'ftp://example.com/a.zip' },
     { targets: { windows: { x64: true } }, templateUrl: 1 },
     { targets: { windows: { x64: true } }, templateUrl: 'https://' },
@@ -438,6 +440,57 @@ test('未知架构不参与架构支持列表与支持范围标签', () => {
     'Windows x64',
     'ia32 等未知架构不应出现在支持范围标签里',
   );
+});
+
+test('平台只启用未知架构时清单有效，仅表现为该平台无适配包', () => {
+  const linuxOnly = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    requires: { platforms: ['linux'] },
+    distribution: { targets: { linux: { riscv64: true } } },
+  };
+  assert.equal(validatePluginDistribution(linuxOnly), '');
+  assert.equal(validateManifest(linuxOnly, ''), '');
+  assert.equal(isPluginArchSupported(linuxOnly, 'linux', 'x64'), false);
+  assert.equal(isPluginArchSupported(linuxOnly, 'linux', 'arm64'), false);
+  withHost('linux', 'x64', () => {
+    const compatibility = getEchoMusicCompatibility(linuxOnly);
+    assert.equal(compatibility.compatible, false);
+    assert.equal(compatibility.platformIncompatible, false);
+    assert.equal(compatibility.archIncompatible, true);
+    assert.equal(compatibility.installedPackageMismatch, false);
+    assert.equal(
+      compatibility.message,
+      '此插件未提供适配当前平台架构的安装包，当前平台为 Linux x64',
+    );
+  });
+
+  // 混合声明：windows 有已知包、linux 只有未知架构包；linux 不出现在支持标签中，但不拖垮整份清单
+  const mixed = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    requires: { platforms: ['windows', 'linux'] },
+    distribution: {
+      templateUrl: 'https://example.com/{$plugins.id}-{$plugins.platform}-{$plugins.arch}.zip',
+      targets: { windows: { x64: true }, linux: { riscv64: true } },
+    },
+  };
+  assert.equal(validatePluginDistribution(mixed), '');
+  assert.equal(validateManifest(mixed, ''), '');
+  withHost('win32', 'x64', () => {
+    const compatibility = getEchoMusicCompatibility(mixed);
+    assert.equal(compatibility.compatible, true);
+    assert.equal(compatibility.platformLabel, 'Windows x64');
+  });
+  withHost('linux', 'x64', () => {
+    const compatibility = getEchoMusicCompatibility(mixed);
+    assert.equal(compatibility.compatible, false);
+    assert.equal(compatibility.platformIncompatible, false);
+    assert.equal(compatibility.archIncompatible, true);
+    assert.equal(compatibility.message, '此插件仅支持 Windows x64，当前平台为 Linux x64');
+  });
 });
 
 test('下载地址模板按当前宿主填充并做 URL 编码', () => {
