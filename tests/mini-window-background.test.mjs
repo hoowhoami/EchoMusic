@@ -188,6 +188,8 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
     './state': { trackMainWindowState: () => ({ flush: noop, dispose: noop }) },
     './pointer': { installWindowPointerEvents: noop },
     './captionSupport': { installWindowCaptionSupport: noop },
+    '../window/captionSupport': { isWindowCaptionSnapLayoutsActive: () => false },
+    '../../shared/windowFrame': { supportsWindowSnapLayouts: () => true },
     './windowsComposition': {},
     './macComposition': { applyMacWindowBackground: noop },
     './hyprlandBackground': {},

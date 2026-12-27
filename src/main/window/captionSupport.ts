@@ -1,5 +1,4 @@
 import { BrowserWindow, screen, type Point, type Rectangle } from 'electron';
-import { release } from 'node:os';
 import log from '../logger';
 import { ipcRegistry } from '../ipc/registry';
 import {
@@ -8,7 +7,6 @@ import {
   type NativeWindowCaptionRect,
 } from '../native/platform';
 import { nativeWindowHandle } from '../native/handle';
-import { supportsWindowSnapLayouts } from '../../shared/windowFrame';
 
 export interface CssCaptionRect {
   left: number;
@@ -27,7 +25,10 @@ export interface WindowCaptionSupportOptions {
   native?: NativeWindowCaption | null;
   /** 主窗口全屏（含模拟全屏）判定，默认 win.isFullScreen()。 */
   isFullscreen?: () => boolean;
-  /** Win11 贴靠布局开关，默认按平台与 build >= 22000 计算。 */
+  /**
+   * 系统是否具备贴靠布局能力（Win11 且窗口非透明），由调用方按窗口背景一次性判定，
+   * 默认 false。只有原生安装成功后才会对外报告贴靠可用。
+   */
   snapLayouts?: boolean;
 }
 
@@ -39,9 +40,9 @@ export interface WindowCaptionSupportController {
 
 const MAX_SNAP_BUTTON_RECTS = 16;
 const controllers = new Map<number, WindowCaptionSupportController>();
+/** 原生子类已安装且系统具备贴靠能力的窗口；渲染层只认这一份结论。 */
+const snapLayoutsWindows = new Set<number>();
 let ipcListenerRegistered = false;
-
-const getOsBuildNumber = () => Number(release().split('.')[2]);
 
 export function sanitizeCaptionSnapPayload(value: unknown): CaptionSnapRendererPayload | null {
   if (!value || typeof value !== 'object') return null;
@@ -148,8 +149,7 @@ export function installWindowCaptionSupport(
   // closed 阶段 Electron 的原生窗口与 webContents 包装可能已失效，提前缓存引用并在使用时判空捕获。
   const windowId = win.id;
   const webContents = win.webContents;
-  const snapLayouts =
-    options.snapLayouts ?? supportsWindowSnapLayouts(process.platform, getOsBuildNumber());
+  const snapLayouts = options.snapLayouts === true;
   const isFullscreen = () => (options.isFullscreen ? options.isFullscreen() : win.isFullScreen());
 
   let disposed = false;
@@ -198,6 +198,9 @@ export function installWindowCaptionSupport(
     }
   })();
   if (!installed) return noopController;
+  // 透明窗口没有 WS_MAXIMIZEBOX，原生命中测试永远拿不到贴靠面板；原生安装失败同理。
+  // 只有安装成功才登记，避免渲染层隐藏了 tooltip 却没有贴靠面板。
+  if (snapLayouts) snapLayoutsWindows.add(windowId);
 
   const reSyncEvents: string[] = [
     'move',
@@ -258,6 +261,7 @@ export function installWindowCaptionSupport(
         // 同上
       }
       if (controllers.get(windowId) === controller) controllers.delete(windowId);
+      snapLayoutsWindows.delete(windowId);
       if (!nativeUninstalled) {
         nativeUninstalled = true;
         try {
@@ -281,6 +285,11 @@ export function installWindowCaptionSupport(
   return controller;
 }
 
+/** 该窗口当前能否弹出 Win11 贴靠布局；供 window:frame-state 下发给渲染层。 */
+export function isWindowCaptionSnapLayoutsActive(win: Pick<BrowserWindow, 'id'>): boolean {
+  return snapLayoutsWindows.has(win.id);
+}
+
 function ensureIpcListener() {
   if (ipcListenerRegistered) return;
   ipcListenerRegistered = true;
@@ -300,4 +309,5 @@ function ensureIpcListener() {
 export function clearWindowCaptionControllersForTest() {
   for (const controller of [...controllers.values()]) controller.dispose();
   controllers.clear();
+  snapLayoutsWindows.clear();
 }

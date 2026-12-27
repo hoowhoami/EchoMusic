@@ -41,7 +41,6 @@ const mainMocksBase = () => {
           }),
         },
       },
-      'node:os': { release: () => '10.0.26100' },
       '../logger': { default: { warn() {} }, warn() {} },
       '../ipc/registry': {
         ipcRegistry: {
@@ -50,7 +49,6 @@ const mainMocksBase = () => {
       },
       '../native/platform': { getNativeWindowCaption: () => null },
       '../native/handle': { nativeWindowHandle: () => '987654' },
-      '../../shared/windowFrame': { supportsWindowSnapLayouts },
     },
   };
 };
@@ -198,6 +196,8 @@ test('main controller installs native subclass, bridges menu commands and cleans
   });
 
   assert.deepEqual(native.installs, [['987654', true]]);
+  // 能力只在原生安装成功后登记，供 window:frame-state 下发
+  assert.equal(mod.isWindowCaptionSnapLayoutsActive(win), true);
   assert.equal(native.updates.length, 1);
   assert.equal(listeners.has('window:caption-snap-state'), true);
   // 绝不注册会拦截系统右键菜单的 system-context-menu 监听。
@@ -274,6 +274,7 @@ test('main controller installs native subclass, bridges menu commands and cleans
 
   controller.dispose();
   assert.deepEqual(native.uninstalls, ['987654']);
+  assert.equal(mod.isWindowCaptionSnapLayoutsActive(win), false);
   assert.equal(win.listenerCount('resize'), 0);
   assert.equal(win.webContents.listenerCount('did-start-navigation'), 0);
   controller.dispose();
@@ -360,10 +361,12 @@ test('窗口 closed 与菜单异步回调竞态遇到 Object has been destroyed 
 test('installWindowCaptionSupport degrades cleanly without native module or on non-Windows default', () => {
   const { mod } = loadMainModule();
   const win = new FakeMainWindow(99);
-  const controller = mod.installWindowCaptionSupport(win, { native: null });
+  const controller = mod.installWindowCaptionSupport(win, { native: null, snapLayouts: true });
   assert.doesNotThrow(() => controller.updateFromRenderer({ rects: [] }));
   assert.doesNotThrow(() => controller.dispose());
   assert.equal(win.eventNames().length, 0);
+  // 原生能力缺失时不得向渲染层报告贴靠可用
+  assert.equal(mod.isWindowCaptionSnapLayoutsActive(win), false);
 });
 
 test('原生 install 返回 false 时走无操作回退且可安全释放', () => {
@@ -374,10 +377,11 @@ test('原生 install 返回 false 时走无操作回退且可安全释放', () =
     uninstallWindowCaption: () => true,
   };
   const win = new FakeMainWindow(321);
-  const controller = mod.installWindowCaptionSupport(win, { native, snapLayouts: false });
+  const controller = mod.installWindowCaptionSupport(win, { native, snapLayouts: true });
   // 原生 install 返回 false 时走无操作回退，不挂窗口事件也不注册 IPC。
   assert.equal(win.eventNames().length, 0);
   assert.equal(listeners.has('window:caption-snap-state'), false);
+  assert.equal(mod.isWindowCaptionSnapLayoutsActive(win), false);
   controller.dispose();
 });
 

@@ -49,6 +49,7 @@ import {
   setWindowFullscreen,
 } from './fullscreen';
 import { normalizeZoomLevel, zoomLevelToFactor } from '../../shared/windowZoom';
+import { supportsWindowSnapLayouts } from '../../shared/windowFrame';
 import {
   enterMacBackgroundMode,
   isMacBackgroundMode,
@@ -580,6 +581,9 @@ export async function createWindow() {
   });
   installWindowCaptionSupport(mainWindow, {
     isFullscreen: () => isWindowFullscreen(mainWindow),
+    // 透明窗口没有 WS_MAXIMIZEBOX，系统不会为它弹出贴靠面板，不报告该能力
+    snapLayouts:
+      supportsWindowSnapLayouts(process.platform, osBuild) && !activeComposition.transparent,
   });
   windowStateTracker = trackMainWindowState(win, {
     initial: initialWindowState,

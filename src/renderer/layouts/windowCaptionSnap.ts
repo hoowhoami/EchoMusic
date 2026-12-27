@@ -211,12 +211,8 @@ function startCaptionSnapSync(): () => void {
 
 /** 引用计数共享一份监听器，多组 WindowControls 同时挂载时不重复同步。 */
 export function acquireWindowCaptionSnapSync(): () => void {
-  if (
-    typeof window === 'undefined' ||
-    window.electron?.platform !== 'win32' ||
-    !window.electron?.supportsWindowSnapLayouts
-  )
-    return () => {};
+  // 是否具备贴靠能力由调用方按 window:frame-state 的 snapLayouts 判定，这里只拦非 Windows。
+  if (typeof window === 'undefined' || window.electron?.platform !== 'win32') return () => {};
 
   activeRefs++;
   if (!teardownActive) teardownActive = startCaptionSnapSync();

@@ -113,6 +113,8 @@ for (const platform of ['darwin', 'linux', 'win32']) {
           return { getMainWindowClientCornerRadius: () => (platform === 'win32' ? 8 : 0) };
         if (name === 'node:os') return { release: () => '10.0.22631' };
         if (name === '../window/fullscreen') return { isWindowFullscreen: () => fullscreen };
+        if (name === '../window/captionSupport')
+          return { isWindowCaptionSnapLayoutsActive: () => platform === 'win32' };
         if (name === './registry')
           return {
             ipcRegistry: {
@@ -128,6 +130,7 @@ for (const platform of ['darwin', 'linux', 'win32']) {
     assert.equal(query().visible, platform !== 'win32');
     assert.equal(query().maximized, false);
     assert.equal(query().fullscreen, false);
+    assert.equal(query().snapLayouts, platform === 'win32');
     assert.equal(query().radius, platform === 'darwin' ? 10 : platform === 'win32' ? 8 : 0);
     maximized = true;
     events.get('maximize')();

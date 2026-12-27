@@ -19,6 +19,7 @@ import type { IpcContext } from './types';
 import type { SleepTimerActionResult } from '../../shared/sleepTimer';
 import { requestSystemShutdown } from '../systemShutdown';
 import { isWindowFullscreen, setWindowFullscreen } from '../window/fullscreen';
+import { isWindowCaptionSnapLayoutsActive } from '../window/captionSupport';
 
 export const registerWindowHandlers = ({ getMainWindow }: IpcContext) => {
   ipcRegistry.registerHandler(
@@ -55,6 +56,7 @@ export const registerWindowHandlers = ({ getMainWindow }: IpcContext) => {
       clientCorners: getMainWindowClientCornerRadius() > 0,
       maximized: win.isMaximized(),
       fullscreen: isWindowFullscreen(win),
+      snapLayouts: isWindowCaptionSnapLayoutsActive(win),
       // Windows owns the complete DWM frame, including maximized/snapped corners.
       // Keep the decorative alpha-frame only on platforms that still need it.
       visible: process.platform !== 'win32' && !win.isMaximized() && !win.isFullScreen(),
