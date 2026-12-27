@@ -694,6 +694,68 @@ test('安装目标不匹配判定只针对分包插件并容错旧记录与脏�
   assert.equal(isPluginInstallTargetMismatch(DISTRIBUTION_MANIFEST, recorded, '', ''), false);
 });
 
+test('只有 targets 没有 templateUrl 时各架构共用默认包，换架构不误判已装包不匹配', () => {
+  const targetsOnlyManifest = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    requires: { platforms: ['windows', 'macos'] },
+    distribution: {
+      targets: { windows: { x64: true }, macos: { arm64: true } },
+    },
+  };
+  const installSource = {
+    kind: 'marketplace' as const,
+    id: 'official',
+    name: '官方源',
+    url: 'https://github.com/author/catalog',
+    platform: 'windows' as const,
+    arch: 'x64' as const,
+  };
+  // 记录平台为 windows，与宿主 macos 不同也不判 mismatch：无模板时各平台架构都用同一个默认地址
+  assert.equal(
+    isPluginInstallTargetMismatch(targetsOnlyManifest, installSource, 'macos', 'arm64'),
+    false,
+  );
+  withHost('darwin', 'arm64', () => {
+    const compatibility = getEchoMusicCompatibility(targetsOnlyManifest, installSource);
+    assert.equal(compatibility.installedPackageMismatch, false);
+    assert.equal(compatibility.compatible, true);
+    assert.equal(compatibility.message, '');
+  });
+});
+
+test('本地安装与市场安装的重装提示文案区分来源', () => {
+  const manifest = {
+    ...DISTRIBUTION_MANIFEST,
+    distribution: {
+      ...DISTRIBUTION_MANIFEST.distribution,
+      targets: { windows: { x64: true, arm64: true }, macos: { arm64: true } },
+    },
+  };
+  withHost('win32', 'arm64', () => {
+    const localCompat = getEchoMusicCompatibility(manifest, {
+      kind: 'local',
+      platform: 'windows',
+      arch: 'x64',
+    });
+    assert.equal(localCompat.installedPackageMismatch, true);
+    assert.match(localCompat.message, /请重新安装适配当前平台的插件包/);
+    assert.doesNotMatch(localCompat.message, /插件市场/);
+
+    const marketCompat = getEchoMusicCompatibility(manifest, {
+      kind: 'marketplace',
+      id: 'official',
+      name: '官方源',
+      url: 'https://github.com/author/catalog',
+      platform: 'windows',
+      arch: 'x64',
+    });
+    assert.equal(marketCompat.installedPackageMismatch, true);
+    assert.match(marketCompat.message, /请在插件市场重新安装/);
+  });
+});
+
 test('全覆盖平台与架构判定与兼容性失败标签', () => {
   const allPlatforms = ['windows', 'macos', 'linux'];
   // 未声明平台或只声明部分平台

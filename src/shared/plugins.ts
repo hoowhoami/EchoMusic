@@ -1064,8 +1064,8 @@ export const isPluginArchSupported = (
 
 /**
  * 已安装分包的平台/架构是否与当前宿主不一致。
- * 仅针对 distribution 激活的分包插件判定，纯 JS 插件换架构不受影响；
- * 旧安装记录未保存平台/架构时无法判定，返回 false。
+ * 仅针对带 templateUrl 的分包插件判定：只有 targets 没有模板时各架构下载同一个默认包，
+ * 换架构不需要重装；纯 JS 插件及未记录平台/架构的旧安装记录同样返回 false。
  */
 export const isPluginInstallTargetMismatch = (
   manifest: EchoPluginManifest,
@@ -1073,7 +1073,12 @@ export const isPluginInstallTargetMismatch = (
   currentPlatform: PluginPlatform | '',
   currentArch: PluginArch | '',
 ): boolean => {
-  if (!installSource || !isPluginDistributionActive(manifest)) return false;
+  if (
+    !installSource ||
+    !isPluginDistributionActive(manifest) ||
+    !manifest.distribution?.templateUrl
+  )
+    return false;
   const installedPlatform = normalizePluginPlatform(installSource.platform);
   const installedArch = normalizePluginArch(installSource.arch);
   if (installedPlatform && currentPlatform && installedPlatform !== currentPlatform) return true;

@@ -278,6 +278,7 @@ test('distribution install records host platform/arch and blocks loading after a
         version: '2.0.0',
         requires: { platforms: ['windows', 'macos'] },
         distribution: {
+          templateUrl: 'https://example.com/{$plugins.id}-{$plugins.platform}-{$plugins.arch}.zip',
           targets: { windows: { x64: true, arm64: true }, macos: { arm64: true } },
         },
       }),
@@ -301,8 +302,52 @@ test('distribution install records host platform/arch and blocks loading after a
     assert.equal(arm64Descriptor.compatibility.compatible, false);
     assert.equal(arm64Descriptor.enabled, false);
     assert.match(arm64Descriptor.compatibility.message, /重新安装/);
+    assert.doesNotMatch(arm64Descriptor.compatibility.message, /插件市场/);
     assert.equal((await api.setPluginEnabled('rgb', true)).ok, false);
     assert.throws(() => api.assertPluginTcpAccess('rgb'), /重新安装|不匹配/);
+  } finally {
+    Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+    Object.defineProperty(process, 'arch', { value: originalArch, configurable: true });
+  }
+});
+
+test('targets without templateUrl shares default package across arches and is not disabled after arch switch', async (t) => {
+  const originalPlatform = process.platform;
+  const originalArch = process.arch;
+  const setHost = (platform, arch) => {
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    Object.defineProperty(process, 'arch', { value: arch, configurable: true });
+  };
+  try {
+    setHost('win32', 'x64');
+    const { api, userData } = await fixture(t);
+    const source = join(userData, 'targets-only-source');
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(
+      join(source, 'manifest.json'),
+      JSON.stringify({
+        id: 'rgb',
+        name: 'RGB',
+        version: '2.0.0',
+        requires: { platforms: ['windows'] },
+        distribution: {
+          targets: { windows: { x64: true, arm64: true } },
+        },
+      }),
+    );
+    await fs.writeFile(join(source, 'index.js'), 'export function activate() {}');
+
+    const installed = await api.installPluginsFromLocal([source], { enableAfterInstall: true });
+    assert.equal(installed.ok, true, JSON.stringify(installed));
+    assert.equal(api.getPluginDescriptor('rgb').installSource.arch, 'x64');
+
+    // 无模板时各架构使用同一默认下载地址，换到 arm64 后已装包继续兼容并保持启用
+    setHost('win32', 'arm64');
+    await api.refreshPluginMetadata();
+    const descriptor = api.getPluginDescriptor('rgb');
+    assert.equal(descriptor.compatibility.installedPackageMismatch, false);
+    assert.equal(descriptor.compatibility.compatible, true);
+    assert.equal(descriptor.enabled, true);
   } finally {
     Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
     Object.defineProperty(process, 'arch', { value: originalArch, configurable: true });

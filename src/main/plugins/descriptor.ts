@@ -373,7 +373,11 @@ export const getEchoMusicCompatibility = (
         ? `此插件仅支持 ${supportLabel}，当前平台为 ${currentLabel}`
         : `此插件未提供适配当前平台架构的安装包，当前平台为 ${currentLabel}`
       : installedPackageMismatch
-        ? `已安装包为 ${installedTargetLabel || '其他平台版本'}，与当前平台 ${currentLabel} 不匹配，请在插件市场重新安装`
+        ? `已安装包为 ${installedTargetLabel || '其他平台版本'}，与当前平台 ${currentLabel} 不匹配，${
+            installSource?.kind === 'marketplace'
+              ? '请在插件市场重新安装'
+              : '请重新安装适配当前平台的插件包'
+          }`
         : versionMessage;
 
   return {
