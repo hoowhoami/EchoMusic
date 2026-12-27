@@ -338,12 +338,18 @@ test('distribution 结构校验', () => {
   };
   const withDistribution = (distribution: unknown) => ({ ...base, distribution });
 
-  // 合法：只写 false 的架构与省略等价；requires 之外的平台键忽略而不报错；不含 templateUrl 时只做兼容约束
+  // 合法：只写 false 的架构与省略等价；requires 之外的平台键忽略而不报错；未知字段与未知架构忽略；不含 templateUrl 时只做兼容约束
   for (const distribution of [
     { targets: { windows: { x64: true } } },
     { targets: { windows: { x64: true, arm64: false } } },
     { targets: { windows: { x64: true }, linux: { x64: true } } },
     { targets: { windows: { x64: true } }, templateUrl: 'https://example.com/{$plugins.id}.zip' },
+    { targets: { windows: { x64: true } }, extra: 1, checksums: { windows: { x64: 'abc' } } },
+    { targets: { windows: { x64: true, ia32: true, arm: 'future' } } },
+    {
+      targets: { windows: { x64: true, arm64: true } },
+      templateUrl: 'https://example.com/{$plugins.id}-{$plugins.arch}.zip',
+    },
   ]) {
     assert.equal(validatePluginDistribution(withDistribution(distribution)), '');
     assert.equal(validateManifest(withDistribution(distribution), ''), '');
@@ -352,20 +358,26 @@ test('distribution 结构校验', () => {
   const invalid: unknown[] = [
     'windows',
     [],
-    { targets: { windows: { x64: true } }, extra: 1 },
     {},
     { targets: [] },
     { targets: {} },
     { targets: { win32: { x64: true } } },
     { targets: { windows: [] } },
     { targets: { windows: {} } },
-    { targets: { windows: { x86: true } } },
+    { targets: { windows: { x86: true } } }, // 未知架构忽略后该平台没有任何可用架构
     { targets: { windows: { x64: 'true' } } },
     { targets: { windows: { x64: false, arm64: false } } },
+    { targets: { windows: { ia32: true } } },
     { targets: { windows: { x64: true } }, templateUrl: 'ftp://example.com/a.zip' },
     { targets: { windows: { x64: true } }, templateUrl: 1 },
+    { targets: { windows: { x64: true } }, templateUrl: 'https://' },
+    { targets: { windows: { x64: true } }, templateUrl: 'http://' },
     { targets: { windows: { x64: true } }, templateUrl: 'https://example.com/{$plugins.name}.zip' },
     { targets: { windows: { x64: true } }, templateUrl: 'https://example.com/{$plugins.id.zip' },
+    {
+      targets: { windows: { x64: true, arm64: true } },
+      templateUrl: 'https://example.com/{$plugins.id}.zip', // 多架构共用模板必须带架构占位符
+    },
   ];
   for (const distribution of invalid) {
     assert.notEqual(
@@ -375,6 +387,54 @@ test('distribution 结构校验', () => {
     );
     assert.notEqual(validateManifest(withDistribution(distribution), ''), '');
   }
+});
+
+test('distribution 声明矛盾与模板平台覆盖校验', () => {
+  // P2-2：requires.platforms 中的平台在 targets 里全为 false 属于矛盾声明，直接拒绝
+  const contradictory = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    requires: { platforms: ['windows', 'macos'] },
+    distribution: {
+      targets: { windows: { x64: true }, macos: { x64: false, arm64: false } },
+    },
+  };
+  assert.match(validatePluginDistribution(contradictory), /targets\.macos 至少需要一个架构为 true/);
+  assert.notEqual(validateManifest(contradictory, ''), '');
+
+  // P2-3：提供 templateUrl 时 targets 必须覆盖所有 requires.platforms 声明的平台
+  const missingTargetPlatform = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    requires: { platforms: ['windows', 'macos'] },
+    distribution: {
+      templateUrl: 'https://example.com/{$plugins.id}-{$plugins.platform}-{$plugins.arch}.zip',
+      targets: { windows: { x64: true } },
+    },
+  };
+  assert.match(validatePluginDistribution(missingTargetPlatform), /缺少平台 macos/);
+  assert.notEqual(validateManifest(missingTargetPlatform, ''), '');
+});
+
+test('未知架构不参与架构支持列表与支持范围标签', () => {
+  const manifest = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    requires: { platforms: ['windows'] },
+    distribution: {
+      targets: { windows: { x64: true, ia32: true } },
+    },
+  };
+  assert.equal(validatePluginDistribution(manifest), '');
+  assert.equal(isPluginArchSupported(manifest, 'windows', 'x64'), true);
+  assert.equal(
+    getPluginSupportLabel(['windows'], manifest),
+    'Windows x64',
+    'ia32 等未知架构不应出现在支持范围标签里',
+  );
 });
 
 test('下载地址模板按当前宿主填充并做 URL 编码', () => {
@@ -398,7 +458,7 @@ test('架构兼容判定只在平台列出了架构包时检查', () => {
   assert.equal(isPluginArchSupported(manifest, 'windows', 'x64'), true);
   assert.equal(isPluginArchSupported(manifest, 'windows', 'arm64'), false);
   assert.equal(isPluginArchSupported(manifest, 'windows', ''), false);
-  // 未列出架构的平台不检查
+  // 无模板且未列出架构的平台不检查；有模板时未列出平台不允许拼地址
   assert.equal(
     isPluginArchSupported(
       { ...manifest, distribution: { targets: { windows: { x64: true } } } },
@@ -406,6 +466,17 @@ test('架构兼容判定只在平台列出了架构包时检查', () => {
       'x64',
     ),
     true,
+  );
+  assert.equal(
+    isPluginArchSupported(
+      {
+        ...manifest,
+        distribution: { ...manifest.distribution, targets: { windows: { x64: true } } },
+      },
+      'macos',
+      'arm64',
+    ),
+    false,
   );
   // 列出了该平台但架构全为 false 时该平台不可用
   assert.equal(
@@ -434,17 +505,17 @@ test('支持范围标签对列出架构的平台追加架构后缀', () => {
     }),
     'Windows x64、Windows ARM64、macOS',
   );
-  // 平台列出但架构全为 false 时只显示平台名
-  assert.equal(
-    getPluginSupportLabel(['windows'], {
-      ...DISTRIBUTION_MANIFEST,
-      requires: { platforms: ['windows'] },
-      distribution: {
-        targets: { macos: { x64: true }, windows: { x64: false, arm64: false } },
-      },
-    }),
-    'Windows',
-  );
+  // 平台列出但架构全为 false 时该校验声明本身无效，标签也不宣称支持该平台
+  const invalidLabelManifest = {
+    ...DISTRIBUTION_MANIFEST,
+    requires: { platforms: ['windows', 'macos'] },
+    distribution: {
+      targets: { windows: { x64: true }, macos: { x64: false, arm64: false } },
+    },
+  };
+  assert.notEqual(validatePluginDistribution(invalidLabelManifest), '');
+  assert.equal(getPluginSupportLabel(['windows', 'macos'], invalidLabelManifest), 'Windows x64');
+  assert.equal(getPluginSupportLabel(['macos'], invalidLabelManifest), '');
 });
 
 test('按架构分包：当前架构有包时兼容并显示架构标签', () => {
@@ -489,15 +560,28 @@ test('按架构分包：当前架构没有包时不兼容并提示架构', () =>
   });
 });
 
-test('按架构分包：平台未列出架构时不检查架构，当前平台不带架构后缀', () => {
+test('按架构分包：无模板时平台未列出架构不检查架构，有模板时按未提供处理', () => {
   withHost('darwin', 'x64', () => {
-    const compatibility = getEchoMusicCompatibility({
+    const withoutTemplate = getEchoMusicCompatibility({
       ...DISTRIBUTION_MANIFEST,
       distribution: { targets: { windows: { x64: true } } },
     });
-    assert.equal(compatibility.compatible, true);
-    assert.equal(compatibility.archDeclared, true);
-    assert.equal(compatibility.platformLabel, 'Windows x64、macOS');
+    assert.equal(withoutTemplate.compatible, true);
+    assert.equal(withoutTemplate.archDeclared, true);
+    assert.equal(withoutTemplate.platformLabel, 'Windows x64、macOS');
+
+    // P2-3：带模板但平台未列入 targets（例如旧缓存中的非法声明）不得拼出缺少架构的地址
+    const withTemplate = getEchoMusicCompatibility({
+      ...DISTRIBUTION_MANIFEST,
+      distribution: {
+        ...DISTRIBUTION_MANIFEST.distribution,
+        targets: { windows: { x64: true } },
+      },
+    });
+    assert.equal(withTemplate.compatible, false);
+    assert.equal(withTemplate.platformIncompatible, false);
+    assert.equal(withTemplate.archIncompatible, true);
+    assert.equal(withTemplate.archDeclared, true);
   });
 });
 

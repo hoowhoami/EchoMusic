@@ -312,9 +312,9 @@ export const getEchoMusicCompatibility = (
   const currentArch = getCurrentPluginArch();
   const platforms = getManifestPluginPlatforms(manifest.requires?.platforms);
   const archDeclared = isPluginDistributionActive(manifest);
-  const platformLabel = archDeclared
-    ? getPluginSupportLabel(platforms, manifest)
-    : getPluginPlatformLabel(platforms);
+  const rawPlatformLabel = getPluginPlatformLabel(platforms);
+  const supportLabel = archDeclared ? getPluginSupportLabel(platforms, manifest) : rawPlatformLabel;
+  const platformLabel = supportLabel || rawPlatformLabel;
   const platformIncompatible =
     platforms.length > 0 && (!currentPlatform || !platforms.includes(currentPlatform));
   // 平台被支持且 distribution 列出了该平台的架构包时，还要求提供当前架构的包
@@ -352,7 +352,9 @@ export const getEchoMusicCompatibility = (
   const compatible = versionCompatible && !platformIncompatible && !archIncompatible;
   const message =
     platformIncompatible || archIncompatible
-      ? `此插件仅支持 ${platformLabel}，当前平台为 ${currentLabel}`
+      ? supportLabel
+        ? `此插件仅支持 ${supportLabel}，当前平台为 ${currentLabel}`
+        : `此插件未提供适配当前平台架构的安装包，当前平台为 ${currentLabel}`
       : versionMessage;
 
   return {
