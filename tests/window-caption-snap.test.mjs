@@ -257,14 +257,25 @@ test('main controller installs native subclass, bridges menu commands and cleans
   assert.equal(last.maximized, true);
   assert.equal(last.fullscreen, true);
 
-  // did-start-loading 清空旧页面按钮缓存
-  win.webContents.emit('did-start-loading');
+  // 同文档导航（哈希路由 pushState / replaceState / 后退）不清空：渲染层对相同负载去重，不会重发
+  controller.updateFromRenderer({
+    rects: [{ left: 10, top: 5, right: 44, bottom: 39 }],
+    interactionSuspended: false,
+  });
+  const beforeInPlace = native.updates.length;
+  win.webContents.emit('did-start-navigation', {}, '#/search', true, true);
+  win.webContents.emit('did-start-navigation', {}, 'https://frame', false, false);
+  assert.equal(native.updates.length, beforeInPlace);
+  assert.deepEqual(native.updates.at(-1).rects, [{ left: 110, top: 55, right: 144, bottom: 89 }]);
+
+  // 整页重新加载才清空旧页面按钮缓存
+  win.webContents.emit('did-start-navigation', {}, 'index.html', false, true);
   assert.deepEqual(native.updates.at(-1).rects, []);
 
   controller.dispose();
   assert.deepEqual(native.uninstalls, ['987654']);
   assert.equal(win.listenerCount('resize'), 0);
-  assert.equal(win.webContents.listenerCount('did-start-loading'), 0);
+  assert.equal(win.webContents.listenerCount('did-start-navigation'), 0);
   controller.dispose();
   assert.deepEqual(native.uninstalls, ['987654']);
   const afterDisposeUpdates = native.updates.length;

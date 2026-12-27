@@ -210,12 +210,20 @@ export function installWindowCaptionSupport(
   ];
   for (const eventName of reSyncEvents) win.on(eventName as never, syncNow);
 
-  const onLoading = () => {
+  // 仅整页加载才清空旧页面的按钮缓存。哈希路由的 pushState / replaceState / 后退同样会触发
+  // did-start-loading，但渲染层对相同负载去重后不会重发，清空会让贴靠布局在路由跳转后失效。
+  const onNavigation = (
+    _event: unknown,
+    _url: string,
+    isInPlace: boolean,
+    isMainFrame: boolean,
+  ) => {
+    if (!isMainFrame || isInPlace) return;
     cssRects = [];
     interactionSuspended = false;
     syncNow();
   };
-  webContents.on('did-start-loading', onLoading);
+  webContents.on('did-start-navigation', onNavigation);
 
   const controller: WindowCaptionSupportController = {
     updateFromRenderer(payload: unknown) {
@@ -239,7 +247,7 @@ export function installWindowCaptionSupport(
       }
       try {
         if (!win.isDestroyed() && !webContents.isDestroyed()) {
-          webContents.off('did-start-loading', onLoading);
+          webContents.off('did-start-navigation', onNavigation);
         }
       } catch {
         // closed 触发时原生 webContents 已销毁，无需也不能再调用 off
