@@ -113,12 +113,23 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
   };
   let vip = async (rows) => rows;
   let serial = 0;
+  const windowListeners = new Map();
   const windowMock = {
     setTimeout: (fn, delay) => {
       timers.set(++serial, { fn, delay });
       return serial;
     },
     clearTimeout: (id) => timers.delete(id),
+    addEventListener: (type, fn) => {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatch: (type, event) => {
+      for (const fn of [...(windowListeners.get(type) ?? [])]) fn(event);
+    },
   };
   windows.push(windowMock);
   globalThis.window = windowMock;
@@ -134,6 +145,15 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     '@/composables/useCommentImageMenu': {
       copyCommentImage: async () => true,
       copyCommentTextAndImage: async () => true,
+      useCommentImageMenu: () => ({
+        menuOpen: vue.ref(false),
+        menuX: vue.ref(0),
+        menuY: vue.ref(0),
+        openMenu() {},
+        closeMenu() {},
+        copyImage: async () => {},
+        copyImageAddress: async () => {},
+      }),
     },
     '@/utils/commentImages': {
       COMMENT_IMAGE_MAX_COUNT: 9,
@@ -223,6 +243,7 @@ export function fixture(t, kind, initialProps = {}, options = {}) {
     notices,
     emitted,
     timers,
+    windowMock,
     stop,
     verification: deps['@/utils/kugouVerification'].kugouVerificationState,
     setVip: (fn) => {

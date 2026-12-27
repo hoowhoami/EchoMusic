@@ -26,16 +26,116 @@ const dialogTitle = computed(() =>
   hasMultiple.value ? `图片评论（${currentIndex.value + 1}/${props.images.length}）` : '图片评论',
 );
 
+const MIN_SCALE = 0.5;
+const MAX_SCALE = 6;
+const SCALE_STEP = 1.2;
+
+const zoomScale = ref(1);
+const offsetX = ref(0);
+const offsetY = ref(0);
+const isDragging = ref(false);
+const imageStyle = computed(() => ({
+  transform: `translate(${offsetX.value}px, ${offsetY.value}px) scale(${zoomScale.value})`,
+}));
+
 const clampIndex = (value: number) =>
   Math.max(0, Math.min(props.images.length - 1, Number.isFinite(value) ? value : 0));
+
+const clampOffset = (x: number, y: number, scale: number) => {
+  const stage = stageRef.value;
+  if (!stage || scale <= 1) return { x: 0, y: 0 };
+  // 限制平移范围，避免图片被拖出舞台找不回来
+  const limitX = (stage.clientWidth * scale) / 2;
+  const limitY = (stage.clientHeight * scale) / 2;
+  return {
+    x: Math.max(-limitX, Math.min(limitX, x)),
+    y: Math.max(-limitY, Math.min(limitY, y)),
+  };
+};
+
+const resetZoom = () => {
+  zoomScale.value = 1;
+  offsetX.value = 0;
+  offsetY.value = 0;
+  isDragging.value = false;
+};
+
+const handleWheel = (event: WheelEvent) => {
+  if (!current.value) return;
+  const factor = event.deltaY < 0 ? SCALE_STEP : 1 / SCALE_STEP;
+  const nextScale = Math.min(
+    MAX_SCALE,
+    Math.max(MIN_SCALE, Number((zoomScale.value * factor).toFixed(4))),
+  );
+  if (nextScale === zoomScale.value) return;
+  if (stageRef.value) {
+    const rect = stageRef.value.getBoundingClientRect();
+    // 以鼠标指针所在位置为锚点缩放，保证指针下的图像点保持不动
+    const mouseX = event.clientX - (rect.left + rect.width / 2);
+    const mouseY = event.clientY - (rect.top + rect.height / 2);
+    const ratio = nextScale / zoomScale.value;
+    const nextOffset = clampOffset(
+      mouseX - (mouseX - offsetX.value) * ratio,
+      mouseY - (mouseY - offsetY.value) * ratio,
+      nextScale,
+    );
+    offsetX.value = nextOffset.x;
+    offsetY.value = nextOffset.y;
+  }
+  zoomScale.value = nextScale;
+};
+
+let dragStart: { x: number; y: number; offsetX: number; offsetY: number } | null = null;
+
+const stopDragging = () => {
+  dragStart = null;
+  isDragging.value = false;
+  window.removeEventListener('pointermove', handlePointerMove);
+  window.removeEventListener('pointerup', stopDragging);
+  window.removeEventListener('pointercancel', stopDragging);
+};
+
+function handlePointerMove(event: PointerEvent) {
+  if (!dragStart) return;
+  const nextOffset = clampOffset(
+    dragStart.offsetX + (event.clientX - dragStart.x),
+    dragStart.offsetY + (event.clientY - dragStart.y),
+    zoomScale.value,
+  );
+  offsetX.value = nextOffset.x;
+  offsetY.value = nextOffset.y;
+}
+
+const handlePointerDown = (event: PointerEvent) => {
+  // 仅放大后允许左键拖拽平移，避免与右键复制菜单冲突
+  if (event.button !== 0 || zoomScale.value <= 1) return;
+  event.preventDefault();
+  dragStart = {
+    x: event.clientX,
+    y: event.clientY,
+    offsetX: offsetX.value,
+    offsetY: offsetY.value,
+  };
+  isDragging.value = true;
+  window.addEventListener('pointermove', handlePointerMove);
+  window.addEventListener('pointerup', stopDragging);
+  window.addEventListener('pointercancel', stopDragging);
+};
 
 watch(
   () => [props.open, props.startIndex, props.images.length] as const,
   ([open, startIndex]) => {
-    if (open) currentIndex.value = clampIndex(startIndex);
+    if (open) {
+      currentIndex.value = clampIndex(startIndex);
+      resetZoom();
+    }
   },
   { immediate: true },
 );
+
+watch(currentIndex, () => {
+  resetZoom();
+});
 
 const go = (delta: number) => {
   if (!hasMultiple.value) return;
@@ -91,6 +191,7 @@ watch(
 
 onBeforeUnmount(() => {
   if (typeof window !== 'undefined') window.removeEventListener('keydown', handleKeydown);
+  if (typeof window !== 'undefined') stopDragging();
 });
 </script>
 
@@ -115,15 +216,20 @@ onBeforeUnmount(() => {
       <div
         ref="stageRef"
         class="comment-image-stage"
+        :class="{ 'is-zoomed': zoomScale > 1, 'is-dragging': isDragging }"
         tabindex="0"
-        title="右键或 Ctrl+C 复制图片"
-        aria-label="评论图片，按 Ctrl+C 复制当前图片"
+        title="滚轮缩放，放大后拖拽平移，双击还原；右键或 Ctrl+C 复制图片"
+        aria-label="评论图片，滚轮缩放，双击还原，按 Ctrl+C 复制当前图片"
         @contextmenu="openMenu"
+        @wheel.prevent="handleWheel"
+        @pointerdown="handlePointerDown"
+        @dblclick="resetZoom"
       >
         <img
           v-if="current"
           :src="current.url"
           :alt="current.label || '评论图片'"
+          :style="imageStyle"
           draggable="false"
         />
       </div>
@@ -164,6 +270,15 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-item);
   background: var(--control-muted-bg);
   overflow: hidden;
+  cursor: zoom-in;
+}
+
+.comment-image-stage.is-zoomed {
+  cursor: grab;
+}
+
+.comment-image-stage.is-dragging {
+  cursor: grabbing;
 }
 
 .comment-image-stage:focus-visible {
@@ -173,12 +288,14 @@ onBeforeUnmount(() => {
 
 .comment-image-stage img {
   display: block;
+  flex-shrink: 0;
   max-width: 100%;
   max-height: min(68vh, 640px);
   width: auto;
   height: auto;
   object-fit: contain;
   user-select: none;
+  transform-origin: center center;
 }
 
 .comment-image-nav {

@@ -510,6 +510,78 @@ test('CommentList template wires image grid and preview dialog', () => {
   assert.match(preview.template.content, /@keydown="handleImageKeydown"/);
   assert.match(preview.template.content, /tabindex="0"/);
   assert.match(preview.template.content, /复制图片/);
+  assert.match(preview.template.content, /@wheel\.prevent="handleWheel"/);
+  assert.match(preview.template.content, /@dblclick="resetZoom"/);
+  assert.match(preview.template.content, /:style="imageStyle"/);
+});
+
+test('CommentImagePreview supports wheel zoom, pan and reset on switch', async (t) => {
+  const images = [
+    { url: 'https://cmtimgbssdl.kugou.com/a.jpg', label: '图1' },
+    { url: 'https://cmtimgbssdl.kugou.com/b.jpg', label: '图2' },
+  ];
+  const f = fixture(t, 'CommentImagePreview', { open: true, images, startIndex: 0 });
+  f.view.stageRef.value = {
+    clientWidth: 800,
+    clientHeight: 600,
+    focus() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+  };
+  assert.equal(f.view.zoomScale.value, 1);
+
+  // 以鼠标位置为锚点放大：指针相对舞台中心 (100, 0)
+  f.view.handleWheel({ deltaY: -100, clientX: 500, clientY: 300 });
+  assert.ok(Math.abs(f.view.zoomScale.value - 1.2) < 1e-6);
+  assert.ok(Math.abs(f.view.offsetX.value - -20) < 1e-6);
+  assert.ok(Math.abs(f.view.offsetY.value - 0) < 1e-6);
+
+  // 缩小回到 1 倍时位移归零
+  f.view.handleWheel({ deltaY: 100, clientX: 500, clientY: 300 });
+  assert.equal(f.view.zoomScale.value, 1);
+  assert.equal(f.view.offsetX.value, 0);
+  assert.equal(f.view.offsetY.value, 0);
+
+  // 最小/最大倍率限制
+  for (let i = 0; i < 30; i++) f.view.handleWheel({ deltaY: 100, clientX: 400, clientY: 300 });
+  assert.equal(f.view.zoomScale.value, 0.5);
+  for (let i = 0; i < 40; i++) f.view.handleWheel({ deltaY: -100, clientX: 400, clientY: 300 });
+  assert.equal(f.view.zoomScale.value, 6);
+
+  // 双击/手动还原
+  f.view.resetZoom();
+  assert.equal(f.view.zoomScale.value, 1);
+
+  // 放大后左键拖拽平移，松开后停止拖拽
+  f.view.handleWheel({ deltaY: -100, clientX: 400, clientY: 300 });
+  f.view.handlePointerDown({ button: 0, clientX: 100, clientY: 100, preventDefault() {} });
+  assert.equal(f.view.isDragging.value, true);
+  f.windowMock.dispatch('pointermove', { clientX: 150, clientY: 130 });
+  assert.equal(f.view.offsetX.value, 50);
+  assert.equal(f.view.offsetY.value, 30);
+  f.windowMock.dispatch('pointerup', {});
+  assert.equal(f.view.isDragging.value, false);
+
+  // 1 倍（缩小态）不进入拖拽
+  f.view.resetZoom();
+  f.view.handleWheel({ deltaY: 100, clientX: 400, clientY: 300 });
+  f.view.handlePointerDown({ button: 0, clientX: 100, clientY: 100, preventDefault() {} });
+  assert.equal(f.view.isDragging.value, false);
+
+  // 切换图片自动重置缩放与位移
+  f.view.handleWheel({ deltaY: -100, clientX: 500, clientY: 300 });
+  f.view.go(1);
+  await flush();
+  assert.equal(f.view.currentIndex.value, 1);
+  assert.equal(f.view.zoomScale.value, 1);
+  assert.equal(f.view.offsetX.value, 0);
+
+  // 重新打开弹窗同样重置缩放
+  f.view.handleWheel({ deltaY: -100, clientX: 400, clientY: 300 });
+  f.props.open = false;
+  await flush();
+  f.props.open = true;
+  await flush();
+  assert.equal(f.view.zoomScale.value, 1);
 });
 
 test('CommentComposer keeps images and draft when image upload fails', async (t) => {
