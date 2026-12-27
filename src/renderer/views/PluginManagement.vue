@@ -47,6 +47,7 @@ import { useToastStore } from '@/stores/toast';
 import { getPluginFeatureTags } from '@/views/plugins/pluginPresentation';
 import type { MarketplaceErrorDetail } from '../../shared/networkErrorClassifier';
 import type { PluginMarketplaceSource } from '../../shared/plugins';
+import { getPluginCompatibilityFailureLabel } from '../../shared/plugins';
 
 const route = useRoute();
 const toastStore = useToastStore();
@@ -260,11 +261,7 @@ const confirmUninstallPlugin = async () => {
 const getStatusLabel = (record: (typeof records.value)[number]) => {
   if (record.descriptor.invalid) return '无效';
   if (!record.descriptor.compatibility.compatible) {
-    const compatibility = record.descriptor.compatibility;
-    if (compatibility.installedPackageMismatch) return '需重新安装';
-    return compatibility.platformIncompatible || compatibility.archIncompatible
-      ? '平台不支持'
-      : '版本要求';
+    return getPluginCompatibilityFailureLabel(record.descriptor.compatibility);
   }
   if (getCurrentPluginCardFailure(record)) return record.status === 'error' ? '出错' : '异常';
   if (!record.descriptor.enabled) return '已停用';

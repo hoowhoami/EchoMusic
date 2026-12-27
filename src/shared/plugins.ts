@@ -1036,6 +1036,18 @@ export const getPluginDistributionArchs = (
 };
 
 /**
+ * 声明是否覆盖宿主支持的全部平台与架构（windows/macos/linux × x64/arm64）。
+ * 未声明 requires.platforms 表示不限平台；distribution 未激活时只要声明平台齐全即为全覆盖。
+ */
+export const isPluginSupportFullCoverage = (manifest: EchoPluginManifest): boolean => {
+  const platforms = getManifestPluginPlatforms(manifest.requires?.platforms);
+  if (!platforms.length || platforms.length < PLUGIN_PLATFORMS.length) return false;
+  return PLUGIN_PLATFORMS.every((platform) =>
+    PLUGIN_ARCHES.every((arch) => isPluginArchSupported(manifest, platform, arch)),
+  );
+};
+
+/**
  * 当前架构能否运行插件：distribution 激活时，列出了架构包的平台要求对应架构为 true；
  * 有 templateUrl 时未列出平台也不拼模板地址（返回 false）；无模板且未列出平台时不限制架构。
  */
@@ -1161,6 +1173,19 @@ export interface EchoPluginCompatibility {
   /** 已安装分包记录的平台/架构与当前宿主不一致，需要重新安装适配当前环境的包时为 true */
   installedPackageMismatch: boolean;
 }
+
+/** 兼容性不满足时的原因标签：已装包需重装、平台/架构不支持或主程序版本要求 */
+export const getPluginCompatibilityFailureLabel = (
+  compatibility: Pick<
+    EchoPluginCompatibility,
+    'platformIncompatible' | 'archIncompatible' | 'installedPackageMismatch'
+  >,
+): string => {
+  if (compatibility.installedPackageMismatch) return '需重新安装';
+  return compatibility.platformIncompatible || compatibility.archIncompatible
+    ? '平台不支持'
+    : '版本要求';
+};
 
 export type PluginInstallSource =
   | {

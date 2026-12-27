@@ -29,6 +29,7 @@ import {
   isPluginInstallTargetMismatch,
   normalizePluginArch,
   normalizePluginPlatform,
+  pluginDistributionDeclaresArch,
   validatePluginDistribution,
   validatePluginPlatformsRequirement,
 } from '../../shared/plugins';
@@ -327,9 +328,7 @@ export const getEchoMusicCompatibility = (
     archDeclared &&
     !isPluginArchSupported(manifest, currentPlatform, currentArch);
   const currentArchListed =
-    archDeclared && Boolean(currentArch) && currentPlatform
-      ? Boolean(manifest.distribution?.targets?.[currentPlatform])
-      : false;
+    Boolean(currentArch) && pluginDistributionDeclaresArch(manifest, currentPlatform);
   const currentLabel = currentPlatform
     ? PLUGIN_PLATFORM_LABELS[currentPlatform] +
       (currentArchListed && currentArch ? ` ${PLUGIN_ARCH_LABELS[currentArch]}` : '')

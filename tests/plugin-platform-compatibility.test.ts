@@ -5,9 +5,11 @@ import { build } from 'esbuild';
 import {
   fillPluginTemplateUrl,
   getManifestPluginPlatforms,
+  getPluginCompatibilityFailureLabel,
   getPluginPlatformLabel,
   getPluginSupportLabel,
   isPluginArchSupported,
+  isPluginSupportFullCoverage,
   isPluginDistributionActive,
   isPluginInstallTargetMismatch,
   normalizePluginArch,
@@ -690,4 +692,79 @@ test('安装目标不匹配判定只针对分包插件并容错旧记录与脏�
     false,
   );
   assert.equal(isPluginInstallTargetMismatch(DISTRIBUTION_MANIFEST, recorded, '', ''), false);
+});
+
+test('全覆盖平台与架构判定与兼容性失败标签', () => {
+  const allPlatforms = ['windows', 'macos', 'linux'];
+  // 未声明平台或只声明部分平台
+  assert.equal(isPluginSupportFullCoverage({ id: 'demo', name: 'demo', version: '1' }), false);
+  assert.equal(
+    isPluginSupportFullCoverage({
+      id: 'demo',
+      name: 'demo',
+      version: '1',
+      requires: { platforms: ['windows', 'macos'] },
+    }),
+    false,
+  );
+  // 声明全部平台但未启用分包：全覆盖
+  assert.equal(
+    isPluginSupportFullCoverage({
+      id: 'demo',
+      name: 'demo',
+      version: '1',
+      requires: { platforms: allPlatforms },
+    }),
+    true,
+  );
+  // 声明全部平台且每个平台都提供 x64 与 arm64：全覆盖
+  const fullTargets = Object.fromEntries(
+    allPlatforms.map((platform) => [platform, { x64: true, arm64: true }]),
+  );
+  assert.equal(
+    isPluginSupportFullCoverage({
+      id: 'demo',
+      name: 'demo',
+      version: '1',
+      requires: { platforms: allPlatforms },
+      distribution: { targets: fullTargets },
+    }),
+    true,
+  );
+  // 任一平台缺少一种架构时不算全覆盖
+  assert.equal(
+    isPluginSupportFullCoverage({
+      id: 'demo',
+      name: 'demo',
+      version: '1',
+      requires: { platforms: allPlatforms },
+      distribution: { targets: { ...fullTargets, linux: { x64: true, arm64: false } } },
+    }),
+    false,
+  );
+
+  assert.equal(
+    getPluginCompatibilityFailureLabel({
+      platformIncompatible: false,
+      archIncompatible: true,
+      installedPackageMismatch: false,
+    }),
+    '平台不支持',
+  );
+  assert.equal(
+    getPluginCompatibilityFailureLabel({
+      platformIncompatible: false,
+      archIncompatible: false,
+      installedPackageMismatch: true,
+    }),
+    '需重新安装',
+  );
+  assert.equal(
+    getPluginCompatibilityFailureLabel({
+      platformIncompatible: false,
+      archIncompatible: false,
+      installedPackageMismatch: false,
+    }),
+    '版本要求',
+  );
 });

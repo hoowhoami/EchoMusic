@@ -10,6 +10,7 @@ import {
 import { resolveMarketplacePluginForSource } from '../src/shared/pluginSource.ts';
 import {
   fillPluginTemplateUrl,
+  getPluginCompatibilityFailureLabel,
   isPluginArchSupported,
   isPluginDistributionActive,
 } from '../src/shared/plugins.ts';
@@ -371,6 +372,7 @@ function setupView() {
     }),
     useSettingStore: () => ({}),
     resolveMarketplacePluginForSource,
+    getPluginCompatibilityFailureLabel,
     window,
     document,
     navigator: { onLine: true },
@@ -554,6 +556,29 @@ test('installed package mismatch offers reinstall on same version and explains r
     reinstallAvailable: false,
   };
   assert.equal(t.view.canInstallMarketplacePlugin(incompatibleRow), false);
+
+  // 平台/架构不支持与版本要求的标签统一走共享判定
+  assert.equal(
+    t.view.getMarketplaceStatusLabel({
+      ...incompatibleRow,
+      compatibility: { compatible: false, platformIncompatible: true, archIncompatible: false },
+    }),
+    '平台不支持',
+  );
+  assert.equal(
+    t.view.getMarketplaceStatusLabel({
+      ...incompatibleRow,
+      compatibility: { compatible: false, platformIncompatible: false, archIncompatible: true },
+    }),
+    '平台不支持',
+  );
+  assert.equal(
+    t.view.getMarketplaceStatusLabel({
+      ...incompatibleRow,
+      compatibility: { compatible: false, platformIncompatible: false, archIncompatible: false },
+    }),
+    '版本要求',
+  );
 });
 
 test('automatic checks only run on visible marketplace and clean up on unmount', async () => {

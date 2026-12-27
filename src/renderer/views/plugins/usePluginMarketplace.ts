@@ -15,6 +15,7 @@ import { useSettingStore } from '@/stores/setting';
 import { useToastStore } from '@/stores/toast';
 import { copyShareTarget, createPluginShareTarget, isPluginIdShareable } from '@/utils/share';
 import type { PluginMarketplacePlugin, PluginMarketplaceSource } from '../../../shared/plugins';
+import { getPluginCompatibilityFailureLabel } from '../../../shared/plugins';
 import { resolveMarketplacePluginForSource } from '../../../shared/pluginSource';
 import { getPluginInstallErrorMessage } from './pluginInstallErrors';
 
@@ -360,11 +361,14 @@ export const usePluginMarketplace = ({
   };
 
   const getMarketplaceStatusLabel = (plugin: PluginMarketplacePlugin) => {
-    if (plugin.reinstallAvailable) return '需重新安装';
+    if (plugin.reinstallAvailable) {
+      return getPluginCompatibilityFailureLabel({
+        ...plugin.compatibility,
+        installedPackageMismatch: true,
+      });
+    }
     if (!plugin.compatibility.compatible) {
-      return plugin.compatibility.platformIncompatible || plugin.compatibility.archIncompatible
-        ? '平台不支持'
-        : '版本要求';
+      return getPluginCompatibilityFailureLabel(plugin.compatibility);
     }
     if (plugin.updateAvailable) return '可更新';
     if (plugin.installed) return '已安装';

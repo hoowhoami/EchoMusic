@@ -18,7 +18,7 @@ import {
   iconTriangleAlert,
 } from '@/icons';
 import type { PluginMarketplacePlugin } from '../../../shared/plugins';
-import { PLUGIN_PLATFORMS } from '../../../shared/plugins';
+import { isPluginSupportFullCoverage } from '../../../shared/plugins';
 
 const props = defineProps<{
   plugin: PluginMarketplacePlugin;
@@ -46,13 +46,11 @@ const sourceDescription = computed(() =>
     : '',
 );
 
-// 仅在声明了部分平台时展示平台标签；未声明或全平台支持时无需提示。
-// 按架构分包时即使覆盖全部系统也要展示，因为未必提供当前架构的包
+// 仅在声明了部分平台或架构时展示平台标签；未声明或覆盖全部平台与架构时无需提示
 const platformTag = computed(() => {
   const compatibility = props.plugin.compatibility;
-  const platforms = compatibility.platforms ?? [];
-  if (!platforms.length) return '';
-  if (platforms.length >= PLUGIN_PLATFORMS.length && !compatibility.archDeclared) return '';
+  if (!compatibility.platforms?.length || isPluginSupportFullCoverage(props.plugin.manifest))
+    return '';
   return `仅 ${compatibility.platformLabel}`;
 });
 
