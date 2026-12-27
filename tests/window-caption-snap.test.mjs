@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import { parse } from 'vue/compiler-sfc';
 import { supportsWindowSnapLayouts } from '../src/shared/windowFrame.ts';
 
 // 在宿主 realm 求值，避免 vm 上下文不同原型导致 deepStrictEqual 误判。
@@ -633,23 +634,58 @@ test('mutation throttle runs immediately once, keeps a minimum interval and neve
   throttle.cancel();
 });
 
+/** 按模板 AST 收集静态 class 与标记属性，避免对源码文本做正则在重排属性、换行时误报。 */
+const collectTemplateClasses = (filename) => {
+  const { descriptor } = parse(
+    readFileSync(new URL(`../src/renderer/layouts/${filename}`, import.meta.url), 'utf8'),
+  );
+  const classes = new Set();
+  const visit = (node) => {
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 1) {
+      for (const prop of node.props ?? []) {
+        if (prop.type !== 6) continue;
+        if (prop.name === 'class') {
+          for (const name of (prop.value?.content ?? '').split(/\s+/)) {
+            if (name) classes.add(`.${name}`);
+          }
+        } else if (prop.name === 'data-window-maximize') {
+          classes.add('[data-window-maximize]');
+        }
+      }
+    }
+    visit(node.children);
+  };
+  visit(descriptor.template.ast?.children ?? []);
+  return classes;
+};
+
 test('caption surfaces keep native HTCAPTION drag regions and exclude caption control gaps', () => {
-  const readLayout = (name) =>
-    readFileSync(new URL(`../src/renderer/layouts/${name}`, import.meta.url), 'utf8');
-  const titlebar = readLayout('TitleBar.vue');
-  const overlay = readLayout('OverlayHeader.vue');
-  const controls = readLayout('WindowControls.vue');
-  assert.match(titlebar, /class="drag-region"/);
-  assert.match(overlay, /class="drag-region"/);
-  assert.match(controls, /class="window-caption-controls no-drag"/);
-  assert.match(controls, /data-window-maximize/);
+  for (const layout of ['TitleBar.vue', 'OverlayHeader.vue', 'Sidebar.vue']) {
+    assert.ok(collectTemplateClasses(layout).has('.drag-region'), `${layout} 需要拖动区域`);
+  }
+  const controls = collectTemplateClasses('WindowControls.vue');
+  assert.ok(controls.has('.window-caption-controls'));
+  assert.ok(controls.has('.no-drag'));
+  assert.ok(controls.has('[data-window-maximize]'));
 });
 
 test('原生标题栏子类绝不改写窗口 GWL_STYLE，避免补 WS_SYSMENU 触发 DWM 叠加原生按钮', () => {
+  // 只检查 extern 块里实际声明的函数名，注释里提及这些 API 不会误报
   const rustSource = readFileSync(
     new URL('../native/echo-platform-adaptor/src/windows/window_caption.rs', import.meta.url),
     'utf8',
-  );
-  assert.doesNotMatch(rustSource, /fn SetWindowLong(?:Ptr)?[AW]?\b/);
-  assert.doesNotMatch(rustSource, /SetWindowPos\s*\(/);
+  )
+    .replace(/\/\/.*$/gm, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  const declared = new Set();
+  for (const [, block] of rustSource.matchAll(/extern\s+"system"\s*\{([^}]*)\}/g)) {
+    for (const [, name] of block.matchAll(/\bfn\s+(\w+)/g)) declared.add(name);
+  }
+  assert.ok(declared.size > 0, '应能解析出原生函数声明');
+  for (const name of declared) {
+    assert.doesNotMatch(name, /^SetWindowLong(?:Ptr)?[AW]?$/);
+    assert.doesNotMatch(name, /^SetWindowPos$/);
+  }
 });
