@@ -541,6 +541,68 @@ test('acquireWindowCaptionSnapSync is a safe no-op outside supported Win11 conte
   assert.doesNotThrow(() => release());
 });
 
+test('pointer sampling only re-checks occlusion near a maximize button', () => {
+  const mod = loadRendererModule();
+  const rects = [{ left: 800, top: 6, right: 834, bottom: 40 }];
+  assert.equal(mod.isPointerNearCaptionRect(rects, 817, 23), true);
+  assert.equal(
+    mod.isPointerNearCaptionRect(rects, 834 + mod.CAPTION_POINTER_SAMPLE_MARGIN, 40),
+    true,
+  );
+  assert.equal(
+    mod.isPointerNearCaptionRect(rects, 800 - mod.CAPTION_POINTER_SAMPLE_MARGIN - 1, 6),
+    false,
+  );
+  assert.equal(mod.isPointerNearCaptionRect([], 817, 23), false);
+  assert.equal(mod.isPointerNearCaptionRect(rects, 400, 500), false);
+});
+
+test('mutation throttle runs immediately once, keeps a minimum interval and never drops the last change', () => {
+  const mod = loadRendererModule();
+  let now = 1000;
+  let nextId = 1;
+  const timers = new Map();
+  const throttle = mod.createTrailingThrottle(
+    () => runs.push(now),
+    mod.CAPTION_MUTATION_SYNC_INTERVAL_MS,
+    () => now,
+    (callback, delay) => {
+      timers.set(nextId, { callback, delay });
+      return nextId++;
+    },
+    (id) => timers.delete(id),
+  );
+  const runs = [];
+
+  // 首次变更立即排队，间隔内后续变更合并到同一次
+  throttle.schedule();
+  throttle.schedule();
+  assert.equal(timers.size, 1);
+  assert.equal(timers.get(1).delay, 0);
+  timers.get(1).callback();
+  timers.delete(1);
+  assert.deepEqual(runs, [1000]);
+
+  // 间隔内的变更等到间隔期满才执行，不丢最后一次
+  now = 1050;
+  throttle.schedule();
+  now = 1100;
+  throttle.schedule();
+  assert.equal(timers.size, 1);
+  assert.equal(timers.get(2).delay, 150);
+  timers.get(2).callback();
+  timers.delete(2);
+  assert.deepEqual(runs, [1000, 1100]);
+
+  // 距上次执行已超过间隔时再次立即排队；cancel 丢弃未执行的排队
+  now = 1400;
+  throttle.schedule();
+  assert.equal(timers.get(3).delay, 0);
+  throttle.cancel();
+  assert.equal(timers.size, 0);
+  throttle.cancel();
+});
+
 test('caption surfaces keep native HTCAPTION drag regions and exclude caption control gaps', () => {
   const readLayout = (name) =>
     readFileSync(new URL(`../src/renderer/layouts/${name}`, import.meta.url), 'utf8');
