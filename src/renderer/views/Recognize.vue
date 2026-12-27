@@ -483,7 +483,18 @@ onBeforeUnmount(() => {
       <Transition name="rec-fade" mode="out-in">
         <!-- 识别成功：候选列表 -->
         <div v-if="status === 'success'" key="result" class="rec-result">
-          <p class="rec-result-label">识别结果 · 共 {{ matches.length }} 个匹配</p>
+          <div class="rec-result-header">
+            <p class="rec-result-label">识别结果 · 共 {{ matches.length }} 个匹配</p>
+            <Button
+              variant="soft-secondary"
+              size="default"
+              class="rec-retry-btn"
+              @click="resetAndRestart"
+            >
+              <Icon :icon="iconMicrophone" width="15" height="15" />
+              重新识别
+            </Button>
+          </div>
           <div class="rec-match-list">
             <div
               v-for="(match, index) in matches"
@@ -566,18 +577,6 @@ onBeforeUnmount(() => {
                 </Button>
               </div>
             </div>
-          </div>
-
-          <div class="rec-retry-center">
-            <Button
-              variant="soft-secondary"
-              size="default"
-              class="rec-retry-btn"
-              @click="resetAndRestart"
-            >
-              <Icon :icon="iconMicrophone" width="15" height="15" />
-              重新识别
-            </Button>
           </div>
         </div>
 
@@ -1018,10 +1017,21 @@ onBeforeUnmount(() => {
   padding-top: 20px;
 }
 
-.rec-result-label {
-  @apply text-xs font-semibold text-primary-text/70 uppercase tracking-widest mb-4;
-  align-self: center;
+.rec-result-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  /* 与列表内边距对齐，保持标题和按钮与候选行左右边界一致。 */
+  padding: 0 8px 0 2px;
+  margin-bottom: 16px;
   flex-shrink: 0;
+}
+
+.rec-result-label {
+  @apply text-xs font-semibold text-primary-text/70 uppercase tracking-widest;
+  margin: 0;
+  min-width: 0;
 }
 
 .rec-match-list {
@@ -1186,15 +1196,9 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--color-text-main) 12%, transparent);
 }
 
-.rec-retry-center {
-  display: flex;
-  justify-content: center;
-  margin-top: 20px;
-  flex-shrink: 0;
-}
-
 .rec-retry-btn {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 6px;
   border-radius: var(--radius-control);

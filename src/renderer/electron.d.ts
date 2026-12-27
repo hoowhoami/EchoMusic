@@ -184,7 +184,9 @@ import type {
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
+  StorageHistoryFindGroupKeysPayload,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryGroupKeyItem,
   StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
@@ -820,6 +822,9 @@ export interface IElectronAPI {
     getHistoryEntries: (
       payload?: StorageHistoryGetEntriesPayload,
     ) => Promise<StorageHistoryEntry[]>;
+    getHistoryGroupKeys: (
+      payload: StorageHistoryFindGroupKeysPayload,
+    ) => Promise<StorageHistoryGroupKeyItem[]>;
     recordHistoryPlay: (
       payload: StorageHistoryRecordPlayPayload,
     ) => Promise<StorageHistoryEntry | null>;
@@ -864,13 +869,14 @@ export interface IElectronAPI {
     listTargets: () => Promise<
       Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -885,13 +891,14 @@ export interface IElectronAPI {
     refresh: () => Promise<
       Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -903,23 +910,29 @@ export interface IElectronAPI {
         paired?: boolean;
       }>
     >;
-    connect: (targetId: string, pin?: string) => Promise<{ ok: boolean; error?: string }>;
+    connect: (
+      targetId: string,
+      pin?: string,
+      initialMedia?: import('../shared/playbackOutput').OutputInitialMedia,
+    ) => Promise<{ ok: boolean; error?: string }>;
     disconnect: () => Promise<{
       snapshot?: {
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
       } | null;
       targets?: Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -932,16 +945,19 @@ export interface IElectronAPI {
       }>;
       diagnostics?: string;
       searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
     }>;
     setEnabled: (enabled: boolean) => Promise<{
       snapshot?: {
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
       } | null;
       diagnostics?: string;
       searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
     }>;
     setBrowsing: (open: boolean) => Promise<boolean>;
     setTrackMeta: (meta: {
@@ -955,21 +971,27 @@ export interface IElectronAPI {
     }) => Promise<void>;
     getSession: () => Promise<{
       snapshot?: {
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
-        capabilities?: { dsp?: boolean; relayed?: boolean };
+        capabilities?: {
+          dsp?: boolean;
+          relayed?: boolean;
+          seek?: 'by-time' | 'by-relative' | 'none';
+        };
       } | null;
       targets?: Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -982,8 +1004,30 @@ export interface IElectronAPI {
       }>;
       diagnostics?: string;
       searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
     }>;
-    clearRecords: () => Promise<{ diagnostics?: string; searching?: boolean }>;
+    clearRecords: () => Promise<{
+      diagnostics?: string;
+      searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
+    }>;
+    xiaomiAuthStatus: () => Promise<import('../shared/xiaomiCast').XiaomiAuthStatus>;
+    xiaomiQrStart: () => Promise<import('../shared/xiaomiCast').XiaomiQrStartResult>;
+    xiaomiQrPoll: (sessionId: string) => Promise<import('../shared/xiaomiCast').XiaomiQrPollView>;
+    xiaomiQrCancel: (sessionId: string) => Promise<void>;
+    xiaomiLoginPassToken: (payload: {
+      userId?: string;
+      passToken: string;
+    }) => Promise<import('../shared/xiaomiCast').XiaomiLoginViewResult>;
+    xiaomiLogout: () => Promise<{
+      diagnostics?: string;
+      searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
+    }>;
+    xiaomiGetPrefs: () => Promise<import('../shared/xiaomiCast').XiaomiCastPrefs>;
+    xiaomiSetPrefs: (
+      prefs: Partial<import('../shared/xiaomiCast').XiaomiCastPrefs>,
+    ) => Promise<import('../shared/xiaomiCast').XiaomiCastPrefs>;
     onEvent: (func: (event: { type: string; payload?: unknown }) => void) => () => void;
   };
   player: {
@@ -1067,6 +1111,7 @@ export interface IElectronAPI {
       Array<{ name: string; description: string; isDefault?: boolean }>
     >;
     setNormalizationGain: (gainDb: number) => Promise<void>;
+    setOutputGainDb: (db: number) => Promise<void>;
     fade: (from: number, to: number, durationMs: number) => Promise<void>;
     cancelFade: () => Promise<void>;
     pauseWithFade: (savedVolume: number, durationMs: number) => Promise<void>;

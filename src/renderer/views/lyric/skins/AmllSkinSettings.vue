@@ -19,6 +19,7 @@ import {
   lyricColorPresetsFor,
   getLyricCoverDynamicOption,
 } from '@/composables/useLyricColorPicker';
+import AutoCollapseSkinSettings from './AutoCollapseSkinSettings.vue';
 
 const { settings, patch } = useLyricSkin<LyricSkinConfigAmll>(
   HOST_SKIN_KEYS.amll,
@@ -56,17 +57,8 @@ const applyTextColor = (value: string) => {
   isTextColorOpen.value = false;
 };
 
-const hasCustomSettings = computed(
-  () =>
-    settings.value.alignPosition !== LYRIC_SKIN_AMLL_DEFAULTS.alignPosition ||
-    settings.value.enableSpring !== LYRIC_SKIN_AMLL_DEFAULTS.enableSpring ||
-    settings.value.highRefreshRate !== LYRIC_SKIN_AMLL_DEFAULTS.highRefreshRate ||
-    settings.value.enableBlur !== LYRIC_SKIN_AMLL_DEFAULTS.enableBlur ||
-    settings.value.enableScale !== LYRIC_SKIN_AMLL_DEFAULTS.enableScale ||
-    settings.value.hidePassedLines !== LYRIC_SKIN_AMLL_DEFAULTS.hidePassedLines ||
-    settings.value.wordFadeWidth !== LYRIC_SKIN_AMLL_DEFAULTS.wordFadeWidth ||
-    settings.value.dynamicAlbumCover !== LYRIC_SKIN_AMLL_DEFAULTS.dynamicAlbumCover ||
-    Boolean(settings.value.textColor),
+const hasCustomSettings = computed(() =>
+  Object.entries(LYRIC_SKIN_AMLL_DEFAULTS).some(([key, value]) => settings.value[key] !== value),
 );
 
 const restoreDefaults = () => patch({ ...LYRIC_SKIN_AMLL_DEFAULTS });
@@ -181,6 +173,7 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_AMLL_DEFAULTS });
         />
       </div>
     </SkinSettingSection>
+    <AutoCollapseSkinSettings :skin-key="HOST_SKIN_KEYS.amll" />
     <div class="skin-settings-footer">
       <Button
         variant="secondary"

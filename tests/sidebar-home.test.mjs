@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { buildSync, transformSync } from 'esbuild';
+import { build, buildSync, transformSync } from 'esbuild';
 import { parse, compileScript } from '@vue/compiler-sfc';
 import * as vue from 'vue';
 import { renderToString } from 'vue/server-renderer';
@@ -512,27 +512,71 @@ for (const collapsed of [false, true])
 
 test('home navigation redirects to current first page while actions keep their home host', async () => {
   let first = { path: '/main/ranking' };
-  const source = read('router/index.ts')
-    .replace(/import\('[^']+\.vue'\)/g, 'Promise.resolve({default:{}})')
-    .replace("await import('@/utils/sidebarHome')", 'await Promise.resolve(home)');
-  const api = evaluate(
-    source,
-    {
-      'vue-router': { ...vueRouter, createWebHashHistory: vueRouter.createMemoryHistory },
-      '@/composables/useSettingsDialog': {
-        openSettingsDialog() {},
-        settingsDialogOpen: vue.ref(false),
-      },
-    },
-    { home: { getSidebarHomeEntry: async () => first } },
-  );
-  await api.default.push('/main');
-  assert.equal(api.default.currentRoute.value.path, '/main/ranking');
+  // 直接加载生产 routes 与守卫模块（动态组件 import 保持外部引用不执行），不再替换源码字符串。
+  const loadModule = async (relativePath, stubs = {}) => {
+    const result = await build({
+      entryPoints: [`src/renderer/${relativePath}`],
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      write: false,
+      external: ['vue', 'vue-router'],
+      plugins: [
+        {
+          name: 'router-test-aliases',
+          setup(build) {
+            for (const key of Object.keys(stubs)) {
+              build.onResolve(
+                { filter: new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) },
+                () => ({
+                  path: key,
+                  namespace: 'router-test-stub',
+                }),
+              );
+            }
+            build.onResolve({ filter: /\.vue$/ }, (args) => ({
+              path: args.path,
+              namespace: 'vue-stub',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'vue-stub' }, () => ({
+              contents: 'export default { name: "RouteStub" };',
+              loader: 'js',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'router-test-stub' }, (args) => ({
+              contents: stubs[args.path],
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const mod = { exports: {} };
+    new Function('require', 'module', 'exports', result.outputFiles[0].text)(
+      require,
+      mod,
+      mod.exports,
+    );
+    return mod.exports;
+  };
+  const { routes } = await loadModule('router/routes.ts');
+  const { createMainRouteGuard } = await loadModule('router/guards.ts', {
+    '@/composables/useSettingsDialog':
+      'export const settingsDialogOpen = { value: false }; export const openSettingsDialog = () => { settingsDialogOpen.value = true; };',
+    '@/utils/sidebarHome':
+      'export const getSidebarHomeEntry = async () => ({ path: "/main/home" });',
+  });
+  const api = vueRouter.createRouter({
+    history: vueRouter.createMemoryHistory(),
+    routes,
+  });
+  api.beforeEach(createMainRouteGuard({ getSidebarHomeEntry: async () => first }));
+  await api.push('/main');
+  assert.equal(api.currentRoute.value.path, '/main/ranking');
   first = { onClick() {} };
-  await api.default.push('/main');
-  assert.equal(api.default.currentRoute.value.name, 'sidebar-home');
+  await api.push('/main');
+  assert.equal(api.currentRoute.value.name, 'sidebar-home');
   first = { path: '/main/explore' };
-  await api.default.push('/main/history');
-  await api.default.push('/main');
-  assert.equal(api.default.currentRoute.value.path, '/main/explore');
+  await api.push('/main/history');
+  await api.push('/main');
+  assert.equal(api.currentRoute.value.path, '/main/explore');
 });

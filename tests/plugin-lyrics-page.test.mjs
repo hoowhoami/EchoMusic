@@ -266,9 +266,9 @@ function setupFixture(t) {
   return { calls, listeners };
 }
 
-function mountPage() {
+function mountPage(props) {
   const tree = node('root');
-  const app = renderer.createApp(api.Page);
+  const app = renderer.createApp(api.Page, props);
   app.component('Icon', { render: () => h('icon') });
   app.mount(tree);
   fixture.cleanups.push(() => app.unmount());
@@ -566,6 +566,165 @@ test('full cover skin is built in and resolves from provider or view mode', asyn
   assert.equal(api.resolveLyricSkinKey('host:fullCover', 'fullCover'), 'host:fullCover');
   assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:fullCover');
   assert.equal(api.resolveLyricSkinKey('host', 'portrait'), 'host:portrait');
+});
+
+test('non-portrait skins only auto-hide player controls after delay and keep lyrics unchanged', async (t) => {
+  setupFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  fixture.settings.lyricsPageProvider = 'host:cover';
+  fixture.settings.lyricViewMode = 'cover';
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:cover': { autoCollapseEnabled: true, autoCollapseDelay: 5 },
+    'host:ktv': { autoCollapseEnabled: false, autoCollapseDelay: 5 },
+  };
+  const tree = mountPage();
+  await flush();
+
+  const findPortraitButton = () =>
+    flatten(tree).find(
+      (el) =>
+        el.type === 'Button.vue' && String(el.props.class ?? '').includes('portrait-collapse-btn'),
+    );
+  const controls = () => find(tree, 'LyricPlayerControls.vue');
+
+  assert.equal(findPortraitButton(), undefined, '非写真皮肤不显示歌词收起按钮');
+  assert.equal(
+    find(tree, 'CoverMode.vue').props.collapsed,
+    undefined,
+    '非写真皮肤不下发歌词收起状态',
+  );
+  assert.equal(controls().props.style.opacity, 1);
+
+  // 默认延迟 5s（外加 500ms 初始缓冲）：按 50ms 小步推进让嵌套定时器在准确时刻排期
+  const advanceTimers = (ms) => {
+    let remaining = ms;
+    while (remaining > 0) {
+      const step = Math.min(50, remaining);
+      t.mock.timers.tick(step);
+      remaining -= step;
+    }
+  };
+  advanceTimers(5499);
+  await flush();
+  assert.equal(controls().props.style.opacity, 1);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(controls().props.style.opacity, 0);
+  assert.equal(controls().props.style.maxHeight, '0px');
+  assert.ok(find(tree, 'CoverMode.vue'), '控制栏隐藏后封面歌词组件照常挂载');
+
+  // 鼠标在页面上移动立即恢复控制栏显示
+  const pageRoot = flatten(tree).find(
+    (el) => el.type === 'div' && String(el.props.class ?? '').includes('lyric-page'),
+  );
+  pageRoot.props.onMousemove();
+  await flush();
+  assert.equal(controls().props.style.opacity, 1);
+
+  // 切到独立关闭开关的 KTV：控制栏不再自动隐藏，歌词组件同样不收起
+  fixture.settings.lyricsPageProvider = 'host:ktv';
+  fixture.settings.lyricViewMode = 'ktv';
+  await flush();
+  assert.equal(findPortraitButton(), undefined);
+  t.mock.timers.tick(120_000);
+  await flush();
+  assert.equal(controls().props.style.opacity, 1);
+  assert.equal(find(tree, 'KtvMode.vue').props.collapsed, undefined);
+});
+
+test('portrait skin keeps lyric collapse and its own collapseHideControls option', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:portrait';
+  fixture.settings.lyricViewMode = 'portrait';
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:portrait': {
+      autoCollapseEnabled: false,
+      autoCollapseDelay: 5,
+      collapseHideControls: true,
+    },
+    'host:cover': { autoCollapseEnabled: false, autoCollapseDelay: 5 },
+  };
+  const tree = mountPage();
+  await flush();
+
+  const button = flatten(tree).find(
+    (el) =>
+      el.type === 'Button.vue' && String(el.props.class ?? '').includes('portrait-collapse-btn'),
+  );
+  assert.ok(button, '写真皮肤保留顶部歌词收起按钮');
+  button.props.onClick();
+  await flush();
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+  assert.equal(find(tree, 'LyricPlayerControls.vue').props.style.opacity, 0);
+
+  // 切到封面（歌词不变化，控制栏按封面独立配置保持显示）
+  fixture.settings.lyricsPageProvider = 'host:cover';
+  fixture.settings.lyricViewMode = 'cover';
+  await flush();
+  assert.equal(find(tree, 'CoverMode.vue').props.collapsed, undefined);
+  assert.equal(find(tree, 'LyricPlayerControls.vue').props.style.opacity, 1);
+});
+
+test('portrait hidden controls reappear on mouse activity without expanding lyrics', async (t) => {
+  setupFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  fixture.settings.lyricsPageProvider = 'host:portrait';
+  fixture.settings.lyricViewMode = 'portrait';
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:portrait': {
+      autoCollapseEnabled: true,
+      autoCollapseDelay: 5,
+      collapseHideControls: true,
+    },
+  };
+  const tree = mountPage();
+  await flush();
+  const advanceTimers = (ms) => {
+    let remaining = ms;
+    while (remaining > 0) {
+      const step = Math.min(50, remaining);
+      t.mock.timers.tick(step);
+      remaining -= step;
+    }
+  };
+  const controls = () => find(tree, 'LyricPlayerControls.vue');
+
+  advanceTimers(5500);
+  await flush();
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+  assert.equal(controls().props.style.opacity, 0, '写真自动收起后底栏隐藏');
+
+  const pageRoot = flatten(tree).find(
+    (el) => el.type === 'div' && String(el.props.class ?? '').includes('lyric-page'),
+  );
+  pageRoot.props.onMousemove();
+  await flush();
+  assert.equal(controls().props.style.opacity, 1, '鼠标活动后底栏立即恢复显示');
+  assert.equal(controls().props.style.pointerEvents, undefined);
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true, '歌词仍保持底部两行收起');
+
+  advanceTimers(5000);
+  await flush();
+  assert.equal(controls().props.style.opacity, 0, '再次闲置后底栏重新隐藏');
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+});
+
+test('wallpaper presentation only passes broadcast collapsed state to portrait lyrics', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:portrait';
+  fixture.settings.lyricViewMode = 'portrait';
+  const tree = mountPage({ presentation: 'wallpaper', portraitCollapsed: true });
+  await flush();
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+
+  fixture.settings.lyricsPageProvider = 'host:amll';
+  fixture.settings.lyricViewMode = 'amll';
+  await flush();
+  assert.equal(
+    find(tree, 'AmllMode.vue').props.collapsed,
+    undefined,
+    '壁纸端非写真皮肤歌词也不收起',
+  );
 });
 
 test('ktv skin is built in and resolves from provider or view mode', async (t) => {

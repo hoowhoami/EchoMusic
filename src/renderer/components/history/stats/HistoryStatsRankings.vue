@@ -20,7 +20,7 @@ const props = withDefaults(
   { interactive: true, animate: true },
 );
 
-const emit = defineEmits<{ play: [id: string] }>();
+const emit = defineEmits<{ play: [key: string] }>();
 
 const rootRef = ref<HTMLElement | null>(null);
 const rootWidth = useContainerWidth(rootRef);
@@ -44,9 +44,9 @@ const songPlays = (song: { plays: number }) => `${song.plays} 次播放`;
 const tilePlayable = (song: { id: string }) =>
   props.interactive && Boolean(song.id && song.id !== '0');
 
-const handlePlay = (song: { id: string; title: string }) => {
+const handlePlay = (song: { key: string; id: string; title: string }) => {
   if (!tilePlayable(song)) return;
-  emit('play', song.id);
+  emit('play', song.key);
 };
 </script>
 

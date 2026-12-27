@@ -58,7 +58,8 @@ export function classifyRemoteStop(ctx: RemoteStopContext): StopClassification {
     // 我们自己的命令可能刚把设备带到 STOPPED（如 stop/seek 边界）。
     return { kind: 'pending-command', proceed: false };
   }
-  if (ctx.eventUri !== null && ctx.eventUri !== ctx.currentUri)
+  // 空字符串视为设备未上报有效 URI，不应误判为其他控制端接管。
+  if (ctx.eventUri && ctx.eventUri !== ctx.currentUri)
     return { kind: 'other-controller', proceed: false };
 
   const stopped = STOPPED_STATES.some((s) => ctx.reportedState.toUpperCase().includes(s));
@@ -75,6 +76,52 @@ export function classifyRemoteStop(ctx: RemoteStopContext): StopClassification {
   if (ctx.durationSec != null && ctx.durationSec > 0) return { kind: 'user-stop', proceed: false };
   // 时长未知：无法证明自然结束。
   return { kind: 'user-stop', proceed: false };
+}
+
+/** 位置回绕 EOF 的保护窗口：排除切歌后旧位置残留与 seek 尚未生效的位置抖动。 */
+export const REMOTE_LOOP_GUARD_MS = 10_000;
+
+export interface RemoteLoopRestartContext {
+  /** 已知曲目时长（秒）；未知或非正数时不判定。 */
+  durationSec: number | null;
+  /** 上一次连续 PLAYING 观测到的位置（秒），无有效样本时为 null。 */
+  previousPositionSec: number | null;
+  /** 本次观测到的位置（秒），本次未上报位置时为 null。 */
+  positionSec: number | null;
+  msSinceLoad: number;
+  /** 从未 seek 时传 Infinity。 */
+  msSinceSeek: number;
+  pendingCommand: RemoteStopContext['pendingCommand'];
+}
+
+/**
+ * 部分 DLNA 渲染器（如小爱音箱 Pro 一代 S12 固件）把 DLNA 播放硬编码为单首列表循环，
+ * 底层播完不会进入 STOPPED，而是在 PLAYING 状态下把位置归零重新播放。
+ * 当上一次位置贴近曲尾、本次位置在排除 load/seek 保护期后大幅回落到开头（或越过总时长仍在累加播放）时，
+ * 认定为自然结束。正常会进入 STOPPED 的设备不受影响，也不会提前截断曲尾。
+ */
+export function detectRemoteLoopRestart(ctx: RemoteLoopRestartContext): boolean {
+  if (ctx.pendingCommand !== 'none') return false;
+  const duration = ctx.durationSec;
+  if (duration == null || !Number.isFinite(duration) || duration <= 0) return false;
+  const prev = ctx.previousPositionSec;
+  const pos = ctx.positionSec;
+  if (prev == null || pos == null || !Number.isFinite(prev) || !Number.isFinite(pos)) return false;
+  if (ctx.msSinceLoad < REMOTE_LOOP_GUARD_MS || ctx.msSinceSeek < REMOTE_LOOP_GUARD_MS) {
+    return false;
+  }
+
+  // 短音频（如不足 10s 的提示音）按比例缩小回退幅度阈值（下限 1s），避免永远无法触发循环检测。
+  const rewindThreshold = Math.min(10, Math.max(1, duration * 0.5));
+
+  // 循环后位置不归零而是继续累加：越过总时长余量且上一次已到时长仍在 PLAYING。
+  if (pos > duration + rewindThreshold && prev >= duration) return true;
+
+  // 位置回绕：上一次在结尾窗口内，本次明显回落且落回开头区间（前 15 秒或前 30% 以内）。
+  // 短曲结尾窗口不超过后半段（上限 15s、下限 1s），避免把整首歌都当成结尾而误判中段抖动。
+  const tailWindow = Math.min(15, Math.max(1, duration * 0.5));
+  const startWindow = Math.min(15, duration * 0.3);
+  return prev >= duration - tailWindow && prev - pos >= rewindThreshold && pos <= startWindow;
 }
 
 /** EOF 校验：自然结束只推进一次（配合宿主侧 generation 递增）。 */

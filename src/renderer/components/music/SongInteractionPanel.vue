@@ -157,6 +157,7 @@ const showSongMemory = computed(() => songMetrics.value.length > 0);
         <section
           v-if="hasSingerStats"
           class="memory-card singer-memory-card"
+          :class="{ 'singer-memory-card--standalone': !showSongMemory }"
           :aria-labelledby="`${panelId}-singer`"
         >
           <header class="section-header singer-memory-header">
@@ -341,7 +342,19 @@ const showSongMemory = computed(() => songMetrics.value.length > 0);
   flex-direction: column;
   --singer-avatar-size: 180px;
   --singer-avatar-gap: 16px;
-  min-height: 164px;
+  --singer-avatar-bottom: 4px;
+  --singer-card-min-height: 164px;
+  min-height: var(--singer-card-min-height);
+}
+
+/* 仅有歌手回忆、上方没有歌曲回忆卡片时，为越过卡片上边界的头像预留顶部空间，避免与上方标签栏重合。 */
+.singer-memory-card--standalone {
+  margin-top: max(
+    0px,
+    calc(
+      var(--singer-avatar-size) + var(--singer-avatar-bottom) - var(--singer-card-min-height) + 2px
+    )
+  );
 }
 
 .singer-memory-header {
@@ -365,7 +378,7 @@ const showSongMemory = computed(() => songMetrics.value.length > 0);
 .singer-memory-avatar {
   position: absolute;
   left: 22px;
-  bottom: 4px;
+  bottom: var(--singer-avatar-bottom);
   width: var(--singer-avatar-size);
   height: var(--singer-avatar-size);
   border-radius: 50%;
@@ -423,12 +436,12 @@ const showSongMemory = computed(() => songMetrics.value.length > 0);
   .singer-memory-card {
     --singer-avatar-size: 148px;
     --singer-avatar-gap: 12px;
-    min-height: 132px;
+    --singer-card-min-height: 132px;
   }
 
   .singer-memory-avatar {
     left: 16px;
-    bottom: 4px;
+    bottom: var(--singer-avatar-bottom);
     font-size: 40px;
   }
 

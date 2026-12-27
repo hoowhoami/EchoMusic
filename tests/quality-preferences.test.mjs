@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import { createPinia, defineStore } from 'pinia';
 import { nextTick, reactive, watch } from 'vue';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const compile = (source) => transformSync(source, { loader: 'ts', format: 'cjs' }).code;
@@ -14,6 +15,7 @@ new Function('require', 'module', compile(read('../src/renderer/stores/player/au
   if (id === './utils') return { normalizeQuality: (value) => value };
   if (id === './stateMachine') return { getPlaybackIsLoading: (state) => state.loading };
   if (id === '../../../shared/playback') return { DEFAULT_PLAYER_VOLUME: 75 };
+  if (id === '../../../shared/xiaomiCast') return xiaomiShared;
   if (id === '../playlist/constants') return { PERSONAL_FM_QUEUE_ID: 'fm' };
   throw new Error(id);
 }, audio);
@@ -164,6 +166,7 @@ const qualityResolvers = new Function(
   'normalizeEffect',
   'clampPreferredAudioQuality',
   'resolveEffectiveSongQuality',
+  'isXiaomiQualityAboveHigh',
   `${compile(resolverSource.slice(resolverStart, resolverEnd))}; return { getEffectiveAudioQuality, createPluginAudioSourceContext, getResolvedAudioQuality };`,
 );
 test('explicit per-track overrides do not leak into next-track or plugin source requests', () => {
@@ -179,6 +182,7 @@ test('explicit per-track overrides do not leak into next-track or plugin source 
     (value) => value,
     songUtils.exports.clampPreferredAudioQuality,
     (_track, quality) => quality,
+    xiaomiShared.isXiaomiQualityAboveHigh,
   );
   assert.equal(resolver.getEffectiveAudioQuality(), '320');
   assert.equal(resolver.getEffectiveAudioQuality({ id: 'a' }), '320');
@@ -205,6 +209,7 @@ for (const quality of ['viper_clear', 'viper_tape', 'viper_atmos']) {
       (value) => value,
       songUtils.exports.clampPreferredAudioQuality,
       (_track, quality) => quality,
+      xiaomiShared.isXiaomiQualityAboveHigh,
     );
     assert.equal(resolver.getEffectiveAudioQuality(), quality);
     assert.equal(resolver.getEffectiveAudioQuality({ id: 'b' }), quality);

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import { reactive } from 'vue';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const require = createRequire(import.meta.url);
 const source = transformSync(
@@ -36,6 +37,7 @@ function makeControls(player, playlist = {}, router = {}) {
     '@/stores/songQualityAccess': { useSongQualityAccessStore: () => ({}) },
     '@/utils/songQualityAccess': {},
     '@/utils/song': {},
+    '../../shared/xiaomiCast': xiaomiShared,
     '@/utils/share': {},
     '@/utils/format': { formatCompactBytes: () => '' },
     '@/services/cloudAudioIndex': {},

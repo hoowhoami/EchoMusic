@@ -195,7 +195,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="videoUrl" class="lyric-ktv-bg" :class="{ 'is-ready': ready }" aria-hidden="true">
+  <div
+    v-if="videoUrl"
+    class="lyric-ktv-bg"
+    :class="{ 'is-ready': ready, 'is-contain': settings.videoFit === true }"
+    aria-hidden="true"
+  >
     <video
       ref="videoRef"
       :key="videoUrl"
@@ -236,6 +241,12 @@ onBeforeUnmount(() => {
   object-fit: cover;
   background: #000;
   filter: brightness(0.78) saturate(0.92);
+}
+
+/* videoFit = true（完整显示）：按 Next AlbumVideo.fit 语义保留完整画面，空余区域露出底色 */
+.lyric-ktv-bg.is-contain .lyric-ktv-bg-video {
+  object-fit: contain;
+  background: transparent;
 }
 
 /* 压暗层：保证 KTV 白色/蓝色描边歌词在亮画面上仍有足够对比度 */

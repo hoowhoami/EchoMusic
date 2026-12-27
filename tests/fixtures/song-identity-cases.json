@@ -1,0 +1,158 @@
+{
+  "description": "播放历史跨语言身份共享夹具：TS(historyStats.ts) 与 Rust(lib.rs) 的分组/版本口径必须逐条一致。fallbackGroupId 为 historyGroupKey 的 fallback 参数。",
+  "fallbackGroupId": "local:fixture-fallback",
+  "cases": [
+    {
+      "name": "显式 song_id 去前导零并优先于 mixSongId 且支持超 uint64 字符串",
+      "song": { "song_id": "  000123456789012345678  ", "mixSongId": "999" },
+      "songVersionId": "123456789012345678",
+      "catalogCompletionId": "123456789012345678",
+      "historyGroupKey": "catalog:123456789012345678"
+    },
+    {
+      "name": "song_id 为 0 时回退到 metadata.cloud_source.song_id",
+      "song": {
+        "song_id": "0",
+        "metadata": { "cloud_source": { "song_id": "0042" } },
+        "mixSongId": "999"
+      },
+      "songVersionId": "42",
+      "catalogCompletionId": "42",
+      "historyGroupKey": "catalog:42"
+    },
+    {
+      "name": "song_id 与 cloud_source 均无效时回退十进制 mixSongId",
+      "song": {
+        "song_id": "0",
+        "metadata": { "cloud_source": { "song_id": "abc" } },
+        "mixSongId": "555",
+        "id": "321"
+      },
+      "songVersionId": "555",
+      "catalogCompletionId": "555",
+      "historyGroupKey": "catalog:555"
+    },
+    {
+      "name": "mixSongId 非十进制时回退十进制 id 并参与 catalog 归组",
+      "song": { "mixSongId": "abc", "id": "321", "hash": "HASH1" },
+      "songVersionId": "321",
+      "catalogCompletionId": "321",
+      "historyGroupKey": "catalog:321"
+    },
+    {
+      "name": "数字 number 版本号与布尔 song_id 过滤",
+      "song": { "song_id": true, "mixSongId": 42, "id": "321" },
+      "songVersionId": "42",
+      "catalogCompletionId": "42",
+      "historyGroupKey": "catalog:42"
+    },
+    {
+      "name": "全零版本号与非法 id 文本时退回 audio 兜底",
+      "song": { "mixSongId": "000", "id": "000", "hash": "H0" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "audio:h0"
+    },
+    {
+      "name": "number 超大值科学计数法不得当作十进制版本号",
+      "song": { "mixSongId": 1e21, "id": "abc" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "identity:abc"
+    },
+    {
+      "name": "科学计数法字符串不是十进制版本号",
+      "song": { "mixSongId": "1e5", "id": "abc" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "identity:abc"
+    },
+    {
+      "name": "私有源 pluginSource 即使带显式 song_id 也不进 catalog",
+      "song": {
+        "id": "321",
+        "mixSongId": "555",
+        "song_id": "555",
+        "hash": "ABCD1234",
+        "pluginSource": "music-plugin/fm"
+      },
+      "songVersionId": "555",
+      "catalogCompletionId": "",
+      "historyGroupKey": "audio:abcd1234"
+    },
+    {
+      "name": "私有源 metadata.plugin_source 带空白 trim 后生效且 hash 大小写与空白归一",
+      "song": {
+        "id": "321",
+        "mixSongId": "555",
+        "hash": "  ABCD1234  ",
+        "metadata": { "plugin_source": "  music-plugin/fm  " }
+      },
+      "songVersionId": "555",
+      "catalogCompletionId": "",
+      "historyGroupKey": "audio:abcd1234"
+    },
+    {
+      "name": "私有源无 hash 时落到 trim 后的 file 分组",
+      "song": { "id": "888", "pluginSource": "p/s", "local_path": " /music/a.flac " },
+      "songVersionId": "888",
+      "catalogCompletionId": "",
+      "historyGroupKey": "file:/music/a.flac"
+    },
+    {
+      "name": "local_path 为纯空白时继续读取 localPath 并判定为本地文件",
+      "song": {
+        "id": "321",
+        "mixSongId": "555",
+        "local_path": "   ",
+        "localPath": " /music/song.flac "
+      },
+      "songVersionId": "555",
+      "catalogCompletionId": "",
+      "historyGroupKey": "file:/music/song.flac"
+    },
+    {
+      "name": "local_path 仅空白且无 localPath 不算本地文件可正常进 catalog",
+      "song": { "id": "321", "mixSongId": "555", "local_path": "   " },
+      "songVersionId": "555",
+      "catalogCompletionId": "555",
+      "historyGroupKey": "catalog:555"
+    },
+    {
+      "name": "非十进制 id 的非私有本地文件落 file 分组",
+      "song": { "local_path": " /a/b.mp3 ", "id": "local-1" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "file:/a/b.mp3"
+    },
+    {
+      "name": "id 文本 trim 后作为 identity 分组后缀",
+      "song": { "id": "  song-x  ", "hash": "", "mixSongId": "" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "identity:song-x"
+    },
+    {
+      "name": "id 为字符串 0 时版本为空但 identity 使用 0",
+      "song": { "id": "0", "mixSongId": "0" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "identity:0"
+    },
+    {
+      "name": "完全无可用身份字段时使用 fallbackGroupId",
+      "song": { "name": "无身份" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "identity:local:fixture-fallback"
+    },
+    {
+      "name": "用例级 fallbackGroupId 覆盖默认值",
+      "fallbackGroupId": "",
+      "song": { "name": "无身份且无回退" },
+      "songVersionId": "",
+      "catalogCompletionId": "",
+      "historyGroupKey": "identity:"
+    }
+  ]
+}

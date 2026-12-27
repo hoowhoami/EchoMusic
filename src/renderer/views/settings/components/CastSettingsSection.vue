@@ -5,6 +5,7 @@ import Scrollbar from '@/components/ui/Scrollbar.vue';
 import Switch from '@/components/ui/Switch.vue';
 import { iconCast } from '@/icons';
 import CastDeviceInfo from '@/components/player/CastDeviceInfo.vue';
+import XiaomiCastAccount from '@/components/player/XiaomiCastAccount.vue';
 import { useOutputStore, type OutputTargetView } from '@/stores/output';
 import { useSettingStore } from '@/stores/setting';
 import SettingsSectionShell from './SettingsSectionShell.vue';
@@ -21,8 +22,13 @@ const dlnaTargets = computed(() =>
 const airplayTargets = computed(() =>
   output.visibleTargets.filter((target) => target.protocol === 'airplay'),
 );
+const xiaomiTargets = computed(() =>
+  output.visibleTargets.filter((target) => target.protocol === 'xiaomi'),
+);
 const remoteActive = computed(() => output.snapshot && output.snapshot.protocol !== 'local');
-const deviceCount = computed(() => dlnaTargets.value.length + airplayTargets.value.length);
+const deviceCount = computed(
+  () => dlnaTargets.value.length + airplayTargets.value.length + xiaomiTargets.value.length,
+);
 const statusText = computed(() => {
   if (output.error) return output.error;
   if (output.searching && deviceCount.value === 0) return '正在搜索投放设备...';
@@ -110,7 +116,7 @@ function submitPin(): void {
     <div class="settings-item">
       <div class="space-y-1">
         <h3 class="font-semibold">启用投放</h3>
-        <p class="text-sm text-text-secondary">搜索并连接 DLNA / AirPlay 设备</p>
+        <p class="text-sm text-text-secondary">搜索并连接 DLNA / AirPlay 设备或小米音箱</p>
       </div>
       <Switch v-model="settingStore.networkPlaybackEnabled" />
     </div>
@@ -215,6 +221,37 @@ function submitPin(): void {
           </p>
         </Scrollbar>
       </section>
+
+      <section class="cast-group xiaomi-cast-group">
+        <div class="cast-group-title">
+          <h3>小米音箱</h3>
+          <span>{{ xiaomiTargets.length }} 台</span>
+        </div>
+        <XiaomiCastAccount variant="settings" />
+        <Scrollbar
+          v-if="output.xiaomiAuth?.loggedIn"
+          class="cast-device-scroll"
+          :scrollbar-inset="4"
+          :scrollbar-right-bleed="10"
+        >
+          <button
+            v-for="target in xiaomiTargets"
+            :key="target.targetId"
+            type="button"
+            class="cast-device"
+            :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
+            :disabled="
+              output.busy || !settingStore.networkPlaybackEnabled || !isTargetAvailable(target)
+            "
+            @click="choose(target)"
+          >
+            <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
+          </button>
+          <p v-if="xiaomiTargets.length === 0" class="cast-empty">
+            {{ output.searching ? '正在同步音箱' : '账号下暂无可用音箱' }}
+          </p>
+        </Scrollbar>
+      </section>
     </div>
 
     <div class="settings-divider"></div>
@@ -242,6 +279,10 @@ function submitPin(): void {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   align-items: start;
+}
+
+.xiaomi-cast-group {
+  grid-column: 1 / -1;
 }
 
 .cast-records h3 {

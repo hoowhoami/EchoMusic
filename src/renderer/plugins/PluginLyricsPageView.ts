@@ -26,11 +26,9 @@ export default defineComponent({
     );
     provide(lyricsPageContextKey, page);
     // 皮肤配置：插件页面组件可通过 ctx.ui.lyricsPage.useSkin() 读取当前皮肤配置。
-    const skin = useLyricSkin(
-      props.contribution.key,
-      props.contribution.settings?.defaults ?? {},
-      props.contribution.settings?.validate,
-    );
+    const skin = useLyricSkin(props.contribution.key, props.contribution.settings?.defaults ?? {}, {
+      validate: props.contribution.settings?.validate,
+    });
     provide(lyricsPageSkinKey, skin);
     onScopeDispose(() => {
       mounted = false;

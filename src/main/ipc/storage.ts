@@ -3,6 +3,7 @@ import type {
   StorageAppendQueueItemsPayload,
   StorageHistoryAccountPayload,
   StorageHistoryAddListenTimePayload,
+  StorageHistoryFindGroupKeysPayload,
   StorageHistoryGetEntriesPayload,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
@@ -93,6 +94,12 @@ export const registerStorageHandlers = () => {
     'storage:history:get-entries',
     (_event, payload: StorageHistoryGetEntriesPayload) =>
       getHistoryStorage().getEntries(payload ?? {}),
+  );
+
+  ipcRegistry.registerHandler(
+    'storage:history:find-group-keys',
+    (_event, payload: StorageHistoryFindGroupKeysPayload) =>
+      getHistoryStorage().findGroupKeys(payload ?? { groups: [] }),
   );
 
   ipcRegistry.registerHandler(

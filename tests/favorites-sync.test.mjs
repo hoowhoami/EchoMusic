@@ -1,12 +1,12 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
 import * as searchHighlight from '../src/shared/searchHighlight.ts';
-import * as pluginFavorites from '../src/renderer/plugins/favorites.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
 import * as pinia from 'pinia';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const compile = (path, dependencies = {}) => {
   const module = { exports: {} };
@@ -25,6 +25,12 @@ const compile = (path, dependencies = {}) => {
   return module.exports;
 };
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
+const historyStats = compile('../src/shared/historyStats.ts');
+// favorites.ts 运行时依赖 shared/historyStats（无扩展名导入无法被 Node 直接 ESM 加载），改用 esbuild 编译加载
+const pluginFavorites = compile('../src/renderer/plugins/favorites.ts', {
+  vue,
+  '../../shared/historyStats': historyStats,
+});
 const constants = compile('../src/renderer/stores/playlist/constants.ts');
 const songUtils = compile('../src/renderer/utils/song.ts');
 const helpers = compile('../src/renderer/stores/playlist/helpers.ts', {
@@ -134,6 +140,7 @@ function setupResolver(store, state, albumAudioId = '900') {
     '@/utils/song': songUtils,
     '@/plugins/audioSource': {},
     '@/services/cloudAudioIndex': {},
+    '../../../shared/xiaomiCast': xiaomiShared,
     './utils': { summarizeSong: (song) => ({ id: song.id }) },
   });
   return createResolver(

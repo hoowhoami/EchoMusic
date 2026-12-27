@@ -132,8 +132,9 @@ function harness(options = {}) {
     async clearDeviceCache() {},
   };
   const media = new MediaServer({ bindHost: '127.0.0.1', log: () => {} });
+  let currentNow = 1_000;
   const host = new OutputHost({
-    now: () => 1_000,
+    now: () => currentNow,
     local,
     native: options.native ?? native,
     airplay: options.airplay,
@@ -145,6 +146,10 @@ function harness(options = {}) {
     emitOutput: (event) => output.push(event),
     log: (level, message) => logs.push([level, message]),
     runAirplayDiagnostics: options.runAirplayDiagnostics,
+    gena: options.gena,
+    subscribe: options.subscribe,
+    unsubscribe: options.unsubscribe,
+    renew: options.renew,
   });
   host.noteDlnaDevices([{ usn: 'uuid:renderer-1', location: LOCATION, server: 'Speaker' }]);
   return {
@@ -156,6 +161,9 @@ function harness(options = {}) {
     local,
     transport,
     media,
+    advanceNow(ms) {
+      currentNow += ms;
+    },
     holdUri() {
       let release;
       const pending = new Promise((resolve) => {
@@ -446,6 +454,106 @@ test('natural STOPPED emits one EOF and a user stop or external URI does not', a
     assert.equal(taken.player.filter((event) => event[0] === 'playback-end').length, 0);
     assert.match(taken.host.diagnosticMessage, /接管/);
     await taken.media.stop();
+  } finally {
+    await media.stop();
+  }
+});
+
+test('DLNA renderer that loops in PLAYING without STOPPED still advances once on position rewind', async () => {
+  const { host, player, transport, local, advanceNow, media } = harness();
+  try {
+    await host.connect('uuid:renderer-1');
+    await host.setTrackMeta({ durationMs: 120_000 });
+    const requestId = host.beginSourceChange();
+    await host.load('https://cdn.example/song.mp3', requestId);
+
+    // 模拟小爱音箱 S12 固件：底层 list_loop 单首循环，TransportState 一直是 PLAYING，永不 STOPPED。
+    transport.state = 'PLAYING';
+    transport.dur = '00:02:00';
+    transport.uri = 'https://cdn.example/song.mp3';
+    advanceNow(20_000);
+    transport.rel = '00:01:50';
+    await host.pollOnce();
+    advanceNow(6_000);
+    transport.rel = '00:01:56';
+    await host.pollOnce();
+    // 尚未重播时不得提前截断歌曲结尾。
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 0);
+
+    // 越过曲尾后设备自行从头重播，位置回落到开头且时长上报一度归零。
+    advanceNow(5_000);
+    transport.rel = '00:00:02';
+    transport.dur = '00:00:00';
+    await host.pollOnce();
+    const ended = player.filter((event) => event[0] === 'playback-end');
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0][1], 'eof');
+    assert.equal(local.plays, 0);
+
+    // 重播后的后续播放中位置继续推进，不得重复触发 EOF。
+    advanceNow(2_000);
+    transport.dur = '00:02:00';
+    transport.rel = '00:00:04';
+    await host.pollOnce();
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 1);
+  } finally {
+    await media.stop();
+  }
+});
+
+test('DLNA position rewind guard ignores user seeks and non-tail position changes', async () => {
+  const { host, player, transport, advanceNow, media } = harness();
+  try {
+    await host.connect('uuid:renderer-1');
+    await host.setTrackMeta({ durationMs: 120_000 });
+    const requestId = host.beginSourceChange();
+    await host.load('https://cdn.example/song.mp3', requestId);
+
+    transport.state = 'PLAYING';
+    transport.dur = '00:02:00';
+    transport.uri = 'https://cdn.example/song.mp3';
+
+    // load 后 10 秒保护期内的位置跳变（旧轮询残留）不触发 EOF。
+    transport.rel = '00:01:58';
+    await host.pollOnce();
+    advanceNow(4_000);
+    transport.rel = '00:00:01';
+    await host.pollOnce();
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 0);
+
+    // 正常播放中的小幅位置抖动（不在曲尾回绕窗口）不触发 EOF。
+    advanceNow(20_000);
+    transport.rel = '00:01:00';
+    await host.pollOnce();
+    advanceNow(2_000);
+    transport.rel = '00:00:55';
+    await host.pollOnce();
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 0);
+
+    // 用户在曲尾附近手动 seek 回开头，seek 保护期内不误判为自然结束。
+    advanceNow(30_000);
+    transport.rel = '00:01:58';
+    await host.pollOnce();
+    await host.seek(2);
+    advanceNow(3_000);
+    transport.rel = '00:00:02';
+    await host.pollOnce();
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 0);
+
+    // 跳过 seek 保护期后正常播放到曲尾并自行重播，仍能识别 EOF。
+    advanceNow(20_000);
+    transport.rel = '00:00:20';
+    await host.pollOnce();
+    advanceNow(80_000);
+    transport.rel = '00:01:40';
+    await host.pollOnce();
+    advanceNow(15_000);
+    transport.rel = '00:01:57';
+    await host.pollOnce();
+    advanceNow(3_000);
+    transport.rel = '00:00:00';
+    await host.pollOnce();
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 1);
   } finally {
     await media.stop();
   }
@@ -1140,5 +1248,105 @@ test('a device note never repeats the same value twice', () => {
     assert.doesNotMatch(note, /S12 · S12/);
   } finally {
     void media;
+  }
+});
+
+test('DLNA switchSource 先装载再补一次原位 seek（保持非偏移设备换源进度）', async () => {
+  const { host, calls, transport, media } = harness({
+    localPath: 'https://cdn.example/first.mp3',
+    localPlaying: true,
+    localTimePos: 45,
+    localDuration: 120,
+  });
+  try {
+    assert.deepEqual(await host.connect('uuid:renderer-1'), { ok: true });
+    transport.rel = '00:00:45';
+    await host.pollOnce();
+    assert.equal(host.position, 45);
+
+    calls.length = 0;
+    const result = await host.switchSource('https://cdn.example/second.mp3');
+    assert.ok(Array.isArray(result));
+    const names = calls.map((call) => call.name);
+    const uriIdx = names.indexOf('SetAVTransportURI');
+    const seekIdx = names.lastIndexOf('Seek');
+    assert.ok(uriIdx >= 0, '换源应下发新的 SetAVTransportURI');
+    assert.equal(calls[uriIdx].args.CurrentURI, 'https://cdn.example/second.mp3');
+    assert.ok(seekIdx > uriIdx, '换源后应在 SetAVTransportURI 之后执行 Seek 恢复位置');
+    assert.equal(calls[seekIdx].args.Target, '00:00:45');
+    assert.equal(host.position, 45);
+  } finally {
+    await media.stop();
+  }
+});
+
+test('OutputHost 切换投放目标等待旧会话清理并容忍旧清理异常', async () => {
+  let releaseOldStop;
+  const oldStopGate = new Promise((resolve) => {
+    releaseOldStop = resolve;
+  });
+  let rejectStop = false;
+  let oldStopCalls = 0;
+  const box = harness({
+    native: {
+      async loadDevice(url) {
+        return {
+          descriptionUrl: url,
+          deviceType: 'urn:schemas-upnp-org:device:MediaRenderer:1',
+          friendlyName: url.includes('two') ? 'Speaker Two' : 'Speaker One',
+          services: SERVICES,
+        };
+      },
+      async action(url, _serviceId, name) {
+        if (name === 'GetProtocolInfo') return { Sink: 'http-get:*:audio/mpeg:*' };
+        if (name === 'GetVolume') return { CurrentVolume: '20' };
+        if (name === 'GetTransportInfo') return { CurrentTransportState: 'STOPPED' };
+        if (name === 'GetPositionInfo') {
+          return { RelTime: '00:00:00', TrackDuration: '00:02:00', TrackURI: '' };
+        }
+        if (name === 'Stop' && url.includes('one')) {
+          oldStopCalls += 1;
+          if (rejectStop) throw new Error('旧音箱离线拒绝 Stop');
+          return oldStopGate;
+        }
+        return {};
+      },
+      async clearDeviceCache() {},
+    },
+  });
+  try {
+    box.host.noteDlnaDevices([
+      { usn: 'uuid:one', location: 'http://192.0.2.10/one.xml', server: 'One' },
+      { usn: 'uuid:two', location: 'http://192.0.2.11/two.xml', server: 'Two' },
+    ]);
+    assert.deepEqual(await box.host.connect('uuid:one'), { ok: true });
+
+    // 1) 旧设备 Stop 挂起时切换任务串行等待旧清理完成。
+    let switched = false;
+    const switching = box.host.connect('uuid:two').then((result) => {
+      switched = true;
+      return result;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(oldStopCalls, 1, '切换前已开始清理旧设备会话');
+    assert.equal(switched, false, '旧会话清理未完成前不得提前完成切换');
+    releaseOldStop({});
+    assert.deepEqual(await switching, { ok: true });
+    assert.equal(switched, true);
+    assert.equal(box.host.targetId, 'uuid:two');
+    assert.equal(box.host.link, 'up');
+
+    // 2) 旧会话清理抛异常（Stop 被拒）被收敛，不会阻断切回旧设备的新连接。
+    rejectStop = true;
+    assert.deepEqual(await box.host.connect('uuid:one'), { ok: true });
+    assert.equal(box.host.targetId, 'uuid:one');
+    assert.equal(box.host.link, 'up');
+    assert.deepEqual(await box.host.connect('uuid:two'), { ok: true });
+    assert.equal(box.host.targetId, 'uuid:two');
+    assert.equal(box.host.link, 'up');
+  } finally {
+    releaseOldStop({});
+    await box.media.stop();
   }
 });

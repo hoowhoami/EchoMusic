@@ -269,6 +269,11 @@ const updateYrcDomManual = (timelineMs: number) => {
   }
 };
 
+// 最大滚动位移在刚好露出布局右/下边缘的基础上再预留尾部余量：
+// scrollWidth/clientWidth 取整以及斜体、撇捺字形的外扩墨迹、文字投影都会超出字符排版宽度，
+// 不额外多滚这段距离时，末尾字符的笔画尖端仍可能贴着裁剪边界被削掉一点。
+const SCROLL_END_SAFE_GAP_PX = 12;
+
 const updateScrollManual = (timelineMs: number) => {
   const vertical = lyricLayout.value === 'vertical';
   renderLyricLines.value.forEach((line) => {
@@ -276,9 +281,21 @@ const updateScrollManual = (timelineMs: number) => {
     const content = contentRefs.get(line.key);
     if (!container || !content || !line.line) return;
 
+    // .lyric-line 自带 padding，裁剪区右/下边缘是容器 client 边界，而内容起点在
+    // offsetLeft/offsetTop（含 padding）处；只算 scrollWidth - clientWidth 会少滚这段偏移，
+    // 导致滚到最右/最下后末尾仍被裁掉。offsetLeft/offsetTop 为布局值，不受当前 transform 影响。
     const overflow = vertical
-      ? Math.max(0, content.scrollHeight - container.clientHeight)
-      : Math.max(0, content.scrollWidth - container.clientWidth);
+      ? Math.max(
+          0,
+          content.offsetTop +
+            content.scrollHeight -
+            container.clientHeight +
+            SCROLL_END_SAFE_GAP_PX,
+        )
+      : Math.max(
+          0,
+          content.offsetLeft + content.scrollWidth - container.clientWidth + SCROLL_END_SAFE_GAP_PX,
+        );
     if (overflow <= 0) {
       content.style.transform = vertical ? 'translateY(0px)' : 'translateX(0px)';
       return;
@@ -297,7 +314,7 @@ const updateScrollManual = (timelineMs: number) => {
     let tx = 0;
     if (progress > 0.3) {
       const ratio = (progress - 0.3) / 0.7;
-      tx = -Math.round(overflow * ratio);
+      tx = ratio >= 1 ? -overflow : -Math.round(overflow * ratio);
     }
     content.style.transform = vertical ? `translateY(${tx}px)` : `translateX(${tx}px)`;
   });
@@ -538,6 +555,58 @@ const placeholder = (word: string): RenderLine[] => [
 const transitionName = computed(() =>
   isVerticalLayout.value ? 'lyric-slide-vertical' : 'lyric-slide',
 );
+
+// 切换译文/音译开关时立即隐藏正在离场淡出的旧副歌词（对齐 Next 清空离场快照），主歌词行过渡不受影响。
+// CSS 离场过渡为 220ms，留出宽裕兜底并在 TransitionGroup @after-leave 时按需提前清理。
+const SECONDARY_LEAVE_CLEAR_FALLBACK_MS = 320;
+const clearDepartingSecondary = ref(false);
+let clearDepartingSecondaryTimer: ReturnType<typeof setTimeout> | null = null;
+const resetClearDepartingSecondary = () => {
+  if (clearDepartingSecondaryTimer) {
+    clearTimeout(clearDepartingSecondaryTimer);
+    clearDepartingSecondaryTimer = null;
+  }
+  clearDepartingSecondary.value = false;
+};
+// TransitionGroup 的模板 ref 指向组件实例（根容器在 $el 上），也兼容直接暴露元素节点的场景。
+const resolveLyricTransitionContainer = (): Element | null => {
+  const target = lyricEffectScrollerRef.value as unknown as {
+    $el?: Element;
+    querySelector?: Element['querySelector'];
+  } | null;
+  if (!target) return null;
+  return typeof target.querySelector === 'function'
+    ? (target as unknown as Element)
+    : (target.$el ?? null);
+};
+const handleLyricAfterLeave = (element: Element) => {
+  if (!clearDepartingSecondary.value) return;
+  if (element.getAttribute('data-lyric-kind') !== 'secondary') return;
+  // after-leave 回调前 Vue 已执行 hostRemove 将该节点移出 DOM，element.parentElement 恒为 null，
+  // 必须从 TransitionGroup 容器自身的引用查询是否还有其它正在离场的副歌词。
+  const container = resolveLyricTransitionContainer();
+  if (!container) return;
+  if (
+    container.querySelector(
+      ".lyric-slide-leave-active[data-lyric-kind='secondary'], .lyric-slide-vertical-leave-active[data-lyric-kind='secondary']",
+    )
+  ) {
+    return;
+  }
+  resetClearDepartingSecondary();
+};
+watch(lyricsMode, (nextMode, prevMode) => {
+  if (nextMode === prevMode) return;
+  clearDepartingSecondary.value = true;
+  if (clearDepartingSecondaryTimer) clearTimeout(clearDepartingSecondaryTimer);
+  clearDepartingSecondaryTimer = setTimeout(() => {
+    clearDepartingSecondary.value = false;
+    clearDepartingSecondaryTimer = null;
+  }, SECONDARY_LEAVE_CLEAR_FALLBACK_MS);
+});
+onBeforeUnmount(() => {
+  resetClearDepartingSecondary();
+});
 
 // ── 行高计算 ──
 
@@ -1735,10 +1804,16 @@ onBeforeUnmount(() => {
         fontWeight,
         textShadow: lyricTextShadow,
       }"
-      :class="['lyric-container', alignment, lyricLayout]"
+      :class="[
+        'lyric-container',
+        alignment,
+        lyricLayout,
+        { 'clear-departing-secondary': clearDepartingSecondary },
+      ]"
       data-echo-lyric-scroller="desktop"
       :data-echo-lyric-current-index="currentIndex"
       :data-echo-lyric-scroll-index="visibleCurrentIndex"
+      @after-leave="handleLyricAfterLeave"
     >
       <div
         v-for="(line, index) in renderLyricLines"
@@ -1764,6 +1839,7 @@ onBeforeUnmount(() => {
           fontSize: line.kind === 'secondary' ? '0.72em' : index > 0 ? '0.8em' : '1em',
         }"
         data-echo-lyric-row
+        :data-lyric-kind="line.kind"
         :data-echo-lyric-index="line.index"
         :data-echo-lyric-current="line.active ? 'true' : 'false'"
         :data-echo-lyric-distance="line.index - currentIndex"
@@ -2517,6 +2593,15 @@ onBeforeUnmount(() => {
 }
 .lyric-slide-vertical-leave-active {
   position: absolute;
+}
+
+/* 切换译文/音译开关期间，离场的副歌词立即隐藏；即便类移除稍晚，leave-to 的 opacity: 0 也不会回闪。 */
+.lyric-container.clear-departing-secondary .lyric-slide-leave-active[data-lyric-kind='secondary'],
+.lyric-container.clear-departing-secondary
+  .lyric-slide-vertical-leave-active[data-lyric-kind='secondary'] {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  transition: none !important;
 }
 
 /* Hover 状态 */

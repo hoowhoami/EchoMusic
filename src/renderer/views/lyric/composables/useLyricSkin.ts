@@ -2,6 +2,7 @@ import { computed } from 'vue';
 import type { ComputedRef, Ref } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import type { LyricsSkinSettings } from '@/plugins/lyricsPage';
+import { normalizeLyricSkinSettings } from '../skins/config';
 
 const sameSkinValue = (left: unknown, right: unknown): boolean => {
   if (Object.is(left, right)) return true;
@@ -24,6 +25,35 @@ const sameSkinValue = (left: unknown, right: unknown): boolean => {
   );
 };
 
+/**
+ * 仅在 `preserveExtraFields: true` 时调用：保留未在本次 defaults 中声明的已存字段。
+ * 文本样式设置组件只传 LYRIC_TEXT_STYLE_DEFAULTS，而同一皮肤还存有封面轮播、
+ * 动态封面等其它字段；读写时透传这些字段，避免局部设置组件覆盖掉同皮肤其它配置。
+ * 注意：此处不区分字段来源，存储中未知的历史脏键也会一并透传回运行态配置与持久化存储。
+ */
+const mergePreservedFields = <T extends Record<string, unknown>>(
+  defaults: T,
+  normalized: T,
+  source: Record<string, unknown> | undefined,
+): T => {
+  if (!source || typeof source !== 'object') return normalized;
+  const extra: Record<string, unknown> = {};
+  for (const [itemKey, itemValue] of Object.entries(source)) {
+    if (!(itemKey in defaults)) extra[itemKey] = itemValue;
+  }
+  return { ...extra, ...normalized } as T;
+};
+
+export interface UseLyricSkinOptions {
+  validate?: LyricsSkinSettings['validate'];
+  /**
+   * 局部设置子组件（如 LyricTextStyleSettings）只声明皮肤字段的子集，
+   * 显式开启后读写时透传同皮肤的其它已存字段（含未知历史脏键，亦会原样透传）；
+   * 默认 false：settings 与 patch 仅保留 defaults 声明的键，用于全量皮肤清理未知脏键。
+   */
+  preserveExtraFields?: boolean;
+}
+
 export interface LyricSkinHandle<T extends Record<string, unknown> = Record<string, unknown>> {
   key: Ref<string>;
   settings: ComputedRef<T>;
@@ -39,23 +69,30 @@ export interface LyricSkinHandle<T extends Record<string, unknown> = Record<stri
 export function useLyricSkin<T extends Record<string, unknown> = Record<string, unknown>>(
   skinKey: string | Ref<string>,
   defaults: T,
-  validate?: LyricsSkinSettings['validate'],
+  options?: UseLyricSkinOptions,
 ): LyricSkinHandle<T> {
   const settingStore = useSettingStore();
+  const validate = options?.validate;
+  const preserveExtraFields = Boolean(options?.preserveExtraFields);
   const key = computed(() => (typeof skinKey === 'string' ? skinKey : skinKey.value));
-  const settings = computed<T>(() => ({
-    ...defaults,
-    ...(settingStore.lyricsPageSkinConfigs[key.value] ?? {}),
-  }));
+  const settings = computed<T>(() => {
+    const stored = settingStore.lyricsPageSkinConfigs[key.value];
+    const normalized = normalizeLyricSkinSettings(defaults, stored);
+    return preserveExtraFields ? mergePreservedFields(defaults, normalized, stored) : normalized;
+  });
 
   const patch = (patchData: Partial<T>): { ok: boolean; errors?: string[] } => {
-    const next = { ...settings.value, ...patchData } as T;
-    const result = validate ? validate(next) : true;
+    const rawNext = { ...settings.value, ...patchData } as T;
+    const result = validate ? validate(rawNext) : true;
     if (result === false) return { ok: false, errors: ['配置校验失败'] };
     if (result && typeof result === 'object' && 'errors' in result) {
       const errors = (result as { errors?: string[] }).errors;
       if (errors?.length) return { ok: false, errors };
     }
+    const normalized = normalizeLyricSkinSettings(defaults, rawNext);
+    const next = preserveExtraFields
+      ? mergePreservedFields(defaults, normalized, rawNext)
+      : normalized;
     const overrides: Record<string, unknown> = {};
     for (const [itemKey, itemValue] of Object.entries(next)) {
       if (!sameSkinValue(itemValue, defaults[itemKey as keyof T])) {

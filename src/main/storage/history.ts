@@ -3,7 +3,9 @@ import type {
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
+  StorageHistoryFindGroupKeysPayload,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryGroupKeyItem,
   StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
@@ -27,6 +29,14 @@ export class HistoryStorage {
   getEntries(payload: StorageHistoryGetEntriesPayload = {}): StorageHistoryEntry[] {
     return parseJson<StorageHistoryEntry[]>(
       getNativeStorage().historyGetEntries(JSON.stringify(payload)),
+      [],
+    );
+  }
+
+  /** 按合并分组键定向查询本地 historyKey，避免全量拉取历史 payload */
+  findGroupKeys(payload: StorageHistoryFindGroupKeysPayload): StorageHistoryGroupKeyItem[] {
+    return parseJson<StorageHistoryGroupKeyItem[]>(
+      getNativeStorage().historyFindGroupKeys(JSON.stringify(payload)),
       [],
     );
   }

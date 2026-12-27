@@ -1,5 +1,5 @@
 import type { Song } from '@/models/song';
-import { resolveSongId } from '../../../shared/historyStats';
+import { historyGroupKey } from '../../../shared/historyStats';
 import { createListeningSession } from '../../../shared/listeningSession';
 
 /** 周期结算间隔：强退/崩溃时最多丢一个周期的时长 */
@@ -63,18 +63,20 @@ export const createListenHistory = (deps: {
       session.resetPosition();
       return;
     }
-    const songId = resolveSongId(song);
+    const songKey = historyGroupKey(song);
     const account = currentAccount();
     // 账号切换：先把已累计时长结算给计时起点的账号，再从新账号重新起算。
     // 这一判断放在同一帧里，避免 watch 异步触发时把旧账号时长记到新账号。
-    if (active && (resolveSongId(active.song) !== songId || active.account !== account)) {
+    // 曲目身份按分组键比较：同 resolveSongId 但不同组（如私有源与公开曲库同号）必须切换 active，
+    // 避免把旧组时长记到新组曲目上。
+    if (active && (historyGroupKey(active.song) !== songKey || active.account !== account)) {
       // 漏发 trackchange 也能在下一帧自动结算旧曲
       flush();
       active = { song, ms: 0, account };
       session.resetPosition();
     }
     if (!active) active = { song, ms: 0, account };
-    session.tick({ account: 'local', track: songId, mixsongid: 0 }, position, rate);
+    session.tick({ account: 'local', track: songKey, mixsongid: 0 }, position, rate);
     const now = deps.now();
     if (now - lastSettleAt >= LISTEN_SETTLE_INTERVAL_MS) {
       lastSettleAt = now;
@@ -84,12 +86,15 @@ export const createListenHistory = (deps: {
 
   const resetPosition = () => session.resetPosition();
 
-  /** 停止播放：立即结算并清空当前曲目 */
-  const stop = () => {
+  /** 切歌事件：立即结算当前曲目累计时长并丢弃当前曲目，下一帧 tick 按新曲目重建累计对象 */
+  const trackChanged = () => {
     flush();
     active = null;
     session.resetPosition();
   };
 
-  return { tick, flush, resetPosition, stop };
+  /** 停止播放：立即结算并清空当前曲目 */
+  const stop = () => trackChanged();
+
+  return { tick, flush, resetPosition, stop, trackChanged };
 };

@@ -196,6 +196,8 @@ function fixture(t, kind) {
   });
   const blacklistWrites = [];
   const queues = new Map();
+  const resumeScopeRegistrations = [];
+  const forgottenResumeScopes = [];
   const player = {
     currentTrackId: null,
     currentTime: 0,
@@ -206,8 +208,8 @@ function fixture(t, kind) {
     $state: { resumePositions: {}, resumeScopes: [] },
     togglePlay() {},
     seek() {},
-    registerResumeScope() {},
-    forgetResumeScope() {},
+    registerResumeScope: (...args) => resumeScopeRegistrations.push(args),
+    forgetResumeScope: (...args) => forgottenResumeScopes.push(args),
   };
   const api = {
     getAlbumComments: async () => ({ status: 1, data: { list: [], total: 0 } }),
@@ -434,7 +436,10 @@ function fixture(t, kind) {
     view,
     api,
     user,
+    player,
     playlistStore,
+    resumeScopeRegistrations,
+    forgottenResumeScopes,
     reads,
     notices,
     errors,
@@ -1903,7 +1908,13 @@ for (const [kind, label] of [
     f.api[`get${kind}Detail`] = async () => ({ status: 1, data: [{}] });
     await f.view.fetchData();
     const html = await renderDetailState(kind, f.view);
-    assert.ok(html.includes(`暂时无法加载${label}`));
+    if (kind === 'Album') {
+      assert.ok(html.includes('该专辑已下架或暂不可用'));
+      assert.ok(!html.includes('暂时无法加载专辑'));
+      assert.ok(!html.includes('内容还没能加载出来'));
+    } else {
+      assert.ok(html.includes(`暂时无法加载${label}`));
+    }
     assert.ok(html.includes('重新加载'));
     assert.ok(html.includes('role="status"'));
     assert.ok(!html.includes('0 首歌曲'));
@@ -1926,6 +1937,111 @@ for (const [kind, label] of [
     assert.deepEqual(f.notices, []);
   });
 }
+
+test('Album: 空详情提示已下架或暂不可用且保留续播进度，请求失败保持通用错误态', async (t) => {
+  const f = fixture(t, 'Album');
+  f.id.value = '999999999';
+  const scope = {
+    kind: 'audiobook',
+    id: '999999999',
+    trackId: '123',
+    name: '有声作品',
+    cover: '',
+  };
+  f.player.resumeScopes.push(scope);
+  f.player.$state.resumeScopes.push(scope);
+  f.player.$state.resumePositions['123'] = { position: 98000, duration: 1200000 };
+  const scopesSnapshot = JSON.parse(JSON.stringify(f.player.resumeScopes));
+  const stateSnapshot = JSON.parse(JSON.stringify(f.player.$state));
+
+  // 新版聚合与旧详情都成功返回但没有任何可用详情
+  f.api.getAlbumAudios = async () => ({
+    status: 1,
+    data: { album_info: {}, song_data: { song_list: [] } },
+  });
+  f.api.getAlbumDetail = async () => ({ status: 1, data: [{}] });
+  await f.view.fetchData();
+  await bounded(f.loader().waitForAll());
+  assert.equal(f.view.album.value, null);
+  assert.equal(f.view.loading.value, false);
+  assert.equal(f.view.albumDetailError.value, '该专辑已下架或暂不可用');
+  const html = await renderDetailState('Album', f.view);
+  assert.ok(html.includes('该专辑已下架或暂不可用'));
+  assert.ok(html.includes('重新加载'));
+  assert.ok(html.includes('role="status"'));
+  assert.ok(!html.includes('暂时无法加载专辑'));
+  assert.ok(!html.includes('内容还没能加载出来'));
+  assert.ok(!html.includes('0 首歌曲'));
+  assert.equal(f.resumeScopeRegistrations.length, 0);
+  assert.deepEqual(f.forgottenResumeScopes, []);
+  assert.deepEqual(f.player.resumeScopes, scopesSnapshot);
+  assert.deepEqual(f.player.$state, stateSnapshot);
+
+  // 重新加载仍为空时提示保持；scalar null 同样视为空详情
+  f.api.getAlbumDetail = async () => ({ status: 1, data: null });
+  await f.view.fetchData();
+  await bounded(f.loader().waitForAll());
+  assert.equal(f.view.albumDetailError.value, '该专辑已下架或暂不可用');
+  assert.deepEqual(f.player.resumeScopes, scopesSnapshot);
+  assert.deepEqual(f.player.$state, stateSnapshot);
+
+  // 新版返回空壳后旧版网络异常、status=0、缺 status 或非零 error_code 时，不残留已下架提示
+  f.api.getAlbumAudios = async () => ({ status: 1, data: { album_info: {} } });
+  for (const legacyResult of [
+    async () => {
+      throw new Error('legacy offline');
+    },
+    async () => ({ status: 0, error: '限流' }),
+    async () => ({ error: '缺少 status' }),
+    async () => ({ status: 1, error_code: 20018 }),
+  ]) {
+    f.api.getAlbumDetail = legacyResult;
+    await f.view.fetchData();
+    await bounded(f.loader().waitForAll());
+    assert.equal(f.view.album.value, null);
+    assert.equal(f.view.albumDetailError.value, '');
+    const mixedHtml = await renderDetailState('Album', f.view);
+    assert.ok(mixedHtml.includes('暂时无法加载专辑'));
+    assert.ok(!mixedHtml.includes('该专辑已下架或暂不可用'));
+  }
+
+  // 请求失败不是空详情，回落到通用错误态，不伪装成已下架
+  f.api.getAlbumAudios = async () => {
+    throw new Error('offline');
+  };
+  f.api.getAlbumDetail = async () => {
+    throw new Error('offline');
+  };
+  await f.view.fetchData();
+  await bounded(f.loader().waitForAll());
+  assert.equal(f.view.albumDetailError.value, '');
+  const failedHtml = await renderDetailState('Album', f.view);
+  assert.ok(failedHtml.includes('暂时无法加载专辑'));
+  assert.ok(!failedHtml.includes('该专辑已下架或暂不可用'));
+  assert.deepEqual(f.player.resumeScopes, scopesSnapshot);
+  assert.deepEqual(f.player.$state, stateSnapshot);
+
+  // 重试恢复有效详情后清除不可用提示，并正常进入续播作用域登记
+  f.api.getAlbumAudios = async () => ({
+    status: 1,
+    data: {
+      album_info: {
+        id: '999999999',
+        album_id: '999999999',
+        album_name: '恢复的专辑',
+        category: '2',
+        song_count: 1,
+      },
+      song_data: { total: 1, song_list: [row(1)] },
+    },
+  });
+  await f.view.fetchData();
+  assert.equal(f.view.album.value.id, '999999999');
+  assert.equal(f.view.albumDetailError.value, '', '恢复详情后应清除已下架提示');
+  assert.equal(f.resumeScopeRegistrations.length, 1);
+  assert.equal(f.resumeScopeRegistrations[0][0], 'audiobook');
+  assert.deepEqual(f.forgottenResumeScopes, []);
+});
 
 test('Artist: 优先使用新版 artist/info，数据不可用时回退旧版 artist/detail', async (t) => {
   const f = fixture(t, 'Artist');

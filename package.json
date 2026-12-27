@@ -1,6 +1,6 @@
 {
   "name": "echo-music",
-  "version": "2.3.4-beta.4",
+  "version": "2.3.4-beta.5",
   "description": "EchoMusic desktop client.",
   "license": "GPL-3.0-only",
   "author": {
@@ -211,6 +211,14 @@
       {
         "from": "native/echo-airplay/echo-airplay.node",
         "to": "native/echo-airplay.node"
+      },
+      {
+        "from": "native/echo-xiaomi-cast/echo-xiaomi-cast.node",
+        "to": "native/echo-xiaomi-cast.node"
+      },
+      {
+        "from": "native/echo-ech/echo-ech.node",
+        "to": "native/echo-ech.node"
       }
     ],
     "mac": {

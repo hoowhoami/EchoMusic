@@ -1,0 +1,23 @@
+[package]
+name = "echo-ech"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "EchoMusic 通用 ECH（Encrypted ClientHello）原生 TLS 传输。"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi = { version = "3", features = ["napi9", "tokio_rt"] }
+napi-derive = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "socks"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-platform-verifier = "0.7"
+base64 = "0.22"
+url = "2.5"
+
+[build-dependencies]
+napi-build = "2"

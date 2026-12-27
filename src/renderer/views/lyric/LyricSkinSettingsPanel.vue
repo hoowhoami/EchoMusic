@@ -16,7 +16,7 @@ const props = defineProps({
 const skinHandle = useLyricSkin(
   props.skin.key,
   (props.skin.settings?.defaults ?? {}) as Record<string, unknown>,
-  props.skin.settings?.validate,
+  { validate: props.skin.settings?.validate },
 );
 provide(lyricsPageSkinKey, skinHandle);
 </script>

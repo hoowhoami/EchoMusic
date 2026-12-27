@@ -162,6 +162,7 @@ test('audio player registers the bridge before initialization, including after r
       order.push('initialize');
       handler(null, { level: 'info', message: 'initialized' });
     },
+    setOutputGainDb() {},
     destroy() {
       order.push('destroy');
     },
@@ -290,6 +291,12 @@ test('AirPlay logs are wired before connect and output initialization does not d
       },
     },
     './airplayBonjourDiagnostics': {},
+    './xiaomiRuntime': {
+      getXiaomiRuntime: () => ({
+        authStatus: () => null,
+        setAuthChangeListener: noop,
+      }),
+    },
   });
   initOutputRuntime(() => null);
   initOutputRuntime(() => null);

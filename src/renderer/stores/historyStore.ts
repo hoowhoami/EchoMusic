@@ -4,7 +4,7 @@ import type { Song } from '@/models/song';
 import { useUserStore } from '@/stores/user';
 import { resolveAccountId } from '@/utils/userSession';
 import type { StorageHistoryAddListenTimeResult, StorageHistoryEntry } from '../../shared/storage';
-import { resolveSongId } from '../../shared/historyStats';
+import { historyGroupKey } from '../../shared/historyStats';
 import { withoutEmbeddedMetadata } from '../../shared/embeddedMetadata';
 import { withoutSearchHighlights } from '../../shared/searchHighlight';
 import logger from '@/utils/logger';
@@ -63,13 +63,21 @@ const deepToRaw = <T>(value: T): T => {
   return raw as T;
 };
 
+/**
+ * 内存条目的身份/去重键：与历史分组共用 historyGroupKey，
+ * 保证私有插件源同号曲目与公开曲库曲目各自独立留存，不因 resolveSongId 同号而互相顶掉。
+ */
+const entryIdentityKey = (song: Song, fallbackKey = '') => historyGroupKey(song, fallbackKey);
+
 const upsertEntryAtTop = (
   current: LocalHistoryEntry[],
   entry: LocalHistoryEntry,
   maxEntries: number,
 ) => {
-  const targetId = resolveSongId(entry.song);
-  const filtered = current.filter((item) => resolveSongId(item.song) !== targetId);
+  const targetKey = entryIdentityKey(entry.song, entry.historyKey);
+  const filtered = current.filter(
+    (item) => entryIdentityKey(item.song, item.historyKey) !== targetKey,
+  );
   return [entry, ...filtered].slice(0, maxEntries);
 };
 
@@ -245,8 +253,9 @@ export const useHistoryStore = defineStore('history', () => {
     }
     promotedKey.value = null;
     const current = entries.value;
+    const targetKey = entryIdentityKey(entry.song, entry.historyKey);
     const existingIndex = current.findIndex(
-      (item) => resolveSongId(item.song) === resolveSongId(entry.song),
+      (item) => entryIdentityKey(item.song, item.historyKey) === targetKey,
     );
 
     if (existingIndex <= 0) {
@@ -276,8 +285,10 @@ export const useHistoryStore = defineStore('history', () => {
     if (!hydrated.value) await hydrate();
     if (requestGeneration !== generation) return;
     const now = Date.now();
-    const mxid = resolveSongId(song);
-    const existing = entries.value.find((entry) => resolveSongId(entry.song) === mxid);
+    const targetKey = entryIdentityKey(song);
+    const existing = entries.value.find(
+      (entry) => entryIdentityKey(entry.song, entry.historyKey) === targetKey,
+    );
 
     let stored: StorageHistoryEntry | null | undefined;
     try {
@@ -329,8 +340,10 @@ export const useHistoryStore = defineStore('history', () => {
     const lifetime = Number(result.totalListenedMs);
     if (Number.isFinite(lifetime) && lifetime >= 0) listenedTotalMs.value = lifetime;
     if (!result.updated) return;
-    const songId = resolveSongId(plain);
-    const entry = entries.value.find((item) => resolveSongId(item.song) === songId);
+    const targetKey = entryIdentityKey(plain);
+    const entry = entries.value.find(
+      (item) => entryIdentityKey(item.song, item.historyKey) === targetKey,
+    );
     if (!entry) return;
     // 优先采用存储层回传的权威总值，避免本地增量与并发写入漂移
     const total = Number(result.listenedMs);

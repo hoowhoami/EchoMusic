@@ -184,7 +184,9 @@ const updateLyricOffsetStep = (value: string) => {
     <div class="settings-item">
       <div class="space-y-1">
         <h3 class="font-semibold">歌词过滤</h3>
-        <p class="text-sm text-text-secondary">过滤播放页和桌面歌词中的制作、版权等信息</p>
+        <p class="text-sm text-text-secondary">
+          过滤播放页、桌面歌词和任务栏歌词中的制作、版权等信息
+        </p>
       </div>
       <Switch v-model="settingStore.lyricFilterEnabled" />
     </div>

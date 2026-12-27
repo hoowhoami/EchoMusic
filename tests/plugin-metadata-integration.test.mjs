@@ -51,7 +51,7 @@ const bundle = await build({
           contents: {
             logger: `export default { info(){}, warn(){}, error(){}, debug(){} }; export const isDiagnosticModeActive = () => false;`,
             native: `export const getNativeStorage = () => harness.native;`,
-            policy: `export const networkFetch = () => { throw new Error('Unexpected network request'); }; export const registerNetworkSession = async (session) => session; export const resolveNativeProxyUrls = async () => [];`,
+            policy: `export const networkFetch = () => { throw new Error('Unexpected network request'); }; export const registerNetworkSession = async (session) => session; export const resolveNativeProxyUrls = async () => []; export const getManagedNetworkSession = async () => ({}); export const attachProxyLoginHandler = () => {};`,
             audio: `export const readAudioMetadata = async () => ({}); export const resolveAudioTitleAndArtist = () => ({});`,
             windows: `export const closePluginWindows = async (id) => { harness.closedWindows.push(id); };`,
             network: `export const requestPluginNetwork = async () => ({ status: 200, data: {} });`,

@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
+import os from 'node:os';
 
 const compile = (path, dependencies = {}) => {
   const module = { exports: {} };
@@ -28,6 +29,8 @@ const didl = compile('../src/main/mediaTransport/didlLite.ts');
 const gena = compile('../src/main/mediaTransport/genaReceiver.ts', {
   'node:http': http,
   'node:crypto': { randomBytes },
+  'node:os': os,
+  './mediaServer': { pickLanIpv4: () => '192.168.1.10' },
 });
 const { DlnaBackend } = compile('../src/main/mediaTransport/dlnaAdapter.ts', {
   events: { EventEmitter },
@@ -35,11 +38,6 @@ const { DlnaBackend } = compile('../src/main/mediaTransport/dlnaAdapter.ts', {
   '../outputs/sessionLogic': logic,
   './didlLite': didl,
   './genaReceiver': gena,
-});
-const { OutputSessionManager } = compile('../src/main/outputs/sessionManager.ts', {
-  events: { EventEmitter },
-  '../../shared/playbackOutput': shared,
-  './sessionLogic': logic,
 });
 const event = (fields) =>
   `<Event><InstanceID val="0">${Object.entries(fields)
@@ -125,6 +123,25 @@ test('DLNA EOF classification keeps the observed position and rejects duplicate/
   assert.equal((await backend.getState()).positionSec, 120);
 });
 
+test('STOPPED with an empty reported URI is classified by position rather than external takeover', async () => {
+  const { backend, bus } = setup();
+  let ended = 0;
+  let takenOver = 0;
+  bus.on('playback-ended', () => ended++);
+  bus.on('taken-over', () => takenOver++);
+  await backend.load('http://example.test/song');
+  backend.handleLastChange(
+    event({
+      CurrentTrackURI: '',
+      CurrentTrackDuration: '00:02:00',
+      RelativeTimePosition: '00:02:00',
+      TransportState: 'STOPPED',
+    }),
+  );
+  assert.equal(ended, 1);
+  assert.equal(takenOver, 0);
+});
+
 test('user stop and an external URI near the end are not EOF', async () => {
   const { backend, bus } = setup();
   let ended = 0;
@@ -161,45 +178,4 @@ test('failed SOAP commands reject without changing the session gate', async () =
   assert.equal(after.routeEpoch, before.routeEpoch);
   assert.equal(after.trackGeneration, before.trackGeneration);
   assert.equal(after.capabilities.seek, 'none');
-});
-
-const adapter = (disconnect = async () => {}) => ({
-  connect: async () => ({ ok: true }),
-  disconnect,
-  getCapabilities: () => ({ ...shared.DEFAULT_OUTPUT_CAPABILITIES }),
-  getTargets: () => [],
-  outputEvents: new EventEmitter(),
-});
-
-test('switching output awaits old adapter cleanup and contains rejected disconnects', async () => {
-  const manager = new OutputSessionManager({ bus: new EventEmitter() });
-  let rejectDisconnect;
-  const pending = new Promise((_, reject) => {
-    rejectDisconnect = reject;
-  });
-  await manager.connectAdapter(
-    adapter(() => pending),
-    { protocol: 'dlna' },
-  );
-  let finished = false;
-  const switching = manager.connectAdapter(adapter(), { protocol: 'dlna' }).then((result) => {
-    finished = true;
-    return result;
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(finished, false);
-  rejectDisconnect(new Error('Device offline'));
-  assert.deepEqual(await switching, { ok: true });
-  assert.equal(manager.buildSnapshot().state, 'unknown');
-});
-
-test('reconnecting the same adapter does not disconnect the new connection', async () => {
-  const manager = new OutputSessionManager({ bus: new EventEmitter() });
-  let disconnects = 0;
-  const current = adapter(async () => {
-    disconnects++;
-  });
-  await manager.connectAdapter(current, { protocol: 'dlna' });
-  await manager.connectAdapter(current, { protocol: 'dlna' });
-  assert.equal(disconnects, 0);
 });

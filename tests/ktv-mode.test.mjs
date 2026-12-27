@@ -11,9 +11,21 @@ const require = createRequire(import.meta.url);
 const root = resolve('.');
 const fixture = {};
 const stubs = {
-  '@/stores/lyric': 'export const useLyricStore = () => fixture.lyric;',
+  '@/stores/lyric': `
+    export const LYRIC_COVER_COLOR_VALUE = '__cover__';
+    export const useLyricStore = () => fixture.lyric;
+  `,
   '@/stores/player': 'export const usePlayerStore = () => fixture.player;',
-  '@/stores/setting': 'export const useSettingStore = () => fixture.settings;',
+  '@/stores/setting': `
+    export const LYRIC_PAGE_INK = '#111111';
+    export const resolveLyricPageIsDark = (_mode, isDark) => isDark;
+    export const useSettingStore = () => fixture.settings;
+  `,
+  '@/stores/theme': 'export const useThemeStore = () => ({ isDark: true, coverColor: "#123456" });',
+  '@/utils/color': `
+    export const DEFAULT_ACCENT = '#2442ff';
+    export const getNormalizedAccent = (color) => color;
+  `,
   '@/composables/usePlayerControls': 'export const usePlayerControls = () => fixture.controls;',
   '@/utils/pageFreeze': `
     export const isPageFrozen = () => fixture.frozen;
@@ -46,10 +58,6 @@ const stubs = {
   `,
   './composables/useLyricSkin':
     'import { computed } from "vue"; export const useLyricSkin = () => ({ settings: computed(() => fixture.skinSettings) });',
-  './skins/config': `
-    export const HOST_SKIN_KEYS = { ktv: 'host:ktv' };
-    export const LYRIC_SKIN_KTV_DEFAULTS = { backgroundVideo: true, videoQuality: 2, fontScale: 1 };
-  `,
 };
 
 const bundle = await build({
@@ -116,7 +124,19 @@ const node = (type, text = '') => ({
   },
   getBoundingClientRect() {
     fixture.measurements += 1;
-    return { width: fixture.glyphWidths[textOf(this)] ?? 10 };
+    const width = fixture.glyphWidths[textOf(this)] ?? 10;
+    if (hasClass(this, 'ktv-fragment')) {
+      // 模拟行内排版：盒左缘 = 前面所有 fragment 宽度之和 + 间距数 × letterSpacing
+      let stack = this.parent;
+      while (stack && !hasClass(stack, 'ktv-line-stack')) stack = stack.parent;
+      let left = 0;
+      for (const sibling of stack ? stack.querySelectorAll('.ktv-fragment') : []) {
+        if (sibling === this) break;
+        left += (fixture.glyphWidths[textOf(sibling)] ?? 10) + fixture.letterSpacing;
+      }
+      return { width, left, right: left + width, top: 0 };
+    }
+    return { width, left: 0, right: width, top: 0 };
   },
   style: {
     props: {},
@@ -159,7 +179,12 @@ const textOf = (tree) => {
   return (tree.text || '') + tree.children.map(textOf).join('');
 };
 const fillsOf = (tree) => flatten(tree).filter((item) => hasClass(item, 'ktv-line-fill'));
-const progressOf = (tree) => fillsOf(tree).map((fill) => fill.style.props['--ktv-progress']);
+const edgeOf = (tree) => fillsOf(tree).map((fill) => fill.style.props['--ktv-mask-edge']);
+const maskOf = (tree) =>
+  fillsOf(tree).map((fill) => ({
+    edge: fill.style.props['--ktv-mask-edge'],
+    half: fill.style.props['--ktv-mask-half'],
+  }));
 const hasClass = (item, name) =>
   String(item.props.class ?? '')
     .split(/\s+/)
@@ -198,6 +223,7 @@ function setup(t, { interactive = true } = {}) {
   fixture.frames = new Map();
   fixture.frozen = false;
   fixture.glyphWidths = {};
+  fixture.letterSpacing = 0;
   fixture.measurements = 0;
   fixture.patches = 0;
   fixture.resizeObservers = [];
@@ -214,7 +240,21 @@ function setup(t, { interactive = true } = {}) {
       this.targets.clear();
     }
   };
-  fixture.skinSettings = reactive({ backgroundVideo: true, videoQuality: 2, fontScale: 1 });
+  fixture.skinSettings = reactive({
+    backgroundVideo: true,
+    videoQuality: 2,
+    videoFit: false,
+    fontScale: 1,
+    fontWeightIndex: 8,
+    playedColor: '',
+    unplayedColor: '',
+    secondaryTextColor: '',
+    secondaryUseCoverColor: false,
+    lineSpacingScale: 1,
+    secondarySpacingScale: 1,
+    highRefreshRate: false,
+    wordFadeWidth: 0.05,
+  });
   fixture.timelineMs = 1000;
   fixture.settings = reactive({
     lyricFilterEnabled: false,
@@ -286,14 +326,9 @@ test('渲染当前句、下一句与划词进度，原声/伴奏快捷设置伴�
 
   assert.match(textOf(tree), /你炸了我的山/);
   assert.match(textOf(tree), /推我过忘川/);
-  assert.deepEqual(progressOf(tree), [
-    '100.00%',
-    '100.00%',
-    '100.00%',
-    '100.00%',
-    '100.00%',
-    '0.00%',
-  ]);
+  // 连续前沿推进到第 6 字左缘（第 5 字刚唱完），同时不再写入死变量 --ktv-progress
+  assert.deepEqual(edgeOf(tree), ['500.00%', '400.00%', '300.00%', '200.00%', '100.00%', '0.00%']);
+  assert.ok(fillsOf(tree).every((fill) => !('--ktv-progress' in fill.style.props)));
 
   const original = findButton(tree, '原声');
   const accompaniment = findButton(tree, '伴奏');
@@ -354,7 +389,14 @@ test('纯文本歌词按整行匀速推进进度，切歌后更新两行内容',
   ];
   fixture.timelineMs = 2000;
   await flush();
-  assert.deepEqual(progressOf(tree), ['100.00%', '100.00%', '100.00%', '0.00%', '0.00%', '0.00%']);
+  assert.deepEqual(edgeOf(tree), [
+    '300.00%',
+    '200.00%',
+    '100.00%',
+    '0.00%',
+    '-100.00%',
+    '-200.00%',
+  ]);
 
   fixture.timelineMs = 4500;
   fixture.player.playbackClock = { positionMs: 4500 };
@@ -382,21 +424,36 @@ test('不同宽度的真实时间片独立填色，空格与换行不被整行 5
   assert.equal(textOf(segments[0]), 'I ', '保留带时长的尾随空格');
   assert.equal(textOf(segments[1]), 'wonderful');
   assert.equal(flatten(segments[2]).filter((item) => item.type === 'br').length, 1);
-  assert.deepEqual(progressOf(segments[0]), ['100.00%', '100.00%']);
-  assert.ok(progressOf(segments[1]).every((value) => value === '0.00%'));
-  assert.deepEqual(progressOf(segments[2]), ['0.00%']);
+  assert.deepEqual(edgeOf(segments[0]), ['350.00%', '100.00%']);
+  assert.equal(edgeOf(segments[1])[0], '0.00%');
+  assert.ok(
+    edgeOf(segments[1])
+      .slice(1)
+      .every((value) => Number.parseFloat(value) < 0),
+  );
 
   await seek(2000);
   assert.deepEqual(
-    progressOf(segments[1]),
-    ['100.00%', '100.00%', '100.00%', '60.00%', '0.00%', '0.00%', '0.00%', '0.00%', '0.00%'],
-    'wonderful 自己的半程按字素真实宽度分配，不按字符数或整句宽度估算',
+    edgeOf(segments[1]),
+    [
+      '230.00%',
+      '260.00%',
+      '160.00%',
+      '60.00%',
+      '-40.00%',
+      '-140.00%',
+      '-240.00%',
+      '-340.00%',
+      '-2200.00%',
+    ],
+    '连续前沿按字素真实宽度推进：wonderful 半程时前沿落在第 4 字 60% 处而非按字数均分',
   );
   await seek(3500);
-  assert.deepEqual(progressOf(segments[2]), ['50.00%'], '换行后的片段拥有独立覆盖盒');
+  assert.deepEqual(edgeOf(segments[2]), ['51.25%'], '换行后的片段拥有独立覆盖盒并按连续前沿推进');
   await seek(500);
+  assert.deepEqual(edgeOf(segments[1])[0], '-18.75%');
   assert.ok(
-    progressOf(segments[1]).every((value) => value === '0.00%'),
+    edgeOf(segments[1]).every((value) => Number.parseFloat(value) < 0),
     '暂停向后 seek 清除已唱样式',
   );
 });
@@ -412,10 +469,10 @@ test('同一个时间片跨行时按实际宽度顺序填充，字体布局变�
     },
   ];
   await seek(500);
-  assert.deepEqual(progressOf(tree), ['100.00%', '45.00%']);
+  assert.deepEqual(edgeOf(tree), ['550.00%', '45.00%']);
   fixture.glyphWidths.I = 20;
   fixture.resizeObservers[0].callback();
-  assert.deepEqual(progressOf(tree), ['100.00%', '0.00%']);
+  assert.deepEqual(edgeOf(tree), ['100.00%', '0.00%']);
 });
 
 test('估算 LRC 忽略固定三秒句尾，长句间隔不是间奏，末句回落为四秒', async (t) => {
@@ -432,16 +489,16 @@ test('估算 LRC 忽略固定三秒句尾，长句间隔不是间奏，末句回
     flatten(tree).find((item) => hasClass(item, 'ktv-interlude')),
     undefined,
   );
-  assert.deepEqual(progressOf(tree), ['100.00%', '0.00%', '0.00%', '0.00%']);
+  assert.deepEqual(edgeOf(tree), ['97.50%', '-2.50%', '-102.50%', '-202.50%']);
   await seek(10000);
-  assert.deepEqual(progressOf(tree), ['100.00%', '100.00%', '0.00%', '0.00%']);
+  assert.deepEqual(edgeOf(tree), ['200.00%', '100.00%', '0.00%', '-100.00%']);
   await seek(22000);
-  assert.deepEqual(progressOf(tree), ['100.00%', '0.00%']);
+  assert.deepEqual(edgeOf(tree), ['100.00%', '0.00%']);
   await seek(24000);
-  assert.deepEqual(progressOf(tree), ['100.00%', '100.00%']);
+  assert.deepEqual(edgeOf(tree), ['205.00%', '105.00%']);
 });
 
-test('33ms 刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且卸载清理', async (t) => {
+test('60fps 上限刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且卸载清理', async (t) => {
   const { tree, app, listeners } = setup(t);
   await flush();
   fixture.player.isPlaying = true;
@@ -454,7 +511,7 @@ test('33ms 刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且�
   fixture.timelineMs = 1100;
   frame(performance.now() + 40);
   await flush();
-  assert.deepEqual(progressOf(tree).slice(-1), ['50.00%']);
+  assert.deepEqual(edgeOf(tree).slice(-1), ['52.50%']);
   assert.equal(fixture.patches, patches, '同一句不触发 Vue 模板逐帧更新');
   assert.equal(fixture.measurements, measurements, '逐帧不读布局尺寸');
 
@@ -465,7 +522,7 @@ test('33ms 刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且�
   globalThis.document.visibilityState = 'visible';
   listeners.get('visibilitychange')();
   assert.equal(fixture.frames.size, 1);
-  assert.deepEqual(progressOf(tree).slice(0, 3), ['100.00%', '100.00%', '50.00%']);
+  assert.deepEqual(edgeOf(tree).slice(0, 3), ['250.00%', '150.00%', '50.00%']);
   fixture.frozen = true;
   fixture.freezeCallback(true);
   assert.equal(fixture.frames.size, 0);
@@ -475,7 +532,7 @@ test('33ms 刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且�
   fixture.player.isPlaying = false;
   await seek(100);
   assert.equal(fixture.frames.size, 0);
-  assert.equal(progressOf(tree)[0], '50.00%');
+  assert.equal(edgeOf(tree)[0], '47.50%');
   app.unmount();
   assert.equal(listeners.size, 0);
   assert.equal(fixture.freezeCallback, null);
@@ -615,4 +672,112 @@ test('有其他歌曲音效时点击原声先退回原声，再点击才调整�
     ['balance', 1],
   ]);
   assert.equal(accompaniment.props['aria-pressed'], true);
+});
+
+test('KTV 渐变蒙版按整句连续前沿计算，单字对称无死区且字间平滑衔接', async (t) => {
+  const originalWindow = globalThis.window;
+  globalThis.window = {
+    getComputedStyle: () => ({ fontSize: '50px' }),
+  };
+  t.after(() => {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  });
+
+  const { tree } = setup(t);
+  fixture.glyphWidths = { 测: 50, 试: 50 };
+
+  // 1. 单字句：wordFadeWidth = 0.5（fade = 30px）与 1.0（fade = 60px）在 filled=0 / 0.5 / 1 时完全对称无死区
+  fixture.lyric.displayLines = [
+    {
+      time: 0,
+      text: '测',
+      characters: [{ text: '测', startTime: 0, endTime: 1000 }],
+    },
+  ];
+  for (const [fadeWidth, expectedHalf, expectedStart, expectedMid, expectedEnd] of [
+    [0.5, '30.00%', '-30.00%', '50.00%', '130.00%'],
+    [1.0, '60.00%', '-60.00%', '50.00%', '160.00%'],
+  ]) {
+    fixture.skinSettings.wordFadeWidth = fadeWidth;
+    await seek(0);
+    assert.deepEqual(maskOf(tree), [{ edge: expectedStart, half: expectedHalf }]);
+    await seek(500);
+    assert.deepEqual(maskOf(tree), [{ edge: expectedMid, half: expectedHalf }]);
+    await seek(1000);
+    assert.deepEqual(maskOf(tree), [{ edge: expectedEnd, half: expectedHalf }]);
+  }
+
+  // 2. 多字句：第 0 字刚结束时，两字共享同一连续前沿（第 0 字 100%，第 1 字 0%），无断层
+  fixture.skinSettings.wordFadeWidth = 0.5;
+  fixture.lyric.displayLines = [
+    {
+      time: 0,
+      text: '测试',
+      characters: [
+        { text: '测', startTime: 0, endTime: 1000 },
+        { text: '试', startTime: 1000, endTime: 2000 },
+      ],
+    },
+  ];
+  await seek(1000);
+  assert.deepEqual(maskOf(tree), [
+    { edge: '100.00%', half: '30.00%' },
+    { edge: '0.00%', half: '30.00%' },
+  ]);
+  await seek(2000);
+  assert.deepEqual(maskOf(tree), [
+    { edge: '230.00%', half: '30.00%' },
+    { edge: '130.00%', half: '30.00%' },
+  ]);
+
+  // 3. 验证真实 skins/config 的 KTV 字色解析已接入组件样式
+  fixture.skinSettings.playedColor = '__cover__';
+  await flush();
+  const rootEl = flatten(tree).find((item) => hasClass(item, 'ktv-mode'));
+  assert.equal(rootEl.props.style['--ktv-played-color'], '#123456');
+});
+
+test('KTV 连续前沿测量计入 inline-block 之间的 letter-spacing 间距且整句首尾闭环', async (t) => {
+  const originalWindow = globalThis.window;
+  globalThis.window = {
+    getComputedStyle: () => ({ fontSize: '50px' }),
+  };
+  t.after(() => {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  });
+
+  const { tree } = setup(t);
+  fixture.glyphWidths = { 甲: 50, 乙: 50, 丙: 50 };
+  fixture.letterSpacing = 2; // 模拟 50px 字号下 0.04em 盒间距
+  fixture.skinSettings.wordFadeWidth = 0.2; // fade = 12px, half = 6px (12%)
+  fixture.lyric.displayLines = [
+    {
+      time: 0,
+      text: '甲乙丙',
+      characters: [
+        { text: '甲', startTime: 0, endTime: 1000 },
+        { text: '乙', startTime: 1000, endTime: 2000 },
+        { text: '丙', startTime: 2000, endTime: 3000 },
+      ],
+    },
+  ];
+
+  // 第 1 字刚结束：前沿中心恰好落在第 2 字左缘（offset 含前置盒间距 2px，即 offset=52）。
+  // 若 offset 漏算 letter-spacing（乙 offset 错算为 50），乙的 edge 会变成 4% 造成段间断层。
+  await seek(1000);
+  assert.deepEqual(maskOf(tree), [
+    { edge: '104.00%', half: '12.00%' },
+    { edge: '0.00%', half: '12.00%' },
+    { edge: '-104.00%', half: '12.00%' },
+  ]);
+
+  // 整句唱完：末字 edge = 112%，edge - half = 100%，末字刚好 100% 点亮无半亮残留（坐标系闭环）。
+  await seek(3000);
+  assert.deepEqual(maskOf(tree), [
+    { edge: '320.00%', half: '12.00%' },
+    { edge: '216.00%', half: '12.00%' },
+    { edge: '112.00%', half: '12.00%' },
+  ]);
 });

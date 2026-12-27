@@ -258,8 +258,12 @@ const transportCode = transformSync(
 ).code;
 function transport() {
   const requests = [];
+  const warnings = [];
+  const infos = [];
   let disk;
+  let transportError = null;
   let eventReply = () => Response.json({ ok: true, stats: stats(8) });
+  let nextDiagnostics = null;
   const deps = {
     createMarketplaceStatsCache,
     getKvStorage: () => ({
@@ -268,21 +272,40 @@ function transport() {
         disk = structuredClone(value);
       },
     }),
-    log: { warn() {} },
+    log: {
+      warn: (_message, detail) => {
+        warnings.push(
+          typeof detail?.error === 'string' ? detail.error : detail?.error?.message || '',
+        );
+      },
+      info: (message, detail) => {
+        infos.push({ message, detail });
+      },
+    },
     normalizeMarketplaceStatsApiUrl: () => endpoint,
     normalizePluginId: (id) => id,
     getMarketplaceStatsApiUrlCandidates: (path) => [`${endpoint}${path}`],
     getHttpFailureMessage: async () => 'request failed',
     PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS: 30_000,
-    networkFetch: async (url, options) => {
-      requests.push({ url, options });
-      return Response.json({
-        plugins: JSON.parse(options.body).plugins.map((p) => ({ ...p, stats: stats() })),
-      });
+    EchPolicy: {
+      OnConnectionFailureReadOnly: 'on-connection-failure-readonly',
+      OnConnectionFailure: 'on-connection-failure',
     },
-    fetchWithTimeout: async (url, options) => {
+    requestWithEch: async (url, options) => {
       requests.push({ url, options });
-      return eventReply();
+      if (transportError) throw transportError;
+      const diagnostics = nextDiagnostics;
+      nextDiagnostics = null;
+      const withDiagnostics = (response) => {
+        if (diagnostics) response.echDiagnostics = diagnostics;
+        return response;
+      };
+      if (url.endsWith('/v1/plugins/events')) return withDiagnostics(eventReply());
+      return withDiagnostics(
+        Response.json({
+          plugins: JSON.parse(options.body).plugins.map((p) => ({ ...p, stats: stats() })),
+        }),
+      );
     },
   };
   const api = new Function(
@@ -292,8 +315,16 @@ function transport() {
   return {
     ...api,
     requests,
+    warnings,
+    infos,
     reply: (fn) => {
       eventReply = fn;
+    },
+    diagnostics: (value) => {
+      nextDiagnostics = value;
+    },
+    fail: (error) => {
+      transportError = error;
     },
   };
 }
@@ -310,12 +341,62 @@ test('main process sends identities only and event result is reused without anot
   assert.equal((await t.read([plugin], true)).size, 0);
   await t.read([plugin]);
   assert.deepEqual(JSON.parse(t.requests[0].options.body), { plugins: [a] });
-  assert.ok(t.requests[0].options.signal instanceof AbortSignal);
+  assert.equal(t.requests[0].options.policy, 'on-connection-failure-readonly');
+  assert.equal(t.requests[0].options.timeoutMs, 10_000);
   await t.report(plugin, 'install');
   assert.equal(JSON.parse(t.requests[1].options.body).plugin.checksum, 'abc');
+  assert.equal(t.requests[1].options.policy, 'on-connection-failure');
   assert.equal((await t.read([plugin], true)).get(key(a)).installCount, 8);
   assert.equal((await t.read([plugin])).get(key(a)).installCount, 8);
   assert.equal(t.requests.length, 2);
+});
+
+test('transport summary records non-200 HTTP responses as connected https instead of failed', async () => {
+  const t = transport();
+  const plugin = { id: a.pluginId, sourceId: a.sourceId };
+  for (const status of [201, 204, 404, 503]) {
+    t.reply(() => new Response(status === 204 ? null : '{"ok":false}', { status }));
+    t.diagnostics({
+      provider: '',
+      plainStatus: status,
+      plainError: '',
+      attempts: 0,
+      lookup: false,
+      cached: false,
+      lookupFailed: false,
+    });
+    await t.report(plugin, 'install');
+  }
+  const summaries = t.infos
+    .filter((item) => item.message === '[PluginMarketplace] statistics transport')
+    .map((item) => item.detail);
+  assert.deepEqual(
+    summaries.map((item) => [item.status, item.https]),
+    [
+      [201, 'ok'],
+      [204, 'ok'],
+      [404, 'ok'],
+      [503, 'ok'],
+    ],
+  );
+
+  // 传输层确实失败（plainStatus=0）时仍记为 failed。
+  t.diagnostics({
+    provider: '',
+    plainStatus: 0,
+    plainError: 'net::ERR_CONNECTION_REFUSED',
+    attempts: 1,
+    lookup: true,
+    cached: false,
+    lookupFailed: false,
+  });
+  t.reply(() => Response.json({ ok: true, stats: stats(8) }));
+  await t.report(plugin, 'install');
+  const last = t.infos
+    .filter((item) => item.message === '[PluginMarketplace] statistics transport')
+    .at(-1).detail;
+  assert.equal(last.https, 'failed');
+  assert.equal(last.httpsError, 'net::ERR_CONNECTION_REFUSED');
 });
 
 test('accepted event with unreadable response is never sent twice', async () => {
@@ -345,4 +426,19 @@ test('malformed event statistics cannot reset cached counts', async () => {
     assert.equal((await t.read([plugin], true)).get(key(a)).installCount, 7);
   }
   assert.equal(t.requests.length, 4);
+});
+
+test('ECH lookup failures surface a dedicated guidance error without extra retries', async () => {
+  const t = transport();
+  t.fail(Object.assign(new Error('DoH timeout'), { lookupFailed: true }));
+  await t.read([a]);
+  assert.equal(t.requests.length, 1);
+  assert.ok(
+    t.warnings.some((message) => message.includes('无法获取插件统计服务的 ECH 配置')),
+    `unexpected warnings: ${JSON.stringify(t.warnings)}`,
+  );
+
+  await t.report({ id: a.pluginId, sourceId: a.sourceId }, 'install');
+  assert.equal(t.requests.length, 2);
+  assert.ok(t.warnings.some((message) => message.includes('无法获取插件统计服务的 ECH 配置')));
 });

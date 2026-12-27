@@ -401,6 +401,7 @@ interface PlayerAddon {
   setAudioOutput(deviceName: string, exclusive: boolean): Promise<void>;
   getAudioDevices(): Promise<Array<{ name: string; description: string; isDefault?: boolean }>>;
   setNormalizationGain(gainDb: number): Promise<void>;
+  setOutputGainDb(db: number): boolean;
   fade(from: number, to: number, durationMs: number): Promise<void>;
   cancelFade(): void;
   pauseWithFade(savedVolume: number, durationMs: number): Promise<void>;
@@ -507,6 +508,8 @@ export class PlayerController extends EventEmitter {
   private lastNativeDroppedEvents = 0;
   /** Last applied song-transition settings; re-applied when the engine is restarted. */
   private transitionSettings: PlayerTransitionSettingsOptions | null = null;
+  /** 本机输出补偿增益（dB，0~6）：独立于用户音量，原生重初始化后由此恢复。 */
+  private outputGainDb = 0;
   private lastNativeDroppedCriticalEvents = 0;
   private state: PlayerState = {
     playing: false,
@@ -624,6 +627,8 @@ export class PlayerController extends EventEmitter {
         log.warn('[PlayerController]', 'failed to restore transition settings', error);
       }
     }
+    // 原生 initialize 会把输出补偿清零，这里按主进程缓存立即恢复。
+    this.addon.setOutputGainDb(this.outputGainDb);
     return true;
   }
 
@@ -1155,6 +1160,14 @@ export class PlayerController extends EventEmitter {
 
   async applyNormalizationGain(gainDb: number): Promise<void> {
     await this.enqueue(() => this.getAddonOrThrow().setNormalizationGain(gainDb));
+  }
+
+  setOutputGainDb(db: number): void {
+    if (!Number.isFinite(db)) return;
+    const bounded = Math.round(Math.max(0, Math.min(6, db)) * 10) / 10;
+    this.outputGainDb = bounded;
+    // 与 setVolume 一样直发原生，不进串行队列：拖滑杆立即生效，不排在切歌/加载任务之后。
+    this.addon?.setOutputGainDb(bounded);
   }
 
   fade(from: number, to: number, durationMs: number) {

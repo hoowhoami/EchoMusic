@@ -1,7 +1,7 @@
 /**
  * dlnaAdapter.ts —— 宿主 DLNA 远程媒体后端（design §5"宿主统一输出会话 + 内部协议适配器"）。
  *
- * 契约（对齐 outputs/sessionManager 的 OutputBackendLike，测试注入 mock，不依赖 .node）：
+ * 契约（实现本文件导出的 OutputBackendLike 后端接口，测试注入 mock，不依赖 .node）：
  * - 把宿主输出命令翻译成 AVTransport / RenderingControl SOAP action（经 echo-upnp
  *   原生 loadDevice / action / clearDeviceCache）；
  * - 以 didlLite.buildDidlLite 生成 CurrentURIMetaData，复用输出会话门（sessionLogic 的
@@ -12,9 +12,10 @@
  * 本文件不触碰插件 API；renderer 的 player:* 契约不变。
  */
 import { EventEmitter } from 'events';
-import type { OutputBackendLike } from '../outputs/sessionManager';
 import {
+  type OutputBackendSemantics,
   type OutputCapability,
+  type OutputProtocol,
   type OutputSessionSnapshot,
   type OutputTrackMeta,
 } from '../../shared/playbackOutput';
@@ -23,6 +24,7 @@ import {
   advanceGate,
   classifyRemoteStop,
   degradeCapability,
+  detectRemoteLoopRestart,
   shouldEmitPlaybackEnded,
   type CommandResult,
   type EpochGate,
@@ -107,6 +109,28 @@ function parseUpnpDuration(value: string | undefined): number | null {
   return minutes < 60 && seconds < 60 ? hours * 3600 + minutes * 60 + seconds : null;
 }
 
+/** 输出媒体后端的最小控制契约（原 sessionManager 中的类型，随未接线会话模型移除下沉到适配器）。 */
+export interface OutputBackendLike {
+  readonly protocol: OutputProtocol;
+  readonly semantics: OutputBackendSemantics;
+  beginSourceChange(): number;
+  load(url: string, requestId?: number): Promise<{ seq: number; duration: number } | null>;
+  loadMkv(
+    url: string,
+    trackId: number,
+    requestId?: number,
+  ): Promise<{ seq: number; duration: number } | null>;
+  switchSource(url: string, trackId?: number | null): Promise<[number, number, number] | null>;
+  play(requestId?: number): Promise<void>;
+  pause(): Promise<void>;
+  stop(): Promise<void>;
+  seek(time: number): Promise<void>;
+  setVolume(volume: number): Promise<void>;
+  getState(): unknown;
+  isBusy(): Promise<boolean>;
+  setTrackMeta?(meta: OutputTrackMeta): Promise<void>;
+}
+
 export class DlnaBackend implements OutputBackendLike {
   readonly protocol = 'dlna' as const;
   readonly semantics = 'remote-media' as const;
@@ -134,6 +158,9 @@ export class DlnaBackend implements OutputBackendLike {
   private lastKnownState = 'STOPPED';
   private lastKnownPositionSec = 0;
   private positionUpdatedAt = 0;
+  private lastLoadedAt = 0;
+  private lastSeekAt = 0;
+  private lastPlayingPositionSec: number | null = null;
   private lastClassification: StopClassification = {
     kind: 'user-stop',
     proceed: false,
@@ -216,6 +243,9 @@ export class DlnaBackend implements OutputBackendLike {
     this.durationSec = this.trackMeta.durationMs != null ? this.trackMeta.durationMs / 1000 : null;
     this.lastKnownPositionSec = 0;
     this.positionUpdatedAt = this.now();
+    this.lastLoadedAt = this.now();
+    this.lastSeekAt = 0;
+    this.lastPlayingPositionSec = null;
     this.lastKnownState = 'STOPPED';
     this.pendingCommand = 'none';
     this.lastClassification = { kind: 'user-stop', proceed: false };
@@ -242,6 +272,11 @@ export class DlnaBackend implements OutputBackendLike {
     await this.soap(this.avTransportId, 'Play', { InstanceID: '0', Speed: '1' });
     this.pendingCommand = 'none';
     this.lastKnownState = 'PLAYING';
+    this.lastPlayingPositionSec = null;
+    // EOF 后用户手动恢复当前曲（未重新 load）时，允许下一次结束再次上报 EOF。
+    if (this.lastClassification.kind === 'eof') {
+      this.lastClassification = { kind: 'user-stop', proceed: false };
+    }
   }
 
   async pause(): Promise<void> {
@@ -268,6 +303,8 @@ export class DlnaBackend implements OutputBackendLike {
       Target: formatUpnpDuration(timeSec) ?? '00:00:00',
     });
     this.lastKnownPositionSec = timeSec;
+    this.lastSeekAt = this.now();
+    this.lastPlayingPositionSec = null;
   }
 
   async setVolume(volume: number): Promise<void> {
@@ -350,7 +387,12 @@ export class DlnaBackend implements OutputBackendLike {
     eventGate: EpochGate = this.gate,
   ): void {
     if (!acceptsEvent(this.gate, eventGate)) return;
-    if (update.durationSec != null && Number.isFinite(update.durationSec)) {
+    // 设备在切歌/停止边界可能上报 00:00:00 时长，不能覆盖已知的真实时长。
+    if (
+      update.durationSec != null &&
+      Number.isFinite(update.durationSec) &&
+      update.durationSec > 0
+    ) {
       this.durationSec = update.durationSec;
     }
     if (update.positionSec != null && Number.isFinite(update.positionSec)) {
@@ -362,8 +404,43 @@ export class DlnaBackend implements OutputBackendLike {
     const prev = this.lastClassification;
     if (!STOPPED_STATES.has(state)) {
       this.lastKnownState = state;
+      if (state === 'PLAYING') {
+        const positionSec =
+          update.positionSec != null && Number.isFinite(update.positionSec)
+            ? update.positionSec
+            : null;
+        const restarted =
+          this.lastPlayingPositionSec !== null &&
+          detectRemoteLoopRestart({
+            durationSec: this.durationSec,
+            previousPositionSec: this.lastPlayingPositionSec,
+            positionSec,
+            msSinceLoad: this.now() - this.lastLoadedAt,
+            msSinceSeek:
+              this.lastSeekAt > 0 ? this.now() - this.lastSeekAt : Number.POSITIVE_INFINITY,
+            pendingCommand: this.pendingCommand,
+          });
+        if (positionSec !== null) {
+          this.lastPlayingPositionSec = positionSec;
+        }
+        if (restarted) {
+          const next: StopClassification = { kind: 'eof', proceed: true };
+          if (shouldEmitPlaybackEnded(prev, next)) {
+            this.bus.emit('playback-ended', {
+              targetId: this.deps.targetId,
+              trackGeneration: this.gate.trackGeneration,
+              routeEpoch: this.gate.routeEpoch,
+            });
+          }
+          this.lastClassification = next;
+        }
+      } else {
+        // 暂停/过渡等非连续播放状态后重新积累位置样本，避免跨状态比较误判回绕。
+        this.lastPlayingPositionSec = null;
+      }
       return;
     }
+    this.lastPlayingPositionSec = null;
     this.lastKnownState = state;
     const next = classifyRemoteStop({
       currentUri: this.currentUri,

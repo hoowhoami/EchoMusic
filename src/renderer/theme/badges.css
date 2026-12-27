@@ -203,6 +203,15 @@
   gap: 4px;
   white-space: nowrap;
 }
+
+/* 页签计数保留最小槽宽（约四位数字量级）：未加载或无计数时保留占位，位数变化不推动标题。 */
+.count-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-width: 30px;
+  flex-shrink: 0;
+}
 .badge-label > .badge-inline {
   margin-inline-start: 0;
 }

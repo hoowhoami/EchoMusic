@@ -19,6 +19,7 @@ import {
   lyricColorPresetsFor,
   getLyricCoverDynamicOption,
 } from '@/composables/useLyricColorPicker';
+import AutoCollapseSkinSettings from './AutoCollapseSkinSettings.vue';
 
 const { settings, patch } = useLyricSkin<LyricSkinConfigFullCover>(
   HOST_SKIN_KEYS.fullCover,
@@ -56,19 +57,10 @@ const applyTextColor = (value: string) => {
   isTextColorOpen.value = false;
 };
 
-const hasCustomSettings = computed(
-  () =>
-    settings.value.alignPosition !== LYRIC_SKIN_FULL_COVER_DEFAULTS.alignPosition ||
-    settings.value.enableSpring !== LYRIC_SKIN_FULL_COVER_DEFAULTS.enableSpring ||
-    settings.value.highRefreshRate !== LYRIC_SKIN_FULL_COVER_DEFAULTS.highRefreshRate ||
-    settings.value.enableBlur !== LYRIC_SKIN_FULL_COVER_DEFAULTS.enableBlur ||
-    settings.value.enableScale !== LYRIC_SKIN_FULL_COVER_DEFAULTS.enableScale ||
-    settings.value.hidePassedLines !== LYRIC_SKIN_FULL_COVER_DEFAULTS.hidePassedLines ||
-    settings.value.wordFadeWidth !== LYRIC_SKIN_FULL_COVER_DEFAULTS.wordFadeWidth ||
-    settings.value.dynamicAlbumCover !== LYRIC_SKIN_FULL_COVER_DEFAULTS.dynamicAlbumCover ||
-    settings.value.temporarilyDisableWindowEffects !==
-      LYRIC_SKIN_FULL_COVER_DEFAULTS.temporarilyDisableWindowEffects ||
-    Boolean(settings.value.textColor),
+const hasCustomSettings = computed(() =>
+  Object.entries(LYRIC_SKIN_FULL_COVER_DEFAULTS).some(
+    ([key, value]) => settings.value[key] !== value,
+  ),
 );
 
 const restoreDefaults = () => patch({ ...LYRIC_SKIN_FULL_COVER_DEFAULTS });
@@ -200,6 +192,7 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_FULL_COVER_DEFAULTS });
         @update:model-value="patches.wordFadeWidth"
       />
     </SkinSettingSection>
+    <AutoCollapseSkinSettings :skin-key="HOST_SKIN_KEYS.fullCover" />
     <div class="skin-settings-footer">
       <Button
         variant="secondary"

@@ -171,6 +171,29 @@ export async function getSongUrl(
 }
 
 /**
+ * 通过 `/song/url` 获取音频直链（128/320 为 MP3，flac 为 FLAC）。
+ * 概念版聚合接口（/song/url/auth/merge）固定带 `need_ogg=1`，会返回 OGG；
+ * 小米音箱等投屏设备使用 `/song/url`（不带 need_ogg）获取 MP3 或（非封锁机型）FLAC 直链，避免 OGG。
+ */
+export async function getSongMp3Url(
+  hash: string,
+  quality: '128' | '320' | 'flac' = '128',
+  options?: SongUrlOptions,
+) {
+  const origin = getCurrentRequestOrigin();
+  return runWithRequestOrigin(origin, () =>
+    request.get('/song/url', {
+      params: {
+        hash,
+        quality,
+        album_id: options?.albumId ?? 0,
+        album_audio_id: options?.albumAudioId ?? 0,
+      },
+    }),
+  );
+}
+
+/**
  * 获取歌曲播放权限/音质信息
  */
 export function getSongPrivilegeLite(hash: string, albumId?: string | number) {
@@ -292,6 +315,13 @@ export function getAlbumTop(type = '') {
  */
 export function getEverydayRecommend() {
   return request.get('/everyday/recommend');
+}
+
+/**
+ * 获取今日额外 VIP 每日推荐（追加 30 首）
+ */
+export function getEverydayMore() {
+  return request.post('/everyday/more', { platform: 'ios' });
 }
 
 /**

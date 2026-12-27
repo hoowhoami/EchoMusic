@@ -23,7 +23,7 @@ const props = withDefaults(
   { loading: false, errorMessage: '', interactive: true, animate: true },
 );
 
-const emit = defineEmits<{ play: [id: string]; retry: [] }>();
+const emit = defineEmits<{ play: [key: string]; retry: [] }>();
 
 const hasData = computed(() => props.stats.totalSongs > 0);
 const hasError = computed(() => props.errorMessage.length > 0);
@@ -50,7 +50,7 @@ const emptyBody = computed(() =>
       :stats="stats"
       :interactive="interactive"
       :animate="animate"
-      @play="(id) => emit('play', id)"
+      @play="(key) => emit('play', key)"
     />
     <HistoryStatsActivity v-if="hasData" :stats="stats" :animate="animate" />
     <HistoryStatsRankings
@@ -58,7 +58,7 @@ const emptyBody = computed(() =>
       :stats="stats"
       :interactive="interactive"
       :animate="animate"
-      @play="(id) => emit('play', id)"
+      @play="(key) => emit('play', key)"
     />
     <div v-if="!hasData" class="stats-empty">
       <Icon :icon="iconHeadphones" width="32" height="32" class="empty-icon" />

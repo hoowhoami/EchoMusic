@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const compile = (path, mocks = {}) => {
   const module = { exports: {} };
@@ -90,6 +91,7 @@ const setupResolver = (payload = rights, url = '', options = {}) => {
         transformPluginAudioSource: async (_context, source) => source,
       },
       '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
+      '../../../shared/xiaomiCast': xiaomiShared,
       './utils': utils,
     },
   );
@@ -374,6 +376,71 @@ test('specific upstream and player causes take precedence without guessing VIP f
   assert.equal(
     utils.resolveAudioFailureReason({ status: 2 }, { id: 'free', privilege: 1, payType: 0 }, true),
     '此音源需要付费授权',
+  );
+});
+
+test('user-visible playback notices strip IPC wrappers and never expose technical error shells', () => {
+  const vip = mapPlaylistSong({ ...favorite, media_pay_type: 3 });
+  for (const [error, expectedReason] of [
+    [
+      new Error(
+        "Error invoking remote method 'player:load': Error: 设备已断开，已暂停。请重连或切回本机",
+      ),
+      '设备已断开，已暂停。请重连或切回本机',
+    ],
+    [
+      new Error(
+        "Error: Error invoking remote method 'output:load': Error: Error invoking remote method 'player:load': Error: 音源暂时不可用\n    at invoke (/app/main.js:12:3)",
+      ),
+      '音源暂时不可用',
+    ],
+    [
+      new Error("Error invoking remote method 'player:load': Error: 网络异常 (ECONNRESET)"),
+      '网络连接异常',
+    ],
+    [
+      new Error('listen EADDRNOTAVAIL: address not available 192.168.31.178'),
+      '网络地址不可用，请检查网络后重试',
+    ],
+    ['AUTH_EXPIRED: 登录状态已失效，请重新登录', '登录状态已失效，请重新登录'],
+    ['AUTH_EXPIRED', '登录状态已失效，请重新登录'],
+  ]) {
+    assert.equal(
+      utils.resolvePlaybackNotice({ code: 'playback-failed', track: vip, error }).reason,
+      expectedReason,
+    );
+  }
+
+  // 含中文但夹带 HTML / JSON / 未剥净技术外壳的错误串不得原样展示，退回友好兜底文案。
+  for (const error of [
+    new Error(
+      "Error invoking remote method 'player:load': Error: 登录过期 <html><body>login</body></html>",
+    ),
+    new Error(
+      'Error invoking remote method \'player:load\': Error: 解析失败 {"code":-1,"msg":"bad"}',
+    ),
+    new Error(
+      "Error invoking remote method 'player:load': Error: TypeError: Cannot read properties of undefined",
+    ),
+  ]) {
+    const notice = utils.resolvePlaybackNotice({
+      code: 'audio-url-unavailable',
+      track: vip,
+      error,
+    });
+    assert.equal(notice.reason, '暂时无法获取可用音源');
+    assert.doesNotMatch(notice.reason, /Error invoking|TypeError|<html|\{"code"/);
+  }
+
+  assert.equal(
+    utils.cleanUserErrorMessage(
+      new Error("Error invoking remote method 'player:set-volume': Error: 音箱音量设置失败"),
+    ),
+    '音箱音量设置失败',
+  );
+  assert.equal(
+    utils.cleanUserErrorMessage(new Error('TypeError: x is undefined'), '操作失败，请稍后重试'),
+    '操作失败，请稍后重试',
   );
 });
 

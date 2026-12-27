@@ -290,6 +290,7 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
     if (stemState === 'attached') session.player.stemMixStream = { trackId: song.id };
     else if (stemState === 'legacy') delete session.player.stemMixStream;
     const calls = [];
+    const listenCalls = [];
     const published = [];
     const stemPreparations = [];
     let events;
@@ -335,6 +336,7 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
       'setEqualizer',
       'setVolumeNormalization',
       'setReferenceLufs',
+      'setOutputGainDb',
       'setLoopFile',
       'setStallTimeout',
       'setTransitionSettings',
@@ -428,7 +430,13 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
         }),
       },
       './player/listenHistory': {
-        createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
+        createListenHistory: () => ({
+          tick: noop,
+          flush: () => listenCalls.push('flush'),
+          resetPosition: noop,
+          stop: noop,
+          trackChanged: () => listenCalls.push('trackChanged'),
+        }),
       },
       // 本地历史按账号隔离：计时/结算读取当前账号键
       '@/utils/userSession': { resolveAccountId: () => '0' },
@@ -553,9 +561,15 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
       const count = published.length;
       store.playbackIntent.phase = 'loading';
       store.nativeTrackSeq = null;
+      listenCalls.length = 0;
       store.currentTrackId = 'next';
       store.currentTrackSnapshot = { ...song, id: 'next' };
       await nextTick();
+      assert.deepEqual(
+        listenCalls,
+        ['trackChanged'],
+        '切歌事件只触发 trackChanged（结算并清空旧曲累计上下文），不单独调用 flush',
+      );
       assert.equal(published.length, count, 'uncommitted song metadata must not be published');
       store.nativeTrackSeq = 14;
       store.playbackIntent.phase = 'ready';
@@ -662,6 +676,7 @@ test('计分成功后真实会话监听自动同步去重标记，刷新主窗�
       'setEqualizer',
       'setVolumeNormalization',
       'setReferenceLufs',
+      'setOutputGainDb',
       'setLoopFile',
       'setStallTimeout',
       'setTransitionSettings',
@@ -761,7 +776,13 @@ test('计分成功后真实会话监听自动同步去重标记，刷新主窗�
         }),
       },
       './player/listenHistory': {
-        createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
+        createListenHistory: () => ({
+          tick: noop,
+          flush: noop,
+          resetPosition: noop,
+          stop: noop,
+          trackChanged: noop,
+        }),
       },
       '@/utils/userSession': { resolveAccountId: () => '0' },
       './player/device': { createDeviceManager: () => manager },

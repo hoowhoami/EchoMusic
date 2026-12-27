@@ -6,6 +6,11 @@ export type TaskbarPlayingDisplay = 'cover' | 'lyrics' | 'both';
 /** 暂停中显示什么：只要封面、只要「歌名·歌手」、封面与歌名并排。 */
 export type TaskbarPausedDisplay = 'cover' | 'name' | 'both';
 
+/** 单行模式字号上限（DIP）。 */
+export const MAX_TASKBAR_LYRIC_FONT_SIZE = 48;
+/** 两行模式字号上限（DIP），设置滑杆上限与读取侧生效值夹取共用。 */
+export const TASKBAR_TWO_LINE_MAX_FONT_SIZE = 22;
+
 export interface TaskbarLyricSettings {
   position: 'auto' | 'left' | 'middle' | 'right';
   maxWidth: number;
@@ -14,6 +19,7 @@ export interface TaskbarLyricSettings {
   playingDisplay: TaskbarPlayingDisplay;
   pausedDisplay: TaskbarPausedDisplay;
   showTranslation: boolean;
+  singleLine: boolean;
   wordByWord: boolean;
 }
 
@@ -25,6 +31,7 @@ export const DEFAULT_TASKBAR_LYRIC_SETTINGS: TaskbarLyricSettings = {
   playingDisplay: 'both',
   pausedDisplay: 'both',
   showTranslation: true,
+  singleLine: false,
   wordByWord: true,
 };
 
@@ -34,6 +41,35 @@ const isPlayingDisplay = (input: unknown): input is TaskbarPlayingDisplay =>
   typeof input === 'string' && (PLAYING_DISPLAYS as readonly string[]).includes(input);
 const isPausedDisplay = (input: unknown): input is TaskbarPausedDisplay =>
   typeof input === 'string' && (PAUSED_DISPLAYS as readonly string[]).includes(input);
+
+/**
+ * 单行模式是否真正生效的唯一判定：开关打开且播放态不只显示封面。
+ * 播放态只留封面时歌词区不渲染、设置里单行开关也被隐藏，字号上限与渲染均按两行口径。
+ */
+export function isTaskbarSingleLineEffective(
+  settings: Pick<TaskbarLyricSettings, 'singleLine' | 'playingDisplay'>,
+): boolean {
+  return Boolean(settings.singleLine) && settings.playingDisplay !== 'cover';
+}
+
+/** 当前生效模式下允许的字号上限：单行生效 48，其余（含封面态）22。 */
+export function taskbarLyricFontSizeMax(
+  settings: Pick<TaskbarLyricSettings, 'singleLine' | 'playingDisplay'>,
+): number {
+  return isTaskbarSingleLineEffective(settings)
+    ? MAX_TASKBAR_LYRIC_FONT_SIZE
+    : TASKBAR_TWO_LINE_MAX_FONT_SIZE;
+}
+
+/** 当前生效模式下实际生效的字号：读取侧夹在 [11, 模式上限]；持久化保留原值，切回单行即可恢复大字号偏好。 */
+export function taskbarLyricEffectiveFontSize(
+  settings: Pick<TaskbarLyricSettings, 'fontSize' | 'singleLine' | 'playingDisplay'>,
+): number {
+  const raw = Number.isFinite(settings.fontSize)
+    ? settings.fontSize
+    : DEFAULT_TASKBAR_LYRIC_SETTINGS.fontSize;
+  return Math.min(taskbarLyricFontSizeMax(settings), Math.max(11, raw));
+}
 
 /** 旧版本存的是 showCover / showLyrics / showNowPlaying 三个布尔，只在迁移时读一次。 */
 interface LegacyTaskbarDisplaySettings {
@@ -75,21 +111,25 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
     typeof input === 'number' && Number.isFinite(input)
       ? Math.round(Math.min(max, Math.max(min, input)))
       : fallback;
+  const playingDisplay: TaskbarPlayingDisplay = isPlayingDisplay(value.playingDisplay)
+    ? value.playingDisplay
+    : hasLegacyDisplay
+      ? legacyPlayingDisplay(legacy)
+      : defaults.playingDisplay;
+  const singleLine = typeof value.singleLine === 'boolean' ? value.singleLine : defaults.singleLine;
+  // 持久化只做 11–48 范围校验；按模式夹取交给读取侧 taskbarLyricEffectiveFontSize，
+  // 避免关闭单行或切到只显示封面时把大字号偏好永久截断成 22。
   const normalized: TaskbarLyricSettings = {
     position: ['auto', 'left', 'middle', 'right'].includes(value.position ?? '')
       ? value.position!
       : defaults.position,
     maxWidth: number(value.maxWidth, defaults.maxWidth, 160, 800),
-    fontSize: number(value.fontSize, defaults.fontSize, 11, 22),
+    fontSize: number(value.fontSize, defaults.fontSize, 11, MAX_TASKBAR_LYRIC_FONT_SIZE),
     fontFamily:
       typeof value.fontFamily === 'string' && value.fontFamily.trim()
         ? value.fontFamily.trim()
         : defaults.fontFamily,
-    playingDisplay: isPlayingDisplay(value.playingDisplay)
-      ? value.playingDisplay
-      : hasLegacyDisplay
-        ? legacyPlayingDisplay(legacy)
-        : defaults.playingDisplay,
+    playingDisplay,
     pausedDisplay: isPausedDisplay(value.pausedDisplay)
       ? value.pausedDisplay
       : hasLegacyDisplay
@@ -97,6 +137,7 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
         : defaults.pausedDisplay,
     showTranslation:
       typeof value.showTranslation === 'boolean' ? value.showTranslation : defaults.showTranslation,
+    singleLine,
     wordByWord: typeof value.wordByWord === 'boolean' ? value.wordByWord : defaults.wordByWord,
   };
   return normalized;

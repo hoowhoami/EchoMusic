@@ -173,7 +173,7 @@ export function registerPlayerIpc(ref: PlayerRef): void {
     async (_e, url: string, requestId?: number, startPosition?: number) => {
       const output = getOutputHost();
       if (output?.airplayActive) await output.prepareAirplayTrack();
-      if (output?.ownsTransport) return output.load(url, requestId);
+      if (output?.ownsTransport) return output.load(url, requestId, undefined, startPosition);
       return (await ref.current?.loadFile(url, requestId, startPosition)) ?? null;
     },
   );
@@ -397,6 +397,11 @@ export function registerPlayerIpc(ref: PlayerRef): void {
 
   ipcRegistry.registerHandler('player:set-normalization-gain', async (_e, gainDb: number) => {
     await ref.current?.applyNormalizationGain(gainDb);
+  });
+
+  // 只作用于本机 PCM 输出补偿，不转发给投屏/远程音量路由。
+  ipcRegistry.registerHandler('player:set-output-gain-db', (_e, db: number) => {
+    ref.current?.setOutputGainDb(db);
   });
 
   ipcRegistry.registerHandler(

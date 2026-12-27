@@ -81,6 +81,14 @@ const copyText = computed(() => {
   return formatLyricCopyText(lines, copyMode.value).trim();
 });
 
+const hasLines = computed(() => entries.value.length > 0);
+const allCopyText = computed(() =>
+  formatLyricCopyText(
+    entries.value.map((entry) => entry.line),
+    copyMode.value,
+  ).trim(),
+);
+
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
   typeof window.matchMedia === 'function' &&
@@ -168,6 +176,19 @@ const handleCopy = async () => {
   try {
     await navigator.clipboard.writeText(text);
     toastStore.success(`已复制 ${selectedCount.value} 行歌词`);
+    open.value = false;
+  } catch {
+    toastStore.actionFailed('复制歌词');
+  }
+};
+
+// 一键复制全部：不改变当前选区，按当前译/音开关拼接全部可显示行。
+const handleCopyAll = async () => {
+  const text = allCopyText.value;
+  if (!text || !hasLines.value) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    toastStore.success(`已复制 ${entries.value.length} 行歌词`);
     open.value = false;
   } catch {
     toastStore.actionFailed('复制歌词');
@@ -311,8 +332,26 @@ watch(
 
     <template #footer>
       <div class="copy-footer">
-        <Button type="button" variant="secondary" @click="open = false">取消</Button>
-        <Button type="button" :disabled="selectedCount === 0" @click="handleCopy">
+        <Button
+          type="button"
+          variant="secondary"
+          class="copy-all-btn"
+          :disabled="!allCopyText"
+          @click="handleCopyAll"
+        >
+          <Icon :icon="iconCopy" width="14" height="14" class="copy-icon-gap" />
+          复制全部
+        </Button>
+        <div class="copy-footer-spacer" />
+        <Button type="button" variant="secondary" class="copy-cancel-btn" @click="open = false"
+          >取消</Button
+        >
+        <Button
+          type="button"
+          class="copy-confirm-btn"
+          :disabled="selectedCount === 0 || !copyText"
+          @click="handleCopy"
+        >
           <Icon :icon="iconCopy" width="14" height="14" class="copy-icon-gap" />
           复制已选（{{ selectedCount }}）
         </Button>
@@ -525,6 +564,29 @@ watch(
   align-items: center;
   justify-content: flex-end;
   gap: 12px;
+}
+
+.copy-footer-spacer {
+  flex: 1;
+  min-width: 6px;
+}
+
+/* 窄弹窗下收紧按钮内边距与间距，避免三个按钮挤压换行。 */
+@media (max-width: 440px) {
+  .copy-footer {
+    gap: 6px;
+  }
+
+  .copy-all-btn,
+  .copy-cancel-btn,
+  .copy-confirm-btn {
+    padding-inline: 10px;
+    font-size: 12px;
+  }
+
+  .copy-icon-gap {
+    margin-right: 4px;
+  }
 }
 
 .copy-icon-gap {

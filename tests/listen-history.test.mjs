@@ -40,12 +40,15 @@ const fixture = (options = {}) => {
   let now = 0;
   let account = options.account ?? '0';
   const writes = [];
+  // 与 writes 下标一一对应的歌曲对象引用，用于断言时长确实记到了新曲目对象而非旧对象
+  const recordedSongs = [];
   const errors = [];
   const instance = createListenHistory({
     now: () => now,
     account: () => account,
     record: (song, listenedMs, owner) => {
       writes.push({ id: song.id, listenedMs, account: owner });
+      recordedSongs.push(song);
     },
     blocked: options.blocked,
     onError: (error) => {
@@ -55,6 +58,7 @@ const fixture = (options = {}) => {
   return {
     instance,
     writes,
+    recordedSongs,
     errors,
     advance: (ms) => {
       now += ms;
@@ -200,4 +204,68 @@ test('空曲目与无效累计不会触发写入', async () => {
   f.instance.stop();
   await settle();
   assert.deepEqual(f.writes, []);
+});
+
+test('trackChanged 立即结算旧曲并丢弃当前累计上下文，后续时长记到新曲目对象', async () => {
+  const f = fixture();
+  // 同 resolveSongId（321）但不同分组：曲库 catalog:321 与私有源 audio:priv-hash
+  const catalogSong = { id: '321', song_id: '321', mixSongId: 321, hash: 'cat-hash', name: '曲库' };
+  const privateSong = {
+    id: '321',
+    mixSongId: 0,
+    hash: 'priv-hash',
+    pluginSource: 'plugin/fm',
+    name: '私有源',
+  };
+  const replacement = { ...catalogSong, name: '曲库新对象' };
+
+  f.instance.tick(catalogSong, 0, 1);
+  f.advance(1000);
+  f.instance.tick(catalogSong, 1, 1);
+  f.instance.trackChanged();
+  await settle();
+  assert.deepEqual(f.writes, [{ id: '321', listenedMs: 1000, account: '0' }]);
+  assert.equal(f.recordedSongs[0], catalogSong, '切歌前累计时长结算给旧曲对象');
+
+  f.instance.tick(privateSong, 0, 1);
+  f.advance(1000);
+  f.instance.tick(privateSong, 1, 1);
+  f.instance.trackChanged();
+  await settle();
+  assert.deepEqual(f.writes[1], { id: '321', listenedMs: 1000, account: '0' });
+  assert.equal(f.recordedSongs[1], privateSong, '同号不同分组的曲目时长记到新曲对象');
+
+  f.instance.tick(replacement, 0, 1);
+  f.advance(1000);
+  f.instance.tick(replacement, 1, 1);
+  f.instance.stop();
+  await settle();
+  assert.deepEqual(f.writes[2], { id: '321', listenedMs: 1000, account: '0' });
+  assert.equal(f.recordedSongs[2], replacement, '同分组的新曲目对象绑定到新对象而非旧对象');
+});
+
+test('漏发 trackChanged 时下一帧按分组键自动结算旧曲并切换 active', async () => {
+  const f = fixture();
+  const catalogSong = { id: '321', song_id: '321', mixSongId: 321, hash: 'cat-hash', name: '曲库' };
+  const privateSong = {
+    id: '321',
+    mixSongId: 0,
+    hash: 'priv-hash',
+    pluginSource: 'plugin/fm',
+    name: '私有源',
+  };
+  f.instance.tick(catalogSong, 0, 1);
+  f.advance(1000);
+  f.instance.tick(catalogSong, 1, 1);
+  f.instance.tick(privateSong, 0, 1);
+  f.advance(1000);
+  f.instance.tick(privateSong, 1, 1);
+  f.instance.stop();
+  await settle();
+  assert.deepEqual(f.writes, [
+    { id: '321', listenedMs: 1000, account: '0' },
+    { id: '321', listenedMs: 1000, account: '0' },
+  ]);
+  assert.equal(f.recordedSongs[0], catalogSong);
+  assert.equal(f.recordedSongs[1], privateSong);
 });

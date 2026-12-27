@@ -1,32 +1,28 @@
 import { computed, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { removeYouthPlayHistory } from '@/api/user';
-import type { Song } from '@/models/song';
 import { useHistoryStore } from '@/stores/historyStore';
 import { useHistoryOnlineStore } from '@/stores/historyOnlineStore';
 import { useUserStore } from '@/stores/user';
 import {
   assertYouthHistoryUploadAccepted,
   extractCloudErrorMessage,
-  resolveCloudSongId,
+  historyGroupKey,
+  mergeRecentHistory,
 } from '@/utils/cloudHistory';
-import { captureUserSession, userSessionSources } from '@/utils/userSession';
-import { resolveSongId } from '../../shared/historyStats';
+import { captureUserSession, resolveAccountId, userSessionSources } from '@/utils/userSession';
 
 interface RemovalTarget {
-  /** 合并列表里的曲目身份（resolveSongId 口径） */
+  /** 合并列表里的曲目展示 id（仅作快照保留，不作为删除匹配依据） */
   id: string;
+  /** 所属合并分组键（对齐 Next row->group）：同一分组的本地多行与云端记录一次删净 */
+  group: string;
   /** 可提交云端删除的曲库 id（mxid），非曲库曲目为 0 */
   songId: number;
   /** 本机历史中属于该曲目的 historyKey（删除期间新播放产生的新 key 不受影响） */
   localKeys: string[];
   /** 云端删除已确认（本机失败重试时不再重放云端删除） */
   cloudDone: boolean;
-}
-
-interface RemovalSource {
-  localKeys: string[];
-  song: Song | null;
 }
 
 const BATCH_SIZE = 100;
@@ -53,6 +49,7 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
   let cloudWasActive = false;
   let commandEpoch = 0;
   let commandSession: (() => boolean) | null = null;
+  let targetBuildSeq = 0;
 
   const userStore = useUserStore();
   const sessionSources = userSessionSources(userStore);
@@ -60,6 +57,7 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
 
   const resetDeletion = () => {
     commandEpoch += 1;
+    targetBuildSeq += 1;
     pending = [];
     batch = [];
     processedCount = 0;
@@ -73,41 +71,103 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
 
   watch(sessionKey, resetDeletion, { flush: 'sync' });
 
-  const buildTargets = (ids: string[]): RemovalTarget[] => {
-    const wanted = new Set(ids.filter((id) => Boolean(id)));
-    if (!wanted.size) return [];
+  /**
+   * 基于合并分组键（group，与 History 页 mergeRecentHistory 同一分组口径）构建删除目标：
+   * 只按 group 精确匹配，不再用 id / resolveSongId 宽松匹配——私有源与曲库同号时，
+   * 传 group 能保证不会命中另一条更新更靠前的云端 catalog 组并误发云端墓碑。
+   * 选中一组即带走该组全部本地 historyKey（含同组旧 song_key 残留行）与对应云端 mxid。
+   *
+   * 本地 historyKey 同时合并内存 entries 与存储层定向查询：recordPlay 的内存置顶去重可能把
+   * 同组旧行顶出 `entries.value`；存储侧按 group 筛行只回传 { group, historyKey }，不全量拉 payload。
+   */
+  const buildTargets = async (groups: string[]): Promise<RemovalTarget[]> => {
+    const requested = [...new Set(groups.map((group) => String(group ?? '')).filter(Boolean))];
+    if (!requested.length) return [];
+    const requestedSet = new Set(requested);
     const historyStore = useHistoryStore();
     const onlineStore = useHistoryOnlineStore();
-    const sources = new Map<string, RemovalSource>();
+    const localKeysByGroup = new Map<string, string[]>();
+    const addLocalKey = (group: string, historyKey: string) => {
+      if (!group || !historyKey || !requestedSet.has(group)) return;
+      const list = localKeysByGroup.get(group);
+      if (list) {
+        if (!list.includes(historyKey)) list.push(historyKey);
+      } else {
+        localKeysByGroup.set(group, [historyKey]);
+      }
+    };
     for (const entry of historyStore.entries) {
-      const id = resolveSongId(entry.song);
-      if (!wanted.has(id)) continue;
-      const source = sources.get(id) ?? { localKeys: [], song: entry.song };
-      source.localKeys.push(entry.historyKey);
-      sources.set(id, source);
+      if (!entry?.song || !entry.historyKey) continue;
+      addLocalKey(historyGroupKey(entry.song, `local:${entry.historyKey}`), entry.historyKey);
     }
-    for (const record of onlineStore.cloud.records) {
-      if (!wanted.has(record.id)) continue;
-      const source = sources.get(record.id) ?? { localKeys: [], song: null };
-      if (!source.song) source.song = record.song;
-      sources.set(record.id, source);
+
+    const storage =
+      typeof window !== 'undefined'
+        ? (window.electron?.storage as
+            | {
+                getHistoryGroupKeys?: (payload: unknown) => Promise<unknown>;
+                getHistoryEntries?: (payload: unknown) => Promise<unknown>;
+              }
+            | undefined)
+        : undefined;
+    const accountId = resolveAccountId(useUserStore());
+    try {
+      if (storage?.getHistoryGroupKeys) {
+        const saved = await storage.getHistoryGroupKeys({ accountId, groups: requested });
+        if (Array.isArray(saved)) {
+          for (const item of saved) {
+            const pair = item as { group?: unknown; historyKey?: unknown } | null;
+            if (pair && typeof pair.group === 'string' && typeof pair.historyKey === 'string') {
+              addLocalKey(pair.group, pair.historyKey);
+            }
+          }
+        }
+      } else if (storage?.getHistoryEntries) {
+        // 兼容未暴露定向查询接口的旧 preload / 测试桩：回退全量读取后按 group 过滤。
+        const saved = await storage.getHistoryEntries({
+          accountId,
+          offset: 0,
+          limit: Number(historyStore.maxEntries) || 1000,
+        });
+        if (Array.isArray(saved)) {
+          for (const item of saved) {
+            const entry = item as {
+              song?: (typeof historyStore.entries)[number]['song'];
+              historyKey?: string;
+            } | null;
+            if (!entry?.song || !entry.historyKey) continue;
+            addLocalKey(historyGroupKey(entry.song, `local:${entry.historyKey}`), entry.historyKey);
+          }
+        }
+      }
+    } catch {
+      // 存储查询失败时回退内存已收集条目，不阻塞本地删除。
     }
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    for (const id of ids) {
-      if (!wanted.has(id) || seen.has(id) || !sources.has(id)) continue;
-      seen.add(id);
-      ordered.push(id);
-    }
-    return ordered.map((id) => {
-      const source = sources.get(id) as RemovalSource;
-      return {
-        id,
-        songId: resolveCloudSongId(source.song),
-        localKeys: [...new Set(source.localKeys)],
+
+    const merged = mergeRecentHistory(historyStore.entries, onlineStore.cloud.records);
+    const mergedByGroup = new Map(merged.map((entry) => [entry.group, entry]));
+    const targets: RemovalTarget[] = [];
+    for (const group of requested) {
+      const entry = mergedByGroup.get(group);
+      const localKeys = new Set(localKeysByGroup.get(group) ?? []);
+      for (const key of entry?.localKeys ?? []) localKeys.add(key);
+      if (!entry && localKeys.size === 0) continue;
+      // songId 只来自分组条目的曲库补全 id（已排除私有源与本地文件）；仅当条目不在内存合并集
+      // 且分组本身是 catalog:<正整数> 时才按分组号推导，其余情况为 0（不发云端墓碑）。
+      let songId = entry && entry.songId > 0 ? entry.songId : 0;
+      if (!entry && group.startsWith('catalog:')) {
+        const parsed = Number(group.slice('catalog:'.length));
+        if (Number.isSafeInteger(parsed) && parsed > 0) songId = parsed;
+      }
+      targets.push({
+        id: entry?.id || group,
+        group,
+        songId,
+        localKeys: [...localKeys],
         cloudDone: false,
-      };
-    });
+      });
+    }
+    return targets;
   };
 
   const fail = (message: string) => {
@@ -193,21 +253,41 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
     }
   };
 
-  /** 从合并的播放历史中移除指定曲目（同时同步当前账号的云端记录） */
-  const removeMany = async (ids: string[]) => {
+  /** 按合并分组键（group）移除指定分组（同时同步当前账号的云端记录，私有源/非曲库组只删本机） */
+  const removeMany = async (groups: string[]) => {
     if (deleting.value) return;
-    const selected = buildTargets(ids);
-    if (!selected.length) return;
+    // 进入函数即置忙：buildTargets 有异步存储查询，避免等待期间第二次调用把第一次静默作废。
+    deleting.value = true;
+    const session = captureUserSession(useUserStore());
+    const buildSeq = ++targetBuildSeq;
+    let selected: RemovalTarget[];
+    try {
+      selected = await buildTargets(groups);
+    } catch (error) {
+      if (buildSeq === targetBuildSeq) {
+        deleting.value = false;
+        errorMessage.value = extractCloudErrorMessage(error, '读取待删除历史失败');
+      }
+      return;
+    }
+    if (buildSeq !== targetBuildSeq || !session()) {
+      if (buildSeq === targetBuildSeq) deleting.value = false;
+      return;
+    }
+    if (!selected.length) {
+      deleting.value = false;
+      return;
+    }
     const onlineStore = useHistoryOnlineStore();
     const hasPendingRetry = pending.length > 0;
     if (hasPendingRetry) {
-      // 上次失败仍有待重试批次：合并新选择，不能静默覆盖旧 pending
-      const existing = new Map(pending.map((record) => [record.id, record]));
+      // 上次失败仍有待重试批次：按同一分组键合并新选择，不能静默覆盖旧 pending
+      const existing = new Map(pending.map((record) => [record.group, record]));
       for (const target of selected) {
-        const found = existing.get(target.id);
+        const found = existing.get(target.group);
         if (!found) {
           pending.push(target);
-          existing.set(target.id, target);
+          existing.set(target.group, target);
           continue;
         }
         found.localKeys = [...new Set([...found.localKeys, ...target.localKeys])];

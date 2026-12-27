@@ -7,7 +7,7 @@
  * 2) 对目标 `:7000` 建立 RTSP 控制连接，并跑一次 OPTIONS/SETUP 最小交换，
  *    产出带 epoch 的会话门（raop 会话身份）。
  * 3) 自含类型，不依赖本仓库的 OutputBackendLike / 插件 API —— 发送端音频
- *    流（SRTP/AAC/ALAC）与真正接入 sessionManager 属于后续档，不在本档承诺内。
+ *    流（SRTP/AAC/ALAC）与接入统一输出路由 OutputHost 属于后续档，不在本档承诺内。
  *
  * 本类不触碰原生；发现与 socket 通过依赖注入，便于单测。
  */

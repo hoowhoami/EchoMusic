@@ -8,6 +8,7 @@ import AudioWaveIcon from '@/components/ui/AudioWaveIcon.vue';
 import Button from '@/components/ui/Button.vue';
 import { iconCheckMark } from '@/icons';
 import { usePlayerControls } from '@/composables/usePlayerControls';
+import { isXiaomiQualityAboveHigh } from '../../../shared/xiaomiCast';
 
 const {
   player,
@@ -110,14 +111,20 @@ const selectedQuality = computed(() =>
       : effectiveAudioQuality.value,
 );
 
+const isDeviceQualityBlocked = (quality: Parameters<typeof isAudioQualityDisabled>[0]) =>
+  Boolean(player.xiaomiNoFlacLocked) && isXiaomiQualityAboveHigh(quality);
+
 const qualityDetail = (quality: Parameters<typeof getAudioQualityAccessReason>[0]) =>
-  isAudioQualityAccessLoading.value && !hasAudioQualityAccessData.value
+  !isDeviceQualityBlocked(quality) &&
+  isAudioQualityAccessLoading.value &&
+  !hasAudioQualityAccessData.value
     ? ''
     : getAudioQualityAccessReason(quality) || getAudioQualitySizeText(quality);
 const isUnavailableQuality = (quality: Parameters<typeof isAudioQualityDisabled>[0]) =>
-  isAudioQualityAccessLoading.value
+  isDeviceQualityBlocked(quality) ||
+  (isAudioQualityAccessLoading.value
     ? hasAudioQualityAccessData.value && !!getAudioQualityAccessReason(quality)
-    : isAudioQualityDisabled(quality);
+    : isAudioQualityDisabled(quality));
 
 const panelStatus = computed(() => {
   if (!currentTrack.value) return '暂无歌曲';
@@ -241,7 +248,9 @@ const buttonClass = 'playback-action hover:scale-110 active:scale-90';
         }"
         :disabled="isAudioQualityDisabled(q.value)"
         v-tooltip="
-          !isAudioQualityAccessLoading || hasAudioQualityAccessData
+          isDeviceQualityBlocked(q.value) ||
+          !isAudioQualityAccessLoading ||
+          hasAudioQualityAccessData
             ? getAudioQualityAccessReason(q.value) || undefined
             : undefined
         "

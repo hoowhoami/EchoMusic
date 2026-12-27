@@ -6,6 +6,9 @@ import Switch from '@/components/ui/Switch.vue';
 import Slider from '@/components/ui/Slider.vue';
 import {
   DEFAULT_TASKBAR_LYRIC_SETTINGS,
+  isTaskbarSingleLineEffective,
+  taskbarLyricEffectiveFontSize,
+  taskbarLyricFontSizeMax,
   type TaskbarLyricSettings,
   type TaskbarLyricState,
 } from '../../../../shared/taskbar';
@@ -17,6 +20,10 @@ const barEnabled = ref(false);
 const barBusy = ref(false);
 const barMessage = ref('');
 const barSettings = ref({ ...DEFAULT_TASKBAR_LYRIC_SETTINGS });
+/** 单行模式唯一生效口径：播放态只留封面时单行开关隐藏，字号上限与提示回到两行口径。 */
+const barSingleLineEffective = computed(() => isTaskbarSingleLineEffective(barSettings.value));
+const barFontSizeMax = computed(() => taskbarLyricFontSizeMax(barSettings.value));
+const barFontSizeValue = computed(() => taskbarLyricEffectiveFontSize(barSettings.value));
 const barPositionOptions = [
   { label: '自动', value: 'auto' },
   { label: '左侧', value: 'left' },
@@ -179,12 +186,17 @@ const setBarSettings = async (patch: Partial<TaskbarLyricSettings>) => {
         />
       </div>
       <div class="settings-item">
-        <h3 class="font-semibold">歌词字号</h3>
+        <div class="space-y-1">
+          <h3 class="font-semibold">歌词字号</h3>
+          <p v-if="barSingleLineEffective" class="text-sm text-text-secondary">
+            单行模式可设置更大字号，显示大小按任务栏高度撑满适配
+          </p>
+        </div>
         <Slider
           class="w-45"
-          :model-value="barSettings.fontSize"
+          :model-value="barFontSizeValue"
           :min="11"
-          :max="22"
+          :max="barFontSizeMax"
           show-value
           value-suffix=" px"
           aria-label="任务栏歌词字号"
@@ -216,12 +228,30 @@ const setBarSettings = async (patch: Partial<TaskbarLyricSettings>) => {
           "
         />
       </div>
-      <!-- 播放态只留封面时没有歌词可翻、也没有字可高亮，这两项跟着收起来。 -->
+      <!-- 播放态只留封面时没有歌词可翻、也没有字可高亮，这些项跟着收起来。 -->
       <template v-if="barSettings.playingDisplay !== 'cover'">
         <div class="settings-item">
-          <h3 class="font-semibold">显示翻译</h3>
+          <div class="space-y-1">
+            <h3 class="font-semibold">单行模式</h3>
+            <p class="text-sm text-text-secondary">只显示当前一行歌词，不显示翻译、音译和下一句</p>
+          </div>
           <Switch
-            :model-value="barSettings.showTranslation"
+            aria-label="单行模式"
+            :model-value="barSettings.singleLine"
+            @update:model-value="setBarSettings({ singleLine: Boolean($event) })"
+          />
+        </div>
+        <div class="settings-item">
+          <div class="space-y-1">
+            <h3 class="font-semibold">显示翻译</h3>
+            <p v-if="barSingleLineEffective" class="text-sm text-text-secondary">
+              单行模式下禁止显示翻译和音译
+            </p>
+          </div>
+          <Switch
+            aria-label="显示翻译"
+            :model-value="barSettings.showTranslation && !barSingleLineEffective"
+            :disabled="barSingleLineEffective"
             @update:model-value="setBarSettings({ showTranslation: Boolean($event) })"
           />
         </div>

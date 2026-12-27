@@ -30,6 +30,7 @@ async function fixture() {
   const logs = [];
   const webContentsList = [];
   const dohResolverCalls = [];
+  const dohCacheClears = [];
   const redactDohUrlForLog = (raw) => {
     if (!raw) return null;
     try {
@@ -86,7 +87,9 @@ async function fixture() {
     './dohResolver': {
       setDohResolverConfig: (url) => dohResolverCalls.push(url),
       setDohHttpTransport: () => {},
-      clearDohResolverCache: () => {},
+      clearDohResolverCache: () => {
+        dohCacheClears.push('clear');
+      },
       redactDohUrlForLog,
     },
     './logger': {
@@ -105,6 +108,7 @@ async function fixture() {
     app,
     webContentsList,
     dohResolverCalls,
+    dohCacheClears,
   };
 }
 
@@ -360,4 +364,25 @@ test('DoH 日志只记录脱敏后的 origin + pathname', async () => {
     !JSON.stringify(entry).includes('super-secret'),
     '日志中不得出现 DoH URL 的 query token',
   );
+});
+
+test('代理或凭证变化而 DoH 列表不变时同样清理 ECH/DNS 缓存并触发路由变更通知', async () => {
+  const s = await fixture();
+  const fixedProxy = { ...s.settings, proxyMode: 'fixed_servers', proxyRules: '127.0.0.1:7890' };
+
+  await s.policy.updateNetworkPolicy(fixedProxy, 'pass-1');
+  const afterFirst = s.dohCacheClears.length;
+  assert.ok(afterFirst > 0, '切换到固定代理应触发路由缓存清理');
+
+  // DoH policyKey 完全相同的重复更新不应重复清缓存。
+  await s.policy.updateNetworkPolicy(fixedProxy, 'pass-1');
+  assert.equal(s.dohCacheClears.length, afterFirst);
+
+  // 仅代理密码（凭证 revision）变化也应清缓存并广播路由变化。
+  await s.policy.updateNetworkPolicy(fixedProxy, 'pass-2');
+  assert.equal(s.dohCacheClears.length, afterFirst + 1);
+
+  // 仅 UA 变化不属于代理路由变化，不应触发 ECH 路由取消。
+  await s.policy.updateNetworkPolicy({ ...fixedProxy, userAgent: 'EchoMusic-Test-UA' }, 'pass-2');
+  assert.equal(s.dohCacheClears.length, afterFirst + 1);
 });

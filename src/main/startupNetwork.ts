@@ -13,7 +13,7 @@ import {
   type KugouServiceProbeResult,
 } from './serviceReachability';
 
-// 启动瞬间常伴随网卡切换（Wi-Fi 关联、VPN 拨号）；网络变化类瞬时错误等待后重测一次再下结论。
+// 启动瞬间常伴随网卡切换（Wi-Fi 关联、VPN 拨号）与冷启动链路预热；网络变化类及超时类瞬时错误等待后重测一次再下结论。
 const NETWORK_CHANGED_RETRY_DELAY_MS = 1000;
 const PROXY_ENDPOINT_PROBE_TIMEOUT_MS = 1500;
 
@@ -25,6 +25,16 @@ export const setStartupNetworkRetryDelayForTesting = (delayMs: number): void => 
 };
 
 const isNetworkChangedError = (error?: string): boolean => /ERR_NETWORK_CHANGED/i.test(error ?? '');
+
+/**
+ * 冷启动初期网络栈、路由或 DNS 尚未就绪时，探测常表现为超时中止、连接被重置或域名暂时解析失败，
+ * 而非明确的 ERR_NETWORK_CHANGED；这类瞬时错误重测一次即可避开启动早期的假断网。
+ */
+const isTransientProbeError = (error?: string): boolean =>
+  isNetworkChangedError(error) ||
+  /aborted|超时|ERR_TIMED_OUT|ETIMEDOUT|ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|ENOTFOUND/i.test(
+    error ?? '',
+  );
 
 /** 真实业务链路探测与 DoH 检测并行：代理会代理解析域名，DoH 被屏蔽不代表酷狗服务不可达。 */
 const runProbes = async () => {
@@ -90,8 +100,8 @@ export const checkStartupNetwork = async (): Promise<StartupNetworkStatus> => {
       if (dohEnabled && probes.result.ok) return { status: 'ok' };
       const serviceResult: KugouServiceProbeResult = await probes.service;
       const error = dohEnabled ? probes.result.error : serviceResult.error;
-      // 网络变化类瞬时错误等待后重测一次再下结论。
-      if (!retried && !serviceResult.reachable && isNetworkChangedError(error)) {
+      // 网络变化或冷启动超时类瞬时错误等待后重测一次再下结论。
+      if (!retried && !serviceResult.reachable && isTransientProbeError(error)) {
         retried = true;
         await new Promise((resolve) => setTimeout(resolve, networkChangedRetryDelayMs));
         probes = await runProbes();

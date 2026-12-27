@@ -16,6 +16,8 @@ import { captureUserSession } from './userSession';
 // --- 类型定义 ---
 
 interface ApiRequestConfig {
+  /** 仅可取消请求携带，供主进程关联取消信号。 */
+  requestId?: string;
   method: string;
   url: string;
   params?: Record<string, any>;
@@ -34,6 +36,9 @@ interface ApiResponse {
 }
 
 interface RequestConfig {
+  /** 信号仅留在渲染层，跨 IPC 只传关联请求 ID。 */
+  signal?: AbortSignal;
+  requestId?: string;
   params?: Record<string, any>;
   data?: any;
   headers?: Record<string, string>;
@@ -191,8 +196,10 @@ const ipcRequest = async (
   config?: RequestConfig,
   options?: InternalRequestOptions,
 ): Promise<any> => {
+  if (config?.signal?.aborted) throw createCanceledRequestError();
   const isCurrentSession = options?.isCurrentSession ?? captureUserSession(useUserStore());
   const requireCurrentSession = () => {
+    if (config?.signal?.aborted) throw createCanceledRequestError();
     if (!isCurrentSession()) throw new Error('登录状态已变化，请重新发起操作');
   };
   const skipAuth = config?.headers?.['X-Skip-Auth'] === '1';
@@ -216,6 +223,7 @@ const ipcRequest = async (
     url,
     params,
     headers,
+    ...(config?.requestId ? { requestId: config.requestId } : {}),
   };
 
   if (config?.data) {
@@ -253,6 +261,7 @@ const ipcRequest = async (
         },
         (req) =>
           window.electron.api.request({
+            ...(ipcConfig.requestId ? { requestId: ipcConfig.requestId } : {}),
             method: req.method,
             url: req.url,
             params: req.params,
@@ -273,6 +282,9 @@ const ipcRequest = async (
     error = e;
     response = { status: 0, body: null };
   }
+
+  // 主动取消后的迟到响应不能进入日志、鉴权检查或验证重试。
+  if (config?.signal?.aborted) throw createCanceledRequestError();
 
   const elapsed = (performance.now() - startTime).toFixed(1);
 
@@ -361,6 +373,9 @@ const ipcRequest = async (
       requireCurrentSession();
       logger.warn('API', `Kugou verification required (Path: ${url})`);
       const controller = new AbortController();
+      const abortVerification = () => controller.abort(createCanceledRequestError());
+      config?.signal?.addEventListener('abort', abortVerification, { once: true });
+      if (config?.signal?.aborted) abortVerification();
       const stopWatching = watch(
         isCurrentSession,
         (current) => {
@@ -373,13 +388,15 @@ const ipcRequest = async (
           verifyChallenge,
           (verifyUrl, verifyParams) => {
             requireCurrentSession();
-            return ipcRequest(
+            // 透传验证控制器 signal 走可取消链路，使外层 abort 能通过 api:cancel 中止已发出的验证子请求
+            return sendCancelableRequest(
               'GET',
               verifyUrl,
               {
                 params: verifyParams,
                 skipKugouVerification: true,
                 skipUserAuth: config?.skipUserAuth,
+                signal: controller.signal,
               },
               { origin, isCurrentSession },
             );
@@ -388,6 +405,7 @@ const ipcRequest = async (
         );
       } finally {
         stopWatching();
+        config?.signal?.removeEventListener('abort', abortVerification);
       }
       requireCurrentSession();
       logger.info('API', `Kugou verification passed, retrying ${url}`);
@@ -429,10 +447,47 @@ const ipcRequest = async (
 
 // --- 对外暴露的接口（与原 axios 版本保持一致） ---
 
+let cancelableRequestSequence = 0;
+const createCanceledRequestError = () => {
+  const error = new Error('请求已取消') as Error & { code?: string };
+  error.name = 'CanceledError';
+  error.code = 'ERR_CANCELED';
+  return error;
+};
+
+const sendCancelableRequest = (
+  method: string,
+  url: string,
+  config?: RequestConfig,
+  options?: InternalRequestOptions,
+): Promise<any> => {
+  const signal = config?.signal;
+  if (!signal) return ipcRequest(method, url, config, options);
+  if (signal.aborted) return Promise.reject(createCanceledRequestError());
+  const requestId = `host-request-${Date.now().toString(36)}-${++cancelableRequestSequence}`;
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      void window.electron.api.cancel(requestId).catch(() => {});
+      reject(createCanceledRequestError());
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    ipcRequest(method, url, { ...config, requestId }, options).then(
+      (value) => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+};
+
 const request = {
-  get: (url: string, config?: RequestConfig) => ipcRequest('GET', url, config),
+  get: (url: string, config?: RequestConfig) => sendCancelableRequest('GET', url, config),
   post: (url: string, data?: any, config?: RequestConfig) =>
-    ipcRequest('POST', url, { ...config, data }),
+    sendCancelableRequest('POST', url, { ...config, data }),
 };
 
 export default request;

@@ -100,6 +100,7 @@ import { requestPluginNetwork } from './network';
 import { PluginTcpError, pluginTcpManager, setPluginTcpLookupProvider } from './tcp';
 import { networkFetch } from '../networkPolicy';
 import { getDohLookup } from '../dohResolver';
+import { EchPolicy, requestWithEch, type EchDiagnostics } from '../echTransport';
 import {
   closePluginWebServer,
   closePluginWebServers,
@@ -1152,6 +1153,66 @@ const normalizeMarketplaceStats = (value: unknown): PluginMarketplaceStats => {
 
 const getMarketplaceStatsKey = (sourceId: string, pluginId: string) => `${sourceId}:${pluginId}`;
 
+// 每次统计 POST 输出一条连接路径摘要：包含普通 HTTPS 结果与后续 ECH 尝试信息，
+// 绝不记录请求体、ECH 配置或自定义 DoH URL。
+const postMarketplaceStatistics = async (
+  url: string,
+  body: string,
+  policy: (typeof EchPolicy)[keyof typeof EchPolicy],
+  timeoutMs: number,
+  query: boolean,
+): Promise<Response> => {
+  const startedAt = Date.now();
+  const writeSummary = (status: number, diagnostics?: EchDiagnostics) => {
+    if (!diagnostics) return;
+    // 非 200 的 2xx/4xx/5xx 同样是已完成传输的有效 HTTP 响应，不应误记为网络层失败。
+    const httpsOk = diagnostics.plainStatus > 0 && !diagnostics.plainError;
+    const echPath = !diagnostics.lookup
+      ? 'not_used'
+      : diagnostics.lookupFailed
+        ? 'lookup_failed'
+        : status > 0
+          ? 'connected'
+          : 'failed';
+    log.info('[PluginMarketplace] statistics transport', {
+      endpoint: query ? 'stats' : 'events',
+      https: httpsOk ? 'ok' : 'failed',
+      httpsStatus: diagnostics.plainStatus,
+      httpsError: diagnostics.plainError || null,
+      ech: echPath,
+      echAttempts: diagnostics.attempts,
+      echDns: !diagnostics.lookup ? 'none' : diagnostics.cached ? 'cache' : 'lookup',
+      echProvider: diagnostics.provider || null,
+      status,
+      elapsedMs: Date.now() - startedAt,
+    });
+  };
+  try {
+    const response = await requestWithEch(url, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'EchoMusic-Plugin-Marketplace',
+      },
+      body,
+      timeoutMs,
+      policy,
+    });
+    writeSummary(response.status, response.echDiagnostics);
+    return response;
+  } catch (error) {
+    const info = error as { lookupFailed?: boolean; diagnostics?: EchDiagnostics } | null;
+    writeSummary(0, info?.diagnostics);
+    if (info?.lookupFailed) {
+      throw new Error(
+        '无法获取插件统计服务的 ECH 配置：请检查网络连接和「网络设置」中的安全 DNS 服务商，然后手动刷新插件列表。',
+      );
+    }
+    throw error;
+  }
+};
+
 const marketplaceStatsCache = createMarketplaceStatsCache({
   read: () => getKvStorage().get<MarketplaceStatsSnapshot>('plugins:marketplace:stats:v1'),
   write: (snapshot) => getKvStorage().set('plugins:marketplace:stats:v1', snapshot),
@@ -1160,17 +1221,13 @@ const marketplaceStatsCache = createMarketplaceStatsCache({
       error: error instanceof Error ? error.message : String(error),
     }),
   fetch: async (endpoint, plugins) => {
-    const response = await networkFetch(`${endpoint}/v1/plugins/stats`, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': 'EchoMusic-Plugin-Marketplace',
-      },
-      body: JSON.stringify({ plugins }),
-      // Keep the deadline active while consuming the response body too.
-      signal: AbortSignal.timeout(10_000),
-    });
+    const response = await postMarketplaceStatistics(
+      `${endpoint}/v1/plugins/stats`,
+      JSON.stringify({ plugins }),
+      EchPolicy.OnConnectionFailureReadOnly,
+      10_000,
+      true,
+    );
     if (!response.ok) throw new Error(await getHttpFailureMessage(response, '统计请求失败'));
     const payload = (await response.json()) as { plugins?: unknown };
     if (!Array.isArray(payload?.plugins)) throw new Error('插件统计响应格式错误');
@@ -1212,34 +1269,26 @@ const reportMarketplacePluginInstallEvent = async (
     let lastError: unknown = null;
     for (const url of urlCandidates) {
       try {
-        const response = await fetchWithTimeout(
+        const response = await postMarketplaceStatistics(
           url,
-          {
-            method: 'POST',
-            headers: {
-              Accept: 'application/json',
-              'Content-Type': 'application/json',
-              'User-Agent': 'EchoMusic-Plugin-Marketplace',
+          JSON.stringify({
+            event,
+            plugin: {
+              sourceId: plugin.sourceId,
+              pluginId: plugin.id,
+              version: plugin.version,
+              sourceUrl: plugin.sourceUrl,
+              sourceName: plugin.sourceName,
+              repo: plugin.repo,
+              packagePath: plugin.packagePath,
+              downloadUrl: plugin.downloadUrl,
+              checksum: plugin.checksum,
             },
-            body: JSON.stringify({
-              event,
-              plugin: {
-                sourceId: plugin.sourceId,
-                pluginId: plugin.id,
-                version: plugin.version,
-                sourceUrl: plugin.sourceUrl,
-                sourceName: plugin.sourceName,
-                repo: plugin.repo,
-                packagePath: plugin.packagePath,
-                downloadUrl: plugin.downloadUrl,
-                checksum: plugin.checksum,
-              },
-              error:
-                error instanceof Error ? error.message : typeof error === 'string' ? error : '',
-            }),
-          },
+            error: error instanceof Error ? error.message : typeof error === 'string' ? error : '',
+          }),
+          EchPolicy.OnConnectionFailure,
           PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS,
-          '插件安装统计上报超时',
+          false,
         );
         if (!response.ok) throw new Error(await getHttpFailureMessage(response, '统计上报失败'));
         // Reading the response must never retry an already accepted increment.

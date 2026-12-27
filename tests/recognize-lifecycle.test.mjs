@@ -914,3 +914,16 @@ test('round17: new capture deduplicates start and closes pending playlist target
   pending.resolve(running);
   await old;
 });
+
+test('recognition reset button sits in the result header above the candidate list', () => {
+  const template = descriptor.template.content;
+  const headerStart = template.indexOf('class="rec-result-header"');
+  const listStart = template.indexOf('class="rec-match-list"');
+  assert.ok(headerStart > -1, '缺少结果标题栏');
+  assert.ok(listStart > headerStart, '标题栏必须位于候选列表上方');
+  const headerBlock = template.slice(headerStart, listStart);
+  assert.ok(headerBlock.includes('识别结果 · 共'));
+  assert.ok(headerBlock.includes('重新识别'));
+  assert.ok(headerBlock.includes('@click="resetAndRestart"'));
+  assert.ok(!template.includes('rec-retry-center'), '底部居中的重新识别按钮应已移除');
+});

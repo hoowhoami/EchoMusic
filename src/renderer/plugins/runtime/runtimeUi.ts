@@ -11,6 +11,7 @@ import {
   observeRootConnectionChanges,
 } from '../../../shared/observedElementRegistry';
 import { createPluginUiApi } from '../registry';
+import { createPluginNavigationApi } from './navigation';
 
 export interface PluginScrollContainerState {
   scrollTop: number;
@@ -421,8 +422,13 @@ export const createRuntimeUiApi = (
     },
     capabilities,
   );
+  let navigationActive = true;
+  addDisposable(() => {
+    navigationActive = false;
+  });
   return {
     ...baseUi,
+    navigation: createPluginNavigationApi(host.router, () => navigationActive),
     components: {
       ...hostComponentLoaders,
       LyricScroller: () =>

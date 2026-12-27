@@ -6,14 +6,37 @@ import { Icon } from '@iconify/vue';
 import { iconLoader2, iconLock } from '@/icons';
 import type { OutputTargetView } from '@/stores/output';
 
-const props = defineProps<{ target: OutputTargetView; connecting?: boolean }>();
-const name = computed(
-  () =>
-    props.target.displayName || (props.target.protocol === 'dlna' ? 'DLNA 设备' : 'AirPlay 设备'),
+const props = withDefaults(
+  defineProps<{
+    target: OutputTargetView;
+    connecting?: boolean;
+    /** 在设备名称下方显示来源 tag（投放快捷合并列表使用）。 */
+    showSourceTag?: boolean;
+  }>(),
+  {
+    connecting: false,
+    showSourceTag: false,
+  },
 );
-const model = computed(() =>
-  [...new Set([props.target.manufacturer, props.target.modelName].filter(Boolean))].join(' · '),
-);
+const name = computed(() => {
+  if (props.target.displayName) return props.target.displayName;
+  if (props.target.protocol === 'xiaomi') return '小米音箱';
+  return props.target.protocol === 'dlna' ? 'DLNA 设备' : 'AirPlay 设备';
+});
+const sourceTagLabel = computed(() => {
+  if (props.target.protocol === 'dlna') return 'DLNA';
+  if (props.target.protocol === 'airplay') return 'AirPlay';
+  return '小米音箱';
+});
+const model = computed(() => {
+  if (props.showSourceTag && props.target.protocol === 'xiaomi') {
+    // 来源已由 tag 表明，副行只留型号/硬件标识，避免重复出现“小米 · 小米音箱”。
+    return props.target.modelName || props.target.modelDescription || '';
+  }
+  return [...new Set([props.target.manufacturer, props.target.modelName].filter(Boolean))].join(
+    ' · ',
+  );
+});
 const address = computed(() => {
   if (props.target.location) {
     try {
@@ -47,22 +70,27 @@ const details = computed(
       <Icon :icon="iconLock" width="11" height="11" aria-hidden="true" />
       <span>需验证</span>
     </span>
-    <Tooltip
-      :content="details"
-      :description="model || address ? target.note : undefined"
-      v-if="details"
-      ><span class="cast-device-meta" :class="{ 'has-model': model && address }">
-        <span
-          v-if="model || (!address && target.note)"
-          class="cast-device-model"
-          data-tooltip-label
-        >
-          {{ model || target.note }}
-        </span>
-        <span v-if="model && address" class="cast-device-separator" aria-hidden="true">·</span>
-        <span v-if="address" class="cast-device-address" data-tooltip-label>{{ address }}</span>
-      </span></Tooltip
-    >
+    <span class="cast-device-subrow">
+      <span v-if="showSourceTag" class="cast-source-tag" :data-protocol="target.protocol">{{
+        sourceTagLabel
+      }}</span>
+      <Tooltip
+        :content="details"
+        :description="model || address ? target.note : undefined"
+        v-if="details || !showSourceTag"
+        ><span class="cast-device-meta" :class="{ 'has-model': model && address }">
+          <span
+            v-if="model || (!address && target.note)"
+            class="cast-device-model"
+            data-tooltip-label
+          >
+            {{ model || target.note }}
+          </span>
+          <span v-if="model && address" class="cast-device-separator" aria-hidden="true">·</span>
+          <span v-if="address" class="cast-device-address" data-tooltip-label>{{ address }}</span>
+        </span></Tooltip
+      >
+    </span>
   </span>
 </template>
 
@@ -99,11 +127,43 @@ const details = computed(
   line-height: 18px;
   white-space: nowrap;
 }
-.cast-device-meta {
+.cast-device-subrow {
   grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.cast-source-tag {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.cast-source-tag[data-protocol='dlna'] {
+  color: #2563eb;
+  background: color-mix(in srgb, #2563eb 11%, transparent);
+}
+.cast-source-tag[data-protocol='airplay'] {
+  color: #7c3aed;
+  background: color-mix(in srgb, #7c3aed 11%, transparent);
+}
+.cast-source-tag[data-protocol='xiaomi'] {
+  color: #d97706;
+  background: color-mix(in srgb, #d97706 13%, transparent);
+}
+.cast-device-meta {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: baseline;
-  min-width: 0;
   gap: 5px;
   overflow: hidden;
   color: var(--color-text-secondary);

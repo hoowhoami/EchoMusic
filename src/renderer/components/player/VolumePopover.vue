@@ -6,8 +6,15 @@ import Popover from '@/components/ui/Popover.vue';
 import Button from '@/components/ui/Button.vue';
 import VolumeIcon from './VolumeIcon.vue';
 import { usePlayerControls } from '@/composables/usePlayerControls';
+import { useSettingStore } from '@/stores/setting';
 
 const { player, handleVolumeChange, toggleMute } = usePlayerControls();
+const settingStore = useSettingStore();
+const volumeTooltip = computed(() =>
+  settingStore.outputGainDb > 0
+    ? `音量 ${Math.round(player.volume)}% · 输出增益补偿 +${settingStore.outputGainDb.toFixed(1)} dB`
+    : `音量 ${Math.round(player.volume)}%`,
+);
 
 interface Props {
   variant?: 'lyric' | 'bar';
@@ -68,7 +75,7 @@ const handleWheel = (e: WheelEvent) => {
               ? 'flex h-10 w-10 items-center justify-center rounded-full transition-all hover:scale-110 active:scale-90'
               : 'flex h-9 w-9 items-center justify-center hover:scale-110 active:scale-90',
           ]"
-          :tooltip="`音量 · ${Math.round(player.volume)}%`"
+          :tooltip="volumeTooltip"
           aria-label="音量"
         >
           <VolumeIcon />
@@ -92,6 +99,9 @@ const handleWheel = (e: WheelEvent) => {
           />
         </SliderRoot>
         <span class="vol-value">{{ Math.round(player.volume) }}</span>
+        <span v-if="settingStore.outputGainDb > 0" class="vol-compensation">
+          补偿 +{{ settingStore.outputGainDb.toFixed(1) }} dB
+        </span>
       </div>
       <Button
         variant="unstyled"
@@ -144,6 +154,13 @@ const handleWheel = (e: WheelEvent) => {
   font-size: 10px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.vol-compensation {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--color-text-secondary);
 }
 </style>

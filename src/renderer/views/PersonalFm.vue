@@ -2,7 +2,7 @@
 import { vTooltip } from '@/components/ui/tooltip';
 
 defineOptions({ name: 'personal-fm' });
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { useThemeStore } from '@/stores/theme';
 import { createThemedIconCoverUrl } from '@/utils/cover';
 import { iconHeartFilled, iconHeartOff, iconPause, iconPlay, iconPulse } from '@/icons';
@@ -13,7 +13,8 @@ import Skeleton from '@/components/ui/Skeleton.vue';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
 import { getSongQualityTags } from '@/utils/song';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
-import { usePersonalFmHero } from '@/composables/usePersonalFmHero';
+import PersonalFmContextMenu from '@/components/discovery/PersonalFmContextMenu.vue';
+import { usePersonalFmHero, type PersonalFmDisc } from '@/composables/usePersonalFmHero';
 
 const themeStore = useThemeStore();
 // 私人 FM 主视觉的状态、守卫与动画逻辑与首页推荐卡片共用（见 usePersonalFmHero）。
@@ -43,6 +44,15 @@ const {
   selectSongPoolTab,
   selectFmModeTab,
 } = hero;
+
+const contextMenuRef = ref<InstanceType<typeof PersonalFmContextMenu> | null>(null);
+const openButtonContextMenu = (event: MouseEvent) => {
+  contextMenuRef.value?.openButtonMenu(personalFmCurrentDisc.value, event);
+};
+const openDiscContextMenu = (disc: PersonalFmDisc, event: MouseEvent) => {
+  if (!disc.track) return;
+  contextMenuRef.value?.openDiscMenu(disc.track, disc.current, event);
+};
 
 const personalFmCurrentTrackReason = computed(() => personalFmCurrentDisc.value?.recDesc || '');
 const personalFmCurrentTrackAlbum = computed(() => {
@@ -179,6 +189,7 @@ const personalFmCoverUrl = computed(() =>
                       tooltip="不喜欢"
                       :disabled="personalFmLoading || !personalFmCurrentDisc"
                       @click="handleDislikePersonalFm"
+                      @contextmenu.prevent.stop="openButtonContextMenu"
                     >
                       <Icon :icon="iconHeartOff" width="24" height="24" />
                     </Button>
@@ -227,6 +238,7 @@ const personalFmCoverUrl = computed(() =>
                       class="radio-vinyl"
                       :aria-label="personalFmDiscLabel(disc)"
                       @click="handlePersonalFmDiscClick(disc)"
+                      @contextmenu.prevent.stop="openDiscContextMenu(disc, $event)"
                     >
                       <div
                         class="radio-vinyl-core"
@@ -310,6 +322,7 @@ const personalFmCoverUrl = computed(() =>
         </section>
       </template>
     </div>
+    <PersonalFmContextMenu ref="contextMenuRef" @dislike-current="handleDislikePersonalFm" />
   </PageScrollContainer>
 </template>
 

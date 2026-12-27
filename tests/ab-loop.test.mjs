@@ -408,7 +408,7 @@ test('播放器接线：重置时机、过渡暂停、EOF 接管与能力刷新'
   assert.match(player, /\(\) => abLoopManager\?\.schedule\(\),/);
   assert.match(
     player,
-    /state\.isLiveStream = liveFromPayload\(\);\n\s*state\.isSeekable = seekableFromPayload\(\);/,
+    /state\.isLiveStream = liveFromPayload\(\);\n\s*state\.sourceSeekable = seekableFromPayload\(\);/,
   );
   assert.match(player, /if \(isCurrentSourceEvent\(\)\) applySourceCapabilities\(\);/);
   assert.match(player, /normalizeAbLoopSnapshot\(playback\.abLoop\)/);

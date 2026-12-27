@@ -81,6 +81,9 @@ const ALBUM_SONGS_PAGE_SIZE = 30;
 
 const loading = ref(true);
 const album = ref<AlbumMeta | null>(null);
+// 专辑详情接口成功返回但没有任何可用信息时，提示内容已下架或暂不可用
+const ALBUM_UNAVAILABLE_MESSAGE = '该专辑已下架或暂不可用';
+const albumDetailError = ref('');
 // undefined = 等待动态封面服务兜底；null = 新版接口确认无动态封面；对象 = 新版接口直接返回的动态封面
 const albumDynamicCover = ref<AlbumDynamicCover | null | undefined>(undefined);
 // 有声判定：接口返回的 category 最可靠，取不到时退回路由参数（搜索、收藏等入口会带 category=2）
@@ -489,6 +492,7 @@ const fetchData = async () => {
   loading.value = true;
   loadingSongs.value = true;
   albumCategory.value = '';
+  albumDetailError.value = '';
 
   // 中止上一次加载
   if (songLoader) {
@@ -502,6 +506,7 @@ const fetchData = async () => {
     const meta = detailRaw && mapAlbumDetailMeta(detailRaw);
     // Empty detail is unavailable content, not an album with a fabricated zero ID.
     if (!meta?.id) return null;
+    albumDetailError.value = '';
     album.value = meta;
     albumArtists.value = parseAlbumArtists(detailRaw);
     // 进详情页就登记：有声入口打开的书进「有声」桶，其余进「专辑」桶
@@ -559,6 +564,14 @@ const fetchData = async () => {
         console.error('Fetch album songs error:', e);
         loadingSongs.value = false;
       });
+
+  // 仅当旧接口明确成功（status=1 且无非零错误码）但无可用详情时，才记为已下架/暂不可用；
+  // 新版空壳只触发回退，网络失败或业务失败一律保留通用错误态。
+  const isSuccessfulEmptyDetail = (res: unknown) => {
+    if (!isRecord(res) || Number(res.status) !== 1) return false;
+    const code = res.errcode ?? res.error_code;
+    return code === undefined || code === null || Number(code) === 0;
+  };
 
   // 1. 新版聚合接口优先：一次请求同时返回专辑详情、动态封面与首页歌曲
   let newFirstPage: { items: Song[]; hasMore: boolean } | null = null;
@@ -627,7 +640,12 @@ const fetchData = async () => {
       if (!isCurrent()) return;
       const detailRaw = extractFirstObject(detailRes);
       const meta = applyAlbumDetail(detailRaw);
-      if (!meta) return;
+      if (!meta) {
+        if (isSuccessfulEmptyDetail(detailRes)) {
+          albumDetailError.value = ALBUM_UNAVAILABLE_MESSAGE;
+        }
+        return;
+      }
       // 旧详情接口不返回动态封面，交回 DynamicAlbumCover 由封面服务兜底
       albumDynamicCover.value = undefined;
     })
@@ -1079,7 +1097,13 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
     <div class="album-detail-container bg-bg-main min-h-full">
       <DetailPageSkeleton v-if="loading && !album?.id" typeLabel="ALBUM" :expandedHeight="196" />
 
-      <DetailPageError v-else-if="!album?.id" resource-name="专辑" @retry="fetchData" />
+      <DetailPageError
+        v-else-if="!album?.id"
+        resource-name="专辑"
+        :title="albumDetailError || undefined"
+        :description="albumDetailError ? '' : undefined"
+        @retry="fetchData"
+      />
 
       <template v-else-if="album">
         <!-- 1. Sliver Header -->

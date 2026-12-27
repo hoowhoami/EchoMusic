@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, onScopeDispose, reactive, toRaw, toRefs, watch } from 'vue';
+import { computed, onScopeDispose, reactive, toRaw, toRefs, watch, watchEffect } from 'vue';
 import type { DomainAffinityContext } from '../../shared/domainAffinity';
 import { DISCOVER_QUEUE_ID, PERSONAL_FM_QUEUE_ID, usePlaylistStore } from './playlist';
 import { useLyricStore } from './lyric';
@@ -90,6 +90,7 @@ import type { PlaybackSource, ResolvedAudioSource } from './player/types';
 import {
   buildMediaMeta,
   buildMediaState,
+  cleanUserErrorMessage,
   findTrackById,
   normalizeEffect,
   resolvePlaybackNotice,
@@ -129,6 +130,18 @@ export const usePlayerStore = defineStore(
     const isRemoteOutput = computed(() => {
       const protocol = outputStore.snapshot?.protocol;
       return Boolean(protocol && protocol !== 'local');
+    });
+    const seekDisabledReason = computed<string | null>(() => {
+      if (!isRemoteOutput.value) return null;
+      if (outputStore.snapshot?.capabilities?.seek !== 'none') return null;
+      return outputStore.snapshot?.protocol === 'xiaomi'
+        ? '公网直链模式不支持进度跳转'
+        : '当前投放设备不支持进度跳转';
+    });
+    // 统一推导 isSeekable：直播、投放源不支持 seek 或引擎上报源不可 seek 时均禁用；
+    // 避免 watcher 与引擎能力上报互相覆写；滑块门禁仍以 seekDisabledReason 为准。
+    watchEffect(() => {
+      state.isSeekable = !state.isLiveStream && !seekDisabledReason.value && state.sourceSeekable;
     });
     watchPlaybackNoticeToasts(state, toastStore);
     // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
@@ -219,6 +232,8 @@ export const usePlayerStore = defineStore(
       typeof domainAffinityStore.prefetchNetworkIdentity === 'function'
         ? () => domainAffinityStore.prefetchNetworkIdentity()
         : undefined,
+      () => outputStore.snapshot?.protocol,
+      () => (outputStore.xiaomiNoFlacLocked ? '320' : null),
     );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
@@ -264,7 +279,9 @@ export const usePlayerStore = defineStore(
       }
       if (event === 'trackchange' || event === 'ended' || event === 'error') {
         void listeningTimeManager.flush(event === 'ended' ? '完整播放' : '中断播放');
-        localListenHistory.flush();
+        // 切歌必须同时结算并丢弃旧曲累计上下文，避免新曲时长记到旧曲对象/旧分组上
+        if (event === 'trackchange') localListenHistory.trackChanged();
+        else localListenHistory.flush();
       }
       playerEvents.emit(event, getPlayerEventPayload(event, extra));
     };
@@ -807,7 +824,17 @@ export const usePlayerStore = defineStore(
       }
     };
 
-    const audioManager = createAudioManager(state, engine, refreshCurrentTrack, settingStore);
+    const audioManager = createAudioManager(state, engine, refreshCurrentTrack, settingStore, () =>
+      outputStore.xiaomiNoFlacLocked ? '320' : null,
+    );
+    onScopeDispose(() => audioManager.dispose());
+    // 切歌/停止（currentTrackId 变更或清空）时丢弃冷却期内待补对齐的旧远端音量，
+    // 避免旧定时器把新曲目/停止后的音量回拉。
+    watch(
+      () => state.currentTrackId,
+      () => audioManager.cancelPendingRemoteVolume(),
+      { flush: 'sync' },
+    );
     const configuredProviderPath = () =>
       settingStore.dspProviderEnabled
         ? settingStore.dspProviderPath.trim() || undefined
@@ -1012,6 +1039,8 @@ export const usePlayerStore = defineStore(
         reset: () => abLoopRef.manager?.reset(),
         isEnabled: () => state.abLoop.enabled,
       },
+      () => outputStore.snapshot?.protocol,
+      () => seekDisabledReason.value,
     );
     const abLoopManager = createAbLoopController(state.abLoop, {
       getDurationMs: () => Math.max(0, Math.round(state.duration * 1000)),
@@ -1199,7 +1228,7 @@ export const usePlayerStore = defineStore(
               if (!result.ok) throw new Error(result.error);
             })
             .catch((error) => {
-              state.sleepTimer.error = error instanceof Error ? error.message : String(error);
+              state.sleepTimer.error = cleanUserErrorMessage(error, '定时操作失败，请稍后重试');
               toastStore.show(state.sleepTimer.error, 'danger', 8000);
             })
             .finally(() => {
@@ -1357,6 +1386,26 @@ export const usePlayerStore = defineStore(
         () => playbackManager.clearGaplessPreparedSource(),
         { flush: 'sync' },
       );
+      // 输出协议切换后立即清理本地无缝预准备（含 timedOutGaplessPrepareKey），
+      // 覆盖主进程已切 ownsTransport 但渲染层尚未收到 session-changed 的窗口。
+      const unsubscribeGaplessOutputProtocol = watch(
+        () => outputStore.snapshot?.protocol ?? 'local',
+        () => playbackManager.clearGaplessPreparedSource(),
+        { flush: 'sync' },
+      );
+      // 音箱端调节音量：主进程轮询更新 snapshot.volume 并推送快照，这里只回写本地音量状态（不回发 IPC 防回声）。
+      const unsubscribeXiaomiRemoteVolume = watch(
+        () => {
+          const snap = outputStore.snapshot;
+          return snap?.protocol === 'xiaomi' && typeof snap.volume === 'number'
+            ? snap.volume
+            : null;
+        },
+        (remoteVolume) => {
+          if (remoteVolume == null) return;
+          audioManager.syncRemoteVolume(remoteVolume);
+        },
+      );
       const unsubscribePendingSourceRefresh = watch(
         () =>
           state.pendingSettingRefresh &&
@@ -1470,12 +1519,22 @@ export const usePlayerStore = defineStore(
             audioManager.setReferenceLufs(settingStore.volumeNormalizationLufs);
         },
       );
+      // 输出补偿只叠加到本机输出，独立 watch 下发，避免触发音源刷新等其他设置分支。
+      const unsubscribeOutputGainDb = watch(
+        () => settingStore.outputGainDb,
+        (db) => {
+          engine.setOutputGainDb(db);
+        },
+      );
       // 返回清理函数
       return () => {
+        unsubscribeOutputGainDb();
         unsubscribePauseOnDeviceDisconnect();
         unsubscribeTrackTransition();
         unsubscribeSpatialAudio();
         unsubscribeGaplessQueueDecision();
+        unsubscribeGaplessOutputProtocol();
+        unsubscribeXiaomiRemoteVolume();
         unsubscribePendingSourceRefresh();
         unsubscribeSettings();
       };
@@ -1812,6 +1871,7 @@ export const usePlayerStore = defineStore(
       })();
       engine.setVolumeNormalization(settingStore.volumeNormalization);
       engine.setReferenceLufs(settingStore.volumeNormalizationLufs);
+      engine.setOutputGainDb(settingStore.outputGainDb);
       engine.setLoopFile(false);
       engine.setStallTimeout(settingStore.playbackStallTimeout ?? 8);
       registerSettingWatchers();
@@ -1909,8 +1969,9 @@ export const usePlayerStore = defineStore(
           // 切歌加载护栏：file-loaded 之前的 duration 回报（含 setSource 的归零与上一首残留）一律丢弃，
           // 真实时长在 fileLoaded 时从引擎补回
           if (state.awaitingTrackLoad) return;
-          // 卡死恢复 reload 期间，player 会先回报 duration=0，忽略以免进度条最大值瞬间归零
-          if (state.stallRecovering && duration <= 0) return;
+          if (!Number.isFinite(duration)) return;
+          // 卡死恢复 reload 或已知正时长期间，忽略打开失败/输出重开回报的非正时长，避免进度条瞬间归零
+          if (duration <= 0 && (state.duration > 0 || state.stallRecovering)) return;
           state.duration = duration;
           engine.updateMediaPlaybackState(buildMediaState(state));
           const trackDuration = state.currentTrackSnapshot?.duration ?? 0;
@@ -1966,7 +2027,7 @@ export const usePlayerStore = defineStore(
           const seekableFromPayload = () => payload?.capabilities?.seekable !== false;
           const applySourceCapabilities = () => {
             state.isLiveStream = liveFromPayload();
-            state.isSeekable = seekableFromPayload();
+            state.sourceSeekable = seekableFromPayload();
           };
           const isCurrentSourceEvent = () =>
             payloadSeq != null &&
@@ -2202,6 +2263,7 @@ export const usePlayerStore = defineStore(
     };
 
     const setVolumeSmooth = async (value: number, durationMs?: number) => {
+      audioManager.cancelPendingRemoteVolume();
       await engine.fadeTo(value, durationMs ?? 1000);
       state.volume = engine.volume;
       if (state.volume > 0) state.lastNonZeroVolume = state.volume;
@@ -2260,6 +2322,7 @@ export const usePlayerStore = defineStore(
     // Explicitly return state and actions to help TypeScript
     return {
       ...toRefs(state),
+      seekDisabledReason,
       startSleepTimer: sleepTimer.start,
       setSleepTimerAction: sleepTimer.setAction,
       cancelSleepTimer: sleepTimer.cancel,
@@ -2280,6 +2343,7 @@ export const usePlayerStore = defineStore(
       selectSpatialAudioEffect,
       // State-like (actually actions but Pinia treats them as actions)
       getEffectiveAudioQuality: resolver.getEffectiveAudioQuality,
+      xiaomiNoFlacLocked: computed(() => Boolean(outputStore.xiaomiNoFlacLocked)),
       getResolvedAudioQuality: resolver.getResolvedAudioQuality,
       ensureTrackRelateGoods: resolver.ensureTrackRelateGoods,
       resolveAudioUrl: resolver.resolveAudioUrl,

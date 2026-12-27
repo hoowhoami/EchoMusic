@@ -57,8 +57,11 @@ const songItem = (id, name = `歌曲${id}`) => ({
 
 function createPage({ mapTopSong } = {}) {
   const dailyCalls = [];
+  const moreCalls = [];
   const historyCalls = [];
   const warnings = [];
+  const infos = [];
+  const successes = [];
   const playCalls = [];
   const mountedHooks = [];
   let sessionCallback = null;
@@ -91,6 +94,11 @@ function createPage({ mapTopSong } = {}) {
         dailyCalls.push(d);
         return d.promise;
       },
+      getEverydayMore: () => {
+        const d = deferred();
+        moreCalls.push(d);
+        return d.promise;
+      },
       getEverydayHistory: (params) => {
         const d = deferred();
         historyCalls.push({ params, ...d });
@@ -107,7 +115,11 @@ function createPage({ mapTopSong } = {}) {
     '@/stores/theme': { useThemeStore: () => ({ sourceColor: '#123456' }) },
     '@/stores/user': { useUserStore: () => ({}) },
     '@/stores/toast': {
-      useToastStore: () => ({ warning: (message) => warnings.push(message) }),
+      useToastStore: () => ({
+        warning: (message) => warnings.push(message),
+        info: (message) => infos.push(message),
+        success: (message) => successes.push(message),
+      }),
     },
     '@/utils/themedCover': {
       createThemedDateCoverUrl: (_color, day) => `cover:${day}`,
@@ -163,8 +175,11 @@ function createPage({ mapTopSong } = {}) {
   return {
     api,
     dailyCalls,
+    moreCalls,
     historyCalls,
     warnings,
+    infos,
+    successes,
     playCalls,
     mount,
     stop: () => scope.stop(),
@@ -463,6 +478,242 @@ test('历史推荐：先于当天推荐返回时在当天日期落定后动态�
   assert.equal(p.api.showBatchDrawer.value, true);
   p.sessionCallback();
   assert.equal(p.api.showBatchDrawer.value, false);
+});
+
+test('VIP 追加：仅当天就绪且非历史视图可用，追加、失败重试与历史日期切换隔离', async (t) => {
+  const p = createPage();
+  t.after(() => p.stop());
+  p.mount();
+  assert.equal(p.api.offerDailyMore.value, false);
+  assert.equal(p.api.dailyMoreDisabled.value, false);
+  // 当天推荐尚未就绪时拒绝追加
+  void p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 0);
+
+  p.dailyCalls[0].resolve({
+    status: 1,
+    data: {
+      creation_date: '20261223',
+      sub_title: '今天的推荐',
+      song_list: [songItem(1, '今日歌曲')],
+    },
+  });
+  await flush();
+  assert.equal(p.api.offerDailyMore.value, true);
+  assert.equal(p.api.dailyMoreDisabled.value, false);
+  assert.equal(p.api.dailyMoreState.value, 'idle');
+
+  // 加载中重复触发只发一次请求并禁用按钮
+  const first = p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 1);
+  assert.equal(p.api.dailyMoreState.value, 'loading');
+  assert.equal(p.api.dailyMoreLoading.value, true);
+  assert.equal(p.api.dailyMoreDisabled.value, true);
+  void p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 1);
+
+  // 历史目录就绪后切换日期会取消在途追加，迟到响应不污染当天或历史列表
+  p.api.handleHistorySelectOpen();
+  p.historyCalls[0].resolve({
+    status: 1,
+    data: { lists: [{ date: '20261222', history_name: 'prior' }] },
+  });
+  await flush();
+  p.api.selectDailyDate('2026-12-22');
+  assert.equal(p.api.dailyMoreState.value, 'idle');
+  assert.equal(p.api.offerDailyMore.value, false);
+  assert.equal(p.historyCalls.length, 2);
+  p.moreCalls[0].resolve({
+    status: 1,
+    data: { song_list: [songItem(99, '迟到追加')] },
+  });
+  await first;
+  await flush();
+  assert.equal(p.api.todaySongs.value.length, 1);
+  assert.equal(p.api.songs.value.length, 0);
+  void p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 1);
+
+  p.historyCalls[1].resolve({
+    status: 1,
+    data: { lists: [{ song_list: [songItem(50, '历史歌曲')] }] },
+  });
+  await flush();
+  assert.equal(p.api.songs.value.length, 1);
+  assert.equal(p.api.offerDailyMore.value, false);
+
+  // 切回今天不重新请求当天推荐，按钮可用；成功追加后禁用但保持可见
+  p.api.selectDailyDate('');
+  await flush();
+  assert.equal(p.dailyCalls.length, 1);
+  assert.equal(p.api.todaySongs.value.length, 1);
+  assert.equal(p.api.offerDailyMore.value, true);
+  assert.equal(p.api.dailyMoreDisabled.value, false);
+  const append = p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 2);
+  p.moreCalls[1].resolve({
+    status: 1,
+    data: { song_list: [songItem(2, '追加 A'), songItem(3, '追加 B')] },
+  });
+  await append;
+  await flush();
+  assert.deepEqual(
+    p.api.todaySongs.value.map((song) => song.id),
+    ['1', '2', '3'],
+  );
+  assert.equal(p.api.dailyMoreState.value, 'ready');
+  assert.equal(p.api.offerDailyMore.value, true);
+  assert.equal(p.api.dailyMoreDisabled.value, true);
+  assert.equal(p.api.todayState.value, 'ready');
+  assert.equal(p.api.recommendDate.value, '2026-12-23');
+  assert.equal(p.api.recommendSubtitle.value, '今天的推荐');
+  void p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 2);
+
+  // 播放全部使用追加后的当天列表
+  await p.api.handlePlayAll();
+  assert.equal(p.playCalls.length, 1);
+  assert.equal(p.playCalls[0][2].length, 3);
+
+  // 切到历史日期再切回今天：追加结果与已就绪禁用状态保持，不与历史列表混用
+  p.api.selectDailyDate('2026-12-22');
+  assert.equal(p.api.offerDailyMore.value, false);
+  p.api.selectDailyDate('');
+  await flush();
+  assert.equal(p.api.dailyMoreState.value, 'ready');
+  assert.equal(p.api.dailyMoreDisabled.value, true);
+  assert.equal(p.api.todaySongs.value.length, 3);
+
+  // 重新加载当天快照会重置追加状态并丢弃已追加歌曲
+  p.api.retryCurrentSongs();
+  assert.equal(p.dailyCalls.length, 2);
+  assert.equal(p.api.offerDailyMore.value, false);
+  p.dailyCalls[1].resolve({
+    status: 1,
+    data: {
+      creation_date: '20261223',
+      sub_title: '今天的推荐',
+      song_list: [songItem(1, '今日歌曲')],
+    },
+  });
+  await flush();
+  assert.equal(p.api.todaySongs.value.length, 1);
+  assert.equal(p.api.dailyMoreState.value, 'idle');
+  assert.equal(p.api.dailyMoreDisabled.value, false);
+
+  // 追加失败只更新批次状态并提示，不覆盖当天快照，且可重试
+  const failing = p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 3);
+  p.moreCalls[2].reject(new Error('额外歌曲加载失败'));
+  await failing;
+  assert.equal(p.api.dailyMoreState.value, 'error');
+  assert.equal(p.api.todayState.value, 'ready');
+  assert.equal(p.api.todaySongs.value.length, 1);
+  assert.equal(p.api.recommendDate.value, '2026-12-23');
+  assert.equal(p.api.currentErrorMessage.value, '');
+  assert.deepEqual(p.warnings, ['额外歌曲加载失败']);
+  assert.equal(p.api.dailyMoreDisabled.value, false);
+
+  // 业务错误按失败处理并使用兜底提示
+  const rejected = p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 4);
+  p.moreCalls[3].resolve({ status: 0 });
+  await rejected;
+  assert.equal(p.api.dailyMoreState.value, 'error');
+  assert.deepEqual(p.warnings, ['额外歌曲加载失败', '加载 VIP 推荐失败']);
+  assert.equal(p.api.todaySongs.value.length, 1);
+
+  // 空批次提示暂无更多并保持当天列表不变，按钮禁用
+  const empty = p.api.loadDailyMore();
+  assert.equal(p.moreCalls.length, 5);
+  p.moreCalls[4].resolve({ status: 1, data: { song_list: [] } });
+  await empty;
+  assert.equal(p.api.dailyMoreState.value, 'ready');
+  assert.equal(p.api.offerDailyMore.value, true);
+  assert.equal(p.api.dailyMoreDisabled.value, true);
+  assert.deepEqual(p.infos, ['今天暂无更多 VIP 推荐']);
+  assert.equal(p.api.todaySongs.value.length, 1);
+
+  // 切换账号重置追加状态并刷新当天推荐
+  p.sessionCallback();
+  assert.equal(p.api.dailyMoreState.value, 'idle');
+  assert.equal(p.api.todaySongs.value.length, 0);
+  assert.equal(p.dailyCalls.length, 3);
+  p.dailyCalls[2].resolve({
+    status: 1,
+    data: { creation_date: '20261223', song_list: [songItem(1)] },
+  });
+  await flush();
+  assert.equal(p.api.todaySongs.value.length, 1);
+});
+
+test('VIP 追加：按歌曲 ID 去重交集与批内重复、提示成功首数并读取 error/errmsg 错误原因', async (t) => {
+  const p = createPage();
+  t.after(() => p.stop());
+  p.mount();
+  p.dailyCalls[0].resolve({
+    status: 1,
+    data: { creation_date: '20261224', song_list: [songItem(1, '基础1'), songItem(2, '基础2')] },
+  });
+  await flush();
+
+  const append = p.api.loadDailyMore();
+  p.moreCalls[0].resolve({
+    status: 1,
+    data: {
+      song_list: [songItem(2, '交集重复'), songItem(3, '新歌'), songItem(3, '批内重复')],
+    },
+  });
+  await append;
+  await flush();
+  assert.deepEqual(
+    p.api.todaySongs.value.map((song) => song.id),
+    ['1', '2', '3'],
+  );
+  assert.deepEqual(p.successes, ['已追加 1 首 VIP 推荐']);
+  assert.equal(p.api.dailyMoreButtonLabel.value, '已追加');
+
+  // 非 VIP 等业务拒绝：透传上游 error / errmsg 字段
+  p.api.retryCurrentSongs();
+  p.dailyCalls[1].resolve({
+    status: 1,
+    data: { creation_date: '20261224', song_list: [songItem(1)] },
+  });
+  await flush();
+  const denied = p.api.loadDailyMore();
+  p.moreCalls[1].resolve({ status: 0, error: '仅 VIP 会员可用' });
+  await denied;
+  assert.deepEqual(p.warnings, ['仅 VIP 会员可用']);
+
+  const deniedMsg = p.api.loadDailyMore();
+  p.moreCalls[2].resolve({ status: 0, errmsg: '今日追加次数已达上限' });
+  await deniedMsg;
+  assert.deepEqual(p.warnings, ['仅 VIP 会员可用', '今日追加次数已达上限']);
+});
+
+test('getEverydayMore 以 POST 请求 /everyday/more 并携带 iOS 平台', async () => {
+  const calls = [];
+  const code = transformSync(read('api/music.ts'), { loader: 'ts', format: 'cjs' }).code;
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', code)(
+    (id) =>
+      id === '@/utils/request'
+        ? {
+            __esModule: true,
+            default: {
+              post: async (url, data) => {
+                calls.push({ url, data });
+                return { status: 1, data: { song_list: [] } };
+              },
+            },
+          }
+        : {},
+    mod,
+    mod.exports,
+  );
+  const { getEverydayMore } = mod.exports;
+  await getEverydayMore();
+  assert.deepEqual(calls, [{ url: '/everyday/more', data: { platform: 'ios' } }]);
 });
 
 test('Select：displayText 覆盖触发器显示但保留 modelValue 对应选项选中态', async () => {

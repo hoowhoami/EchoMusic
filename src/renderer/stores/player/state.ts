@@ -187,6 +187,8 @@ export const createPlayerState = () => ({
   isLiveStream: false,
   // 引擎随 file-loaded 上报的 seekable 能力；换源开始先按可 seek 回落（与 Next m_seekable 默认 true 一致）。
   isSeekable: true,
+  // 引擎上报的音源本身是否可 seek；与外部投放/直播门禁共同推导 isSeekable。
+  sourceSeekable: true,
   // 卡死恢复：恢复期间 UI 停在断点位置，忽略 reload 过程中 player 回报的归零/回跳值，避免进度条跳动
   stallRecovering: false,
   stallRecoverTarget: 0,

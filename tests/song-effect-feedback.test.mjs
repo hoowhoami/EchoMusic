@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import { computed, reactive } from 'vue';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 test('song effect selection stays on the requested effect while switching and after failure', () => {
   const popover = readFileSync(
@@ -52,6 +53,7 @@ new Function('require', 'module', transformSync(source, { loader: 'ts', format: 
       return { normalizeEffect: (value) => value, normalizeQuality: (value) => value };
     if (id === './stateMachine') return { getPlaybackIsLoading: (state) => state.loading };
     if (id === '../../../shared/playback') return { DEFAULT_PLAYER_VOLUME: 75 };
+    if (id === '../../../shared/xiaomiCast') return xiaomiShared;
     if (id === '../playlist/constants') return { PERSONAL_FM_QUEUE_ID: 'fm' };
     throw new Error(id);
   },

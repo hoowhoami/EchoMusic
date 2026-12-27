@@ -1,7 +1,9 @@
+# 【硬性约束】本流程（checks.yml）永远只进行 JS/TS 测试，绝不执行任何 Rust 相关测试。
+# 禁止以「需要测试 Rust」为由在本流程新增任何 Rust 相关 job、步骤或调用（包括但不限于 cargo、rustup）。
 name: Lint, Typecheck & Tests
 
-# PR 与主分支推送时执行代码检查与单元测试；
-# 打包发布仍由 build.yml 在 tag 推送时负责，此处不要引入打包步骤。
+# PR 与主分支推送时只执行 JS/TS 代码检查与单元测试；
+# Rust 单独编译与测试由 build-native.yml 手动触发执行；打包发布仍由 build.yml 在 tag 推送时负责。
 on:
   pull_request:
   push:
@@ -57,15 +59,3 @@ jobs:
 
       - name: Test
         run: pnpm test
-
-      # echo-sqlite-store 的 Rust 单测此前从未在 CI 里执行。runner 预装 Rust 稳定工具链，
-      # 这里只测这一个 crate，不引入打包步骤（打包仍由 build.yml 负责）。
-      # 用例共用全局数据库连接，必须串行执行。
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native/echo-sqlite-store
-
-      - name: Test echo-sqlite-store (Rust)
-        working-directory: native/echo-sqlite-store
-        run: cargo test --lib -- --test-threads=1

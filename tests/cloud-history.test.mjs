@@ -254,3 +254,122 @@ test('云端删除曲目 id 仅接受有限正整数，非曲库歌曲返回 0',
   assert.equal(cloudHistory.resolveCloudSongId({ id: '0', mixSongId: 0 }), 0);
   assert.equal(cloudHistory.resolveCloudSongId(null), 0);
 });
+
+test('songVersionId 优先级与 uint64 十进制字符串精度对齐 Next SongIdentity', () => {
+  const { songVersionId, catalogCompletionId } = historyStats;
+  assert.equal(songVersionId({ id: 'kugou:x', song_id: '9007199254740993' }), '9007199254740993');
+  assert.equal(songVersionId({ id: '42', song_id: '007' }), '7');
+  assert.equal(songVersionId({ id: '42', song_id: '0' }), '42');
+  assert.equal(
+    songVersionId({ id: '42', song_id: '0', metadata: { cloud_source: { song_id: 77 } } }),
+    '77',
+  );
+  assert.equal(
+    songVersionId({ id: '42', song_id: '100', metadata: { cloud_source: { song_id: 77 } } }),
+    '100',
+  );
+  // EchoMusic 原生 mixSongId 在缺省 song_id 时代表曲库 MixSongID，优先于数字 id。
+  assert.equal(songVersionId({ id: '42', mixSongId: 123 }), '123');
+  assert.equal(songVersionId({ id: '42', mixSongId: '0' }), '42');
+  assert.equal(
+    songVersionId({ id: 'kugou:hash', mixSongId: 0, plugin_data: { song_id: '999' } }),
+    '',
+  );
+  // song.songId（部分 mapper 写入 audio_id）不得被误当成 MixSongID。
+  assert.equal(songVersionId({ id: 'abc-hash', mixSongId: 0, songId: 888 }), '');
+
+  assert.equal(catalogCompletionId({ id: 'custom', song_id: '123' }), '123');
+  assert.equal(catalogCompletionId({ id: '123', mixSongId: 123, pluginSource: 'p/src' }), '');
+  assert.equal(
+    catalogCompletionId({ id: '123', mixSongId: 123, metadata: { plugin_source: 'p/src' } }),
+    '',
+  );
+  assert.equal(catalogCompletionId({ id: '123', local_path: '/music/a.flac' }), '');
+  assert.equal(catalogCompletionId({ id: '123', localPath: 'C:\a.flac' }), '');
+});
+
+test('最近播放分组：不同显式版本不因同 hash 合并，同版本本地残留行合并成一组', () => {
+  const hash = 'ABCDEF0123456789ABCDEF0123456789';
+  const localA1 = {
+    song: {
+      id: 'kugou:' + hash,
+      song_id: '123',
+      mixSongId: 0,
+      title: '版本123',
+      hash,
+      playCount: 2,
+    },
+    lastPlayedAt: 1000,
+    historyKey: '123:1000',
+  };
+  const localA2 = {
+    song: { id: 'alias:' + hash, song_id: '123', mixSongId: 0, title: '版本123旧别名', hash },
+    lastPlayedAt: 500,
+    historyKey: 'alias:500',
+  };
+  const localB = {
+    song: { id: 'other:' + hash, song_id: '456', mixSongId: '0', title: '版本456', hash },
+    lastPlayedAt: 3000,
+    historyKey: '456:3000',
+  };
+  const cloud123 = {
+    id: '123',
+    song: { id: '123', mixSongId: 123, title: '云端123', hash, playCount: 90 },
+    playedAt: 2000,
+    sequence: 1,
+    playCount: 90,
+  };
+  const merged = cloudHistory.mergeRecentHistory([localA1, localA2, localB], [cloud123]);
+  assert.equal(merged.length, 2, '版本123与版本456各自成组，123与云端mxid=123合并');
+  const group123 = merged.find((entry) => entry.group === 'catalog:123');
+  assert.ok(group123);
+  assert.equal(group123.songId, 123);
+  assert.equal(group123.hasLocal, true);
+  assert.equal(group123.hasCloud, true);
+  assert.deepEqual([...group123.localKeys].sort(), ['123:1000', 'alias:500']);
+  assert.equal(group123.lastPlayedAt, 2000);
+  assert.equal(group123.song.playCount, 2, '云端 play_count=90 不覆盖本机播放次数账本');
+
+  const group456 = merged.find((entry) => entry.group === 'catalog:456');
+  assert.ok(group456);
+  assert.equal(group456.songId, 456);
+  assert.deepEqual(group456.localKeys, ['456:3000']);
+
+  // 无显式版本（无 song_id、mixSongId=0、非数字 id）时仍按 Next groupKey 回退 audio:<hash> 归并。
+  const noVersion1 = {
+    song: { id: 'cloud:' + hash, mixSongId: 0, hash },
+    lastPlayedAt: 100,
+    historyKey: 'k1',
+  };
+  const noVersion2 = {
+    song: { id: 'legacy:' + hash, mixSongId: 0, hash: hash.toLowerCase() },
+    lastPlayedAt: 200,
+    historyKey: 'k2',
+  };
+  const fallback = cloudHistory.mergeRecentHistory([noVersion1, noVersion2], []);
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].group, `audio:${hash.toLowerCase()}`);
+  assert.equal(fallback[0].songId, 0, '非目录组不提交云端删除');
+});
+
+test('resolveCloudSongId 排除私有插件源、本地文件与 AudioID 误用', () => {
+  assert.equal(cloudHistory.resolveCloudSongId({ id: 'custom', song_id: '123', hash: 'h' }), 123);
+  assert.equal(
+    cloudHistory.resolveCloudSongId({ id: 'custom', songId: '123', mixSongId: 0, hash: 'h' }),
+    0,
+    'songVersionId 只认内部 song_id，未盖章的原始 songId 不直接当目录 mxid',
+  );
+  assert.equal(
+    cloudHistory.resolveCloudSongId({ id: '123', mixSongId: 123, pluginSource: 'p/s' }),
+    0,
+  );
+  assert.equal(
+    cloudHistory.resolveCloudSongId({ id: 'custom', song_id: '123', local_path: '/x' }),
+    0,
+  );
+  assert.equal(
+    cloudHistory.resolveCloudSongId({ id: 'abcd-hash', mixSongId: 0, albumAudioId: 456 }),
+    0,
+    'albumAudioId 不再单独充当云端历史删除 mxid',
+  );
+});

@@ -1,0 +1,38 @@
+[package]
+name = "echo-xiaomi-cast"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "EchoMusic 小米音箱云端投放（扫码/passToken 登录 + MiNA ubus 控制）。"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi = { version = "3", features = ["napi9", "tokio_rt"] }
+napi-derive = "3"
+echo-native-log = { path = "../echo-native-log" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
+sha1 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+url = "2.5"
+
+[build-dependencies]
+napi-build = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 直接使用 libc 的 XNU ABI 定义（rt_msghdr / sockaddr_dl / sysctl 常量），避免手写结构体布局出错。
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }

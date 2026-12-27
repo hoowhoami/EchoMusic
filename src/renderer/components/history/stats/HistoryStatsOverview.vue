@@ -23,7 +23,7 @@ const props = withDefaults(
   { interactive: true, animate: true },
 );
 
-const emit = defineEmits<{ play: [id: string] }>();
+const emit = defineEmits<{ play: [key: string] }>();
 
 const themeStore = useThemeStore();
 const rootRef = ref<HTMLElement | null>(null);
@@ -115,7 +115,7 @@ const metricText = (card: { value: string; unit: string }) =>
               size="sm"
               class="hero-play"
               :disabled="!favoritePlayable"
-              @click="favorite && emit('play', favorite.id)"
+              @click="favorite && emit('play', favorite.key)"
             >
               <Icon :icon="iconPlay" width="14" height="14" />
               再听一次

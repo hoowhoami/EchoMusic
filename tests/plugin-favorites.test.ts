@@ -1,17 +1,51 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { afterEach, test } from 'node:test';
-import {
+import { transformSync } from 'esbuild';
+import * as vue from 'vue';
+import { isSameSong } from '../src/renderer/utils/song.ts';
+import type { Song } from '../src/renderer/models/song.ts';
+import type {
+  PluginFavoriteProviderDefinition,
+  PluginFavoriteViewState,
+} from '../src/renderer/plugins/favorites.ts';
+
+const compileModule = <T>(path: string, dependencies: Record<string, unknown>): T => {
+  const source = readFileSync(new URL(path, import.meta.url), 'utf8');
+  const module = { exports: {} as T };
+  const code = transformSync(source, { loader: 'ts', format: 'cjs' }).code;
+  new Function('require', 'module', 'exports', code)(
+    (name: string) => {
+      assert.ok(name in dependencies, `Unexpected dependency: ${name} for ${path}`);
+      return dependencies[name];
+    },
+    module,
+    module.exports,
+  );
+  return module.exports;
+};
+
+const historyStats = compileModule<{
+  positiveDecimalText: (value: unknown) => string;
+  songVersionId: (song: unknown) => string;
+  catalogCompletionId: (song: unknown) => string;
+  historyGroupKey: (song: unknown, fallbackId?: string, catalogOverride?: string) => string;
+}>('../src/shared/historyStats.ts', {});
+// favorites.ts 运行时依赖 shared/historyStats（无扩展名导入无法被 Node 直接 ESM 加载），改用 esbuild 编译加载
+const {
   buildFavoriteViewEventKey,
   createPluginFavoriteExtensions,
   isPluginCustomSong,
   resolveTrackFavoriteView,
   setPluginFavoriteNoticeHandler,
   stampPluginSongs,
-  type PluginFavoriteProviderDefinition,
-  type PluginFavoriteViewState,
-} from '../src/renderer/plugins/favorites.ts';
-import { isSameSong } from '../src/renderer/utils/song.ts';
-import type { Song } from '../src/renderer/models/song.ts';
+} = compileModule<typeof import('../src/renderer/plugins/favorites.ts')>(
+  '../src/renderer/plugins/favorites.ts',
+  {
+    vue,
+    '../../shared/historyStats': historyStats,
+  },
+);
 
 const song = (overrides: Partial<Song> = {}): Song =>
   ({
@@ -631,4 +665,139 @@ test('setFavorite 在无提供方、写入失败与超时时返回 false', async
   mode = 'timeout';
   assert.equal(await registry.setFavorite(target, true), false);
   assert.ok(registry.stateForSong(target).error.includes('超时'));
+});
+
+test('stampPluginSongs 不再把宿主 songId 转写为 song_id，仅显式 song_id/mixSongId 参与版本归组', () => {
+  // 宿主 mapper 的 songId 可能是 audio_id：无显式 song_id/mixSongId 时不得生成错误版本号。
+  // id 为纯十进制时按既有契约回退为目录版本号，但绝不能是 songId 的 987654321。
+  const [songIdOnly] = stampPluginSongs('p', [
+    song({
+      id: '321',
+      songId: '987654321',
+      mixSongId: 0,
+      hash: 'h1',
+      sourceId: undefined,
+      pluginSource: undefined,
+    }),
+  ]);
+  assert.equal(songIdOnly.song_id, undefined, '不得把 songId 转写为 song_id');
+  assert.notEqual(historyStats.catalogCompletionId(songIdOnly), '987654321');
+  assert.equal(historyStats.catalogCompletionId(songIdOnly), '321', '仅按纯十进制 id 回退');
+  assert.equal(historyStats.historyGroupKey(songIdOnly, 'fallback'), 'catalog:321');
+
+  // 非十进制 id 时 songId 也不得参与：catalogCompletionId 为空串，按 hash 归入 audio 组。
+  const [nonDecimalId] = stampPluginSongs('p', [
+    song({
+      id: 'kugou:abc',
+      songId: '987654321',
+      mixSongId: 0,
+      hash: 'h1',
+      sourceId: undefined,
+      pluginSource: undefined,
+    }),
+  ]);
+  assert.equal(nonDecimalId.song_id, undefined);
+  assert.equal(historyStats.catalogCompletionId(nonDecimalId), '');
+  assert.equal(historyStats.historyGroupKey(nonDecimalId, 'fallback'), 'audio:h1');
+
+  // 显式 song_id：去前导零规范化，保持最高优先级并支持超 2^53 精度。
+  const [stamped] = stampPluginSongs('p', [
+    song({
+      id: 'custom-row',
+      song_id: '00123',
+      songId: '987654321',
+      mixSongId: 0,
+      hash: 'a'.repeat(32),
+      sourceId: undefined,
+      pluginSource: undefined,
+    }),
+  ]);
+  assert.equal(stamped.song_id, '123');
+  assert.equal(stamped.id, 'custom-row', '未声明 sourceId 时不改写 id');
+  assert.equal(historyStats.catalogCompletionId(stamped), '123');
+  assert.equal(historyStats.historyGroupKey(stamped), 'catalog:123');
+
+  const [big] = stampPluginSongs('p', [
+    song({
+      song_id: '9007199254740993',
+      songId: '1',
+      mixSongId: '0',
+      sourceId: undefined,
+      pluginSource: undefined,
+    }),
+  ]);
+  assert.equal(big.song_id, '9007199254740993', '超出 2^53 的十进制字符串精确保留');
+  assert.equal(historyStats.catalogCompletionId(big), '9007199254740993');
+  assert.equal(historyStats.historyGroupKey(big), 'catalog:9007199254740993');
+
+  // 显式 song_id 优先于 mixSongId/songId（含 '0'，交给 songVersionId 决定回退）。
+  const [explicit] = stampPluginSongs('p', [
+    song({
+      song_id: '555',
+      songId: '123',
+      mixSongId: 779,
+      hash: 'b'.repeat(32),
+      sourceId: undefined,
+      pluginSource: undefined,
+    }),
+  ]);
+  assert.equal(explicit.song_id, '555');
+  assert.equal(historyStats.historyGroupKey(explicit), 'catalog:555');
+  const [zeroExplicit] = stampPluginSongs('p', [
+    song({
+      song_id: '0',
+      songId: '123',
+      mixSongId: 0,
+      hash: 'c'.repeat(32),
+      sourceId: undefined,
+      pluginSource: undefined,
+    }),
+  ]);
+  assert.equal(zeroExplicit.song_id, '0');
+  assert.equal(historyStats.catalogCompletionId(zeroExplicit), '');
+
+  // 显式 mixSongId 由 songVersionId 原生读取并归入 catalog:<mixSongId>，宿主 songId 干扰值不参与。
+  const [mapperSong] = stampPluginSongs('p', [
+    song({
+      id: '456',
+      mixSongId: '555',
+      songId: 999888,
+      hash: 'd'.repeat(32),
+      sourceId: undefined,
+      pluginSource: undefined,
+    }),
+  ]);
+  assert.equal(mapperSong.song_id, undefined);
+  assert.equal(historyStats.catalogCompletionId(mapperSong), '555');
+  assert.equal(historyStats.historyGroupKey(mapperSong), 'catalog:555');
+
+  // 私有插件源即使显式 song_id 也不参与云端曲库目录归组（pluginSource 非空使其 completionId 为空）。
+  const [customSource] = stampPluginSongs('p', [
+    song({
+      id: 'local-1',
+      sourceId: 'radio/1',
+      pluginSource: '',
+      song_id: '321',
+      songId: '123',
+      mixSongId: 0,
+      hash: 'e'.repeat(32),
+    }),
+  ]);
+  assert.equal(customSource.id, 'p:radio/1');
+  assert.equal(customSource.pluginSource, 'p/radio/1');
+  assert.equal(customSource.song_id, '321');
+  assert.equal(historyStats.catalogCompletionId(customSource), '');
+  assert.equal(historyStats.historyGroupKey(customSource), `audio:${'e'.repeat(32)}`);
+
+  // 私有 data/plugin_data 内的 song_id 不作为曲库 MixSongID。
+  const [decoy] = stampPluginSongs('p', [
+    song({
+      id: 'kugou:abc',
+      mixSongId: 0,
+      plugin_data: { song_id: '999' },
+      sourceId: undefined,
+      pluginSource: undefined,
+    } as Partial<Song>),
+  ]);
+  assert.equal(decoy.song_id, undefined);
 });

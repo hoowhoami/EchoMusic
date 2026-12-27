@@ -31,6 +31,7 @@ This file summarizes important third-party components used by EchoMusic, especia
 - `native/echo-sqlite-store` provides local SQLite-backed storage.
 - `native/echo-upnp` provides the DLNA / UPnP control bridge and depends on vendored `rupnp` 3.0.0 with EchoMusic hardening patches.
 - `native/echo-airplay` provides AirPlay sender support and depends on vendored `airplay2-rs` crates through `native/echo-upnp/vendor/airplay2-rs`.
+- `native/echo-xiaomi-cast` provides Xiaomi / Xiaoai speaker cloud casting via MiNA ubus. Its protocol flow (QR / passToken login and speaker URL playback control) was independently implemented in Rust/TypeScript with reference to XiaoaiCast-Pro (MIT, https://github.com/dawuZZZ/XiaoaiCast-Pro), miservice (MIT, https://github.com/yihong0618/miservice), and songloft-plugin-miot (Apache-2.0, https://github.com/songloft-org/songloft-plugin-miot).
 
 ## GPLv3 Distribution Note
 

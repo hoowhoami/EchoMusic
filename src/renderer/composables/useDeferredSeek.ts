@@ -3,6 +3,8 @@ import { computed, onScopeDispose, ref, shallowRef } from 'vue';
 interface DeferredSeekOptions {
   getCurrentTime: () => number;
   seek: (time: number) => void;
+  /** 可选的禁用手势判断：返回 true 时不开始拖动、不更新预览、不提交 seek。 */
+  disabled?: () => boolean;
 }
 
 /** 已提交但尚未被上游确认的 seek。 */
@@ -115,17 +117,26 @@ export function useDeferredSeek(options: DeferredSeekOptions) {
   };
 
   const handleStart = () => {
+    if (options.disabled?.()) {
+      reset();
+      return;
+    }
     isDragging.value = true;
     pendingSeekTime.value = options.getCurrentTime();
     addGlobalReleaseListeners();
   };
 
   const handleValueUpdate = (value: number[] | undefined) => {
+    if (options.disabled?.()) return;
     if (!value?.length) return;
     pendingSeekTime.value = value[0];
   };
 
   const handleCommit = (value: number[] | undefined) => {
+    if (options.disabled?.()) {
+      reset();
+      return;
+    }
     const targetTime = value?.[0] ?? pendingSeekTime.value;
     if (typeof targetTime === 'number') {
       // 方向要按**播放头**当前位置判定，不是滑块拖到的位置：上游会把播放头从

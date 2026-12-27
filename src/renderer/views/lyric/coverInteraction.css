@@ -13,51 +13,21 @@
     box-shadow 320ms ease;
 }
 
-/* 多层柔和椭圆光斑模拟曲面折射，只改变位移、旋转、形状与透明度，不绘制固定斜线。 */
-.lyric-cover-surface::after {
-  content: '';
+/* 压花磨砂玻璃层：由 WebGL 重绘封面材质，覆盖静态海报与动态封面，不拦截指针。 */
+.cover-frosted-glass {
   position: absolute;
-  inset: -45%;
+  inset: 0;
   z-index: 1;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
   pointer-events: none;
-  background:
-    radial-gradient(
-      ellipse 32% 20% at 50% 50%,
-      rgba(255, 255, 255, 0.65) 0%,
-      rgba(245, 250, 255, 0.32) 30%,
-      rgba(215, 235, 255, 0.1) 58%,
-      transparent 82%
-    ),
-    radial-gradient(
-      ellipse 34% 24% at 40% 42%,
-      rgba(145, 210, 255, 0.22) 0%,
-      rgba(185, 225, 255, 0.08) 42%,
-      transparent 78%
-    ),
-    radial-gradient(
-      ellipse 30% 22% at 62% 58%,
-      rgba(255, 200, 225, 0.18) 0%,
-      rgba(255, 225, 240, 0.06) 45%,
-      transparent 80%
-    );
-  mix-blend-mode: screen;
   opacity: 0;
-  translate: var(--amll-cover-highlight-x, 0%) var(--amll-cover-highlight-y, 0%);
-  rotate: var(--amll-cover-highlight-rotation, 0deg);
-  scale: var(--amll-cover-highlight-scale-x, 1) var(--amll-cover-highlight-scale-y, 1);
-  /* 进入时直接定向再淡入，离开保持朝向；位置、形状与透明度仍平滑过渡。 */
-  transition-property: translate, scale, opacity;
-  transition-duration: inherit;
-  transition-timing-function: inherit;
+  transition: opacity 240ms ease;
 }
 
-.lyric-cover-surface[data-pressed]::after {
-  opacity: var(--amll-cover-highlight-opacity, 0);
-}
-
-/* 只有内部移动或左键交互才平滑旋转，进出封面不插值到默认方向。 */
-.lyric-cover-surface[data-pressed][data-highlight-tracking]::after {
-  transition-property: translate, scale, opacity, rotate;
+.cover-frosted-glass.is-ready {
+  opacity: 1;
 }
 
 .lyric-cover-surface[data-pressed] {
@@ -93,9 +63,7 @@
     transition: none;
   }
 
-  .lyric-cover-surface::after,
-  .lyric-cover-surface[data-pressed]::after {
-    opacity: 0;
+  .cover-frosted-glass {
     transition: none;
   }
 }

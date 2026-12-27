@@ -6,6 +6,7 @@ import Switch from '@/components/ui/Switch.vue';
 import { useLyricSkin } from '../composables/useLyricSkin';
 import { HOST_SKIN_KEYS, LYRIC_SKIN_COVER_DEFAULTS } from './config';
 import LyricTextStyleSettings from './LyricTextStyleSettings.vue';
+import AutoCollapseSkinSettings from './AutoCollapseSkinSettings.vue';
 
 const { settings, patch } = useLyricSkin(HOST_SKIN_KEYS.cover, LYRIC_SKIN_COVER_DEFAULTS);
 
@@ -37,6 +38,7 @@ const dynamicAlbumCover = computed({
         >
       </template>
     </SkinSettingSection>
+    <AutoCollapseSkinSettings :skin-key="HOST_SKIN_KEYS.cover" />
     <LyricTextStyleSettings :skin-key="HOST_SKIN_KEYS.cover" />
   </div>
 </template>

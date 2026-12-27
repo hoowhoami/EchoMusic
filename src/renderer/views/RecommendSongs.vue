@@ -2,7 +2,7 @@
 import PageStickyHeader from '@/components/ui/PageStickyHeader.vue';
 defineOptions({ name: 'recommend-songs' });
 import { computed, onMounted, ref } from 'vue';
-import { getEverydayHistory, getEverydayRecommend } from '@/api/music';
+import { getEverydayHistory, getEverydayMore, getEverydayRecommend } from '@/api/music';
 import { extractList, extractObject } from '@/utils/extractors';
 import { isRecord } from '../../shared/object';
 import { usePlaylistStore } from '@/stores/playlist';
@@ -54,6 +54,8 @@ const todayState = ref<CatalogLoadState>('idle');
 const todayError = ref('');
 const recommendDate = ref('');
 const recommendSubtitle = ref('');
+// VIP 额外追加批次只属于当天的每日推荐快照，加载状态与基础快照隔离
+const dailyMoreState = ref<CatalogLoadState>('idle');
 
 const selectedHistoryDate = ref('');
 const historyDates = ref<string[]>([]);
@@ -66,6 +68,7 @@ const historySongsError = ref('');
 let todayRequestId = 0;
 let historyDatesRequestId = 0;
 let historySongsRequestId = 0;
+let dailyMoreRequestId = 0;
 
 const showBatchDrawer = ref(false);
 const searchQuery = ref('');
@@ -90,6 +93,15 @@ const headerSubtitle = computed(() =>
 );
 const historySelectDisplayText = computed(() =>
   isHistorical.value ? selectedHistoryDate.value : '历史推荐',
+);
+// 仅当天推荐就绪且未查看历史日期时提供 VIP 追加入口
+const offerDailyMore = computed(() => !isHistorical.value && todayState.value === 'ready');
+const dailyMoreLoading = computed(() => dailyMoreState.value === 'loading');
+const dailyMoreDisabled = computed(
+  () => dailyMoreState.value !== 'idle' && dailyMoreState.value !== 'error',
+);
+const dailyMoreButtonLabel = computed(() =>
+  dailyMoreState.value === 'ready' ? '已追加' : 'VIP +30',
 );
 
 const historyOptions = computed(() => {
@@ -204,10 +216,14 @@ const assertApiSuccess = (res: unknown, fallback: string) => {
   if (!isRecord(res) || res.status === undefined || Number(res.status) === 1) return;
   const upstreamMessage =
     (typeof res.error_msg === 'string' && res.error_msg.trim()) ||
+    (typeof res.error === 'string' && res.error.trim()) ||
+    (typeof res.errmsg === 'string' && res.errmsg.trim()) ||
     (typeof res.msg === 'string' && res.msg.trim()) ||
     '';
   throw new Error(upstreamMessage || fallback);
 };
+
+const songIdentityOf = (song: Song): string => String(song.id || song.mixSongId || '').trim();
 
 // 上游 date 为 YYYYMMDD，日历校验后转为 YYYY-MM-DD
 const formatHistoryDate = (value: unknown): string => {
@@ -227,14 +243,23 @@ const formatHistoryDate = (value: unknown): string => {
   return `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`;
 };
 
+// 作废在途的 VIP 追加请求；仅加载中回到空闲，已就绪或失败的批次保持原状态
+const cancelDailyMore = () => {
+  ++dailyMoreRequestId;
+  if (dailyMoreState.value === 'loading') dailyMoreState.value = 'idle';
+};
+
 const fetchTodayRecommend = async () => {
   const requestId = ++todayRequestId;
+  cancelDailyMore();
   todayState.value = 'loading';
   todayError.value = '';
   try {
     const res = await getEverydayRecommend();
     if (requestId !== todayRequestId) return;
     assertApiSuccess(res, '每日推荐加载失败，请稍后重试');
+    // 新的当天快照会重置 VIP 追加批次，允许重新追加
+    dailyMoreState.value = 'idle';
     todaySongs.value = extractList(res).map((item) => mapTopSong(item));
     const data = extractObject(res);
     const date = String(data?.creation_date ?? '');
@@ -247,6 +272,7 @@ const fetchTodayRecommend = async () => {
       historyNames.delete(resolvedDate);
       historyDates.value = historyDates.value.filter((item) => item !== resolvedDate);
       if (selectedHistoryDate.value === resolvedDate) {
+        cancelDailyMore();
         ++historySongsRequestId;
         historySongsState.value = 'idle';
         historySongsError.value = '';
@@ -264,6 +290,51 @@ const fetchTodayRecommend = async () => {
     recommendSubtitle.value = '';
     todayError.value = readErrorMessage(error, '每日推荐加载失败，请稍后重试');
     todayState.value = 'error';
+  }
+};
+
+const loadDailyMore = async () => {
+  // 仅允许在当天推荐就绪且未查看历史日期时追加，失败后可重试，就绪后不再重复追加
+  if (
+    isHistorical.value ||
+    todayState.value !== 'ready' ||
+    (dailyMoreState.value !== 'idle' && dailyMoreState.value !== 'error')
+  ) {
+    return;
+  }
+  const requestId = ++dailyMoreRequestId;
+  dailyMoreState.value = 'loading';
+  try {
+    const res = await getEverydayMore();
+    if (requestId !== dailyMoreRequestId) return;
+    assertApiSuccess(res, '加载 VIP 推荐失败');
+    const rows = extractList(res).map((item) => mapTopSong(item));
+    if (rows.length === 0) {
+      toastStore.info('今天暂无更多 VIP 推荐');
+    } else {
+      // 追加前按歌曲 ID 去重，避免上游交集导致列表重复 key 与重复队列
+      const existingIds = new Set(todaySongs.value.map(songIdentityOf).filter(Boolean));
+      const appended = rows.filter((row) => {
+        const id = songIdentityOf(row);
+        if (!id) return true;
+        if (existingIds.has(id)) return false;
+        existingIds.add(id);
+        return true;
+      });
+      // 追加到当天列表，不改写当天日期、副标题或基础快照状态
+      todaySongs.value = [...todaySongs.value, ...appended];
+      if (appended.length > 0) {
+        toastStore.success(`已追加 ${appended.length} 首 VIP 推荐`);
+      } else {
+        toastStore.info('推荐歌曲已在列表中');
+      }
+    }
+    dailyMoreState.value = 'ready';
+  } catch (error) {
+    if (requestId !== dailyMoreRequestId) return;
+    // 追加失败只更新批次状态并提示，当天推荐仍保持可用并可重试
+    dailyMoreState.value = 'error';
+    toastStore.warning(readErrorMessage(error, '加载 VIP 推荐失败'));
   }
 };
 
@@ -339,6 +410,8 @@ const selectDailyDate = (date: string) => {
   if (date === selectedHistoryDate.value || (date !== '' && !historyNames.has(date))) {
     return;
   }
+  // 切换日期（含切回今天）都取消在途的 VIP 追加，避免迟到响应污染当天或历史列表
+  cancelDailyMore();
   // 作废旧的历史歌曲请求并立即清空列表，避免迟到响应写入或展示上一日期内容
   ++historySongsRequestId;
   showBatchDrawer.value = false;
@@ -357,6 +430,8 @@ const selectDailyDate = (date: string) => {
 const resetDailyHistory = () => {
   ++historyDatesRequestId;
   ++historySongsRequestId;
+  cancelDailyMore();
+  dailyMoreState.value = 'idle';
   showBatchDrawer.value = false;
   historyDatesState.value = 'idle';
   historySongsState.value = 'idle';
@@ -439,6 +514,17 @@ watchUserSession(
               @play="handlePlayAll"
               @batch="openBatchDrawer"
             />
+            <Button
+              v-if="offerDailyMore"
+              variant="soft-primary"
+              size="default"
+              aria-label="加载 VIP 额外 30 首每日推荐"
+              :loading="dailyMoreLoading"
+              :disabled="dailyMoreDisabled"
+              @click="loadDailyMore"
+            >
+              {{ dailyMoreButtonLabel }}
+            </Button>
             <Select
               class="w-[140px] shrink-0"
               :model-value="selectedHistoryDate"
@@ -471,6 +557,17 @@ watchUserSession(
             class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
           >
             <Icon :icon="iconList" width="18" height="18" />
+          </Button>
+          <Button
+            v-if="offerDailyMore"
+            variant="soft-primary"
+            size="compact"
+            aria-label="加载 VIP 额外 30 首每日推荐"
+            :loading="dailyMoreLoading"
+            :disabled="dailyMoreDisabled"
+            @click="loadDailyMore"
+          >
+            {{ dailyMoreButtonLabel }}
           </Button>
           <Select
             class="w-[120px] shrink-0"

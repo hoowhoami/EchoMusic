@@ -171,6 +171,8 @@ jobs:
             native/echo-opencc
             native/echo-upnp
             native/echo-airplay
+            native/echo-xiaomi-cast
+            native/echo-ech
 
       - name: Add Rust cross-compile target
         if: matrix.rust_target != ''
@@ -200,7 +202,7 @@ jobs:
               if [[ "$addon" == "echo-airplay" && "${{ runner.os }}" == "Windows" && "${{ runner.arch }}" == "ARM64" ]]; then
                 export CFLAGS_aarch64_pc_windows_msvc="-D__aarch64__ -FI$(cygpath -m "$PWD")/patches/fdk-aac-msvc-arm64.h"
               fi
-              # 8 个 addon 并行 npm install 会共享全局 npm cache（Windows 下是
+              # 多个 addon 并行 npm install 会共享全局 npm cache（Windows 下是
               # C:\npm\cache\_cacache），并发写同一个 cache 条目会撞
               # EBUSY: resource busy or locked（v2.3.3-beta.5 发版实测挂掉，
               # 且失败在后台子进程里，日志只看到最终 exit 1 看不到编译错误）。
@@ -226,6 +228,8 @@ jobs:
           build_addon echo-opencc & pids+=("$!")
           build_addon echo-upnp & pids+=("$!")
           build_addon echo-airplay & pids+=("$!")
+          build_addon echo-xiaomi-cast & pids+=("$!")
+          build_addon echo-ech & pids+=("$!")
 
           status=0
           for pid in "${pids[@]}"; do
@@ -291,7 +295,7 @@ jobs:
           rm -rf "$staging"
           mkdir -p "$staging/native"
 
-          addons=(echo-audio-capture echo-media-controls echo-audio-player echo-sqlite-store echo-opencc echo-upnp echo-airplay)
+          addons=(echo-audio-capture echo-media-controls echo-audio-player echo-sqlite-store echo-opencc echo-upnp echo-airplay echo-xiaomi-cast echo-ech)
           if [[ "$INCLUDE_PLATFORM_ADAPTOR" == "true" ]]; then
             addons+=(echo-platform-adaptor)
           fi

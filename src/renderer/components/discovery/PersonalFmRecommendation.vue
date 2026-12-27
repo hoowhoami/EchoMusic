@@ -7,7 +7,8 @@ import CustomTabBar from '@/components/ui/CustomTabBar.vue';
 import Cover from '@/components/ui/Cover.vue';
 import Skeleton from '@/components/ui/Skeleton.vue';
 import { iconChevronRight, iconHeartOff, iconPause, iconPlay } from '@/icons';
-import { usePersonalFmHero } from '@/composables/usePersonalFmHero';
+import { usePersonalFmHero, type PersonalFmDisc } from '@/composables/usePersonalFmHero';
+import PersonalFmContextMenu from '@/components/discovery/PersonalFmContextMenu.vue';
 
 // 私人 FM 主视觉与播放逻辑与 PersonalFm 页面共用（对齐 Next PersonalFmRecommendation / PersonalFmHero）。
 // 卡片仅在进入视口后才激活预览、尺寸观察与轮转动画；随首页被 KeepAlive 缓存时同样挂起。
@@ -49,6 +50,15 @@ const personalFmSubtitle = computed(() => {
 
 const openPersonalFm = () => {
   void router.push({ name: 'personal-fm' });
+};
+
+const contextMenuRef = ref<InstanceType<typeof PersonalFmContextMenu> | null>(null);
+const openButtonContextMenu = (event: MouseEvent) => {
+  contextMenuRef.value?.openButtonMenu(personalFmCurrentDisc.value, event);
+};
+const openDiscContextMenu = (disc: PersonalFmDisc, event: MouseEvent) => {
+  if (!disc.track) return;
+  contextMenuRef.value?.openDiscMenu(disc.track, disc.current, event);
 };
 </script>
 
@@ -134,6 +144,7 @@ const openPersonalFm = () => {
                   tooltip="不喜欢"
                   :disabled="personalFmLoading || !personalFmCurrentDisc"
                   @click="handleDislikePersonalFm"
+                  @contextmenu.prevent.stop="openButtonContextMenu"
                 >
                   <Icon :icon="iconHeartOff" width="24" height="24" />
                 </Button>
@@ -183,6 +194,7 @@ const openPersonalFm = () => {
                   :aria-label="personalFmDiscLabel(disc)"
                   :title="personalFmDiscLabel(disc)"
                   @click="handlePersonalFmDiscClick(disc)"
+                  @contextmenu.prevent.stop="openDiscContextMenu(disc, $event)"
                 >
                   <div
                     class="radio-vinyl-core"
@@ -205,6 +217,7 @@ const openPersonalFm = () => {
           </TransitionGroup>
         </div>
       </div>
+      <PersonalFmContextMenu ref="contextMenuRef" @dislike-current="handleDislikePersonalFm" />
     </div>
   </section>
 </template>

@@ -109,6 +109,30 @@ static CURRENT_SHARED: Mutex<Option<Arc<SharedAudio>>> = Mutex::new(None);
 /// User volume survives audio-session replacement. New sessions must not
 /// fall back to SharedAudio's default volume while a track is being replaced.
 static USER_VOLUME_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// 全局唯一本机输出的补偿增益，独立于歌曲、双轨 deck 与音量淡入淡出。
+/// 在控制线程把 dB 换算为线性增益，渲染端每块只需一次原子读取。
+struct OutputGain(AtomicU32);
+
+impl OutputGain {
+    const fn unity() -> Self {
+        Self(AtomicU32::new(1.0f32.to_bits()))
+    }
+
+    fn set_db(&self, db: f64) -> bool {
+        if !(0.0..=6.0).contains(&db) {
+            return false;
+        }
+        let gain = 10.0f32.powf(db as f32 / 20.0);
+        self.0.store(gain.to_bits(), Ordering::Release);
+        true
+    }
+
+    fn apply(&self, volume: f32) -> f32 {
+        volume * f32::from_bits(self.0.load(Ordering::Acquire))
+    }
+}
+
+static OUTPUT_GAIN: OutputGain = OutputGain::unity();
 static NEXT_SEEK_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static LATEST_SEEK_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static NEXT_SOURCE_OPEN_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1650,6 +1674,7 @@ pub fn initialize(config: Option<PlayerConfigOptions>) -> napi::Result<()> {
     shutdown_runtime(false)?;
     platform_qos::opt_out_process_power_throttling();
     shared::lanes::reset_volumes();
+    OUTPUT_GAIN.set_db(0.0);
     reset_event_ids();
     start_event_dispatcher()?;
     let mut runtime = PlayerRuntime::new(PlayerConfig::from_options(config));
@@ -3418,6 +3443,12 @@ pub fn stop() -> napi::Result<()> {
         emit_runtime_event(runtime, PlayerEvent::state_change(runtime.state.clone()));
         Ok(())
     })
+}
+
+/// 调整本机输出补偿增益：不取消正在进行的淡入淡出、不改变远程音量，立即原子生效。
+#[napi]
+pub fn set_output_gain_db(db: f64) -> bool {
+    RUNTIME_READY.load(Ordering::Acquire) && OUTPUT_GAIN.set_db(db)
 }
 
 #[napi]

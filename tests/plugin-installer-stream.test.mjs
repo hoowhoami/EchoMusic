@@ -7,6 +7,11 @@ import { createRequire } from 'node:module';
 import { deflateRawSync } from 'node:zlib';
 import { build } from 'esbuild';
 const require = createRequire(import.meta.url);
+// CI 的 pnpm install 跳过 electron 安装脚本、无二进制；拦截 electron 避免测试加载时同步联网下载超时
+const testRequire = (id) =>
+  id === 'electron'
+    ? { app: { getVersion: () => '0.0.0-test', getPath: () => os.tmpdir() } }
+    : require(id);
 const bundle = await build({
   stdin: {
     contents: "export {extractZipWithStreamZip} from './src/main/plugins/installer';",
@@ -38,7 +43,7 @@ const bundle = await build({
 });
 const module = { exports: {} };
 new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(
-  require,
+  testRequire,
   module,
   module.exports,
 );

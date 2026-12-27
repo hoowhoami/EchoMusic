@@ -138,7 +138,9 @@ const apply = () => {
               @update:model-value="emit('change', { shade: $event })"
             />
           </div>
-          <p class="theme-image-editor-hint">裁剪后的区域将拉伸铺满页面。</p>
+          <p class="theme-image-editor-hint">
+            裁剪区域将保持图片比例等比缩放铺满页面，调整窗口大小不会拉伸变形。
+          </p>
         </aside>
       </div>
       <p v-if="error" class="theme-image-editor-error" role="alert">{{ error }}</p>

@@ -13,6 +13,7 @@
 /** 计算所需的播放历史条目结构（与 renderer 的 LocalHistoryEntry 结构兼容） */
 export interface HistoryStatsEntrySong {
   id?: number | string;
+  song_id?: number | string;
   fileId?: number | string;
   mixSongId?: number | string;
   name?: string;
@@ -171,9 +172,135 @@ const artistNames = (song: HistoryStatsEntrySong): string[] => {
   return names;
 };
 
-/** 歌曲唯一 ID：mixSongId 优先，其次 fileId/id，兜底 '0'（三处调用方共用） */
-export const resolveSongId = (song: HistoryStatsEntrySong) =>
-  String(song.mixSongId || song.fileId || song.id || '0');
+/**
+ * 规范化正的十进制整数文本（无前导零）；非法、负数或 0 返回 ''。
+ * 字符串纯文本处理（不经 Number 转换），保证超出 JS 安全整数范围的 uint64 版本号不丢精度；
+ * 数字仅接受有限正整数且 String 结果必须是纯十进制（拒绝 1e21 等科学计数法）。
+ */
+export const positiveDecimalText = (value: unknown): string => {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) return '';
+    const text = String(value);
+    if (!/^\d+$/.test(text)) return '';
+    return text.replace(/^0+/, '');
+  }
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!/^\d+$/.test(text)) return '';
+  return text.replace(/^0+/, '');
+};
+
+const asIdentityRecord = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+
+/** 本地文件路径（`local_path` 优先，其次 `localPath`）：仅接受非空字符串并返回去空白后的文本 */
+const localPathText = (song: unknown): string => {
+  const obj = asIdentityRecord(song);
+  for (const key of ['local_path', 'localPath'] as const) {
+    const value = obj[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+};
+
+/** 私有插件源标记（`pluginSource` 或持久化的 `metadata.plugin_source`）非空即视为私有源 */
+const pluginSourceText = (song: unknown): string => {
+  const obj = asIdentityRecord(song);
+  const metadata = asIdentityRecord(obj.metadata);
+  for (const value of [obj.pluginSource, metadata.plugin_source]) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+};
+
+/**
+ * 对齐 Next `SongIdentity.h` 的 `songVersionId`（返回无前导零十进制字符串，空串等价 quint64(0)）：
+ * 1. 显式版本字段 `song_id`（字符串保持 uint64 全精度）；
+ * 2. `metadata.cloud_source.song_id`；
+ * 3. EchoMusic 曲库版本字段 `mixSongId`（对应 Next PlaybackTrack.songId）；
+ * 4. 纯十进制数字 `id`。
+ *
+ * 刻意不读取 `song.songId`：EchoMusic 部分上游 mapper 会把 audio_id/songid 写进 `songId`，
+ * 直接当作 MixSongID 会污染分组并误发云端墓碑。插件需在入参曲目顶层显式提供 `song_id`
+ * （最高优先级，支持超 2^53 的十进制字符串）或 `mixSongId`；插件入队盖章不再把 `song.songId` 转写为 `song_id`。
+ */
+export const songVersionId = (song: unknown): string => {
+  const obj = asIdentityRecord(song);
+  const explicit = positiveDecimalText(obj.song_id);
+  if (explicit) return explicit;
+  const cloudSource = asIdentityRecord(asIdentityRecord(obj.metadata).cloud_source);
+  const cloudId = positiveDecimalText(cloudSource.song_id);
+  if (cloudId) return cloudId;
+  const mixId = positiveDecimalText(obj.mixSongId);
+  if (mixId) return mixId;
+  return positiveDecimalText(obj.id);
+};
+
+/**
+ * 对齐 Next `SongMetadataService::completionId`（内部 `catalogId`）：
+ * 本地文件与私有插件源（`pluginSource` 或 `metadata.plugin_source` 非空）不对应公开曲库条目，
+ * 返回空串——私有编号或数字巧合不得参与云端归组，也不得作为云端历史删除的 mxid 提交。
+ */
+export const catalogCompletionId = (song: unknown): string => {
+  if (pluginSourceText(song)) return '';
+  if (localPathText(song)) return '';
+  return songVersionId(song);
+};
+
+/**
+ * 歌曲唯一查找 ID（历史 store / 统计 / 移除选择共用）：
+ * 显式版本 song_id 优先，其次非零 mixSongId、非零 fileId、非空 id，兜底 '0'。
+ * 字符串 '0' 视为未设置（旧实现把真值字符串 '0' 直接拼进 key，导致所有 mixSongId='0' 曲目互相顶掉）。
+ */
+export const resolveSongId = (song: HistoryStatsEntrySong) => {
+  const explicit = positiveDecimalText(song.song_id);
+  if (explicit) return explicit;
+  if (song.mixSongId !== undefined && song.mixSongId !== null) {
+    const text = String(song.mixSongId).trim();
+    if (text && text !== '0') return String(song.mixSongId);
+  }
+  if (song.fileId !== undefined && song.fileId !== null) {
+    const text = String(song.fileId).trim();
+    if (text && text !== '0') return String(song.fileId);
+  }
+  if (song.id !== undefined && song.id !== null && String(song.id).trim() !== '') {
+    return String(song.id);
+  }
+  return '0';
+};
+
+/**
+ * 合并/内存去重分组键（对齐 Next HistoryRecentSource::groupKey）：
+ * 优先 `catalog:<公开曲库 MixSongID>`（显式版本号，排除私有插件源与本地文件），
+ * 不同版本绝不因 hash 相同而合并；无目录版本号时依次按 `audio:<hash>`、`file:<path>`、`identity:<id>` 兜底。
+ * `fallbackId` 仅在曲目没有任何可用身份字段时兜底，调用方不传时保持空串（不隐式回退 resolveSongId）。
+ */
+export const historyGroupKey = (
+  song: unknown,
+  fallbackId = '',
+  catalogOverride?: string,
+): string => {
+  const obj = asIdentityRecord(song);
+  const catalog =
+    catalogOverride !== undefined ? String(catalogOverride ?? '') : catalogCompletionId(obj);
+  if (catalog) return `catalog:${catalog}`;
+  const hashValue = obj.hash;
+  const hash =
+    typeof hashValue === 'string' || (typeof hashValue === 'number' && Number.isFinite(hashValue))
+      ? String(hashValue).trim().toLowerCase()
+      : '';
+  if (hash) return `audio:${hash}`;
+  const path = localPathText(obj);
+  if (path) return `file:${path}`;
+  const idValue = obj.id;
+  const idText =
+    typeof idValue === 'string' || (typeof idValue === 'number' && Number.isFinite(idValue))
+      ? String(idValue).trim()
+      : '';
+  return `identity:${idText || fallbackId}`;
+};
 
 const startOfDay = (timestamp: number) => {
   const date = new Date(timestamp);

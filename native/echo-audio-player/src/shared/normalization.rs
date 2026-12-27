@@ -1,7 +1,57 @@
 use super::SharedAudio;
 use std::sync::atomic::Ordering;
 
+/// 单个输出块内的响度归一化渐变包络，供同曲分轨对齐原声已渲染的增益曲线。
+#[derive(Clone, Copy)]
+pub(super) struct NormalizationRamp {
+    start: f32,
+    target: f32,
+    frames: usize,
+}
+
+impl NormalizationRamp {
+    pub(super) fn new(previous: f32, target: f32, frames: usize) -> Self {
+        let start = if previous.is_finite() {
+            previous
+        } else {
+            target
+        };
+        Self {
+            start,
+            target,
+            frames,
+        }
+    }
+
+    fn gain(self, index: usize) -> f32 {
+        if index >= self.frames {
+            return self.target;
+        }
+        self.start + (self.target - self.start) * ((index + 1) as f32 / self.frames as f32)
+    }
+}
+
 impl SharedAudio {
+    pub(super) fn applied_normalization(&self) -> f32 {
+        f32::from_bits(self.applied_normalization_gain_bits.load(Ordering::Acquire))
+    }
+
+    pub(super) fn normalize_stem(
+        &self,
+        output: &mut [f32],
+        ramp: NormalizationRamp,
+        offset: usize,
+    ) {
+        for (index, frame) in output.chunks_mut(self.mix_format.channels).enumerate() {
+            let gain = ramp.gain(offset + index);
+            for sample in frame {
+                *sample *= gain;
+            }
+        }
+        self.applied_normalization_gain_bits
+            .store(ramp.target.to_bits(), Ordering::Release);
+    }
+
     /// Apply gain to the PCM frame where a marker lands, before device resampling.
     /// A reference-gain change must not amplify the outgoing frames in the same callback.
     pub(super) fn normalize_output(
@@ -11,12 +61,6 @@ impl SharedAudio {
         end: Option<(usize, f32)>,
     ) {
         let target = self.normalization_gain();
-        let previous = f32::from_bits(self.applied_normalization_gain_bits.load(Ordering::Acquire));
-        let start = if previous.is_finite() {
-            previous
-        } else {
-            target
-        };
         let mut events = [boundary, end];
         if events[0].is_none() || matches!((events[0], events[1]), (Some(a), Some(b)) if a.0 > b.0)
         {
@@ -27,6 +71,7 @@ impl SharedAudio {
             .map_or(output.len(), |event| event.0)
             .min(output.len())
             / channels;
+        let ramp = NormalizationRamp::new(self.applied_normalization(), target, ramp_frames);
         let mut event_index = 0;
         let mut gain = target;
         for (index, frame) in output.chunks_mut(channels).enumerate() {
@@ -37,9 +82,8 @@ impl SharedAudio {
                 gain = crate::control::transition::normalization_gain_linear(db);
                 event_index += 1;
             }
-            let applied = if event_index == 0 && ramp_frames > 0 {
-                start
-                    + (target - start) * ((index + 1).min(ramp_frames) as f32 / ramp_frames as f32)
+            let applied = if event_index == 0 {
+                ramp.gain(index)
             } else {
                 gain
             };

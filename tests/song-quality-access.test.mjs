@@ -9,6 +9,7 @@ import * as vue from 'vue';
 import { createPinia, defineStore } from 'pinia';
 import { parse, compileScript } from 'vue/compiler-sfc';
 import { renderToString } from '@vue/server-renderer';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const evaluate = (source, dependencies = {}) => {
   const module = { exports: {} };
@@ -194,6 +195,7 @@ const setupPlayback = (t, options = {}) => {
       transformPluginAudioSource: async (_context, source) => source,
     },
     '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
+    '../../../shared/xiaomiCast': xiaomiShared,
     './utils': utils,
   });
   const state = { currentTrackId: 'song', audioEffect: 'none' };
@@ -644,6 +646,7 @@ const controlsFixture = (t, api, user) => {
     },
     '@/utils/songQualityAccess': access,
     '@/utils/song': songUtils,
+    '../../shared/xiaomiCast': xiaomiShared,
     '@/utils/share': {},
     '@/utils/format': { formatCompactBytes: () => '' },
     '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
@@ -767,6 +770,7 @@ const popoverComponent = (controls, inlineTemplate) => {
     '@/components/ui/tooltip': { vTooltip: {} },
     '@/icons': {},
     '@/composables/usePlayerControls': { usePlayerControls: () => controls },
+    '../../../shared/xiaomiCast': xiaomiShared,
   };
   for (const path of ['Popover', 'Tag', 'Badge', 'AudioWaveIcon', 'Button'])
     dependencies[`@/components/ui/${path}.vue`] = box;

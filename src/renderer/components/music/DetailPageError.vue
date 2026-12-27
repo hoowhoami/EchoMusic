@@ -3,7 +3,21 @@ import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
 import { iconMusic, iconRefreshCw } from '@/icons';
 
-defineProps<{ resourceName: string; compact?: boolean }>();
+const props = withDefaults(
+  defineProps<{
+    resourceName: string;
+    compact?: boolean;
+    /** 自定义主文案；留空时使用通用的加载失败标题 */
+    title?: string;
+    /** 自定义说明文案；传空字符串可隐藏说明 */
+    description?: string;
+  }>(),
+  {
+    compact: false,
+    title: '',
+    description: '内容还没能加载出来，请稍后重试。',
+  },
+);
 defineEmits<{ retry: [] }>();
 </script>
 
@@ -17,8 +31,8 @@ defineEmits<{ retry: [] }>();
     <div class="detail-page-error-icon" aria-hidden="true">
       <Icon :icon="iconMusic" width="24" height="24" />
     </div>
-    <h2>暂时无法加载{{ resourceName }}</h2>
-    <p>内容还没能加载出来，请稍后重试。</p>
+    <h2>{{ props.title || `暂时无法加载${props.resourceName}` }}</h2>
+    <p v-if="props.description">{{ props.description }}</p>
     <Button
       variant="secondary"
       size="default"

@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
 import { parse, compileScript, compileTemplate } from 'vue/compiler-sfc';
 import * as vue from 'vue';
+import postcss from 'postcss';
 
 // lyricWidth.test.mjs 只覆盖了纯函数的决策规则；这里补上被它漏掉的「管道」：
 // 组件的换行钩子是否真的把 rolling 复位、以及复位后窗口是否真的收窄。
@@ -23,6 +24,62 @@ const widthCode = transformSync(readFileSync('src/renderer/taskbarPlayer/lyricWi
 const widthMod = { exports: {} };
 new Function('module', 'exports', widthCode)(widthMod, widthMod.exports);
 const { resolveContentWidth, MIN_CONTENT_WIDTH } = widthMod.exports;
+
+// 使用真实的共享设置模块，保证视图的生效字号/单行判定与持久化/滑杆口径一致。
+const taskbarCode = transformSync(readFileSync('src/shared/taskbar.ts', 'utf8'), {
+  loader: 'ts',
+  format: 'cjs',
+}).code;
+const taskbarMod = { exports: {} };
+new Function('module', 'exports', taskbarCode)(taskbarMod, taskbarMod.exports);
+const sharedTaskbar = taskbarMod.exports;
+
+// 编译并执行模板，直接检查渲染出的 VNode 结构、事件绑定与内联样式，而不是匹配源码文本。
+const templateResult = compileTemplate({
+  source: descriptor.template.content,
+  filename,
+  id: 'taskbar-roll-test',
+  compilerOptions: { bindingMetadata: compiled.bindings },
+});
+assert.deepEqual(templateResult.errors, []);
+const renderModule = { exports: {} };
+runInNewContext(transformSync(templateResult.code, { loader: 'ts', format: 'cjs' }).code, {
+  module: renderModule,
+  exports: renderModule.exports,
+  console,
+  require: (name) => {
+    if (name === 'vue') return vue;
+    throw new Error(`Unexpected template dependency: ${name}`);
+  },
+});
+const renderTemplate = renderModule.exports.render;
+const renderView = (state) => {
+  const setup = vue.proxyRefs(state);
+  return renderTemplate(setup, [], setup, setup, {}, {});
+};
+const vnodeClass = (node) => (typeof node.props?.class === 'string' ? node.props.class : '');
+const hasVNodeClass = (node, className) => vnodeClass(node).split(/\s+/).includes(className);
+/** 深度遍历 VNode（包括组件插槽返回的节点），便于按结构断言。 */
+function walkVNodes(node, visit) {
+  if (Array.isArray(node)) {
+    node.forEach((child) => walkVNodes(child, visit));
+    return;
+  }
+  if (!node || typeof node !== 'object') return;
+  visit(node);
+  if (Array.isArray(node.children)) walkVNodes(node.children, visit);
+  else if (node.children && typeof node.children === 'object') {
+    if (typeof node.children.default === 'function') walkVNodes(node.children.default(), visit);
+  }
+}
+const findVNodes = (tree, predicate) => {
+  const found = [];
+  walkVNodes(tree, (node) => {
+    if (predicate(node)) found.push(node);
+  });
+  return found;
+};
+const findRootSection = (tree) => findVNodes(tree, (node) => node.type === 'section')[0];
 
 /** 编译并执行组件的 setup，返回可观察的宽度状态与已下发的窗口宽度。 */
 function harness() {
@@ -43,6 +100,7 @@ function harness() {
             lyric: vue.ref(null),
             line: vue.ref(null),
             nextLine: vue.ref(null),
+            lineEndLine: vue.ref(null),
             timeMs: vue.ref(0),
             error: vue.ref(''),
           }),
@@ -72,17 +130,7 @@ function harness() {
             pointerUp() {},
           }),
         };
-      if (name === '../../shared/taskbar')
-        return {
-          DEFAULT_TASKBAR_LYRIC_SETTINGS: {
-            playingDisplay: 'both',
-            pausedDisplay: 'both',
-            showTranslation: false,
-            wordByWord: false,
-            fontSize: 14,
-          },
-          normalizeTaskbarLyricSettings: (value) => value,
-        };
+      if (name === '../../shared/taskbar') return sharedTaskbar;
       if (name === '../../shared/themePalette')
         return {
           neutralThemePalette: () => ({ text: '#000', secondary: '#555', main: '#fff' }),
@@ -200,21 +248,32 @@ test('finishRoll 一定复位 rolling，否则窗口会只增不减', async () =
 });
 
 test('换行动画钩子已接线：进入、离开和取消均维护宽度保护', () => {
-  const template = descriptor.template.content;
-  assert.ok(template.includes('<TransitionGroup'), '使用按行身份复用的过渡组');
-  assert.ok(template.includes(':key="row.key"'), '不能再以主副行文本整体替换容器');
-  for (const hook of ['before-enter', 'before-leave'])
-    assert.ok(template.includes(`@${hook}="beginRoll"`), `${hook} 必须冻结宽度`);
-  for (const hook of ['after-enter', 'after-leave', 'enter-cancelled', 'leave-cancelled'])
-    assert.ok(template.includes(`@${hook}="finishRoll"`), `${hook} 必须释放该节点的记录`);
-  const rendered = compileTemplate({
-    source: template,
-    filename,
-    id: 'taskbar-roll-test',
-    compilerOptions: { bindingMetadata: compiled.bindings },
+  const h = harness();
+  const lines = sampleLines();
+  setLyrics(h, lines);
+  const tree = renderView(h.state);
+  const groups = findVNodes(tree, (node) => node.type === vue.TransitionGroup);
+  assert.equal(groups.length, 1, '使用按行身份复用的过渡组');
+  const group = groups[0];
+  assert.equal(group.props?.tag, 'div');
+  assert.equal(group.props?.name, 'taskbar-lines');
+  assert.equal(group.props?.onBeforeEnter, h.state.beginRoll, 'before-enter 必须冻结宽度');
+  assert.equal(group.props?.onBeforeLeave, h.state.beginRoll, 'before-leave 必须冻结宽度');
+  for (const hook of ['onAfterEnter', 'onAfterLeave', 'onEnterCancelled', 'onLeaveCancelled']) {
+    assert.equal(group.props?.[hook], h.state.finishRoll, `${hook} 必须释放该节点的记录`);
+  }
+  const rows = findVNodes(
+    group,
+    (node) => typeof node.type === 'string' && hasVNodeClass(node, 'lyric-row'),
+  );
+  assert.equal(rows.length, h.state.lyricRows.value.length, '渲染行数应与 lyricRows 一致');
+  rows.forEach((node, index) => {
+    assert.equal(
+      node.props?.key,
+      h.state.lyricRows.value[index].key,
+      '每行以 row.key 作为节点身份复用',
+    );
   });
-  assert.deepEqual(rendered.errors, []);
-  assert.ok(rendered.code.includes('onBeforeEnter') && rendered.code.includes('onAfterLeave'));
 });
 
 function setLyrics(h, lines, index = 0) {
@@ -303,6 +362,52 @@ test('重复句按时间与索引区分，跨歌曲不复用同文歌词', () =>
   assert.notEqual(h.state.lyricRows.value[0].key, key);
 });
 
+test('单行模式只显示当前主行，禁止翻译、音译、下一句预览与歌手副行且不破坏翻译偏好', () => {
+  const h = harness();
+  const lines = sampleLines().map((item, index) => ({
+    ...item,
+    translated: `译文${index + 1}`,
+    romanized: `音译${index + 1}`,
+  }));
+  setLyrics(h, lines, 0);
+  h.state.settings.value.showTranslation = true;
+  h.state.lyric.value.wantRomanization = true;
+
+  // 未开单行：有翻译时显示翻译副行。
+  assert.equal(h.state.lyricRows.value.length, 1);
+  assert.equal(h.state.lyricRows.value[0].translation, '译文1');
+
+  h.state.settings.value.singleLine = true;
+  assert.equal(h.state.lyricRows.value.length, 1, '单行模式只保留一个节点');
+  assert.equal(h.state.lyricRows.value[0].text, '第一句');
+  assert.equal(h.state.lyricRows.value[0].translation, '');
+  assert.equal(h.state.lyricRows.value[0].preview, false);
+  assert.equal(h.state.secondary.value, '', '副行文本为空，宽度缓存随之清零');
+
+  // 没有翻译时音译同样被禁止。
+  h.state.line.value = { ...lines[0], translated: undefined };
+  assert.equal(h.state.secondary.value, '', '单行模式下不显示音译');
+  assert.equal(h.state.lyricRows.value.length, 1);
+
+  // 关闭翻译与音译后，下一句预览和歌手信息也不能在单行模式出现。
+  h.state.settings.value.showTranslation = false;
+  h.state.lyric.value.wantRomanization = false;
+  h.state.line.value = lines[0];
+  assert.equal(h.state.lyricRows.value.length, 1, '下一句预览在单行模式下隐藏');
+  h.state.line.value = lines[2];
+  h.state.nextLine.value = null;
+  assert.equal(h.state.lyricRows.value.length, 1, '末句歌手信息在单行模式下隐藏');
+  h.state.line.value = null;
+  assert.equal(h.state.lyricRows.value.length, 1, '无当前行时兜底主行仍只有一行');
+
+  // 关闭单行后恢复原翻译偏好并重新显示副行。
+  h.state.line.value = lines[0];
+  h.state.settings.value.showTranslation = true;
+  h.state.settings.value.singleLine = false;
+  assert.equal(h.state.lyricRows.value.length, 1);
+  assert.equal(h.state.lyricRows.value[0].translation, '译文1', '关闭单行后恢复原翻译开关');
+});
+
 test('歌手信息不附着在当前句，低任务栏只渲染当前歌词', () => {
   const h = harness();
   const lines = sampleLines();
@@ -356,14 +461,123 @@ test('最后一句复用上移、没有新节点进入时，离开收尾也能�
   assert.equal(h.state.width.value, 220);
 });
 
+test('单行生效判定同时驱动类名、副行渲染与根节点字号变量，并与两行上限一致', () => {
+  const h = harness();
+  setLyrics(h, sampleLines(), 0);
+  h.state.settings.value = {
+    ...h.state.settings.value,
+    showTranslation: false,
+    wordByWord: false,
+    singleLine: true,
+    playingDisplay: 'both',
+    fontSize: 36,
+  };
+
+  let tree = renderView(h.state);
+  let section = findRootSection(tree);
+  let copy = findVNodes(tree, (node) => hasVNodeClass(node, 'copy'))[0];
+  assert.equal(section.props?.style?.['--font-size'], '36px', '单行生效时按单行字号渲染');
+  assert.ok(hasVNodeClass(copy, 'single-line'), '单行生效时歌词容器绑定 single-line 类名');
+  assert.equal(h.state.lyricRows.value.length, 1, '单行生效时只保留当前句一行');
+  assert.equal(
+    findVNodes(tree, (node) => typeof node.type === 'object' && vnodeClass(node) === 'secondary')
+      .length,
+    0,
+    '单行生效时副行节点不渲染',
+  );
+
+  // 两行模式即使偏好里存了 36，滑杆/渲染也按两行上限 22 生效。
+  h.state.settings.value = {
+    ...h.state.settings.value,
+    singleLine: false,
+    playingDisplay: 'both',
+    fontSize: 36,
+  };
+  tree = renderView(h.state);
+  section = findRootSection(tree);
+  copy = findVNodes(tree, (node) => hasVNodeClass(node, 'copy'))[0];
+  assert.equal(section.props?.style?.['--font-size'], '22px', '两行模式高字号按两行上限渲染');
+  assert.equal(h.state.settings.value.fontSize, 36, '组件只读取生效字号，不就地改写外部偏好对象');
+  assert.equal(copy && hasVNodeClass(copy, 'single-line'), false, '两行模式不绑定单行类名');
+  assert.equal(h.state.lyricRows.value.length, 2, '两行模式恢复当前句与下一句预览');
+  assert.ok(
+    findVNodes(tree, (node) => typeof node.type === 'object' && vnodeClass(node) === 'secondary')
+      .length > 0,
+    '两行模式仍渲染副行节点',
+  );
+
+  // 封面态会隐藏单行开关，因此即使持久化 singleLine=true，也按两行上限与两行渲染。
+  h.state.settings.value = {
+    ...h.state.settings.value,
+    singleLine: true,
+    playingDisplay: 'cover',
+    fontSize: 36,
+  };
+  tree = renderView(h.state);
+  section = findRootSection(tree);
+  copy = findVNodes(tree, (node) => hasVNodeClass(node, 'copy'))[0];
+  assert.equal(section.props?.style?.['--font-size'], '22px', '封面态按两行上限渲染');
+  assert.equal(copy && hasVNodeClass(copy, 'single-line'), false, '封面态不绑定单行类名');
+});
+test('单行模式主行字号按整条任务栏高度计算，且不破坏两行高度公式', () => {
+  const styleRoot = postcss.parse(descriptor.styles.map((style) => style.content).join('\n'));
+  const compactCssValue = (value) => value.replace(/\s+/g, '');
+  const topLevelRulesForSelector = (selector) =>
+    styleRoot.nodes.filter((node) => node.type === 'rule' && node.selectors.includes(selector));
+  const declarationValue = (rule, prop) =>
+    rule.nodes.find((node) => node.type === 'decl' && node.prop === prop)?.value;
+
+  const basePrimary = topLevelRulesForSelector('.primary');
+  assert.equal(basePrimary.length, 1, '.primary 的基础字号规则保持唯一，避免覆盖关系漂移');
+  assert.equal(
+    compactCssValue(declarationValue(basePrimary[0], 'font-size')),
+    compactCssValue('min(var(--font-size), max(11px, calc((100vh - 10px) / 2.3)))'),
+    '两行模式主行仍按两行高度公式计算',
+  );
+
+  const singleLinePrimary = topLevelRulesForSelector('.copy.single-line .primary');
+  assert.equal(singleLinePrimary.length, 1, '单行模式存在专门的 .copy.single-line .primary 规则');
+  assert.equal(
+    compactCssValue(declarationValue(singleLinePrimary[0], 'font-size')),
+    compactCssValue('min(var(--font-size), max(11px, calc(100vh - 16px)))'),
+    '单行模式按整条任务栏高度计算主行字号',
+  );
+});
 test('移位动画与进出动画同速，且减少动态效果时关闭移位', () => {
-  const css = descriptor.styles.map((style) => style.content).join('\n');
-  assert.match(
-    css,
-    /\.taskbar-lines-move,\s*\.taskbar-lines-enter-active,\s*\.taskbar-lines-leave-active\s*\{[^}]*transform 0\.5s/,
+  const styleRoot = postcss.parse(descriptor.styles.map((style) => style.content).join('\n'));
+  const compactCssValue = (value) => value.replace(/\s+/g, '');
+  const transitionRule = styleRoot.nodes.filter(
+    (rule) =>
+      rule.type === 'rule' &&
+      rule.selectors.includes('.taskbar-lines-move') &&
+      rule.selectors.includes('.taskbar-lines-enter-active') &&
+      rule.selectors.includes('.taskbar-lines-leave-active'),
   );
-  assert.match(
-    css,
-    /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.taskbar-lines-move,[^}]*transition: none/s,
+  assert.equal(transitionRule.length, 1, '移位与进出动画共用同一顶层过渡规则');
+  const transitionValue = compactCssValue(
+    transitionRule[0].nodes.find((node) => node.type === 'decl' && node.prop === 'transition')
+      ?.value ?? '',
   );
+  assert.ok(transitionValue.includes('transform0.5s'), '移位使用 0.5s 过渡');
+  assert.ok(transitionValue.includes('opacity0.5s'), '进出淡入淡出与移位同速');
+
+  let reducedMotionRule = null;
+  styleRoot.walkAtRules('media', (atRule) => {
+    if (compactCssValue(atRule.params) !== '(prefers-reduced-motion:reduce)') return;
+    atRule.walkRules((rule) => {
+      if (
+        !reducedMotionRule &&
+        rule.selectors.includes('.taskbar-lines-move') &&
+        rule.selectors.includes('.taskbar-lines-enter-active') &&
+        rule.selectors.includes('.taskbar-lines-leave-active')
+      ) {
+        reducedMotionRule = rule;
+      }
+    });
+  });
+  assert.ok(reducedMotionRule, '减少动态效果媒体查询覆盖移位与进出动画');
+  const reducedTransition = reducedMotionRule.nodes.find(
+    (node) => node.type === 'decl' && node.prop === 'transition',
+  );
+  assert.equal(compactCssValue(reducedTransition?.value ?? ''), 'none', '减少动态效果时关闭过渡');
 });

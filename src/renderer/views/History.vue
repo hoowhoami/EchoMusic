@@ -25,7 +25,7 @@ import { useHistoryStore } from '@/stores/historyStore';
 import { useHistoryOnlineStore } from '@/stores/historyOnlineStore';
 import { useHistoryRecentStore } from '@/stores/historyRecentStore';
 import { useUserStore } from '@/stores/user';
-import { mergeRecentHistory, resolveCloudSongId } from '@/utils/cloudHistory';
+import { historyGroupKey, mergeRecentHistory, resolveCloudSongId } from '@/utils/cloudHistory';
 import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { registerSongContextMenuExtension } from '@/components/music/songContextMenuExtensions';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
@@ -130,7 +130,7 @@ watch(
 const searchQuery = ref('');
 const showBatchDrawer = ref(false);
 const showSingleRemoveDialog = ref(false);
-const pendingRemoveId = ref('');
+const pendingRemoveGroup = ref('');
 const singleRemoveSubmitted = ref(false);
 const batchRemoveSubmitted = ref(false);
 
@@ -430,9 +430,9 @@ const retryStats = () => {
   void historyStore.hydrate();
 };
 
-/** 播放统计区中的歌曲（hero「再听一次」与 Top 歌曲 tile 共用） */
-const playStatSong = async (id: string) => {
-  const entry = historyStore.entries.find((item) => resolveSongId(item.song) === id);
+/** 播放统计区中的歌曲（hero「再听一次」与 Top 歌曲 tile 共用）：按 historyKey 精确定位，避免同号不同组串歌 */
+const playStatSong = async (key: string) => {
+  const entry = historyStore.entries.find((item) => item.historyKey === key);
   if (!entry) return;
   await replaceQueueAndPlay(playlistStore, playerStore, [entry.song], 0, entry.song, {
     queueId: 'queue:history',
@@ -584,13 +584,26 @@ const openBatchDrawer = () => {
   showBatchDrawer.value = true;
 };
 
+/** 删除只认合并分组 group：优先直接命中当前合并列表条目，其次按分组键函数计算。 */
+const resolveSongGroupKey = (song: Song): string => {
+  const historyKey = (song as { historyKey?: unknown }).historyKey;
+  const direct = mergedEntries.value.find(
+    (entry) =>
+      entry.song === song ||
+      (typeof historyKey === 'string' &&
+        historyKey !== '' &&
+        (entry.song as { historyKey?: string }).historyKey === historyKey),
+  );
+  return direct?.group ?? historyGroupKey(song, resolveSongId(song));
+};
+
 const handleBatchRemove = async (selected: Song[]) => {
-  const ids = selected.map((song) => resolveSongId(song)).filter((id) => Boolean(id));
-  if (!ids.length) return;
+  const groups = [...new Set(selected.map((song) => resolveSongGroupKey(song)).filter(Boolean))];
+  if (!groups.length) return;
   const retryExisting = batchRemoveSubmitted.value && recentStore.retryAvailable;
   batchRemoveSubmitted.value = true;
   if (retryExisting) await recentStore.retryDeletion();
-  else await recentStore.removeMany(ids);
+  else await recentStore.removeMany(groups);
   if (recentStore.errorMessage) throw new Error(recentStore.errorMessage);
 };
 
@@ -599,19 +612,16 @@ const batchRemoveDescription = computed(() =>
 );
 
 const openSingleRemove = (song: Song) => {
-  const id = resolveSongId(song);
-  if (!id) return;
-  pendingRemoveId.value = id;
+  const group = resolveSongGroupKey(song);
+  if (!group) return;
+  pendingRemoveGroup.value = group;
   singleRemoveSubmitted.value = false;
   showSingleRemoveDialog.value = true;
 };
 const singleRemovalSong = computed<Song | null>(() => {
-  const id = pendingRemoveId.value;
-  if (!id) return null;
-  const local = historyStore.entries.find((entry) => resolveSongId(entry.song) === id);
-  if (local) return local.song;
-  const cloud = onlineStore.cloud.records.find((record) => record.id === id);
-  return cloud?.song ?? null;
+  const group = pendingRemoveGroup.value;
+  if (!group) return null;
+  return mergedEntries.value.find((entry) => entry.group === group)?.song ?? null;
 });
 const singleRemovalSyncsCloud = computed(
   () => onlineStore.isAuthenticated() && resolveCloudSongId(singleRemovalSong.value) > 0,
@@ -625,11 +635,11 @@ const singleRemoveDescription = computed(() => {
     : '从本机播放历史移除这首歌曲？此操作无法撤销。';
 });
 const confirmSingleRemove = async () => {
-  if (!pendingRemoveId.value || recentStore.deleting) return;
+  if (!pendingRemoveGroup.value || recentStore.deleting) return;
   const retryExisting = singleRemoveSubmitted.value && recentStore.retryAvailable;
   singleRemoveSubmitted.value = true;
   if (retryExisting) await recentStore.retryDeletion();
-  else await recentStore.removeMany([pendingRemoveId.value]);
+  else await recentStore.removeMany([pendingRemoveGroup.value]);
 };
 
 watch(

@@ -132,6 +132,7 @@ const {
 } = useDeferredSeek({
   getCurrentTime: () => playerStore.currentTime,
   seek: (time) => playerStore.seek(time),
+  disabled: () => Boolean(playerStore.seekDisabledReason),
 });
 
 // hover 预览：指针位置实时换算时间与歌词（拖动时跟随待提交的 seek 目标）
@@ -564,6 +565,8 @@ useResizeObserver(
         v-else
         ref="progressSliderRef"
         :model-value="progressSliderValue"
+        :disabled="Boolean(playerStore.seekDisabledReason)"
+        :title="playerStore.seekDisabledReason || undefined"
         :max="playerStore.duration || 100"
         :step="0.1"
         :aria-busy="isProgressBusy"
@@ -607,7 +610,9 @@ useResizeObserver(
       </SliderRoot>
       <!-- hover 预览：时间 + 命中的歌词行 -->
       <ProgressPreviewTooltip
-        :visible="isProgressPreviewVisible && !playerStore.isLiveStream"
+        :visible="
+          isProgressPreviewVisible && !playerStore.isLiveStream && !playerStore.seekDisabledReason
+        "
         :anchor="progressPreviewAnchor"
         :percent="progressPreviewPercent"
         :pointer-x="progressPreviewAnchorX"

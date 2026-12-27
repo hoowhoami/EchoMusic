@@ -31,6 +31,20 @@ ctx.events.on('favoritechange', (snapshot) => {
 
 旧版本已持久化的插件队列曲目没有 `pluginSource`，重新入队后才会接入插件收藏。
 
+**曲库版本号与最近播放归并**
+
+曲库歌曲的队列 `id` 可用稳定的自定义字符串。宿主入参顶层的 `songId` 可能来自上游 mapper 的 audio_id，不保证是 MixSongID，入队盖章不会把它转写为 `song_id`。已知酷狗歌曲版本号时，请在曲目顶层显式传入十进制 `mixSongId` 或 `song_id`（均按 MixSongID 口径；`song_id` 优先级最高，支持超出 2^53 的十进制字符串）。最近播放据此合并本机与云端记录，移除时按同一版本号处理云端记录；不要把宿主 `songId` 或插件私有编号放入 `song_id`/`mixSongId`。宿主内部快照以 `song_id`（十进制字符串）保存这一版本号并跨队列/历史往返保留；声明了 `sourceId` 的私有插件源（宿主盖章 `pluginSource`，持久化形态为 `metadata.plugin_source`）与本地文件（`local_path`/`localPath` 非空）不对应云端曲库条目，不会按目录版本号合并到云端记录，也不会对其发送云端历史删除墓碑。`pluginSource`、`metadata.plugin_source`、`metadata.cloud_source.song_id` 通常由宿主在入队/入库时自动维护，插件一般无需手工构造。
+
+**宿主导航与歌曲评论页**
+
+`ctx.ui.navigation` 提供与 EchoMusicNext 对齐的白名单宿主导航（与已暴露的 `ctx.router` 并存，无需额外 capability）：
+
+- `ctx.ui.navigation.available()` 返回当前可用的宿主路由 name 列表，包含 `song-comments` 与 `song-detail` 等内置页（不含登录页、插件自定义页等未开放路由）。
+- `ctx.ui.navigation.navigate(target)` 返回 Promise，成功解析为 `{ name, resourceId, query, canGoBack, canGoForward }`。`target` 仅接受 `name`（白名单内字符串）、`resourceId`（可选字符串，最长 512，含 `:id` 参数的路由必填）、`query`（可选键值均为字符串的对象，最多 32 项，键长 ≤128、值长 ≤4096）和 `replace`（可选布尔）；`name: 'search'` 要求 `query.q` 非空。非法参数抛出带 `code: 'InvalidArgument'` 的错误；路由不可用、缺少 `resourceId` 时抛出 `code: 'Unavailable'`。
+- 落地与成功判定：重复导航到当前目标页（vue-router duplicated）按幂等成功返回快照；`name: 'settings'` 由宿主打开设置对话框而不切换背景路由，守卫中止路由切换属正常路径，特判为成功并返回 `name: 'settings'`；`name: 'home'` 跳转到用户配置的首页入口，只要导航无失败即视为成功，快照 `name` 为实际落地的路由名（如 `ranking`、`home` 或 `sidebar-home`）。其余白名单页面仅在无失败且真正落到目标路由名时成功；被守卫 `return false` 中止或重定向到其它路由时抛出 `code: 'Unavailable'`，不返回伪成功快照。
+- 打开歌曲评论页前先检查 `ctx.ui.navigation.available().includes('song-comments')`（或 `ctx.router.hasRoute('song-comments')`）。使用 `ctx.ui.navigation.navigate({ name: 'song-comments', resourceId: songId, query: { type: 'music', mixSongId: songId, hash } })`，其中 `songId` 为十进制 MixSongID 字符串，未知的 `hash` 可省略。歌曲资料页使用 `song-detail`（同样传 `resourceId: songId`；`song-detail` 与 `song-comments` 的 `query.type` 仅接受 `music`/`playlist`/`album`，省略、为空或非法值均回退按单曲 `music` 处理）。页面落在评论标签页，使用与主界面相同的评论筛选（`commentTab`：`all`/`classify`/`hotword` 及热度/时间顺序）和歌曲操作，可通过 `query.tab` 或 `query.mainTab` 显式切换其他标签页。
+- 也可以直接用 vue-router 跳转同一个路由：`ctx.router.push({ name: 'song-comments', params: { id: songId }, query: { type: 'music', mixSongId: songId, hash } })`（path 为 `/main/comments/:id`）。
+
 **AB 循环**
 
 播放器支持 AB 循环：`ctx.player.abLoop`（computed，读取 `.value`）提供当前歌曲的 `available/enabled/startMs/endMs`，时间使用原曲整数毫秒，未设置为 `-1`。通过 `ctx.player.setAbLoop({ startMs, endMs, enabled })` 一次提交区间和开关；开启时要求 `0 <= startMs < endMs <= durationMs`，传原区间并关闭以保留打点，两点传 `-1` 并关闭以清空，当前歌曲不可用或区间无效时会抛错。`ctx.events.on('abloopchange', payload)`（或 `onAbLoopChange`）在状态变化时派发最新 `payload.abLoop`。当前歌曲切换会清空打点；开启时从 A 点开始，暂停状态保持不变；循环期间暂停跨曲过渡，关闭后沿用用户的歌曲过渡设置。插件歌词页上下文通过 `state.abLoop` 与 `playback.setAbLoop(range)` 提供同样能力，壁纸只读；nowPlaying 快照的 `playback.abLoop` 同步镜像只读状态，对象命令 `{ type: 'abLoop', startMs, endMs, enabled }` 可经 nowPlaying 命令通道提交。
@@ -77,6 +91,7 @@ const stop = ctx.input.touchpad.subscribe(
   { onError: (reason) => useWheelFallback(reason) },
 );
 ```
+
 - IPC 通道 `system:get-boot-info` 有意对所有渲染层（含插件窗口）开放，无发送方限制；返回系统运行秒数、开机时刻以及开机自启识别字段（`autoStartArgSupported`、`autoStarted`），不含机器名、用户名、路径等本机信息。字段语义见 [系统启动信息契约](system-boot-info.md)。
 
 ## 壁纸帧率契约

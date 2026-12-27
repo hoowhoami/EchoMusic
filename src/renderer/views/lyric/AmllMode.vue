@@ -28,6 +28,7 @@ import { afterPaint } from '@/utils/afterPaint';
 import LyricScroller from './LyricScroller.vue';
 import './coverInteraction.css';
 import { useCoverInteraction } from './composables/useCoverInteraction';
+import CoverFrostedGlass from './CoverFrostedGlass.vue';
 
 const props = defineProps<{
   /** 动态壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
@@ -445,6 +446,7 @@ const playerAreaStyle = computed(() => ({
             :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
             class="amll-cover-img"
           />
+          <CoverFrostedGlass />
         </div>
       </div>
       <div class="amll-song-info">

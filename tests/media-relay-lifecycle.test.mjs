@@ -333,3 +333,115 @@ test('pickLanIpv4 picks the physical adapter by interface name', () => {
     os.networkInterfaces = original;
   }
 });
+
+test('MediaServer falls back to a current LAN address when bindHost is no longer on this machine', async (t) => {
+  // 192.0.2.0/24 为 TEST-NET-1 文档段，绝不会是本机网卡地址，真实触发 EADDRNOTAVAIL。
+  const relay = new MediaServer({ bindHost: '192.0.2.55', log: () => {} });
+  t.after(() => relay.stop());
+  const port = await relay.start(0);
+  assert.ok(port > 0);
+  assert.notEqual(relay.host, '192.0.2.55');
+  assert.ok(relay.urlBase.startsWith(`http://${relay.host}:${port}`));
+  // 换绑失败后再次 start 仍稳定复用，不残留坏掉的 server 句柄。
+  assert.equal(await relay.start(0), port);
+});
+
+test('MediaServer rebinds when resolveBindHost changes after a network switch', async (t) => {
+  let currentHost = '127.0.0.2';
+  const relay = new MediaServer({ resolveBindHost: () => currentHost, log: () => {} });
+  t.after(() => relay.stop());
+  await relay.start(0);
+  assert.equal(relay.host, '127.0.0.2');
+  const first = relay.registerResource(
+    { source: { kind: 'file', path: '/tmp/a.mp3' }, mime: 'audio/mpeg', length: 10 },
+    's1',
+  );
+  assert.ok(first.url.startsWith('http://127.0.0.2:'));
+
+  currentHost = '127.0.0.1';
+  await relay.start(0);
+  assert.equal(relay.host, '127.0.0.1');
+  const second = relay.registerResource(
+    { source: { kind: 'file', path: '/tmp/b.mp3' }, mime: 'audio/mpeg', length: 10 },
+    's1',
+  );
+  assert.ok(second.url.startsWith('http://127.0.0.1:'));
+});
+
+test('concurrent MediaServer starts during an interface rebind share one replacement listener', async () => {
+  const originalCreateServer = http.createServer;
+  const servers = [];
+  http.createServer = (...args) => {
+    const server = originalCreateServer(...args);
+    servers.push(server);
+    return server;
+  };
+  let currentHost = '127.0.0.2';
+  const relay = new MediaServer({ resolveBindHost: () => currentHost, log: () => {} });
+  try {
+    assert.ok((await relay.start(0)) > 0);
+    assert.equal(servers.length, 1);
+    currentHost = '127.0.0.1';
+    const [firstPort, secondPort] = await bounded(Promise.all([relay.start(0), relay.start(0)]));
+    assert.equal(firstPort, secondPort);
+    assert.equal(servers.length, 2, '并发换绑只应创建一个新监听');
+    assert.equal(servers[0].listening, false);
+    assert.equal(relay.host, '127.0.0.1');
+    assert.equal(relay.port, firstPort);
+  } finally {
+    http.createServer = originalCreateServer;
+    await bounded(relay.stop()).catch(() => {});
+    for (const server of servers) {
+      server.closeAllConnections?.();
+      if (server.listening) server.close();
+    }
+  }
+});
+
+test('MediaServer rebinds an old address after the network restores that same IP', async () => {
+  const originalListen = http.Server.prototype.listen;
+  const attemptedHosts = [];
+  let networks = ['192.0.2.55'];
+  let restored = false;
+  http.Server.prototype.listen = function (port, host, ...rest) {
+    attemptedHosts.push(host);
+    if (host === '192.0.2.55') {
+      if (!restored) {
+        process.nextTick(() => {
+          const error = new Error('listen EADDRNOTAVAIL 192.0.2.55');
+          error.code = 'EADDRNOTAVAIL';
+          this.emit('error', error);
+        });
+        return this;
+      }
+      return originalListen.call(this, port, '127.0.0.1', ...rest);
+    }
+    return originalListen.call(this, port, host, ...rest);
+  };
+  const relay = new MediaServer({
+    bindHost: '192.0.2.55',
+    addressProvider: () => networks,
+    log: () => {},
+  });
+  try {
+    const firstPort = await relay.start(0);
+    assert.ok(firstPort > 0);
+    assert.equal(relay.host, '127.0.0.1');
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '127.0.0.1']);
+
+    // 同一网络状态下重复 start 仍复用兜底监听，不重试已知失效地址。
+    assert.equal(await relay.start(0), firstPort);
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '127.0.0.1']);
+
+    // 网络恢复到旧 IP（接口快照变化且旧地址重新可绑定）：清除历史不可用标记并换绑。
+    networks = ['192.0.2.55', '10.0.0.8'];
+    restored = true;
+    const secondPort = await relay.start(0);
+    assert.ok(secondPort > 0);
+    assert.equal(relay.host, '192.0.2.55');
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '127.0.0.1', '192.0.2.55']);
+  } finally {
+    http.Server.prototype.listen = originalListen;
+    await relay.stop();
+  }
+});

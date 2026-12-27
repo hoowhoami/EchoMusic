@@ -189,6 +189,47 @@ export const summarizeSong = (track: Song | undefined) => {
   };
 };
 
+/**
+ * 去掉错误消息外层的传输包装（Electron IPC invoke 前缀、Error:/TypeError: 前缀、
+ * 内部 AUTH_EXPIRED 契约前缀、Uncaught 前缀与多行堆栈），保留内部真实原因。
+ */
+export const stripErrorTransportWrapper = (raw: string): string => {
+  let text = String(raw ?? '').trim();
+  const stackIndex = text.search(/\r?\n\s*at\s/);
+  if (stackIndex >= 0) text = text.slice(0, stackIndex);
+  for (let i = 0; i < 8; i += 1) {
+    const before = text;
+    text = text.trim();
+    text = text.replace(/^Uncaught\s+(?:\(in promise\)\s*)?/i, '');
+    text = text.replace(/^Error invoking remote method\s+['"][^'"]*['"]:\s*/i, '');
+    text = text.replace(/^AUTH_EXPIRED:\s*/i, '');
+    text = text.replace(/^(?:[A-Za-z]*Error|Exception):\s*/i, '');
+    if (text === before) break;
+  }
+  return text.trim();
+};
+
+/** 混入技术噪声/协议包装/JSON/HTML 的错误串不应原样展示给用户。 */
+const TECHNICAL_JUNK_PATTERN =
+  /Error invoking remote method|\b(?:TypeError|ReferenceError|SyntaxError|RangeError|EvalError|URIError|AxiosError)\b|net::ERR_[A-Z_]+|\b(?:ECONN[A-Z]+|ENOTFOUND|EPIPE|ETIMEDOUT|EADDR[A-Z]+)\b|:\s*Error:|Cannot (?:read|set) propert|is not a function|\bis undefined\b|\bis not defined\b|<\s*!doctype\s+html|<\s*html[\s>]|\{\s*"(?:code|errcode|error)"\s*:/i;
+
+/** 返回可展示给用户的干净错误文案；含技术噪声或空串时返回 fallback。 */
+export const cleanUserErrorMessage = (error: unknown, fallback = ''): string => {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : error &&
+            typeof error === 'object' &&
+            typeof (error as { message?: unknown }).message === 'string'
+          ? (error as { message: string }).message
+          : '';
+  const cleaned = stripErrorTransportWrapper(raw);
+  if (!cleaned || TECHNICAL_JUNK_PATTERN.test(cleaned)) return fallback;
+  return cleaned.slice(0, 160);
+};
+
 /** Prefer the source/player's reported cause over account-level permission guesses. */
 export const resolveAudioFailureReason = (
   error: unknown,
@@ -216,9 +257,16 @@ export const resolveAudioFailureReason = (
     outer.message,
     typeof error === 'string' ? error : undefined,
   ].filter((value): value is string => typeof value === 'string' && Boolean(value.trim()));
-  const message = messages.find((value) => /[\u4e00-\u9fff]/.test(value)) ?? messages[0];
+  // 先剥掉 Electron IPC invoke 包装等传输外壳：只有外壳干净的中文原因才允许直接展示，
+  // 否则即使句子后半段含中文也会把 "Error invoking remote method ..." 原样漏进 toast。
+  const cleanedMessages = messages.map(stripErrorTransportWrapper).filter(Boolean);
+  const cleanChinese = cleanedMessages.find(
+    (value) => /[\u4e00-\u9fff]/.test(value) && !TECHNICAL_JUNK_PATTERN.test(value),
+  );
+  if (cleanChinese) return cleanChinese.slice(0, 160);
 
-  if (message && /[\u4e00-\u9fff]/.test(message)) return message.trim().slice(0, 160);
+  const message = cleanedMessages[0] ?? messages[0];
+  const technicalText = cleanedMessages.join(' ') || String(message ?? '');
   if (message && /\b(?:need|require)\w*\b.*VIP|VIP.*\b(?:required|only)\b/i.test(message))
     return qualitySwitch ? '所选音质需要 VIP 权限' : '当前歌曲需要 VIP 权限';
   // APK UrlRequestor maps tracker status 2 to "need charge", not specifically VIP.
@@ -254,13 +302,19 @@ export const resolveAudioFailureReason = (
       return '需要购买歌曲或专辑后播放';
     return '此音源需要付费授权';
   }
-  if (!message) return undefined;
-  if (/insufficient prepared audio|replacement ended before hand-off/i.test(message))
+  if (!technicalText.trim()) return undefined;
+  if (/insufficient prepared audio|replacement ended before hand-off/i.test(technicalText))
     return '新音源缓冲不足，未能完成切换';
-  if (/timed? out|timeout/i.test(message)) return '音源加载超时';
-  if (/\b403\b|forbidden|unauthorized/i.test(message)) return '音源访问被拒绝';
-  if (/decode|invalid data|unsupported.*(?:codec|format)/i.test(message)) return '音频解码失败';
-  if (/network|offline|connection|fetch failed/i.test(message)) return '网络连接异常';
+  if (/auth_expired/i.test(technicalText)) return '登录状态已失效，请重新登录';
+  if (/timed? out|timeout/i.test(technicalText)) return '音源加载超时';
+  if (/\b403\b|forbidden|unauthorized/i.test(technicalText)) return '音源访问被拒绝';
+  if (/decode|invalid data|unsupported.*(?:codec|format)/i.test(technicalText))
+    return '音频解码失败';
+  if (/eaddrnotavail/i.test(technicalText)) return '网络地址不可用，请检查网络后重试';
+  if (
+    /network|offline|connection|fetch failed|econn\w*|enotfound|socket hang up/i.test(technicalText)
+  )
+    return '网络连接异常';
   return undefined;
 };
 

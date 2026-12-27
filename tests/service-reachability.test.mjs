@@ -80,6 +80,29 @@ test('业务网关请求异常时返回不可达及原始错误', async () => {
   });
 });
 
+test('业务探测超时时主动中止并返回明确的超时原因', async () => {
+  const api = load({
+    electron: {
+      session: {
+        fromPartition: () => ({
+          fetch: (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init.signal.addEventListener('abort', () => reject(init.signal.reason), {
+                once: true,
+              });
+            }),
+        }),
+      },
+    },
+    './networkPolicy': { KUGOU_API_SESSION_PARTITION: 'echo-kugou-api' },
+    '../shared/network': sharedNetwork,
+  });
+  assert.deepEqual(await api.probeKugouServiceReachability(20), {
+    reachable: false,
+    error: '业务链路连接超时',
+  });
+});
+
 test('解析网关地址的代理候选：保持 Chromium 顺序，直连保留为空串', async () => {
   let captured = null;
   const api = load({

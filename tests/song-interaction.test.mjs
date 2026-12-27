@@ -516,6 +516,31 @@ test('互动面板展示歌曲回忆、歌手回忆与共同点文案', async (t
   assert.ok(html.includes('https://singerimg.kugou.com/uploadpic/softhead/240/a.jpg'));
   // 去掉头像旁边的歌手名与副标题文案。
   assert.ok(!html.includes('你的听歌回忆'));
+  // 同时存在歌曲回忆时，歌手回忆卡片不附加独立顶部留白类。
+  assert.ok(!html.includes('singer-memory-card--standalone'));
+});
+
+test('仅有歌手回忆无歌曲回忆时为溢出卡片上方的头像预留顶部空间', async (t) => {
+  const singerOnly = {
+    songMemory: null,
+    singerMemory: {
+      singerId: '888',
+      name: 'Alan Walker',
+      avatar: 'http://singerimg.kugou.com/uploadpic/softhead/{size}/aw.jpg',
+      followDay: 0,
+      listenTotal: 5,
+      listenDuration: 9060,
+    },
+    listeningCount: null,
+  };
+  const f = componentFixture(t, { data: vue.ref(singerOnly) });
+  const html = await f.html();
+  assert.ok(!html.includes('歌曲回忆'));
+  assert.ok(html.includes('我与Alan Walker的听歌回忆'));
+  assert.ok(html.includes('singer-memory-card--standalone'));
+
+  const styleContent = descriptor.styles.map((style) => style.content).join('\n');
+  assert.match(styleContent, /\.singer-memory-card--standalone\s*\{[^}]*margin-top:\s*max\(/);
 });
 
 test('部分字段返回时只展示存在的个人回忆，无个人数据时随机展示引导文案', async (t) => {
@@ -594,7 +619,9 @@ test('无效身份、加载中与错误状态分别展示对应提示', async (t
 
 test('单曲详情页注册互动标签页并在激活时按歌曲与歌手身份加载', () => {
   const source = read('src/renderer/views/details/SongDetail.vue');
-  assert.match(source, /tab: \['detail', 'data', 'interaction', 'comment'\]/);
+  // song-comments 路由默认首项为 comment，普通 song-detail 默认首项为 detail，两种顺序均包含这四个标签页。
+  assert.match(source, /\['detail', 'data', 'interaction', 'comment'\]/);
+  assert.match(source, /\['comment', 'detail', 'data', 'interaction'\]/);
   assert.match(source, /<TabsTrigger value="interaction"[^>]*>互动<\/TabsTrigger>/);
   assert.match(
     source,

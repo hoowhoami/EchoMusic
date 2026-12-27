@@ -1,0 +1,51 @@
+# echo-sqlite-store 的 Rust 单元测试独立在此流程运行（checks.yml 硬性只跑 JS/TS，勿迁入）。
+# 监听共享身份夹具与存储模块变更，保证 TS 与 Rust 的 normalize_song_key / history_group_key
+# 跨语言契约（含 history_find_group_keys 依赖的分组键匹配）在两端漂移前自动拦截。
+name: Rust SQLite Store Tests
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'native/echo-sqlite-store/**'
+      - 'tests/fixtures/song-identity-cases.json'
+      - '.github/workflows/rust-sqlite-tests.yml'
+  pull_request:
+    paths:
+      - 'native/echo-sqlite-store/**'
+      - 'tests/fixtures/song-identity-cases.json'
+      - '.github/workflows/rust-sqlite-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-sqlite-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test (echo-sqlite-store)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        # 该 crate 与共享夹具均在主仓库内，无需拉取 KuGouMusicApi 子模块
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/echo-sqlite-store
+
+      # 不加 --offline：CI runner 首次或缓存未命中时需联网拉取 crates；
+      # 测试内部使用共享锁/临时库，按模块约定串行执行避免并发干扰
+      - name: Run cargo test --lib
+        run: cargo test --manifest-path native/echo-sqlite-store/Cargo.toml --lib --locked -- --test-threads=1

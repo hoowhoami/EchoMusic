@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { build, transformSync } from 'esbuild';
 import * as vue from 'vue';
 import { compileScript, parse } from 'vue/compiler-sfc';
+import { renderToString } from '@vue/server-renderer';
 
 const result = await build({
   stdin: {
@@ -323,4 +324,57 @@ test('applying without dragging saves the visible crop, while a disabled editor 
   f.props.disabled = true;
   assert.equal(f.api.commitSelection(), false);
   assert.equal(f.props.background.crop, null);
+});
+
+const themeImageDescriptor = parse(
+  readFileSync('src/renderer/theme/ThemeImage.vue', 'utf8'),
+).descriptor;
+const themeImageScript = compileScript(themeImageDescriptor, {
+  id: 'theme-image-render',
+  inlineTemplate: true,
+});
+const themeImageCode = transformSync(themeImageScript.content, {
+  loader: 'ts',
+  format: 'cjs',
+}).code;
+const themeImageModule = { exports: {} };
+new Function('require', 'module', 'exports', themeImageCode)(
+  (id) => {
+    if (id === 'vue') return vue;
+    if (id === './imageStyle') return module.exports;
+    throw Error(`Unexpected dependency ${id}`);
+  },
+  themeImageModule,
+  themeImageModule.exports,
+);
+const ThemeImageComponent = themeImageModule.exports.default;
+
+test('cropped background keeps image aspect via slice/meet and never stretches to the window', async () => {
+  const crop = { x: 100, y: 50, width: 1200, height: 600, sourceWidth: 1600, sourceHeight: 900 };
+  for (const [fit, aspect] of [
+    ['cover', 'xMidYMid slice'],
+    ['contain', 'xMidYMid meet'],
+  ]) {
+    const html = await renderToString(
+      vue.createSSRApp(ThemeImageComponent, {
+        image: 'wallpaper.png',
+        background: { ...defaults, crop, fit },
+      }),
+    );
+    assert.ok(html.includes(`viewBox="${crop.x} ${crop.y} ${crop.width} ${crop.height}"`));
+    assert.ok(html.includes(`preserveAspectRatio="${aspect}"`));
+    assert.ok(!html.includes('preserveAspectRatio="none"'));
+  }
+});
+
+test('uncropped background keeps CSS cover sizing without SVG stretching', async () => {
+  const html = await renderToString(
+    vue.createSSRApp(ThemeImageComponent, {
+      image: 'wallpaper.png',
+      background: { ...defaults, crop: null, fit: 'cover' },
+    }),
+  );
+  assert.ok(html.includes('theme-image-artwork'));
+  assert.match(html, /background-size:\s*cover/);
+  assert.ok(!html.includes('<svg'));
 });

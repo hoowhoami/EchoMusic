@@ -338,6 +338,65 @@ test('网络变化类错误重测后仍出现时判定网络不可达', async ()
   assert.equal(calls.tcp, 0, '网络变化错误不做公网 TCP 探测');
 });
 
+test('冷启动业务探测首次超时中止、重测恢复时判定网络正常', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceResults: [{ reachable: false, error: '业务链路连接超时' }, { reachable: true }],
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.service, 2, '超时应重测一次');
+  assert.equal(calls.tcp, 0, '重测成功后不需要公网 TCP 兜底探测');
+});
+
+test('默认中止文案的超时错误同样视为冷启动瞬时错误并重测', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceResults: [
+      { reachable: false, error: 'This operation was aborted' },
+      { reachable: true },
+    ],
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.service, 2);
+});
+
+test('DoH 查询超时先重测一次，重测可用即判定正常', async () => {
+  const { api, calls } = fixture({
+    dohResults: [{ ok: false, error: 'DoH 查询超时' }, { ok: true }],
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });
+  assert.equal(calls.doh, 2, 'DoH 超时应重测一次');
+  assert.equal(calls.tcp, 0);
+});
+
+test('冷启动业务链路连续超时才判定网络不可达', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceError: '业务链路连接超时',
+    serviceReachable: false,
+    reachable: false,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'network-unreachable',
+    error: '业务链路连接超时',
+  });
+  assert.equal(calls.service, 2, '连续超时最多重测一次，不无限重试');
+  assert.equal(calls.tcp, 1);
+});
+
+test('非瞬时的业务错误不触发额外重测', async () => {
+  const { api, calls } = fixture({
+    dohEnabled: false,
+    serviceError: 'net::ERR_CERT_AUTHORITY_INVALID',
+    serviceReachable: false,
+  });
+  assert.deepEqual(await api.checkStartupNetwork(), {
+    status: 'network-unreachable',
+    error: 'net::ERR_CERT_AUTHORITY_INVALID',
+  });
+  assert.equal(calls.service, 1, '证书错误等非瞬时故障不应重测拖延报错');
+});
+
 test('DoH 可用时不因业务探测结果触发重测', async () => {
   const { api, calls } = fixture({ dohResult: { ok: true } });
   assert.deepEqual(await api.checkStartupNetwork(), { status: 'ok' });

@@ -180,6 +180,12 @@ const handleReferenceLufsSlider = (value: number) => {
   settingStore.volumeNormalizationLufs = value;
 };
 
+const handleOutputGainDbSlider = (value: number) => {
+  if (!Number.isFinite(value)) return;
+  const clamped = Math.min(6, Math.max(0, value));
+  settingStore.outputGainDb = Math.round(clamped * 10) / 10;
+};
+
 const volumeNormalizationStatus = computed(() => {
   const loudness = playerStore.currentResolvedAudioLoudness;
   if (!loudness) return '当前歌曲暂无响度信息，不会自动调整';
@@ -416,6 +422,26 @@ const volumeNormalizationStatus = computed(() => {
         />
       </div>
     </template>
+
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
+        <h3 class="font-semibold">输出增益补偿</h3>
+        <p class="text-sm text-text-secondary">提高本机音量，增益过高可能失真</p>
+      </div>
+      <Slider
+        class="w-48"
+        :model-value="settingStore.outputGainDb"
+        aria-label="输出增益补偿"
+        :min="0"
+        :max="6"
+        :step="0.1"
+        show-value
+        value-suffix=" dB"
+        @update:model-value="handleOutputGainDbSlider($event)"
+        @value-commit="handleOutputGainDbSlider($event)"
+      />
+    </div>
 
     <div class="settings-divider"></div>
     <div class="settings-item">

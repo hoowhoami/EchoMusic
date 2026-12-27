@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { vTooltip } from '@/components/ui/tooltip';
 import CastDeviceInfo from './CastDeviceInfo.vue';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
 import Input from '@/components/ui/Input.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import Switch from '@/components/ui/Switch.vue';
 import { openSettingsDialog } from '@/composables/useSettingsDialog';
-import { iconCast, iconLoader2, iconRefreshCw, iconSettings } from '@/icons';
+import { iconCast, iconLoader2, iconRefreshCw, iconSettings, iconX } from '@/icons';
 import { useOutputStore, type OutputTargetView } from '@/stores/output';
 import { useSettingStore } from '@/stores/setting';
 
@@ -16,16 +16,84 @@ const output = useOutputStore();
 const settingStore = useSettingStore();
 const pin = ref('');
 const pinTarget = ref('');
+const XIAOMI_LOGIN_TIP_DISMISSED_KEY = 'echo-music:xiaomi-cast-login-hint-dismissed';
+const readXiaomiLoginTipDismissed = (): boolean => {
+  try {
+    return (
+      typeof localStorage !== 'undefined' &&
+      localStorage.getItem(XIAOMI_LOGIN_TIP_DISMISSED_KEY) === '1'
+    );
+  } catch {
+    return false;
+  }
+};
+const xiaomiLoginTipDismissed = ref(readXiaomiLoginTipDismissed());
+// 登录失效属于新的异常会话：即使曾经手动关闭过未登录提示也要重新提醒。
+// 这里记录本次内存内已关闭的失效文案，保证失效态下关闭按钮有效且不污染持久化关闭逻辑。
+const dismissedXiaomiAuthError = ref<string | null>(null);
+const XIAOMI_AUTH_EXPIRED_PATTERN = /登录态已失效|登录已失效|AUTH_EXPIRED/;
+const xiaomiAuthExpiredError = computed<string | null>(() => {
+  const auth = output.xiaomiAuth;
+  if (!auth || auth.loggedIn) return null;
+  const lastError = typeof auth.lastError === 'string' ? auth.lastError.trim() : '';
+  // 仅匹配明确的登录失效文案，二维码网络失败 / passToken 输错等错误不触发重新提示。
+  return lastError && XIAOMI_AUTH_EXPIRED_PATTERN.test(lastError) ? lastError : null;
+});
+const isXiaomiAuthExpired = computed(() => xiaomiAuthExpiredError.value !== null);
+const dismissXiaomiLoginTip = (): void => {
+  if (isXiaomiAuthExpired.value) {
+    dismissedXiaomiAuthError.value = xiaomiAuthExpiredError.value;
+    return;
+  }
+  xiaomiLoginTipDismissed.value = true;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(XIAOMI_LOGIN_TIP_DISMISSED_KEY, '1');
+    }
+  } catch {
+    // 隐私模式或禁用存储时仅在本次会话内隐藏。
+  }
+};
+// 重新登录成功后复位失效提示的关闭记忆，下次登录失效时仍会重新提醒。
+watch(
+  () => Boolean(output.xiaomiAuth?.loggedIn),
+  (loggedIn) => {
+    if (loggedIn) dismissedXiaomiAuthError.value = null;
+  },
+);
 const emit = defineEmits<{ close: [] }>();
 
-const dlnaTargets = computed(() =>
-  output.visibleTargets.filter((target) => target.protocol === 'dlna'),
+// 合并全部远端投放设备（DLNA / AirPlay / 小米音箱）到同一列表，由设备行内的来源 tag 区分。
+const remoteTargets = computed(() =>
+  output.visibleTargets.filter((target) => target.protocol !== 'local'),
 );
 const airplayTargets = computed(() =>
   output.visibleTargets.filter((target) => target.protocol === 'airplay'),
 );
 const remoteActive = computed(() => output.snapshot && output.snapshot.protocol !== 'local');
-const remoteDeviceCount = computed(() => dlnaTargets.value.length + airplayTargets.value.length);
+// 未登录小米提示：用户关闭后持久化记住，不再重复打扰纯 DLNA / AirPlay 用户；
+// 登录失效导致的未登录忽略持久化关闭标记，重新提示直到用户关闭本次提示或重新登录。
+const showXiaomiLoginTip = computed(() => {
+  const auth = output.xiaomiAuth;
+  if (!auth || auth.loggedIn) return false;
+  if (isXiaomiAuthExpired.value) {
+    return dismissedXiaomiAuthError.value !== xiaomiAuthExpiredError.value;
+  }
+  return !xiaomiLoginTipDismissed.value;
+});
+const xiaomiLoginTipTitle = computed(() =>
+  isXiaomiAuthExpired.value ? '小米登录已失效' : '小米音箱未登录',
+);
+const xiaomiLoginTipDetail = computed(() => {
+  if (!isXiaomiAuthExpired.value) return '登录后可投放至小米 / 小爱音箱';
+  return xiaomiAuthExpiredError.value || '小米登录已失效，请重新登录';
+});
+const remoteDeviceCount = computed(() => remoteTargets.value.length);
+const activeProtocolLabel = computed(() => {
+  if (output.snapshot?.protocol === 'dlna') return 'DLNA 投放';
+  if (output.snapshot?.protocol === 'xiaomi') return '小米音箱投放';
+  return 'AirPlay 投放';
+});
 const activeTitle = computed(() =>
   remoteActive.value ? output.snapshot?.displayName : '本机播放',
 );
@@ -85,6 +153,11 @@ function openCastSettings(): void {
   openSettingsDialog('cast');
 }
 
+function goToXiaomiLogin(): void {
+  openCastSettings();
+  emit('close');
+}
+
 onMounted(() => {
   void output.bind();
   void output.setBrowsing(true);
@@ -141,7 +214,7 @@ onUnmounted(() => {
     </div>
 
     <div v-if="remoteActive" class="cast-current">
-      <span>{{ output.snapshot?.protocol === 'dlna' ? 'DLNA 投放' : 'AirPlay 投放' }}</span>
+      <span>{{ activeProtocolLabel }}</span>
       <button
         type="button"
         class="cast-stop-button soft-neutral-action app-focus-ring-soft echo-button-sized echo-button-standard"
@@ -160,15 +233,45 @@ onUnmounted(() => {
     </div>
 
     <div class="cast-device-list" :class="{ disabled: !settingStore.networkPlaybackEnabled }">
-      <section>
-        <div class="cast-section-title">
-          <span>DLNA</span>
-          <small>{{ dlnaTargets.length }} 台</small>
-        </div>
-        <Scrollbar class="cast-device-scroll" :scrollbar-inset="3" :scrollbar-right-bleed="9">
+      <div class="cast-section-title">
+        <span>可用设备</span>
+        <small>{{ remoteTargets.length }} 台</small>
+      </div>
+      <Scrollbar class="cast-device-scroll" :scrollbar-inset="3" :scrollbar-right-bleed="9">
+        <template v-for="target in remoteTargets" :key="target.targetId">
+          <div
+            v-if="pinTarget === target.targetId"
+            class="cast-device-row cast-device-row-expanded"
+            :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
+          >
+            <CastDeviceInfo
+              :target="target"
+              :connecting="isConnectingTarget(target)"
+              show-source-tag
+            />
+            <div class="cast-pin-form">
+              <Input
+                size="small"
+                v-model="pin"
+                class="cast-pin-input"
+                input-class="cast-pin-input-control"
+                placeholder="输入密码/验证码"
+                maxlength="32"
+                @keydown.enter.prevent="submitPin"
+              />
+              <Button
+                class="cast-pin-submit"
+                variant="secondary"
+                size="default"
+                :disabled="output.busy"
+                @click="submitPin"
+              >
+                连接
+              </Button>
+            </div>
+          </div>
           <button
-            v-for="target in dlnaTargets"
-            :key="target.targetId"
+            v-else
             type="button"
             class="cast-device-row app-focus-ring-soft"
             :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
@@ -177,66 +280,36 @@ onUnmounted(() => {
             "
             @click="choose(target)"
           >
-            <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
+            <CastDeviceInfo
+              :target="target"
+              :connecting="isConnectingTarget(target)"
+              show-source-tag
+            />
           </button>
-          <p v-if="dlnaTargets.length === 0" class="cast-empty">
-            {{ output.searching ? '正在搜索设备' : '没有找到设备' }}
-          </p>
-        </Scrollbar>
-      </section>
+        </template>
+        <p v-if="remoteTargets.length === 0" class="cast-empty">
+          {{ output.searching ? '正在搜索设备' : '没有找到设备' }}
+        </p>
+      </Scrollbar>
+    </div>
 
-      <section>
-        <div class="cast-section-title">
-          <span>AirPlay</span>
-          <small>{{ airplayTargets.length }} 台</small>
-        </div>
-        <Scrollbar class="cast-device-scroll" :scrollbar-inset="3" :scrollbar-right-bleed="9">
-          <template v-for="target in airplayTargets" :key="target.targetId">
-            <div
-              v-if="pinTarget === target.targetId"
-              class="cast-device-row cast-device-row-expanded"
-              :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
-            >
-              <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
-              <div class="cast-pin-form">
-                <Input
-                  size="small"
-                  v-model="pin"
-                  class="cast-pin-input"
-                  input-class="cast-pin-input-control"
-                  placeholder="输入密码/验证码"
-                  maxlength="32"
-                  @keydown.enter.prevent="submitPin"
-                />
-                <Button
-                  class="cast-pin-submit"
-                  variant="secondary"
-                  size="default"
-                  :disabled="output.busy"
-                  @click="submitPin"
-                >
-                  连接
-                </Button>
-              </div>
-            </div>
-            <button
-              v-else
-              type="button"
-              class="cast-device-row app-focus-ring-soft"
-              :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
-              :disabled="
-                output.busy || !settingStore.networkPlaybackEnabled || !isTargetAvailable(target)
-              "
-              @click="choose(target)"
-            >
-              <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
-            </button>
-          </template>
-          <p v-if="airplayTargets.length === 0" class="cast-empty">
-            {{ output.searching ? '正在搜索设备' : '没有找到设备' }}
-          </p>
-        </Scrollbar>
-      </section>
+    <div v-if="showXiaomiLoginTip" class="cast-xiaomi-tip" role="status">
+      <span class="cast-xiaomi-tip-text">
+        <strong>{{ xiaomiLoginTipTitle }}</strong>
+        <small>{{ xiaomiLoginTipDetail }}</small>
+      </span>
+      <div class="cast-xiaomi-tip-actions">
+        <Button variant="secondary" size="xs" @click="goToXiaomiLogin">去登录</Button>
+        <button
+          v-tooltip="'关闭提示'"
+          type="button"
+          class="cast-xiaomi-tip-close"
+          aria-label="关闭小米登录提示"
+          @click="dismissXiaomiLoginTip"
+        >
+          <Icon :icon="iconX" width="13" height="13" />
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -402,12 +475,6 @@ onUnmounted(() => {
   opacity: 0.58;
 }
 
-.cast-device-list section {
-  display: grid;
-  gap: 5px;
-  min-height: 0;
-}
-
 .cast-device-scroll {
   max-height: min(172px, calc(100vh - 260px));
   min-height: 0;
@@ -529,5 +596,60 @@ onUnmounted(() => {
   font-size: 12px;
   font-weight: 800;
   white-space: nowrap;
+}
+
+.cast-xiaomi-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 24%, var(--control-border));
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--color-primary) 7%, var(--control-muted-bg));
+}
+
+.cast-xiaomi-tip-text {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  line-height: 1.35;
+}
+
+.cast-xiaomi-tip-text strong {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.cast-xiaomi-tip-text small {
+  font-size: 10px;
+  color: var(--color-text-secondary);
+}
+
+.cast-xiaomi-tip-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.cast-xiaomi-tip-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.cast-xiaomi-tip-close:hover {
+  background: var(--control-hover-bg);
+  color: var(--color-text-main);
 }
 </style>

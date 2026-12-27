@@ -6,10 +6,17 @@ import { usePlayerStore } from '@/stores/player';
 import { useLyricStore } from '@/stores/lyric';
 import LyricScroller from './LyricScroller.vue';
 import { useLyricSkin } from './composables/useLyricSkin';
-import { HOST_SKIN_KEYS, LYRIC_SKIN_COVER_DEFAULTS, resolveLyricSkinColor } from './skins/config';
+import {
+  HOST_SKIN_KEYS,
+  LYRIC_SKIN_COVER_DEFAULTS,
+  hasCustomLyricSkinSecondaryColor,
+  resolveLyricSkinColor,
+  resolveLyricSkinSecondaryColor,
+} from './skins/config';
 import { resolvePlayedColor, resolveUnplayedColor } from './skins/colorOverride';
 import './coverInteraction.css';
 import { useCoverInteraction } from './composables/useCoverInteraction';
+import CoverFrostedGlass from './CoverFrostedGlass.vue';
 
 const { currentTrack } = usePlayerControls();
 const playerStore = usePlayerStore();
@@ -42,6 +49,12 @@ const unplayedColor = computed(() =>
     resolveLyricSkinColor(settings.value.unplayedColor, lyricStore.effectiveUnplayedColor),
   ),
 );
+// 副行仅在显式设置颜色或开启封面取色时下发自定义色，否则保留既有已播/未播叠加样式。
+const secondaryColor = computed(() =>
+  hasCustomLyricSkinSecondaryColor(settings.value)
+    ? resolveLyricSkinSecondaryColor(settings.value, lyricStore.effectivePlayedColor)
+    : '',
+);
 </script>
 
 <template>
@@ -69,6 +82,7 @@ const unplayedColor = computed(() =>
             :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
             class="cover-img"
           />
+          <CoverFrostedGlass />
         </div>
       </div>
       <div class="song-info">
@@ -84,6 +98,9 @@ const unplayedColor = computed(() =>
         :font-weight-index="settings.fontWeightIndex"
         :played-color="playedColor"
         :unplayed-color="unplayedColor"
+        :line-spacing-scale="settings.lineSpacingScale"
+        :secondary-spacing-scale="settings.secondarySpacingScale"
+        :secondary-color="secondaryColor"
       />
     </section>
   </div>

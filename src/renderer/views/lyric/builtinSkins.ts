@@ -35,8 +35,8 @@ const validateAmllSettings = (values: Record<string, unknown>) => {
   let errors: string[] | undefined;
   if (!Number.isFinite(align) || align < 0 || align > 1) {
     errors = ['歌词位置需在 0~1 之间'];
-  } else if (!Number.isFinite(fade) || fade <= 0) {
-    errors = ['渐变宽度需大于 0'];
+  } else if (!Number.isFinite(fade) || fade < 0.05 || fade > 1) {
+    errors = ['渐变宽度需在 0.05~1 之间'];
   }
   return { errors };
 };

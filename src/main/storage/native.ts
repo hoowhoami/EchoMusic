@@ -23,6 +23,7 @@ export interface NativeStorageAddon {
   playbackSetQueueCurrentTrack(payloadJson: string): string;
   playbackSetActiveQueue(queueId: string): string;
   historyGetEntries(payloadJson?: string): string;
+  historyFindGroupKeys(payloadJson: string): string;
   historyRecordPlay(payloadJson: string): string;
   historyAddListenTime(payloadJson: string): string;
   historyGetListenTotal(payloadJson?: string): string;

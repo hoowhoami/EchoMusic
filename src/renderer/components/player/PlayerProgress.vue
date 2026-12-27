@@ -55,6 +55,7 @@ const {
 } = useDeferredSeek({
   getCurrentTime: () => player.currentTime,
   seek: (time) => player.seek(time),
+  disabled: () => Boolean(player.seekDisabledReason),
 });
 
 const { isBusy: isProgressBusy, ariaLabel: progressAriaLabel } = usePlaybackProgressStatus(
@@ -127,6 +128,8 @@ const {
       <SliderRoot
         ref="progressSliderRef"
         :model-value="progressSliderValue"
+        :disabled="Boolean(player.seekDisabledReason)"
+        :title="player.seekDisabledReason || undefined"
         :max="player.duration || 100"
         :step="0.1"
         :aria-busy="isProgressBusy"
@@ -181,7 +184,7 @@ const {
     </template>
     <!-- hover 预览：时间 + 命中的歌词行 -->
     <ProgressPreviewTooltip
-      :visible="isProgressPreviewVisible && !player.isLiveStream"
+      :visible="isProgressPreviewVisible && !player.isLiveStream && !player.seekDisabledReason"
       :anchor="progressPreviewAnchor"
       :percent="progressPreviewPercent"
       :pointer-x="progressPreviewAnchorX"

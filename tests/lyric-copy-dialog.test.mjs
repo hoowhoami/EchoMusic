@@ -209,3 +209,52 @@ test('lyric copy dialog copies selected lines, closes on success, and reports cl
   assert.deepEqual(f.toasts.at(-1), ['failed', '复制歌词']);
   assert.equal(f.props.open, true);
 });
+
+test('lyric copy dialog copies all lines regardless of selection and follows copy mode switches', async (t) => {
+  const f = mountCopyDialog(t, {
+    currentIndex: 1,
+    hasTranslation: true,
+    hasRomanization: true,
+  });
+  stubClipboard(t, f.clipboard);
+  f.props.open = true;
+  await flush();
+
+  // 取消全部选择后仍能复制全部，且不改动原选区。
+  f.view.clearSelection();
+  await f.view.handleCopyAll();
+  assert.deepEqual(f.writes, ['line one\nline two\nline three']);
+  assert.deepEqual(f.toasts.at(-1), ['success', '已复制 3 行歌词']);
+  assert.equal(f.props.open, false);
+  assert.equal(f.view.selectedCount.value, 0);
+
+  // 开启译文与音译后按当前开关拼接全部行。
+  f.props.open = true;
+  await flush();
+  f.view.includeTranslation.value = true;
+  f.view.includeRomanization.value = true;
+  f.view.selectAll();
+  f.view.toggleLine(1);
+  await f.view.handleCopyAll();
+  assert.equal(f.writes.at(-1), 'line one\n第一行\nl1\nline two\n第二行\nline three\nl3');
+  assert.equal(f.view.selectedCount.value, 2);
+
+  // 剪贴板失败时不关闭弹窗并提示失败。
+  f.props.open = true;
+  await flush();
+  f.clipboard.writeText = async () => {
+    throw new Error('denied');
+  };
+  await f.view.handleCopyAll();
+  assert.deepEqual(f.toasts.at(-1), ['failed', '复制歌词']);
+  assert.equal(f.props.open, true);
+
+  // 无歌词时禁用且不写入剪贴板。
+  f.store.displayLines = [{ text: '   ' }];
+  f.props.open = true;
+  await flush();
+  assert.equal(f.view.hasLines.value, false);
+  const before = f.writes.length;
+  await f.view.handleCopyAll();
+  assert.equal(f.writes.length, before);
+});

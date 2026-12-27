@@ -19,7 +19,8 @@ export const probeKugouServiceReachability = async (
   timeoutMs = 5000,
 ): Promise<KugouServiceProbeResult> => {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // 显式传入超时原因，避免默认 AbortError 文案「This operation was aborted」掩盖真实超时
+  const timer = setTimeout(() => controller.abort(new Error('业务链路连接超时')), timeoutMs);
   try {
     const response = await session
       .fromPartition(KUGOU_API_SESSION_PARTITION)

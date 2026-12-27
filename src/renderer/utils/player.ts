@@ -218,6 +218,7 @@ export class PlayerEngine {
   private normalizationEnabled = false;
   private normalizationGain = 1.0;
   private referenceLufs = DEFAULT_REFERENCE_LUFS;
+  private outputGainDbValue = 0;
   private lastTrackLoudness: TrackLoudness | null = null;
   private cleanupFns: Array<() => void> = [];
   // 原生媒体控制始终尝试调用，IPC handler 在主进程侧做降级
@@ -1048,6 +1049,12 @@ export class PlayerEngine {
     return next;
   }
 
+  /** 远端设备音量回报同步本地音量镜像：只更新数值，不发起 player:set-volume IPC，避免回声循环。 */
+  syncExternalVolume(value: number): number {
+    this.volumeValue = clamp(value, 0, 100);
+    return this.volumeValue;
+  }
+
   fadeTo(value: number, durationMs = 0): Promise<void> {
     const to = clamp(value, 0, 100);
     const from = this.volumeValue;
@@ -1169,6 +1176,23 @@ export class PlayerEngine {
       referenceLufs: this.referenceLufs,
       currentGainDb: this.normalizationGainDb.toFixed(2) + ' dB',
     });
+  }
+
+  /** 设置本机输出补偿增益（0~6 dB，精确到 0.1），不改动用户音量或均衡增益。 */
+  setOutputGainDb(db: number): void {
+    if (!Number.isFinite(db)) return;
+    const gainDb = Math.round(clamp(db, 0, 6) * 10) / 10;
+    if (this.outputGainDbValue === gainDb) return;
+    this.outputGainDbValue = gainDb;
+    const command = player?.setOutputGainDb?.(gainDb);
+    if (command) {
+      void command.catch((error: unknown) => {
+        logger.warn('PlayerEngine', 'set output gain compensation failed', {
+          error: String(error),
+        });
+      });
+    }
+    logger.info('PlayerEngine', 'Output gain compensation updated', { gainDb });
   }
 
   private resetNormalizationGain(): void {

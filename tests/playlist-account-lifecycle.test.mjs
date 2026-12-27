@@ -677,6 +677,7 @@ test('Favorites refreshes account-bound tabs after same-user relogin', async () 
   const currentUserKey = vue.computed(() => String(userStore.info?.userid ?? ''));
   const events = [];
   const code = transformSync('let accountGeneration = 0;\n' + statement, { loader: 'ts' }).code;
+  let albumCategoriesResets = 0;
   new Function(
     'watchUserSession',
     'isLoggedIn',
@@ -684,10 +685,10 @@ test('Favorites refreshes account-bound tabs after same-user relogin', async () 
     'userStore',
     'resetFollowed',
     'resetVideos',
-    'albumCategoriesGeneration',
-    'albumCategories',
+    'resetAlbumCategories',
     'refreshFavorites',
     'loadActiveTabData',
+    'closeClassificationDialog',
     code,
   )(
     userSessionWatch.watchUserSession,
@@ -696,14 +697,17 @@ test('Favorites refreshes account-bound tabs after same-user relogin', async () 
     userStore,
     () => events.push('followed'),
     () => events.push('videos'),
-    0,
-    { value: {} },
+    () => {
+      albumCategoriesResets += 1;
+    },
     () => events.push('favorites'),
     () => events.push('active'),
+    () => events.push('close-classification'),
   );
   userStore.setUserInfo({ userid: 7, token: 'renewed' });
   await vue.nextTick();
-  assert.deepEqual(events, ['followed', 'videos', 'favorites', 'active']);
+  assert.deepEqual(events, ['close-classification', 'followed', 'videos', 'favorites', 'active']);
+  assert.equal(albumCategoriesResets, 1, '会话切换后须重置专辑类别回查状态');
 });
 
 test('collection reset retires local change history for reused playlist IDs and preserves the playback queue', async () => {

@@ -271,6 +271,8 @@ export const useSettingStore = defineStore('setting', {
     taskbarProgress: true,
     volumeNormalization: true,
     volumeNormalizationLufs: -14,
+    // 本机输出补偿增益（dB，0~6，步进 0.1），与音量及响度均衡独立叠加。
+    outputGainDb: 0,
     impulseResponseEnabled: false,
     selectedImpulseResponseId: '',
     impulseResponseFiles: [] as SpatialAudioEffectEntry[],

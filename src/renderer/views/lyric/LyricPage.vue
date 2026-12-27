@@ -6,7 +6,7 @@ const props = defineProps<{
   presentation?: 'host' | 'wallpaper';
   /** 壁纸「仅歌词」模式：背景压成半透明黑，歌词直接浮在桌面壁纸上。 */
   clearBackground?: boolean;
-  /** 壁纸窗口使用：写真皮肤的歌词收起状态由播放页决定。 */
+  /** 壁纸窗口使用：写真皮肤的歌词收起状态由播放页决定（沿用原字段名兼容快照链路）。 */
   portraitCollapsed?: boolean;
   /** 壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
   lyricColor?: string;
@@ -29,9 +29,14 @@ import { useLyricBackground } from './composables/useLyricBackground';
 import { useLyricSkin } from './composables/useLyricSkin';
 import {
   HOST_SKIN_KEYS,
+  LYRIC_AUTO_COLLAPSE_DEFAULTS,
   LYRIC_SKIN_FULL_COVER_DEFAULTS,
+  normalizeLyricSkinSettings,
+  type LyricAutoCollapseConfig,
   type LyricSkinConfigFullCover,
 } from './skins/config';
+import { useLyricAutoCollapse } from './composables/useLyricAutoCollapse';
+import { portraitLyricCollapsed } from './portraitCollapseState';
 import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { coverFallbackRevision } from '@/plugins/coverFallback';
 import { resolveCoverDisplayUrl } from '@/utils/cover';
@@ -597,12 +602,13 @@ watch(pluginPage, (next, previous) => {
   }
 });
 
-// 鼠标活动状态（写真收起时控制按钮显隐）
+// 鼠标活动状态（写真收起时控制按钮显隐；其它内置皮肤用于唤醒自动隐藏的控制栏）
 const isMouseActive = ref(false);
 let mouseActiveTimer: number | null = null;
 
 const handlePageMouseMove = () => {
   if (isWallpaper.value) return;
+  handleCollapseMouseMove();
   isMouseActive.value = true;
   if (mouseActiveTimer) window.clearTimeout(mouseActiveTimer);
   mouseActiveTimer = window.setTimeout(() => {
@@ -622,10 +628,69 @@ const handleContentLeave = () => {
   isContentHovered.value = false;
 };
 
-// 收起状态快捷计算
-const isCollapsed = computed(
-  () => viewMode.value === 'portrait' && !!portraitModeRef.value?.isLyricCollapsed,
+// 写真收起歌词本身；其它内置皮肤歌词不变，仅延迟隐藏底部控制栏。配置按皮肤键隔离。
+type AutoCollapsePageSettings = LyricAutoCollapseConfig & { collapseHideControls?: boolean };
+const activeCollapseSkinKey = computed(() => skin.value?.key ?? HOST_SKIN_KEYS.cover);
+const activeCollapseDefaults = computed<Record<string, unknown>>(
+  () =>
+    (skin.value?.settings?.defaults as Record<string, unknown> | undefined) ??
+    LYRIC_AUTO_COLLAPSE_DEFAULTS,
 );
+const autoCollapseSettings = computed<AutoCollapsePageSettings>(() => {
+  const normalized = normalizeLyricSkinSettings(
+    activeCollapseDefaults.value,
+    settingStore.lyricsPageSkinConfigs[activeCollapseSkinKey.value],
+  );
+  const result: AutoCollapsePageSettings = {
+    autoCollapseEnabled: normalized.autoCollapseEnabled === true,
+    autoCollapseDelay: Number(normalized.autoCollapseDelay) || 5,
+  };
+  if (viewMode.value === 'portrait') {
+    result.collapseHideControls = normalized.collapseHideControls === true;
+  }
+  return result;
+});
+
+const {
+  isLyricCollapsed,
+  isControlsHidden,
+  isControlsRevealed,
+  handleCollapseClick: handleLyricCollapseClick,
+  handleMouseMove: handleCollapseMouseMove,
+  handleWheel: handleCollapseWheel,
+} = useLyricAutoCollapse({
+  mode: computed(() => (viewMode.value === 'portrait' ? 'lyric' : 'controls')),
+  settings: autoCollapseSettings,
+  skinKey: activeCollapseSkinKey,
+  enabled: computed(
+    () => !isWallpaper.value && isBuiltinSkin.value && props.yieldLyricsToPlugin !== true,
+  ),
+  forcedCollapsed: computed(() =>
+    isWallpaper.value && viewMode.value === 'portrait'
+      ? (props.portraitCollapsed ?? false)
+      : undefined,
+  ),
+  onCollapsedChange: (collapsed) => {
+    // 主窗口是唯一写入方，同步给动态壁纸窗口；壁纸窗口自身只被动接收
+    if (!isWallpaper.value) portraitLyricCollapsed.value = collapsed;
+  },
+});
+
+// 歌词收起仅写真使用；底部控制栏隐藏则按皮肤区分：写真跟随歌词收起，其它皮肤独立隐藏控制栏
+const isCollapsed = computed(
+  () => isBuiltinSkin.value && viewMode.value === 'portrait' && isLyricCollapsed.value,
+);
+const hidePlayerControls = computed(() => {
+  if (!isBuiltinSkin.value || isWallpaper.value) return false;
+  if (viewMode.value === 'portrait') {
+    return (
+      isCollapsed.value &&
+      autoCollapseSettings.value.collapseHideControls === true &&
+      !isControlsRevealed.value
+    );
+  }
+  return isControlsHidden.value;
+});
 
 // 歌词工具按钮
 const hasLyrics = computed(() => lyricStore.displayLines.length > 0);
@@ -974,10 +1039,10 @@ onUnmounted(() => {
     <template v-else>
       <!-- 顶部工具栏：左侧收起按钮，居中写真切换或歌曲信息 -->
       <div v-if="props.yieldLyricsToPlugin !== true" class="lyric-page-toolbar no-drag">
-        <!-- 左侧：展开/折叠按钮 -->
+        <!-- 左侧：展开/折叠按钮（仅写真收起歌词时使用） -->
         <div class="toolbar-left">
           <Button
-            v-if="viewMode === 'portrait' && portraitModeRef"
+            v-if="viewMode === 'portrait' && !isWallpaper"
             variant="secondary"
             size="none"
             type="button"
@@ -986,13 +1051,13 @@ onUnmounted(() => {
               opacity: isCollapsed && !isMouseActive ? 0 : 1,
               pointerEvents: isCollapsed && !isMouseActive ? 'none' : 'auto',
             }"
-            :aria-expanded="!portraitModeRef.isLyricCollapsed"
-            :tooltip="portraitModeRef.isLyricCollapsed ? '展开歌词' : '收起歌词'"
+            :aria-expanded="!isCollapsed"
+            :tooltip="isCollapsed ? '展开歌词' : '收起歌词'"
             tooltip-side="bottom"
-            @click="portraitModeRef.handleCollapseClick()"
+            @click="handleLyricCollapseClick()"
           >
             <Icon
-              :icon="portraitModeRef.isLyricCollapsed ? iconArrowBarToUp : iconArrowBarDown"
+              :icon="isCollapsed ? iconArrowBarToUp : iconArrowBarDown"
               width="16"
               height="16"
             />
@@ -1011,7 +1076,7 @@ onUnmounted(() => {
             v-else-if="
               viewMode === 'portrait' &&
               portraitModeRef &&
-              portraitModeRef.artistPortraitUrls.length > 1
+              portraitModeRef.artistPortraitUrls?.length > 1
             "
             class="portrait-switcher soft-neutral-action"
             role="group"
@@ -1056,12 +1121,13 @@ onUnmounted(() => {
           class="lyric-page-content"
           @mouseenter="handleContentEnter"
           @mouseleave="handleContentLeave"
+          @wheel.passive="handleCollapseWheel"
         >
           <CoverMode v-if="viewMode === 'cover'" :color-override="lyricColor" />
           <PortraitMode
             v-else-if="viewMode === 'portrait'"
             ref="portraitModeRef"
-            :forced-collapsed="isWallpaper ? portraitCollapsed : undefined"
+            :collapsed="isCollapsed"
             :color-override="lyricColor"
           />
           <AmllMode v-else-if="viewMode === 'amll'" :color-override="lyricColor" />
@@ -1083,20 +1149,10 @@ onUnmounted(() => {
         <LyricPlayerControls
           v-if="!isWallpaper"
           :style="{
-            opacity:
-              portraitModeRef?.isLyricCollapsed && settingStore.lyricCollapseHideControls ? 0 : 1,
-            maxHeight:
-              portraitModeRef?.isLyricCollapsed && settingStore.lyricCollapseHideControls
-                ? '0px'
-                : '200px',
-            overflow:
-              portraitModeRef?.isLyricCollapsed && settingStore.lyricCollapseHideControls
-                ? 'hidden'
-                : 'visible',
-            pointerEvents:
-              portraitModeRef?.isLyricCollapsed && settingStore.lyricCollapseHideControls
-                ? 'none'
-                : undefined,
+            opacity: hidePlayerControls ? 0 : 1,
+            maxHeight: hidePlayerControls ? '0px' : '200px',
+            overflow: hidePlayerControls ? 'hidden' : 'visible',
+            pointerEvents: hidePlayerControls ? 'none' : undefined,
             transition: 'opacity 0.5s ease, max-height 0.5s ease',
           }"
           @open-queue="isQueueDrawerOpen = true"

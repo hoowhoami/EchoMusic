@@ -386,12 +386,18 @@ const getPluginAccentStyle = (pluginId: string) => {
             <Icon :icon="index === 0 ? iconPlugin : iconCloud" width="14" height="14" />
             <span class="badge-label">
               <span class="plugin-view-tab-label">{{ label }}</span>
-              <Badge
-                :count="
-                  index === 0 ? records.length : marketplaceLoaded ? marketplacePlugins.length : '-'
-                "
-                :tone="selected ? 'accent' : 'neutral'"
-              />
+              <span class="count-slot">
+                <Badge
+                  :count="
+                    index === 0
+                      ? records.length
+                      : marketplaceLoaded
+                        ? marketplacePlugins.length
+                        : undefined
+                  "
+                  :tone="selected ? 'accent' : 'neutral'"
+                />
+              </span>
             </span>
           </template>
         </CustomTabBar>

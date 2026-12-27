@@ -1,5 +1,6 @@
 import { ref, type Ref } from 'vue';
 import type { Song } from '@/models/song';
+import { positiveDecimalText } from '../../shared/historyStats';
 
 /**
  * 插件自定义曲目收藏注册表。
@@ -139,21 +140,36 @@ export interface PluginFavoriteExtensions {
   reset: () => void;
 }
 
+/**
+ * 插件入参顶层 `songId` 语义不保证是 MixSongID（宿主 mapper 可能写入 audio_id），
+ * 入队盖章不再把它转写为 `song_id`：
+ * - 仅当插件显式传入 `song_id`（含 '0'）时保留，正值十进制做去前导零规范化，
+ *   其余原样保留交由 songVersionId 按 '0'/非法值回退规则处理；
+ * - 需要按曲库版本归并最近播放/云端历史时，插件应显式传十进制 `song_id`
+ *  （最高优先级，支持超 2^53 的十进制字符串）或有效 `mixSongId`（songVersionId 原生读取）；
+ * - 不把宿主 `songId`、插件私有 `id`/`sourceId` 或 `plugin_data` 内的编号塞进 `song_id`。
+ */
+const songVersionPatch = (song: Song): Pick<Song, 'song_id'> | Record<string, never> => {
+  if (song.song_id === undefined || song.song_id === null) return {};
+  return { song_id: positiveDecimalText(song.song_id) || song.song_id };
+};
+
 const stampSingle = (pluginId: string, song: Song): Song => {
+  const version = songVersionPatch(song);
   const existing = typeof song.pluginSource === 'string' ? song.pluginSource.trim() : '';
   // 已盖章来源一律保留：插件 A 转发/重入队插件 B 的曲目时不得改写 B 的
   // 命名空间，否则收藏会路由到错误的 provider。
-  if (existing) return { ...song };
+  if (existing) return { ...song, ...version };
   const prefix = `${pluginId}/`;
   const declared = typeof song.sourceId === 'string' ? song.sourceId.trim() : '';
   // 未声明 sourceId 的入队曲目按宿主曲库歌曲处理：不盖章、不改写 id，
   // 队列/收藏身份与宿主原曲一致（避免同一首歌出现两个身份）。
-  if (!declared) return { ...song };
+  if (!declared) return { ...song, ...version };
   // 已带本插件前缀时保持原样；其它插件前缀会被当前插件前缀包住，防止冒充。
   const pluginSource = declared.startsWith(prefix) ? declared : prefix + declared;
   // id 是插件内局部值，入队时改写为宿主全局唯一 id，播放/当前曲目/优先队列/
   // 移除等按 id 的链路因此天然区分命名空间；插件侧原始身份保留在 sourceId。
-  return { ...song, id: `${pluginId}:${declared}`, pluginSource };
+  return { ...song, ...version, id: `${pluginId}:${declared}`, pluginSource };
 };
 
 /** 插件入队曲目时由宿主盖章来源命名空间；已盖章的来源保持不变。 */

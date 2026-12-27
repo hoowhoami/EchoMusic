@@ -60,15 +60,17 @@ pub(super) fn lane_sources_with_candidates(
     Ok(sources)
 }
 
-/// 网络字节按容器分组下载一次，备用地址成功且所有指定音轨可解码后才认领整组。
-fn prepare_shared_sources(
+/// 按同一容器地址分组准备分轨：每个候选先校验首段可播放 PCM，所有指定音轨都通过后
+/// 才认领该候选；网络容器只下载一次并在各音轨间复用，本地文件直接打开且不做整文件缓存。
+fn prepare_stem_inputs(
     sources: &[LaneSource],
     config: &PlayerConfig,
     sequence: u64,
     mut new_interrupt: impl FnMut() -> Arc<AtomicBool>,
     is_cancelled: impl Fn() -> bool,
-) -> Result<Vec<LaneSource>, String> {
-    let mut resolved = sources.to_vec();
+) -> Result<Vec<(LaneSource, decoder::DecoderData)>, String> {
+    let mut inputs: Vec<(usize, LaneSource, decoder::DecoderData)> =
+        Vec::with_capacity(sources.len());
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         if let Some(group) = groups
@@ -82,24 +84,21 @@ fn prepare_shared_sources(
     }
     for group in groups {
         if is_cancelled() {
-            return Err("audio lane preparation cancelled".into());
+            return Err("stem preparation cancelled".into());
         }
         let first = &sources[group[0]];
-        // 本地独立文件沿用原路径；网络或有主备候选的容器才需要下载缓存。
-        if !stream::is_network_url(&first.url) && first.candidate_urls.is_empty() {
-            continue;
-        }
-        let mut urls = vec![first.url.clone()];
-        for url in &first.candidate_urls {
-            if !urls.contains(url) {
-                urls.push(url.clone());
-            }
-        }
-        let mut selected = None;
-        let mut last_error = "no usable shared audio input".to_string();
-        for (candidate_index, url) in urls.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        let mut selected: Result<Vec<(usize, LaneSource, decoder::DecoderData)>, String> =
+            Err("no common stem source".to_string());
+        for (candidate_index, url) in std::iter::once(&first.url)
+            .chain(&first.candidate_urls)
+            .enumerate()
+        {
             if is_cancelled() {
-                return Err("audio lane preparation cancelled".into());
+                return Err("stem preparation cancelled".into());
+            }
+            if !seen.insert(url.as_str()) {
+                continue;
             }
             // 同容器两轨必须选同一个候选，不能让两条车道的地址/音轨错配。
             if group.iter().any(|index| {
@@ -108,61 +107,78 @@ fn prepare_shared_sources(
             }) {
                 continue;
             }
-            let attempt: Result<Arc<crate::stream::shared_input::SharedInput>, String> = (|| {
-                let input = crate::stream::shared_input::SharedInput::download(
-                    url,
-                    new_interrupt(),
-                    &config.stream_options().for_sequence(sequence),
-                )?;
-                // 完整下载不代表文件有效：任何音轨解码失败，整组尝试下一地址。
+            // 独立文件不能悄悄塌缩到同一个备用地址。
+            if inputs.iter().any(|(_, source, _)| source.url == *url) {
+                continue;
+            }
+            let attempt = (|| -> Result<Vec<(usize, LaneSource, decoder::DecoderData)>, String> {
+                // 网络容器复用整份下载快照；本地文件按路径直接打开。
+                let shared_input = if stream::is_network_url(url) {
+                    Some(crate::stream::shared_input::SharedInput::download(
+                        url,
+                        new_interrupt(),
+                        &config.stream_options().for_sequence(sequence),
+                    )?)
+                } else {
+                    None
+                };
+                let mut selected_group = Vec::with_capacity(group.len());
                 for index in &group {
                     if is_cancelled() {
-                        return Err("audio lane preparation cancelled".into());
+                        return Err("stem preparation cancelled".into());
                     }
-                    let mut decoder = decoder::DecoderData::open_shared_input(
-                        &input,
-                        sources[*index].ordinal,
-                        new_interrupt(),
-                        config.packet_cache_options_for_url(url),
-                    )?;
-                    if decoder.is_live() || decoder.decode_next_chunk()?.is_none() {
-                        return Err("shared audio input has no playable audio track".into());
-                    }
+                    let source = LaneSource {
+                        url: url.clone(),
+                        ordinal: sources[*index].ordinal,
+                        candidate_urls: sources[*index].candidate_urls.clone(),
+                        shared_input: shared_input.clone(),
+                    };
+                    let mut data = open(&source, config, sequence, new_interrupt())?;
+                    data.prime_stem()?;
+                    selected_group.push((*index, source, data));
                 }
-                Ok(input)
-            })(
-            );
+                Ok(selected_group)
+            })();
             match attempt {
-                Ok(input) => {
+                Ok(group_inputs) => {
+                    let cache_bytes = group_inputs
+                        .first()
+                        .and_then(|(_, source, _)| source.shared_input.as_ref())
+                        .map(|input| input.len().to_string())
+                        .unwrap_or_else(|| "-".to_string());
                     echo_native_log::info(format!(
-                        "共享分轨输入就绪：候选={} 音轨数={} 下载字节={}",
+                        "分轨输入就绪：候选={} 音轨数={} 下载字节={}",
                         candidate_index + 1,
                         group.len(),
-                        input.len()
+                        cache_bytes
                     ));
-                    selected = Some((url.clone(), input));
+                    selected = Ok(group_inputs);
                     break;
                 }
                 Err(error) => {
-                    last_error = error;
                     if is_cancelled() {
-                        return Err("audio lane preparation cancelled".into());
+                        return Err("stem preparation cancelled".into());
                     }
                     echo_native_log::warn(format!(
-                        "共享分轨候选 {} 不可用，继续尝试备用：{}",
+                        "分轨候选 {} 不可用，继续尝试备用：{}",
                         candidate_index + 1,
-                        last_error
+                        error
                     ));
+                    selected = Err(error);
                 }
             }
         }
-        let (url, input) = selected.ok_or(last_error)?;
-        for index in group {
-            resolved[index].url = url.clone();
-            resolved[index].shared_input = Some(input.clone());
+        if is_cancelled() {
+            return Err("stem preparation cancelled".into());
         }
+        inputs.extend(selected?);
     }
-    Ok(resolved)
+    // 分组会合并不相邻的同地址分轨，输出必须恢复槽位顺序。
+    inputs.sort_by_key(|(index, _, _)| *index);
+    Ok(inputs
+        .into_iter()
+        .map(|(_, source, data)| (source, data))
+        .collect())
 }
 
 #[napi]
@@ -387,7 +403,7 @@ impl AttachLanesTask {
     ) -> Result<Vec<Auxiliary>, String> {
         let main = &request.main;
         let settings = main.dsp_settings();
-        let sources = prepare_shared_sources(
+        let inputs = prepare_stem_inputs(
             self.sources.as_ref().map_err(Clone::clone)?,
             &self.config,
             request.sequence,
@@ -395,19 +411,10 @@ impl AttachLanesTask {
             || !request.valid(),
         )?;
         let mut lanes = Vec::with_capacity(2);
-        for source in &sources {
+        for (source, mut data) in inputs {
             if !request.valid() {
                 return Err("lane attachment cancelled".into());
             }
-            let io = Arc::new(AtomicBool::new(false));
-            {
-                let mut interrupts = request.interrupts.lock().unwrap_or_else(|e| e.into_inner());
-                if !request.valid() {
-                    return Err("lane attachment cancelled".into());
-                }
-                interrupts.push(io.clone());
-            }
-            let mut data = open(source, &self.config, request.sequence, io)?;
             let frame = main.played_sample_count();
             let position = frame as f64 / f64::from(main.mix_format.sample_rate);
             if position > 0. {
@@ -427,7 +434,6 @@ impl AttachLanesTask {
             shared.set_track_seq(request.sequence);
             shared.set_lane_position(position);
             shared.set_lane_duration(data.duration_secs());
-            shared.set_normalization_gain_db(20. * main.normalization_gain().max(0.000001).log10());
             shared.bind_interrupt(data.decoder_interrupt());
             let graph = audio_graph::AudioFilterGraph::new(main.mix_format, &settings)?;
             let filter = filter::spawn_filter_thread_with_graph(shared.clone(), Some(graph))?;
@@ -514,6 +520,19 @@ impl Task for AttachLanesTask {
             .unwrap_or(false));
         }
         let candidate = self.prepare_attachment(&request);
+        Ok(self.commit_attachment(request, candidate))
+    }
+    fn resolve(&mut self, _env: Env, output: bool) -> napi::Result<bool> {
+        Ok(output)
+    }
+}
+
+impl AttachLanesTask {
+    fn commit_attachment(
+        &self,
+        request: Arc<LaneAttachmentRequest>,
+        candidate: Result<Vec<Auxiliary>, String>,
+    ) -> bool {
         let balance = self.balance;
         let current = request.clone();
         let result = call_core_command("commit-lane-attachment", move |runtime| {
@@ -544,6 +563,12 @@ impl Task for AttachLanesTask {
                 runtime.cancel_pending_lane_attachment();
                 return Ok(false);
             }
+            // 准备读取器期间响度可能已多次变化。在处理后续增益变更的同一个 dispatcher 上，
+            // 用当前原声增益一次性发布两条分轨，避免分轨停留在准备阶段的过期快照。
+            let gain_db = 20. * main.normalization_gain().max(0.000001).log10();
+            for lane in &lanes {
+                lane.shared.set_normalization_gain_db(gain_db);
+            }
             let installed = main.lanes.set(MultiBus::new_attached(lanes, start)).is_ok();
             runtime.lane_attachment = None;
             if installed {
@@ -556,10 +581,7 @@ impl Task for AttachLanesTask {
         if !matches!(result, Ok(true)) {
             request.cancel();
         }
-        Ok(result.unwrap_or(false))
-    }
-    fn resolve(&mut self, _env: Env, output: bool) -> napi::Result<bool> {
-        Ok(output)
+        result.unwrap_or(false)
     }
 }
 
@@ -569,22 +591,23 @@ fn open(
     seq: u64,
     interrupt: Arc<AtomicBool>,
 ) -> Result<decoder::DecoderData, String> {
-    if let Some(input) = &source.shared_input {
-        return decoder::DecoderData::open_shared_input(
+    let decoder = if let Some(input) = &source.shared_input {
+        decoder::DecoderData::open_shared_input(
             input,
             source.ordinal,
             interrupt,
             config.packet_cache_options_for_url(&source.url),
-        );
-    }
-    let decoder = open_decoder_with_interrupt(
-        source.url.clone(),
-        source.ordinal,
-        None,
-        interrupt,
-        config.packet_cache_options_for_url(&source.url),
-        &config.stream_options().for_sequence(seq),
-    )?;
+        )?
+    } else {
+        open_decoder_with_interrupt(
+            source.url.clone(),
+            source.ordinal,
+            None,
+            interrupt,
+            config.packet_cache_options_for_url(&source.url),
+            &config.stream_options().for_sequence(seq),
+        )?
+    };
     if decoder.is_live() {
         return Err("live inputs cannot be aligned to a file timeline".into());
     }
@@ -603,7 +626,7 @@ pub(super) fn prepare(
     if urls.is_empty() {
         return Ok(());
     }
-    let urls = prepare_shared_sources(
+    let inputs = prepare_stem_inputs(
         &urls,
         config,
         main.current_track_seq(),
@@ -620,7 +643,15 @@ pub(super) fn prepare(
             }
             io
         },
-        || source_open_cancelled(open_request_seq, &interrupt),
+        || {
+            source_open_cancelled(open_request_seq, &interrupt)
+                || {
+                    let guard = runtime_guard();
+                    guard.as_ref().is_none_or(|runtime| {
+                        !runtime.source_open_is_current(open_request_seq, &interrupt)
+                    })
+                }
+        },
     )
     .map_err(|error| {
         if source_open_cancelled(open_request_seq, &interrupt) {
@@ -630,35 +661,25 @@ pub(super) fn prepare(
         }
     })?;
     let settings = main.dsp_settings();
-    let mut aux = Vec::with_capacity(urls.len());
+    let mut aux = Vec::with_capacity(inputs.len());
     main.set_lane_duration(duration);
     main.set_lane_position(position);
-    for (index, url) in urls.into_iter().enumerate() {
-        // 每路使用独立的 I/O 标记；请求序号取消后，即使 seek 重置标记也不能复活。
-        let lane_interrupt = Arc::new(AtomicBool::new(false));
+    for (index, (url, mut data)) in inputs.into_iter().enumerate() {
+        // 请求序号取消后，即使 seek 重置读者标记也不能复活。
         {
-            let mut guard = runtime_guard();
-            let runtime = guard
-                .as_mut()
-                .filter(|runtime| {
-                    runtime.source_open_is_current(open_request_seq, &interrupt)
-                        && !source_open_cancelled(open_request_seq, &interrupt)
-                })
-                .ok_or_else(|| SOURCE_OPEN_CANCELLED.to_string())?;
-            runtime.lane_open_interrupts.push(lane_interrupt.clone());
+            let guard = runtime_guard();
+            let current = guard.as_ref().is_some_and(|runtime| {
+                runtime.source_open_is_current(open_request_seq, &interrupt)
+                    && !source_open_cancelled(open_request_seq, &interrupt)
+            });
+            if !current {
+                return Err(SOURCE_OPEN_CANCELLED.to_string());
+            }
         }
         let cancelled = || source_open_cancelled(open_request_seq, &interrupt);
         if cancelled() {
             return Err(SOURCE_OPEN_CANCELLED.to_string());
         }
-        let mut data =
-            open(&url, config, main.current_track_seq(), lane_interrupt).map_err(|error| {
-                if cancelled() {
-                    SOURCE_OPEN_CANCELLED.to_string()
-                } else {
-                    format!("audio lane {} open failed: {error}", index + 1)
-                }
-            })?;
         if position > 0. {
             seek_source_open(&mut data, position, open_request_seq, &interrupt)?;
             data.set_discard_before_secs(Some(position));
@@ -728,7 +749,7 @@ pub(super) fn prepare_transition_aux(
     if urls.is_empty() {
         return Ok(Vec::new());
     }
-    let urls = prepare_shared_sources(
+    let inputs = prepare_stem_inputs(
         &urls,
         config,
         main.current_track_seq(),
@@ -736,32 +757,10 @@ pub(super) fn prepare_transition_aux(
         || cancellation.is_cancelled(),
     )?;
     let settings = main.dsp_settings();
-    let mut aux = Vec::with_capacity(urls.len());
-    for (index, url) in urls.into_iter().enumerate() {
+    let mut aux = Vec::with_capacity(inputs.len());
+    for (index, (url, mut data)) in inputs.into_iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err("next source preparation cancelled".into());
-        }
-        // 每个读者拥有独立 I/O 标志；整组取消仍通过准备请求的读者登记统一传播。
-        // 后一路定位或回收不能把前一路的缓存解封装中断并锁存为已取消。
-        let lane_interrupt = cancellation.reader_interrupt();
-        // 下一首分轨与下一首主轨一样属于后台准备，不能提前消耗首播的 8 秒预算。
-        let mut data = if url.shared_input.is_some() {
-            open(&url, config, main.current_track_seq(), lane_interrupt)
-        } else {
-            decoder::open_decoder_for_preparation(
-                url.url.clone(),
-                url.ordinal,
-                None,
-                lane_interrupt,
-                config.packet_cache_options_for_url(&url.url),
-                &config
-                    .stream_options()
-                    .for_sequence(main.current_track_seq()),
-            )
-        }
-        .map_err(|e| format!("transition audio lane {} open failed: {e}", index + 1))?;
-        if data.is_live() {
-            return Err("live inputs cannot be aligned to a file timeline".into());
         }
         if position > 0. {
             data.prepare_cancellable_seek(position, || cancellation.is_cancelled())?;
@@ -1107,7 +1106,7 @@ mod transition_lane_tests {
         ));
         main.set_track_seq(71);
         main.paused.store(false, Ordering::Release);
-        main.push_samples(&vec![0.1; 24000]);
+        main.push_samples(&vec![0.1; 40000]);
         main.mark_eof();
         let shared = main.clone();
         call_core_command("test-attach-session", move |runtime| {
@@ -1154,10 +1153,16 @@ mod transition_lane_tests {
     }
 
     fn test_wav(rate: u32) -> std::path::PathBuf {
-        let samples = rate * 2 * 2;
+        test_wav_with_frames(rate, rate as usize * 2)
+    }
+
+    fn test_wav_with_frames(rate: u32, frames: usize) -> std::path::PathBuf {
+        static NEXT_WAV_ID: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let samples = frames * 2;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        bytes.extend_from_slice(&(36 + (samples * 2) as u32).to_le_bytes());
         bytes.extend_from_slice(b"WAVEfmt ");
         bytes.extend_from_slice(&16u32.to_le_bytes());
         bytes.extend_from_slice(&1u16.to_le_bytes());
@@ -1167,14 +1172,250 @@ mod transition_lane_tests {
         bytes.extend_from_slice(&4u16.to_le_bytes());
         bytes.extend_from_slice(&16u16.to_le_bytes());
         bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&(samples * 2).to_le_bytes());
+        bytes.extend_from_slice(&((samples * 2) as u32).to_le_bytes());
         for _ in 0..samples {
             bytes.extend_from_slice(&3277i16.to_le_bytes());
         }
-        let path =
-            std::env::temp_dir().join(format!("echo-attach-{}-{rate}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "echo-attach-{}-{}-{}.wav",
+            std::process::id(),
+            rate,
+            NEXT_WAV_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    #[test]
+    fn local_stem_prime_keeps_first_pcm_and_rejects_empty_container() {
+        let open_local = |path: &std::path::Path| {
+            let url = path.to_string_lossy().into_owned();
+            let config = PlayerConfig::default();
+            decoder::DecoderData::open(
+                url.clone(),
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                config.packet_cache_options_for_url(&url),
+                &config.stream_options(),
+            )
+        };
+        let valid = test_wav(44100);
+        let mut primed = open_local(&valid).unwrap();
+        let mut baseline = open_local(&valid).unwrap();
+        primed.prime_stem().unwrap();
+        assert_eq!(
+            primed.decode_next_chunk().unwrap().unwrap(),
+            baseline.decode_next_chunk().unwrap().unwrap(),
+            "预解码不能丢弃或改写首帧 PCM"
+        );
+        let mut primed_frames = 0usize;
+        while let Some(chunk) = primed.decode_next_chunk().unwrap() {
+            primed_frames += chunk.frames;
+        }
+        let mut baseline_frames = 0usize;
+        while let Some(chunk) = baseline.decode_next_chunk().unwrap() {
+            baseline_frames += chunk.frames;
+        }
+        assert_eq!(primed_frames, baseline_frames, "预解码后剩余 PCM 必须完整");
+
+        let empty = test_wav_with_frames(44100, 0);
+        let mut empty_decoder = open_local(&empty).expect("空 WAV 容器仍应能创建解码器");
+        assert_eq!(
+            empty_decoder.prime_stem().unwrap_err(),
+            "stem has no playable PCM"
+        );
+        std::fs::remove_file(valid).unwrap();
+        std::fs::remove_file(empty).unwrap();
+    }
+
+    #[test]
+    fn local_standalone_stems_are_primed_in_slot_order() {
+        let a = test_wav(44100);
+        let b = test_wav(32000);
+        let urls = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+        let sources = transition_lane_sources(&urls, None).unwrap();
+        let config = PlayerConfig::default();
+        let inputs = prepare_stem_inputs(
+            &sources,
+            &config,
+            71,
+            || Arc::new(AtomicBool::new(false)),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].0.url, urls[0]);
+        assert_eq!(inputs[1].0.url, urls[1]);
+        assert!(inputs.iter().all(|(source, _)| source.shared_input.is_none()));
+        for (_, mut data) in inputs {
+            assert!(
+                data.decode_next_chunk().unwrap().is_some(),
+                "本地独立分轨预解码后应直接产出首段 PCM"
+            );
+        }
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+    }
+
+    #[test]
+    fn corrupt_local_standalone_stem_is_rejected_without_touching_main() {
+        let (main, _) = transition_ready_fixture();
+        main.set_track_seq(71);
+        main.push_samples(&[0.125; 512]);
+        let bad = test_wav_with_frames(44100, 0);
+        let urls = vec![bad.to_string_lossy().into_owned(); 2];
+        let sources = transition_lane_sources(&urls, None).unwrap();
+        let error = prepare_transition_aux(
+            &main,
+            sources,
+            &PlayerConfig::default(),
+            0.,
+            &PreparationCancellation::default(),
+            0.,
+        )
+        .err()
+        .expect("损坏的本地分轨必须被拒绝");
+        assert!(error.contains("no playable PCM"), "unexpected error: {error}");
+        assert!(main.lanes.get().is_none());
+        assert_eq!(main.current_track_seq(), 71);
+        assert_eq!(main.buffered_output_samples(), 512);
+        std::fs::remove_file(bad).unwrap();
+    }
+
+    #[test]
+    fn corrupt_local_stem_candidates_fall_back_to_next_file_per_slot() {
+        let (main, _) = transition_ready_fixture();
+        main.set_track_seq(71);
+        let bad_a = test_wav_with_frames(44100, 0);
+        let bad_b = test_wav_with_frames(32000, 0);
+        let good_a = test_wav(44100);
+        let good_b = test_wav(32000);
+        let urls = vec![
+            bad_a.to_string_lossy().into_owned(),
+            bad_b.to_string_lossy().into_owned(),
+        ];
+        let candidates = vec![
+            vec![
+                urls[0].clone(),
+                good_a.to_string_lossy().into_owned(),
+            ],
+            vec![
+                urls[1].clone(),
+                good_b.to_string_lossy().into_owned(),
+            ],
+        ];
+        let sources =
+            lane_sources_with_candidates(&urls, None, Some(&candidates)).unwrap();
+        let aux = prepare_transition_aux(
+            &main,
+            sources,
+            &PlayerConfig::default(),
+            0.,
+            &PreparationCancellation::default(),
+            0.,
+        )
+        .unwrap();
+        assert_eq!(aux.len(), 2);
+        for (lane, expected) in aux.iter().zip([&good_a, &good_b]) {
+            assert_eq!(
+                lane.decoder.lock().unwrap().url.url,
+                expected.to_string_lossy()
+            );
+        }
+        drop(aux);
+        for path in [bad_a, bad_b, good_a, good_b] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn attachment_uses_the_last_gain_changed_during_preparation() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vocal = test_wav(44100);
+        let backing = test_wav(32000);
+        // 与真实 set_normalization_gain 命令一致地同步主路与已安装分轨。
+        let apply_gain = |gain_db: f64| {
+            call_core_command("test-attach-set-gain", move |runtime| {
+                let gain_db = gain_db.clamp(-40.0, 24.0) as f32;
+                runtime.dsp_settings.normalization_gain_db = gain_db;
+                if let Some(session) = runtime.session.as_ref() {
+                    session.shared.set_normalization_gain_db(gain_db);
+                    for group in session.shared.all_lane_auxiliaries() {
+                        for lane in group.iter() {
+                            lane.shared.set_normalization_gain_db(gain_db);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        };
+        for rate in [48000, 44100] {
+            let main = test_main();
+            main.set_volume(1.);
+            assert!(crate::set_output_gain_db(3.));
+            let task = test_task(
+                &main,
+                vec![
+                    vocal.to_string_lossy().into(),
+                    backing.to_string_lossy().into(),
+                ],
+            );
+            let request = task.request.clone().unwrap();
+            let candidate = task.prepare_attachment(&request).unwrap();
+            // 复现两条读取器已就绪、但尚未提交发布之间响度再次变化的窗口。
+            apply_gain(2.);
+            apply_gain(-6.);
+            assert!(task.commit_attachment(request, Ok(candidate)));
+
+            let mut converter =
+                output::cpal_shared::OutputResampler::new(48000, rate, 2, 2).unwrap();
+            converter.reserve_for_session(256, &main).unwrap();
+            let mut scratch = Vec::new();
+            let mut pcm = [0.; 512];
+            for (gain_db, expected) in [(-6., 0.070795), (0., 0.141254)] {
+                if gain_db == 0. {
+                    apply_gain(0.);
+                }
+                for lane in main.auxiliaries().iter() {
+                    assert!(
+                        (lane.shared.normalization_gain() - main.normalization_gain()).abs() < 1e-6
+                    );
+                }
+                // 输入均为 0.1。附加与平滑完成后，各平衡位置净增益均为 -3 dB
+                // （关闭均衡后的 +3 dB 补偿）。
+                for balance in [-1., -0.5, 0., 0.5, 1.] {
+                    set_stem_balance(balance).unwrap();
+                    for _ in 0..if balance == -1. { 18 } else { 2 } {
+                        if rate == 48000 {
+                            output::cpal_shared::fill_output_reusing(
+                                &mut pcm,
+                                2,
+                                &main,
+                                &mut scratch,
+                            );
+                        } else {
+                            converter.fill_output(&mut pcm, 2, &main);
+                        }
+                    }
+                    assert!(
+                        pcm.iter().all(|sample| (sample - expected).abs() < 0.0001),
+                        "rate={rate} gain={gain_db} balance={balance} sample={}",
+                        pcm[0]
+                    );
+                }
+            }
+            assert!(crate::set_output_gain_db(0.));
+            destroy().unwrap();
+        }
+        std::fs::remove_file(vocal).unwrap();
+        std::fs::remove_file(backing).unwrap();
     }
 
     #[test]

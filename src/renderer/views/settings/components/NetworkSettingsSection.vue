@@ -335,8 +335,13 @@ onMounted(async () => {
       <div class="space-y-1">
         <h3 class="font-semibold">安全 DNS（DoH）</h3>
         <p class="text-sm text-text-secondary">
-          选中任一 DoH 服务后，所有应用网络出口强制经加密 DNS 解析；仅支持 HTTPS 的 DoH
-          地址，不回退明文 DNS
+          {{
+            dohProviderDraft === 'system'
+              ? '系统负责解析域名。插件统计连接失败时，会同时向阿里云 DNS、DNSPod 和 Cloudflare 查询 ECH 配置，使用最先返回的有效配置重试'
+              : dohProviderDraft === 'off'
+                ? '使用系统 DNS，同时关闭插件统计的 ECH'
+                : '仅使用所选服务商加密解析域名，不回退明文 DNS。插件统计连接失败时，也只向该服务商查询 ECH 配置'
+          }}
         </p>
       </div>
       <Select

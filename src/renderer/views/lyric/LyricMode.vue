@@ -3,7 +3,13 @@ import { computed } from 'vue';
 import { useLyricStore } from '@/stores/lyric';
 import LyricScroller from './LyricScroller.vue';
 import { useLyricSkin } from './composables/useLyricSkin';
-import { HOST_SKIN_KEYS, LYRIC_SKIN_LYRIC_DEFAULTS, resolveLyricSkinColor } from './skins/config';
+import {
+  HOST_SKIN_KEYS,
+  LYRIC_SKIN_LYRIC_DEFAULTS,
+  hasCustomLyricSkinSecondaryColor,
+  resolveLyricSkinColor,
+  resolveLyricSkinSecondaryColor,
+} from './skins/config';
 import { resolvePlayedColor, resolveUnplayedColor } from './skins/colorOverride';
 
 const lyricStore = useLyricStore();
@@ -27,6 +33,12 @@ const unplayedColor = computed(() =>
     resolveLyricSkinColor(settings.value.unplayedColor, lyricStore.effectiveUnplayedColor),
   ),
 );
+// 副行仅在显式设置颜色或开启封面取色时下发自定义色，否则保留既有已播/未播叠加样式。
+const secondaryColor = computed(() =>
+  hasCustomLyricSkinSecondaryColor(settings.value)
+    ? resolveLyricSkinSecondaryColor(settings.value, lyricStore.effectivePlayedColor)
+    : '',
+);
 </script>
 
 <template>
@@ -38,6 +50,9 @@ const unplayedColor = computed(() =>
         :font-weight-index="settings.fontWeightIndex"
         :played-color="playedColor"
         :unplayed-color="unplayedColor"
+        :line-spacing-scale="settings.lineSpacingScale"
+        :secondary-spacing-scale="settings.secondarySpacingScale"
+        :secondary-color="secondaryColor"
       />
     </div>
   </div>

@@ -1,16 +1,27 @@
 import { defineStore } from 'pinia';
 import { computed, effectScope, ref, watch } from 'vue';
 import { useSettingStore } from './setting';
+import {
+  isFlacAudioUrl,
+  isMp3AudioUrl,
+  isXiaomiCompatibleAudioUrl,
+  isXiaomiNoFlacHardware,
+  xiaomiQualityCandidates,
+  type XiaomiAuthStatus,
+} from '../../shared/xiaomiCast';
+import type { AudioQualityValue } from '../types';
+import type { usePlayerStore } from './player';
 
 export interface OutputTargetView {
   targetId: string;
-  protocol: 'local' | 'dlna' | 'airplay';
+  protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
   displayName: string;
   location?: string;
   addresses?: string[];
   manufacturer?: string;
   manufacturerUrl?: string;
   modelName?: string;
+  hardware?: string;
   modelDescription?: string;
   modelNumber?: string;
   modelUrl?: string;
@@ -24,12 +35,17 @@ export interface OutputTargetView {
 }
 
 export interface OutputSessionView {
-  protocol: 'local' | 'dlna' | 'airplay';
+  protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
   targetId?: string | null;
   displayName: string;
   state: string;
   actualFormat: string | null;
-  capabilities?: { dsp?: boolean; relayed?: boolean };
+  volume?: number | null;
+  capabilities?: {
+    dsp?: boolean;
+    relayed?: boolean;
+    seek?: 'by-time' | 'by-relative' | 'none';
+  };
 }
 
 interface OutputView {
@@ -37,6 +53,7 @@ interface OutputView {
   targets?: OutputTargetView[];
   diagnostics?: string;
   searching?: boolean;
+  xiaomiAuth?: XiaomiAuthStatus | null;
 }
 
 function outputErrorMessage(error?: string): string {
@@ -58,6 +75,16 @@ export const useOutputStore = defineStore('output', () => {
   const settingStore = useSettingStore();
   const targets = ref<OutputTargetView[]>([]);
   const snapshot = ref<OutputSessionView | null>(null);
+  const xiaomiAuth = ref<XiaomiAuthStatus | null>(null);
+  const connectedXiaomiHardware = computed(() => {
+    const current = snapshot.value;
+    if (!current || current.protocol !== 'xiaomi' || !current.targetId) return '';
+    const target = targets.value.find(
+      (item) => item.protocol === 'xiaomi' && item.targetId === current.targetId,
+    );
+    return target?.hardware || target?.modelName || '';
+  });
+  const xiaomiNoFlacLocked = computed(() => isXiaomiNoFlacHardware(connectedXiaomiHardware.value));
   const diagnostics = ref('网络播放未开启');
   const remoteSearching = ref(false);
   const error = ref('');
@@ -86,6 +113,7 @@ export const useOutputStore = defineStore('output', () => {
     if (view.targets) targets.value = view.targets;
     if (typeof view.diagnostics === 'string') diagnostics.value = view.diagnostics;
     if (typeof view.searching === 'boolean') remoteSearching.value = view.searching;
+    if (view.xiaomiAuth !== undefined) xiaomiAuth.value = view.xiaomiAuth;
   }
 
   function outputApi() {
@@ -100,7 +128,16 @@ export const useOutputStore = defineStore('output', () => {
     effects.run(() => {
       api.onEvent((event) => {
         if (event?.type === 'session-ended') {
-          error.value = '设备已断开，已暂停并保留队列。不会自动改回本机播放';
+          const payload =
+            event.payload && typeof event.payload === 'object'
+              ? (event.payload as { reason?: unknown; message?: unknown })
+              : null;
+          const message = typeof payload?.message === 'string' ? payload.message.trim() : '';
+          error.value =
+            message ||
+            (payload?.reason === 'auth-expired'
+              ? '小米登录已失效，请重新登录'
+              : '设备已断开，已暂停并保留队列。不会自动改回本机播放');
         }
         if (event?.payload && typeof event.payload === 'object') apply(event.payload as OutputView);
       });
@@ -190,7 +227,69 @@ export const useOutputStore = defineStore('output', () => {
     connectingTargetId.value = targetId;
     error.value = '';
     try {
-      const result = await api.connect(targetId, pin);
+      let initialMedia: { url: string; mime?: string; durationMs?: number } | undefined;
+      let initialResolvedQuality: AudioQualityValue | undefined;
+      let playerStore: ReturnType<typeof usePlayerStore> | null = null;
+      const targetItem = targets.value.find((item) => item.targetId === targetId);
+      const targetProtocol = targetItem?.protocol;
+      if (targetProtocol === 'xiaomi') {
+        // 小米封锁机型（L05B/L05C 等）仅支持 MP3；非封锁机型按偏好优先 FLAC，失败回退 MP3。
+        // 交接前先用 /song/url 预解析，避免把本机 OGG/MKV 推给音箱。
+        // 候选序列与切歌解析（resolver.ts）统一由 xiaomiQualityCandidates 生成。
+        try {
+          const { usePlayerStore: resolvePlayerStore } = await import('./player');
+          const { getSongMp3Url } = await import('@/api/music');
+          playerStore = resolvePlayerStore();
+          const track = playerStore.currentTrackSnapshot;
+          if (track?.hash && track.source !== 'cloud') {
+            const preferredQuality =
+              playerStore.currentAudioQualityOverride ?? settingStore.defaultAudioQuality;
+            const lockedMp3 = isXiaomiNoFlacHardware(
+              targetItem?.hardware || targetItem?.modelName || '',
+            );
+            const urlOptions = {
+              albumId: track.albumId ?? undefined,
+              albumAudioId:
+                track.albumAudioId != null || track.mixSongId != null
+                  ? Number(track.albumAudioId ?? track.mixSongId)
+                  : undefined,
+            };
+            const durationMs =
+              Number(track.duration) > 0 ? Number(track.duration) * 1000 : undefined;
+            for (const candidate of xiaomiQualityCandidates(preferredQuality, lockedMp3)) {
+              try {
+                const res = await getSongMp3Url(track.hash, candidate.quality, urlOptions);
+                const urls = extractMp3UrlsFromResponse(
+                  res,
+                  candidate.format === 'flac' ? isXiaomiCompatibleAudioUrl : isMp3AudioUrl,
+                );
+                if (!urls.length) continue;
+                initialMedia = {
+                  url: urls[0],
+                  mime: isFlacAudioUrl(urls[0]) ? 'audio/flac' : 'audio/mpeg',
+                  durationMs,
+                };
+                initialResolvedQuality =
+                  candidate.format === 'flac'
+                    ? isFlacAudioUrl(urls[0])
+                      ? 'flac'
+                      : '320'
+                    : candidate.quality;
+                break;
+              } catch {
+                // 尝试下一档音质候选。
+              }
+            }
+          }
+        } catch {
+          // 预解析失败时主进程会按本机音源格式安全兜底。
+        }
+      }
+      const result = await api.connect(targetId, pin, initialMedia);
+      // 仅在交接成功后写入已解析音质，避免交接失败回滚本机播放时污染音质角标。
+      if (result.ok && initialResolvedQuality && playerStore) {
+        playerStore.currentResolvedAudioQuality = initialResolvedQuality;
+      }
       if (!result.ok) error.value = outputErrorMessage(result.error);
       apply(await api.getSession());
       return result;
@@ -229,6 +328,9 @@ export const useOutputStore = defineStore('output', () => {
     targets,
     visibleTargets,
     snapshot,
+    xiaomiAuth,
+    connectedXiaomiHardware,
+    xiaomiNoFlacLocked,
     diagnostics,
     error,
     busy,
@@ -245,3 +347,23 @@ export const useOutputStore = defineStore('output', () => {
     clearRecords,
   };
 });
+
+/** 从 /song/url 响应中取出符合谓词的音频候选直链（兼容 data 包裹与备份地址字段）。 */
+function extractMp3UrlsFromResponse(payload: unknown, isMp3: (url: string) => boolean): string[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const body = payload as Record<string, unknown>;
+  const nested =
+    body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : null;
+  const primary = Array.isArray(body.url)
+    ? body.url
+    : Array.isArray(nested?.url)
+      ? (nested?.url as unknown[])
+      : [];
+  const backupsRaw = body.backupUrl ?? body.backup_url ?? nested?.backupUrl ?? nested?.backup_url;
+  const backups = Array.isArray(backupsRaw) ? backupsRaw : backupsRaw != null ? [backupsRaw] : [];
+  const out: string[] = [];
+  for (const item of [...primary, ...backups]) {
+    if (typeof item === 'string' && isMp3(item) && !out.includes(item)) out.push(item);
+  }
+  return out;
+}

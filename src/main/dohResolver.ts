@@ -22,6 +22,15 @@ const CACHE_MAX_TTL_SECONDS = 3600;
 const DOH_CACHE_MAX_ENTRIES = 512;
 const DNS_TYPE_A = 1;
 const DNS_TYPE_AAAA = 28;
+const DNS_TYPE_HTTPS = 65;
+const ECH_DEFAULT_ENDPOINT_STAGGER_MS = 250;
+// 跟随系统 DNS（system 模式）时，ECH 的 HTTPS 记录只并行查询这三家公共 DoH；
+// 每家各一次且使用域名端点（其自身解析交由系统 DNS 完成），A/AAAA 仍留在系统解析。
+const SYSTEM_ECH_PROVIDERS = [
+  { provider: 'alidns', url: 'https://dns.alidns.com/dns-query' },
+  { provider: 'dnspod', url: 'https://doh.pub/dns-query' },
+  { provider: 'cloudflare', url: 'https://cloudflare-dns.com/dns-query' },
+] as const;
 
 /**
  * 私有/局域网域名后缀；必须与原生 doh.rs 的 PRIVATE_HOSTNAME_SUFFIXES 保持一致。
@@ -81,9 +90,106 @@ let configGeneration = 0;
 let httpTransport: DohHttpTransport | null = null;
 let dohTimeoutMs = DOH_DEFAULT_TIMEOUT_MS;
 let dohEndpointStaggerMs = DOH_DEFAULT_ENDPOINT_STAGGER_MS;
+let echEndpointStaggerMs = ECH_DEFAULT_ENDPOINT_STAGGER_MS;
+let currentDohProvider = 'system';
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<DohAddress[]>>();
 const dohAgent = new https.Agent({ keepAlive: true, maxSockets: 6 });
+
+export interface DohEchAnswer {
+  echConfig: Buffer | null;
+  echProvider: string;
+  fromCache: boolean;
+  error?: string;
+}
+
+interface EchCacheEntry {
+  echConfig: Buffer | null;
+  echProvider: string;
+  expiresAt: number;
+}
+
+interface InflightEchEntry {
+  task: Promise<DohEchAnswer>;
+  controller: AbortController;
+  subscribers: number;
+  settled: boolean;
+}
+
+const echCache = new Map<string, EchCacheEntry>();
+const inflightEch = new Map<string, InflightEchEntry>();
+let echConfigValidator: ((config: Buffer) => boolean) | null = null;
+const dohRouteListeners = new Set<() => void>();
+
+/** 注入原生 rustls 的 ECH 配置校验器：只有底层 TLS 栈支持的配置才能赢得解析竞争。 */
+export const setEchConfigValidator = (validator: ((config: Buffer) => boolean) | null): void => {
+  echConfigValidator = validator;
+};
+
+/** 订阅 DNS 出口/代理解析环境变化（用于取消在途 ECH 请求），返回退订函数。 */
+export const onDohRouteChange = (listener: () => void): (() => void) => {
+  dohRouteListeners.add(listener);
+  return () => dohRouteListeners.delete(listener);
+};
+
+const emitDohRouteChange = (): void => {
+  for (const listener of [...dohRouteListeners]) {
+    try {
+      listener();
+    } catch {
+      // 单个监听器异常不影响其余订阅方
+    }
+  }
+};
+
+const createEchLookupAbortError = (): Error & { name: string } => {
+  const error = new Error('ECH 配置查询已取消') as Error & { name: string };
+  error.name = 'AbortError';
+  return error;
+};
+
+/** 配置或缓存失效时主动取消共享底层查询，避免脱离路由环境继续占用网络。 */
+const abortInflightEchLookups = (): void => {
+  for (const entry of inflightEch.values()) entry.controller.abort();
+  inflightEch.clear();
+};
+
+/**
+ * 订阅共享 ECH 查询：每个调用方只对自己的 signal 响应并独立 reject；
+ * 仅当全部订阅方都取消且底层仍未完成时才中止共享查询，互不拖累。
+ */
+const subscribeInflightEch = (
+  entry: InflightEchEntry,
+  signal?: AbortSignal,
+): Promise<DohEchAnswer> =>
+  new Promise<DohEchAnswer>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createEchLookupAbortError());
+      return;
+    }
+    let finished = false;
+    entry.subscribers += 1;
+    const release = (): boolean => {
+      if (finished) return false;
+      finished = true;
+      signal?.removeEventListener('abort', onAbort);
+      entry.subscribers -= 1;
+      if (!entry.settled && entry.subscribers === 0) entry.controller.abort();
+      return true;
+    };
+    const onAbort = () => {
+      if (release()) reject(createEchLookupAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    entry.task.then(
+      (value) => {
+        if (release()) resolve(value);
+      },
+      (error) => {
+        if (release()) reject(error);
+      },
+    );
+  });
 
 /** 设置 DoH 查询的 HTTP 传输层；null 表示使用内置直连 https 实现。 */
 export const setDohHttpTransport = (transport: DohHttpTransport | null): void => {
@@ -178,9 +284,10 @@ const writeCacheEntry = (name: string, entry: CacheEntry): void => {
  * 设置当前 DoH 地址列表；空数组表示关闭自定义 DoH（跟随系统）。
  * 列表按顺序作为回退链，单个地址非法时跳过；切换时清空解析缓存。
  */
-export const setDohResolverConfig = (urls: string | string[] | null): void => {
+export const setDohResolverConfig = (urls: string | string[] | null, provider?: string): void => {
   configGeneration += 1;
   inflight.clear();
+  abortInflightEchLookups();
   const candidates = urls == null ? [] : Array.isArray(urls) ? urls : [urls];
   const nextEndpoints: DohEndpoint[] = [];
   const seen = new Set<string>();
@@ -201,16 +308,21 @@ export const setDohResolverConfig = (urls: string | string[] | null): void => {
     seen.add(key);
     nextEndpoints.push({ url: parsed });
   }
+  const nextProvider = provider || (nextEndpoints.length > 0 ? 'custom' : 'system');
   const nextKey = nextEndpoints.map((item) => item.url.toString()).join('\0');
-  if (nextKey !== endpointsKey) {
+  if (nextKey !== endpointsKey || nextProvider !== currentDohProvider) {
+    const changed = nextKey !== endpointsKey || currentDohProvider !== nextProvider;
     endpoints = nextEndpoints;
     endpointsKey = nextKey;
+    currentDohProvider = nextProvider;
     cache.clear();
+    echCache.clear();
     if (nextEndpoints.length > 0) {
       log.info('[DoH] Resolver configured', {
         hosts: nextEndpoints.map((item) => redactDohUrlForLog(item.url.toString())),
       });
     }
+    if (changed) emitDohRouteChange();
   }
 };
 
@@ -220,6 +332,9 @@ export const getDohResolverUrls = (): string[] =>
 /** 当前是否启用了 DoH；关闭或跟随系统时为 false，此时域名解析全部交给系统。 */
 export const isDohEnabled = (): boolean => endpoints.length > 0;
 
+/** 当前安全 DNS 是否被显式设为关闭（off）；off 模式下不查询也不使用 ECH。 */
+export const isDohDisabled = (): boolean => currentDohProvider === 'off';
+
 /** 兼容旧调用：返回首个 DoH 地址；完整回退列表请使用 getDohResolverUrls。 */
 export const getDohResolverUrl = (): string | null => getDohResolverUrls()[0] ?? null;
 
@@ -227,7 +342,10 @@ export const getDohResolverUrl = (): string | null => getDohResolverUrls()[0] ??
 export const clearDohResolverCache = (): void => {
   configGeneration += 1;
   inflight.clear();
+  abortInflightEchLookups();
   cache.clear();
+  echCache.clear();
+  emitDohRouteChange();
 };
 
 const queryDohOverHttps = (
@@ -527,3 +645,278 @@ const dohLookupImpl = (
 /** 供 http/https Agent 使用的 lookup 函数；未启用 DoH 时返回 undefined。 */
 export const getDohLookup = (): typeof dns.lookup | undefined =>
   endpoints.length > 0 ? (dohLookupImpl as unknown as typeof dns.lookup) : undefined;
+
+/** 仅供测试缩短 ECH 多地址交错间隔；生产环境保持默认 250ms。 */
+export const setEchEndpointStaggerForTesting = (staggerMs: number): void => {
+  if (!Number.isFinite(staggerMs) || staggerMs < 0) throw new Error('ECH 交错间隔非法');
+  echEndpointStaggerMs = staggerMs;
+};
+
+interface EchRaceResult {
+  echConfig: Buffer | null;
+  echProvider: string;
+  ttlSeconds: number;
+  error?: string;
+}
+
+/**
+ * ECH HTTPS 记录查询竞速：
+ * - 指定服务商时仅查询其端点，失败或合法空配置立即启动下一端点，无结果但迟迟未定时按间隔加入；
+ * - system 模式下同时并发三家公共 DoH（parallelProviders 非空时不再交错补发新查询）；
+ * - 首个通过底层 TLS 配置校验的非空 ECH 配置立即获胜并取消其余查询；
+ * - 空配置不能赢过有效配置；只有全部为合法空结果时才产出可短缓存的空配置，
+ *   只要混有错误或不受支持的配置就返回 error 且不写缓存。
+ */
+const queryEchConfig = (
+  targetUrls: URL[],
+  parallelProviders: readonly string[],
+  name: string,
+  signal?: AbortSignal,
+): Promise<EchRaceResult> =>
+  new Promise((resolve, reject) => {
+    if (targetUrls.length === 0) {
+      resolve({
+        echConfig: null,
+        echProvider: '',
+        ttlSeconds: NEGATIVE_CACHE_TTL_SECONDS,
+        error: 'DoH 未就绪或已关闭',
+      });
+      return;
+    }
+    const controller = new AbortController();
+    const deadline = Date.now() + dohTimeoutMs;
+    let attempts = 0;
+    let active = 0;
+    let settled = false;
+    let lastError = '';
+    const timers = new Set<NodeJS.Timeout>();
+
+    const cleanup = () => {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+      signal?.removeEventListener('abort', onAbort);
+      controller.abort();
+    };
+    const finish = (result: EchRaceResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const error = new Error('ECH 配置查询已取消') as Error & { name: string };
+      error.name = 'AbortError';
+      reject(error);
+    };
+
+    const onResult = (
+      _index: number,
+      answer: ReturnType<typeof parseDohResponse> | null,
+      error: unknown,
+    ) => {
+      if (settled) return;
+      active -= 1;
+      if (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        lastError = message || 'DoH 查询失败';
+      } else if (answer?.echConfig && answer.echConfig.length > 0) {
+        // 同一响应可能带多条不同 priority 的 HTTPS 记录：首选项配置/套件不受底层支持时按序尝试次优项。
+        const candidates = answer.echConfigs?.length ? answer.echConfigs : [answer.echConfig];
+        const supported = candidates.find(
+          (config) =>
+            config && config.length > 0 && (!echConfigValidator || echConfigValidator(config)),
+        );
+        if (!supported) {
+          lastError = 'DNS 返回的 ECH 配置无效或不受支持';
+        } else {
+          finish({
+            echConfig: supported,
+            echProvider: parallelProviders[_index] ?? currentDohProvider,
+            ttlSeconds: Math.min(
+              CACHE_MAX_TTL_SECONDS,
+              Math.max(1, Number.isFinite(answer.ttlSeconds) ? answer.ttlSeconds : 300),
+            ),
+          });
+          return;
+        }
+      }
+
+      if (attempts < targetUrls.length && Date.now() < deadline) {
+        startNext();
+        return;
+      }
+      if (active > 0) return;
+      finish({
+        echConfig: null,
+        echProvider: '',
+        ttlSeconds: NEGATIVE_CACHE_TTL_SECONDS,
+        ...(lastError ? { error: lastError } : {}),
+      });
+    };
+
+    const startNext = () => {
+      if (settled || attempts >= targetUrls.length || Date.now() >= deadline) return;
+      const index = attempts;
+      attempts += 1;
+      active += 1;
+      const timeoutMs = Math.max(1, deadline - Date.now());
+      queryDohOnce(targetUrls[index], name, DNS_TYPE_HTTPS, {
+        timeoutMs,
+        signal: controller.signal,
+      }).then(
+        (answer) => onResult(index, answer, null),
+        (error) => onResult(index, null, error),
+      );
+      if (parallelProviders.length === 0 && index + 1 < targetUrls.length) {
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (settled || attempts !== index + 1 || Date.now() >= deadline) return;
+          startNext();
+        }, echEndpointStaggerMs);
+        timers.add(timer);
+      }
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (parallelProviders.length > 0) {
+      for (let index = 0; index < targetUrls.length; index += 1) startNext();
+    } else {
+      startNext();
+    }
+  });
+
+const readEchCacheEntry = (key: string): EchCacheEntry | null => {
+  const entry = echCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    echCache.delete(key);
+    return null;
+  }
+  echCache.delete(key);
+  echCache.set(key, entry);
+  return entry;
+};
+
+const writeEchCacheEntry = (key: string, entry: EchCacheEntry): void => {
+  echCache.delete(key);
+  echCache.set(key, entry);
+  while (echCache.size > DOH_CACHE_MAX_ENTRIES) {
+    const oldest = echCache.keys().next().value;
+    if (oldest === undefined) break;
+    echCache.delete(oldest);
+  }
+};
+
+/**
+ * 查询公共域名的 ECH 配置（DNS HTTPS 记录 type 65）。
+ * 缓存与普通 A/AAAA 解析完全隔离；refresh 清除对应缓存但仍合并在途查询；
+ * 空 echConfig 且无 error 表示对端未发布可用 ECH（调用方按策略回退或报错）。
+ */
+export const lookupEchConfig = (
+  rawHost: string,
+  options: { refresh?: boolean; signal?: AbortSignal } = {},
+): Promise<DohEchAnswer> => {
+  if (options.signal?.aborted) return Promise.reject(createEchLookupAbortError());
+  const normalized = normalizeDohHost(rawHost);
+  if (!normalized.name) {
+    return Promise.resolve({
+      echConfig: null,
+      echProvider: '',
+      fromCache: false,
+      error: 'DNS 域名无效',
+    });
+  }
+  const name = normalized.name;
+  if (
+    normalized.literalFamily !== 0 ||
+    name === 'localhost' ||
+    name.endsWith('.localhost') ||
+    isPrivateHostname(name)
+  ) {
+    return Promise.resolve({
+      echConfig: null,
+      echProvider: '',
+      fromCache: false,
+      error: 'ECH 仅支持公共域名',
+    });
+  }
+  if (currentDohProvider === 'off') {
+    return Promise.resolve({
+      echConfig: null,
+      echProvider: '',
+      fromCache: false,
+      error: 'DoH 未就绪或已关闭',
+    });
+  }
+
+  const key = `https:${name}`;
+  if (options.refresh) echCache.delete(key);
+  const cached = options.refresh ? null : readEchCacheEntry(key);
+  if (cached) {
+    return Promise.resolve({
+      echConfig: cached.echConfig,
+      echProvider: cached.echProvider,
+      fromCache: true,
+    });
+  }
+
+  const generation = configGeneration;
+  const inflightKey = `${generation}\0${key}`;
+  const pending = inflightEch.get(inflightKey);
+  if (pending) return subscribeInflightEch(pending, options.signal);
+
+  // 底层查询只绑定共享 entry 自己的 controller，不绑定首个调用方的 signal。
+  const entry = {
+    controller: new AbortController(),
+    subscribers: 0,
+    settled: false,
+  } as InflightEchEntry;
+  const task = (async (): Promise<DohEchAnswer> => {
+    const targetUrls =
+      endpoints.length > 0
+        ? endpoints.map((item) => item.url)
+        : SYSTEM_ECH_PROVIDERS.map((item) => new URL(item.url));
+    const parallelProviders =
+      endpoints.length > 0 ? [] : SYSTEM_ECH_PROVIDERS.map((item) => item.provider);
+    const result = await queryEchConfig(
+      targetUrls,
+      parallelProviders,
+      name,
+      entry.controller.signal,
+    );
+    if (generation !== configGeneration) {
+      return {
+        echConfig: null,
+        echProvider: '',
+        fromCache: false,
+        error: 'DoH 配置已变更，请重试',
+      };
+    }
+    if (!result.error) {
+      writeEchCacheEntry(key, {
+        echConfig: result.echConfig,
+        echProvider: result.echProvider,
+        expiresAt: Date.now() + result.ttlSeconds * 1000,
+      });
+    }
+    return {
+      echConfig: result.echConfig,
+      echProvider: result.echProvider,
+      fromCache: false,
+      ...(result.error ? { error: result.error } : {}),
+    };
+  })().finally(() => {
+    entry.settled = true;
+    if (inflightEch.get(inflightKey) === entry) inflightEch.delete(inflightKey);
+  });
+  entry.task = task;
+  inflightEch.set(inflightKey, entry);
+  return subscribeInflightEch(entry, options.signal);
+};

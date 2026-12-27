@@ -8,6 +8,7 @@ import { useLyricSkin } from '../composables/useLyricSkin';
 import { HOST_SKIN_KEYS, LYRIC_SKIN_PORTRAIT_DEFAULTS } from './config';
 import { useLyricPageIsDark } from '../composables/useLyricAppearance';
 import LyricTextStyleSettings from './LyricTextStyleSettings.vue';
+import AutoCollapseSkinSettings from './AutoCollapseSkinSettings.vue';
 
 const { settings, patch, reset } = useLyricSkin(
   HOST_SKIN_KEYS.portrait,
@@ -28,26 +29,15 @@ const backdropOpacityHint = computed(() =>
   lyricIsDark.value ? undefined : '浅色页遮罩有 40% 提亮下限，透明度高于 60% 后不再变化',
 );
 const carouselIntervalLabel = computed(() => `${settings.value.carouselInterval} 秒`);
-const autoCollapseDelayLabel = computed(() => `${settings.value.autoCollapseDelay} 秒`);
 
 const carouselEnabled = computed({
   get: () => Boolean(settings.value.carouselEnabled),
   set: (enabled: boolean) => patch({ carouselEnabled: enabled }),
 });
 
-const autoCollapseEnabled = computed({
-  get: () => Boolean(settings.value.autoCollapseEnabled),
-  set: (enabled: boolean) => patch({ autoCollapseEnabled: enabled }),
-});
-
 const portraitFallbackCover = computed({
   get: () => Boolean(settings.value.portraitFallbackCover),
   set: (enabled: boolean) => patch({ portraitFallbackCover: enabled }),
-});
-
-const collapseHideControls = computed({
-  get: () => Boolean(settings.value.collapseHideControls),
-  set: (enabled: boolean) => patch({ collapseHideControls: enabled }),
 });
 </script>
 
@@ -89,32 +79,7 @@ const collapseHideControls = computed({
         <Switch v-model="portraitFallbackCover" aria-label="无写真时展示封面" />
       </div>
     </SkinSettingSection>
-    <SkinSettingSection title="自动收起">
-      <div class="setting-row">
-        <div class="setting-text">
-          <span class="setting-label">歌词自动收起</span
-          ><span class="setting-hint">无操作后保留底部两行歌词</span>
-        </div>
-        <Switch v-model="autoCollapseEnabled" aria-label="歌词自动收起" />
-      </div>
-      <SkinSettingSlider
-        v-if="settings.autoCollapseEnabled"
-        label="收起延迟"
-        :model-value="settings.autoCollapseDelay"
-        :value-label="autoCollapseDelayLabel"
-        :min="5"
-        :max="60"
-        :step="1"
-        @update:model-value="(value) => patch({ autoCollapseDelay: value })"
-      />
-      <div v-if="settings.autoCollapseEnabled" class="setting-row">
-        <div class="setting-text">
-          <span class="setting-label">收起时隐藏控制栏</span
-          ><span class="setting-hint">保留更完整的写真画面</span>
-        </div>
-        <Switch v-model="collapseHideControls" aria-label="收起时隐藏控制栏" />
-      </div>
-    </SkinSettingSection>
+    <AutoCollapseSkinSettings :skin-key="HOST_SKIN_KEYS.portrait" collapse-lyrics />
     <LyricTextStyleSettings :skin-key="HOST_SKIN_KEYS.portrait" />
     <div class="skin-settings-footer">
       <Button variant="secondary" size="default" :disabled="!hasCustomSettings" @click="reset"

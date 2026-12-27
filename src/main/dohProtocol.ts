@@ -6,6 +6,7 @@ import { domainToASCII } from 'node:url';
 
 const DNS_TYPE_A = 1;
 const DNS_TYPE_AAAA = 28;
+export const DNS_TYPE_HTTPS = 65;
 const DNS_CLASS_IN = 1;
 const DNS_RCODE_NXDOMAIN = 3;
 const DNS_FLAG_TRUNCATED = 0x0200;
@@ -20,6 +21,10 @@ export interface DohAddress {
 export interface ParsedDnsResponse {
   addresses: DohAddress[];
   ttlSeconds: number;
+  /** HTTPS(SVCB) ServiceMode 记录中按优先级排序的首个可用 ECHConfigList；仅在非空时携带。 */
+  echConfig?: Buffer;
+  /** 同一 origin 下全部候选 ECHConfigList（priority 升序），供底层不支持首选项时按序回退。 */
+  echConfigs?: Buffer[];
 }
 
 /** 响应必须匹配的查询信息；encodeDohQuery 的随机事务 ID 用 buffer.readUInt16BE(0) 获取。 */
@@ -92,7 +97,11 @@ const skipDnsName = (buffer: Buffer, offset: number): number => {
 };
 
 /** 读取完整域名并解压压缩指针，返回小写域名与问题段之后的位置。 */
-const readDnsName = (buffer: Buffer, offset: number): { name: string; nextOffset: number } => {
+const readDnsName = (
+  buffer: Buffer,
+  offset: number,
+  allowCompression = true,
+): { name: string; nextOffset: number } => {
   const labels: string[] = [];
   let cursor = offset;
   let nextOffset = -1;
@@ -106,7 +115,7 @@ const readDnsName = (buffer: Buffer, offset: number): { name: string; nextOffset
       break;
     }
     if ((length & 0xc0) === 0xc0) {
-      if (cursor + 2 > buffer.length) throw new Error('DNS 响应截断');
+      if (!allowCompression || cursor + 2 > buffer.length) throw new Error('DNS 响应截断');
       const pointer = ((length & 0x3f) << 8) | buffer[cursor + 1];
       if (nextOffset < 0) nextOffset = cursor + 2;
       jumps += 1;
@@ -155,7 +164,194 @@ const formatIpv6 = (bytes: Buffer): string => {
   return `${left}::${right}`;
 };
 
-/** 解析 DoH 响应，提取 A/AAAA 记录与最小 TTL；传入 expected 时会严格校验事务 ID 与问题段。 */
+/**
+ * 解析 RFC 9460/9848 HTTPS ServiceMode 的 SvcParams，提取 ECHConfigList。
+ * 只接受本 origin 在 443 端口的 ServiceMode 绑定：target 非空（别名形式）或端口/ALPN/mandatory
+ * 不满足条件时视为不可用（清空 config），不将其当作切换路由或回退其它域名的许可。
+ * 报文结构非法时抛错；owner 需为原始小写域名（根目标名为空字符串）。
+ */
+const readHttpsService = (
+  buffer: Buffer,
+  dataOffset: number,
+  end: number,
+  owner: string,
+): { priority: number; config: Buffer | null } => {
+  if (end - dataOffset < 3) throw new Error('DoH 响应报文无效');
+  const priority = buffer.readUInt16BE(dataOffset);
+  let cursor = dataOffset + 2;
+  const target = readDnsName(buffer, cursor, false);
+  cursor = target.nextOffset;
+  if (cursor > end) throw new Error('DoH 响应报文无效');
+
+  let usable = priority !== 0 && (target.name === '' || target.name === owner);
+  let http11 = false;
+  let config: Buffer | null = null;
+  let lastKey = -1;
+  const keys = new Set<number>();
+  const mandatory = new Set<number>();
+
+  while (cursor < end) {
+    if (end - cursor < 4) throw new Error('DoH 响应报文无效');
+    const key = buffer.readUInt16BE(cursor);
+    const size = buffer.readUInt16BE(cursor + 2);
+    cursor += 4;
+    if (key <= lastKey || key === 65535 || cursor + size > end) {
+      throw new Error('DoH 响应报文无效');
+    }
+    lastKey = key;
+    keys.add(key);
+    const paramsEnd = cursor + size;
+    switch (key) {
+      case 0: {
+        // mandatory：内部键必须严格递增且成对出现
+        if (size === 0 || size % 2 !== 0) throw new Error('DoH 响应报文无效');
+        let previous = 0;
+        for (let pos = cursor; pos < paramsEnd; pos += 2) {
+          const required = buffer.readUInt16BE(pos);
+          if (required <= previous) throw new Error('DoH 响应报文无效');
+          previous = required;
+          mandatory.add(required);
+          if (required > 3 && required !== 5) usable = false;
+        }
+        break;
+      }
+      case 1: {
+        // alpn：非空协议列表，确认是否包含 http/1.1
+        if (size === 0) throw new Error('DoH 响应报文无效');
+        for (let pos = cursor; pos < paramsEnd;) {
+          const length = buffer[pos];
+          pos += 1;
+          if (length === 0 || pos + length > paramsEnd) throw new Error('DoH 响应报文无效');
+          if (buffer.subarray(pos, pos + length).toString('ascii') === 'http/1.1') http11 = true;
+          pos += length;
+        }
+        break;
+      }
+      case 2:
+        // no-default-alpn：必须为空值且配合 alpn 使用
+        if (size !== 0 || !keys.has(1)) throw new Error('DoH 响应报文无效');
+        usable = usable && http11;
+        break;
+      case 3:
+        // port：必须为 443
+        if (size !== 2) throw new Error('DoH 响应报文无效');
+        usable = usable && buffer.readUInt16BE(cursor) === 443;
+        break;
+      case 5: {
+        // ech：保留带长度前缀的 ECHConfigList 供 rustls 使用
+        if (size < 6 || buffer.readUInt16BE(cursor) !== size - 2) {
+          throw new Error('DoH 响应报文无效');
+        }
+        for (let pos = cursor + 2; pos < paramsEnd;) {
+          if (pos + 4 > paramsEnd) throw new Error('DoH 响应报文无效');
+          pos += 4 + buffer.readUInt16BE(pos + 2);
+          if (pos > paramsEnd) throw new Error('DoH 响应报文无效');
+        }
+        config = buffer.subarray(cursor, paramsEnd);
+        break;
+      }
+      default:
+        break;
+    }
+    cursor = paramsEnd;
+  }
+
+  for (const required of mandatory) {
+    if (!keys.has(required)) throw new Error('DoH 响应报文无效');
+  }
+  return { priority, config: usable ? config : null };
+};
+
+/** 解析 HTTPS(65) 响应：按 CNAME 链归属挑选 priority 最小且可用的 ECH 配置。 */
+const parseHttpsResponse = (
+  buffer: Buffer,
+  answerCount: number,
+  offsetAfterQuestions: number,
+  questionName: string,
+): ParsedDnsResponse => {
+  interface HttpsRecord {
+    owner: string;
+    alias: string | null;
+    ttl: number;
+    priority: number;
+    config: Buffer | null;
+  }
+  const records: HttpsRecord[] = [];
+  let cursor = offsetAfterQuestions;
+  const totalRecords = answerCount + buffer.readUInt16BE(8) + buffer.readUInt16BE(10);
+  for (let index = 0; index < totalRecords; index += 1) {
+    const ownerInfo = readDnsName(buffer, cursor);
+    cursor = ownerInfo.nextOffset;
+    if (cursor + 10 > buffer.length) throw new Error('DNS 响应截断');
+    const recordType = buffer.readUInt16BE(cursor);
+    const recordClass = buffer.readUInt16BE(cursor + 2);
+    const ttl = buffer.readUInt32BE(cursor + 4);
+    const size = buffer.readUInt16BE(cursor + 8);
+    const dataOffset = cursor + 10;
+    const end = dataOffset + size;
+    if (end > buffer.length) throw new Error('DNS 响应截断');
+    if (index < answerCount && recordClass === DNS_CLASS_IN) {
+      if (recordType === 5) {
+        const alias = readDnsName(buffer, dataOffset);
+        if (alias.nextOffset !== end) throw new Error('DoH 响应报文无效');
+        records.push({
+          owner: ownerInfo.name,
+          alias: alias.name,
+          ttl,
+          priority: 0,
+          config: null,
+        });
+      } else if (recordType === DNS_TYPE_HTTPS) {
+        const service = readHttpsService(buffer, dataOffset, end, ownerInfo.name);
+        records.push({
+          owner: ownerInfo.name,
+          alias: null,
+          ttl,
+          priority: service.priority,
+          config: service.config,
+        });
+      }
+      // Answer 段中 RRSIG(46) 等合法附加记录（如 DNSSEC 签名）直接跳过，与 A/AAAA 解析口径一致。
+    }
+    cursor = end;
+  }
+  if (cursor !== buffer.length) throw new Error('DoH 响应报文无效');
+
+  const owners = new Set<string>([questionName]);
+  for (let step = 0; step < records.length; step += 1) {
+    let added = false;
+    for (const record of records) {
+      if (!record.alias || !owners.has(record.owner) || owners.has(record.alias)) continue;
+      owners.add(record.alias);
+      added = true;
+    }
+    if (!added) break;
+  }
+
+  let aliasTtlSeconds = CACHE_MAX_TTL_SECONDS;
+  const candidates: Array<{ priority: number; config: Buffer; ttl: number }> = [];
+  for (const record of records) {
+    if (!owners.has(record.owner)) continue;
+    if (record.alias) {
+      aliasTtlSeconds = Math.min(aliasTtlSeconds, record.ttl);
+    } else if (record.config) {
+      candidates.push({ priority: record.priority, config: record.config, ttl: record.ttl });
+    }
+  }
+  if (candidates.length === 0) {
+    return { addresses: [], ttlSeconds: NEGATIVE_CACHE_TTL_SECONDS };
+  }
+  // sort 在现代 JS 中为稳定排序：同 priority 保持报文原始顺序。
+  candidates.sort((a, b) => a.priority - b.priority);
+  const echConfigs = candidates.map((item) => item.config);
+  const ttlSeconds = candidates.reduce(
+    (minTtl, item) => Math.min(minTtl, item.ttl),
+    aliasTtlSeconds,
+  );
+  return { addresses: [], ttlSeconds, echConfig: echConfigs[0], echConfigs };
+};
+
+/** 解析 DoH 响应，提取 A/AAAA 或 HTTPS ECH 记录与 TTL；传入 expected 时严格校验事务 ID 与问题段。 */
 export const parseDohResponse = (
   buffer: Buffer,
   expected?: DohResponseExpectation,
@@ -202,6 +398,9 @@ export const parseDohResponse = (
     return { addresses: [], ttlSeconds: NEGATIVE_CACHE_TTL_SECONDS };
   }
   if (rcode !== 0) throw new Error(`DoH 查询失败（RCODE ${rcode}）`);
+  if (firstQuestion?.type === DNS_TYPE_HTTPS) {
+    return parseHttpsResponse(buffer, answerCount, offset, firstQuestion.name);
+  }
 
   const addresses: DohAddress[] = [];
   let ttlSeconds = CACHE_MAX_TTL_SECONDS;

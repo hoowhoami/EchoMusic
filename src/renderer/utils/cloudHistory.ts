@@ -1,5 +1,13 @@
 import type { Song, SongArtist, SongRelateGood } from '@/models/song';
-import { resolveSongId } from '../../shared/historyStats';
+import {
+  catalogCompletionId,
+  historyGroupKey,
+  positiveDecimalText,
+  resolveSongId,
+} from '../../shared/historyStats';
+
+// 分组键实现已下沉到 shared/historyStats（与 Next Rust 端共用同一契约），此处保留原导出路径兼容既有引用。
+export { historyGroupKey };
 
 /**
  * 云端播放历史 / 听歌排行与本机历史合并相关的纯函数。
@@ -138,9 +146,11 @@ const isUploadResultFailure = (record: UnknownRecord): boolean => {
 };
 
 /**
- * 校验概念版听歌历史上传（新增/删除共用同一日志接口）的逐条接受结果。
- * 上游整体成功不代表每条都生效：必须确认请求的 mxid 均出现在 uploaded_mix_ids，
- * 或出现在 upload_result 且未被标记失败；无法确认时同样视为失败，避免误删本机记录。
+ * 校验概念版听歌历史上传（新增/删除共用同一日志接口）的接受结果。
+ * 上游成功响应通常只在 data 返回推进后的 bp 游标（如 { userid, pre_bp, bp }），
+ * 并不返回 uploaded_mix_ids / upload_result 逐条回执：此时以业务成功且 bp 非空作为已接受依据
+ * （与 Next youth_playhistory_upload / HistoryRecentSource 的整体确认口径一致）。
+ * 若上游确实返回了 uploaded_mix_ids 或 upload_result，则逐条核对：未全部确认时不删本机。
  */
 export const assertYouthHistoryUploadAccepted = (
   response: unknown,
@@ -168,7 +178,10 @@ export const assertYouthHistoryUploadAccepted = (
   const data = toRecord(body.data) ?? body;
   const uploaded = Array.isArray(data.uploaded_mix_ids) ? data.uploaded_mix_ids : null;
   const results = Array.isArray(data.upload_result) ? data.upload_result : null;
-  if (!uploaded && !results) throw new Error(fallback);
+  if (!uploaded && !results) {
+    if (typeof data.bp === 'string' && data.bp.trim()) return;
+    throw new Error(fallback);
+  }
   const accepted = new Set<number>();
   const failed = new Map<number, string>();
   for (const raw of uploaded ?? []) {
@@ -459,38 +472,32 @@ export interface CloudHistoryRecord {
 export interface MergedHistoryEntry {
   /** 合并后的曲目身份（resolveSongId 口径） */
   id: string;
+  /** 分组键（catalog:<MixSongID> / audio:<hash> / file:<path> / identity:...），同组一次移除 */
+  group: string;
+  /**
+   * 云端删除可用的曲库 MixSongID（对齐 Next HistoryRecentSource::record.songId）：
+   * 本地取 completionId（排除私有插件源与本地文件），云端取记录 mxid；不可云端删除为 0。
+   */
+  songId: number;
   /** 用于展示与播放的歌曲（本机记录优先，仅云端时取云端歌曲） */
   song: Song;
   /** 本机与云端中较新的播放时间（ms） */
   lastPlayedAt: number;
-  /** 该曲目在本机历史里的 historyKey 列表 */
+  /** 该曲目在本机历史里的 historyKey 列表（同组所有本地行一次删净，不残留） */
   localKeys: string[];
   hasLocal: boolean;
   hasCloud: boolean;
 }
 
-/**
- * 合并分组键：曲库曲目按 catalog id 归并（同名不同 id 绝不合并），
- * 非曲库音源依次按 hash / 身份兜底。
- */
-export const historyGroupKey = (song: Song, fallbackId = ''): string => {
-  const fallback = fallbackId || resolveSongId(song);
-  const resolveNumericId = (value: unknown): number => {
-    const text = String(value ?? '').trim();
-    if (!/^\d+$/.test(text)) return 0;
-    const parsed = Number(text);
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
-  };
-  const catalogId = resolveNumericId(song.mixSongId) || resolveNumericId(song.id);
-  if (catalogId > 0) return `catalog:${catalogId}`;
-  const hash = readText(song.hash).trim().toLowerCase();
-  if (hash) return `audio:${hash}`;
-  return `identity:${resolveSongId(song) || fallback}`;
+const toSafePositiveInt = (value: string): number => {
+  if (!value) return 0;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
 };
 
 /**
  * 合并本机与云端历史，按最近播放时间倒序（相同时间按 id 升序）。
- * 云端只贡献成员关系与时间，不改变本机统计口径。
+ * 云端只贡献成员关系与时间，不改变本机统计口径（play_count 等本机账本字段不被云端覆盖）。
  */
 export const mergeRecentHistory = (
   localEntries: LocalHistoryLike[],
@@ -498,15 +505,18 @@ export const mergeRecentHistory = (
 ): MergedHistoryEntry[] => {
   const groups = new Map<string, MergedHistoryEntry>();
   for (const entry of localEntries) {
-    const key = historyGroupKey(entry.song, entry.historyKey);
+    const group = historyGroupKey(entry.song, `local:${entry.historyKey}`);
     const id = resolveSongId(entry.song) || entry.historyKey;
-    const found = groups.get(key);
+    const songId = toSafePositiveInt(catalogCompletionId(entry.song));
+    const found = groups.get(group);
     if (found) {
+      // 同一版本可能以多个历史 view id / track_key 落库：归入同组并汇总全部本地 historyKey。
       if (!found.localKeys.includes(entry.historyKey)) found.localKeys.push(entry.historyKey);
       found.hasLocal = true;
       if (entry.lastPlayedAt > found.lastPlayedAt) {
         found.lastPlayedAt = entry.lastPlayedAt;
         found.id = id;
+        found.songId = songId;
         found.song = {
           ...entry.song,
           lastPlayedAt: entry.lastPlayedAt,
@@ -515,8 +525,10 @@ export const mergeRecentHistory = (
       }
       continue;
     }
-    groups.set(key, {
+    groups.set(group, {
       id,
+      group,
+      songId,
       song: {
         ...entry.song,
         lastPlayedAt: entry.lastPlayedAt,
@@ -529,16 +541,23 @@ export const mergeRecentHistory = (
     });
   }
   for (const record of cloudRecords) {
-    const key = historyGroupKey(record.song, record.id);
-    const found = groups.get(key);
+    // 云端记录键即 mxid（对齐 Next it.key().toULongLong() 作为目录归组号），
+    // 非数字 key 不触发 catalog 归组，与本地目录组保持同一判定口径。
+    const cloudCatalog = positiveDecimalText(record.id);
+    const group = historyGroupKey(record.song, `cloud:${record.id}`, cloudCatalog);
+    const cloudSongId = toSafePositiveInt(cloudCatalog);
+    const found = groups.get(group);
     if (found) {
       if (record.playedAt > found.lastPlayedAt) found.lastPlayedAt = record.playedAt;
       found.hasCloud = true;
+      if (!found.songId) found.songId = cloudSongId;
       continue;
     }
     const id = record.id || resolveSongId(record.song);
-    groups.set(key, {
+    groups.set(group, {
       id,
+      group,
+      songId: cloudSongId,
       song: {
         ...record.song,
         id: record.song.id || id,
@@ -562,14 +581,12 @@ export const mergeRecentHistory = (
   return ordered;
 };
 
-/** 云端删除可用的曲库 id（有限正整数），非曲库歌曲返回 0。 */
+/**
+ * 云端删除可用的曲库 mxid（有限正整数），非曲库歌曲返回 0。
+ * 与分组共用 `catalogCompletionId`：排除私有插件源与本地文件，且不把 albumAudioId/audio_id
+ * 误当 MixSongID 提交云端墓碑。
+ */
 export const resolveCloudSongId = (song: Song | null | undefined): number => {
   if (!song) return 0;
-  for (const candidate of [song.mixSongId, song.id, song.albumAudioId]) {
-    const text = String(candidate ?? '').trim();
-    if (!/^\d+$/.test(text)) continue;
-    const value = Number(text);
-    if (Number.isSafeInteger(value) && value > 0) return value;
-  }
-  return 0;
+  return toSafePositiveInt(catalogCompletionId(song));
 };

@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static NEXT_INPUT: AtomicU64 = AtomicU64::new(1);
+pub(crate) const STARTUP_BUDGET_EXHAUSTED: &str =
+    "audio input startup network budget exhausted before first PCM";
 
 pub(crate) struct InputTiming {
     id: u64,
@@ -51,7 +53,7 @@ impl InputTiming {
     /// FFmpeg 探测可能吞掉底层超时并返回成功或 EOF，不能据此认领一个死亡读者。
     pub(crate) fn check_startup_budget(&self) -> Result<(), String> {
         if self.budget.active() && self.budget.remaining().is_zero() {
-            Err("audio input startup network budget exhausted before first PCM".to_string())
+            Err(STARTUP_BUDGET_EXHAUSTED.to_string())
         } else {
             Ok(())
         }

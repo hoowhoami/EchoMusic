@@ -32,6 +32,8 @@ native/*/target/
 native/*/node_modules/
 native/*/*.node
 native/*/.napi-rs
+native/*/.napi-rs-filesystem-transaction.swp
+native/*/.*.tmp
 
 # IDEs and editors
 .vscode/*
