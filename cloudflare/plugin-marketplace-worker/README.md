@@ -1,6 +1,6 @@
 # EchoMusic Plugin Marketplace Worker
 
-这个 Worker 只提供在线插件热度统计。EchoMusic 客户端安装/更新在线插件时仍然使用原来的下载逻辑，也就是插件源里的 `downloadUrl`，并继续尊重用户配置的 GitHub 加速地址；安装成功、更新成功、失败时再向 Worker 上报统计事件。
+这个 Worker 只提供在线插件热度统计，不参与安装包地址决策。EchoMusic 客户端安装/更新在线插件时，默认下载地址按索引条目 `downloadUrl`、manifest `downloadUrl`、仓库源码归档地址的优先级解析；当插件声明了激活的 `distribution.templateUrl` 时，客户端在 `hydrate` 阶段按当前宿主的平台与处理器架构填充分包模板地址（无匹配分包时不提供下载）。使用哪种地址都继续尊重用户配置的 GitHub 加速地址；安装成功、更新成功、失败时再向 Worker 上报统计事件。
 
 ## API
 

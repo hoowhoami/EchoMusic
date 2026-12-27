@@ -94,6 +94,19 @@ const stop = ctx.input.touchpad.subscribe(
 
 - IPC 通道 `system:get-boot-info` 有意对所有渲染层（含插件窗口）开放，无发送方限制；返回系统运行秒数、开机时刻以及开机自启识别字段（`autoStartArgSupported`、`autoStarted`），不含机器名、用户名、路径等本机信息。字段语义见 [系统启动信息契约](system-boot-info.md)。
 
+## 分包分发的宿主语义与边界
+
+带原生二进制或平台特定资源的插件可以在 `manifest.json` 中声明 `requires.platforms` 与 `distribution`，让插件市场按当前宿主平台与处理器架构选择安装包；作者侧完整字段说明见 [插件开发指南](https://github.com/hoowhoami/EchoMusicPlugins/blob/main/docs/plugin-development.md)。
+
+- `requires.platforms` 取值为 `windows`、`macos`、`linux` 的非空数组（不重复），省略表示不限平台。平台本身不被声明支持时按“平台不支持”拦截。
+- `distribution` 仅在 `requires.platforms` 非空时激活：未声明 `requires.platforms` 时不生效也不做格式校验，仍按索引 `downloadUrl`、manifest `downloadUrl`、仓库源码归档的原优先级安装。`distribution.targets` 形如 `{ "windows": { "x64": true, "arm64": false } }`，值为 `false` 或未列出的架构表示不提供；未提供 `templateUrl` 时只用 `targets` 约束已列出平台的架构兼容性，下载地址仍沿用上述默认来源。
+- `distribution.templateUrl` 为可选下载模板，必须是合法的 `http(s)` URL，占位符限定为 `{$plugins.id}`、`{$plugins.version}`、`{$plugins.platform}`、`{$plugins.arch}`（可重复，填入值做 URL 编码）。提供模板时 `targets` 必须覆盖 `requires.platforms` 中的每个平台，每个列出的声明平台至少要有一个已知架构为 `true`；启用多个不同架构包时模板必须包含 `{$plugins.arch}`。模板地址仅在该平台与架构确实有包、宿主通过版本兼容检查且填充结果合法时生成，否则下载地址置空并禁止安装。
+- 兼容性声明中未知的 `distribution` 字段与 `targets` 内的未知架构键（如 `ia32`）会被忽略，不会导致插件从市场列表消失；未知的平台名（如 `win32`）或非布尔值的已知架构开关仍判为无效清单。声明了支持的平台若在 `targets` 中把所有已知架构都设为 `false` 属于矛盾声明，同样会被拒绝。
+- 下载地址解析位置：目录缓存只保存与宿主无关的默认下载地址与校验值，分包模板地址只在展示/安装前的 `hydrate` 阶段按当前宿主与规范化后的 `manifest.id` 解析一次，不会写回缓存；因此目录缓存可在不同架构宿主间复用。
+- 支持范围标签：声明覆盖全部三个平台且每个平台都提供 `x64` 与 `arm64`（或不限平台/未激活分包且声明三平台）时不显示“仅 …”标签；只覆盖部分平台或架构时显示具体支持列表。
+- 安装目标记录与跨架构重装：安装时宿主会把安装来源的 `platform` 与 `arch` 写入安装来源记录。对于激活 `distribution` 的插件，若记录的平台/架构与当前宿主不一致（例如从 x64 构建宿主换到 arm64 构建宿主，或迁移了插件目录），宿主会判定已装包不兼容、禁止启用与加载（避免原生 `.node` 模块加载失败），已安装卡片与市场卡片均显示“需重新安装”及原因，市场提供同版本“重新安装”按钮；重装成功后提示与标记清除。本改动之前写入的安装记录没有 `platform`/`arch`，不做猜测性拦截。未激活 `distribution` 的纯 JS 插件不受换架构影响。
+- 发布顺序与旧版宿主兼容：分包能力由新版本宿主引入，不支持 `distribution` 的旧版宿主会忽略该字段并按旧 `downloadUrl`/归档地址安装，因此采用分包的插件必须同时把 `requires.echoMusicVersion` 抬高到支持分包的首个宿主版本；发布新版本时先上传各平台各架构安装包并确认可下载，再提交/发布索引与仓库中的 manifest 版本号，避免目录已指向新版本而分包尚未上传。
+
 ## 壁纸帧率契约
 
 壁纸窗口的每屏帧率、前台最大化时的冻结由宿主决定。插件自绘的画面不会自动受这些限制，宿主把设定公开成契约（`page.state.view.frame` 与 `echomusic:wallpaper-frame` 事件）由插件遵守；用 `ctx.graphics` 托管动画循环的插件已自动生效。字段与接入方式见 [壁纸帧率契约](wallpaper-frame-contract.md)。
