@@ -261,6 +261,7 @@ const getStatusLabel = (record: (typeof records.value)[number]) => {
   if (record.descriptor.invalid) return '无效';
   if (!record.descriptor.compatibility.compatible) {
     const compatibility = record.descriptor.compatibility;
+    if (compatibility.installedPackageMismatch) return '需重新安装';
     return compatibility.platformIncompatible || compatibility.archIncompatible
       ? '平台不支持'
       : '版本要求';

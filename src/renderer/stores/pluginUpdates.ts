@@ -118,6 +118,8 @@ export const installMarketplaceUpdate = (target: PluginMarketplacePlugin): Promi
               installed: true,
               installedVersion,
               updateAvailable: item.version === installedVersion ? false : item.updateAvailable,
+              reinstallAvailable: false,
+              reinstallMessage: '',
               replacementAvailable:
                 item.sourceId === plugin.sourceId ? false : item.replacementAvailable,
               // 同步该源发布条目，筛选该源时卡片状态立即反映安装结果
@@ -129,6 +131,8 @@ export const installMarketplaceUpdate = (target: PluginMarketplacePlugin): Promi
                       installedVersion,
                       updateAvailable:
                         offer.version === installedVersion ? false : offer.updateAvailable,
+                      reinstallAvailable: false,
+                      reinstallMessage: '',
                       replacementAvailable: false,
                     }
                   : offer,

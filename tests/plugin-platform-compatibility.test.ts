@@ -9,6 +9,7 @@ import {
   getPluginSupportLabel,
   isPluginArchSupported,
   isPluginDistributionActive,
+  isPluginInstallTargetMismatch,
   normalizePluginArch,
   normalizePluginPlatform,
   validatePluginDistribution,
@@ -606,4 +607,87 @@ test('按架构分包：版本不满足时平台原因仍优先展示', () => {
       '此插件仅支持 Windows x64、macOS ARM64，当前平台为 Windows ARM64',
     );
   });
+});
+
+test('已安装分包平台/架构与当前宿主不一致时标记需重装且不视为包本身架构不支持', () => {
+  const installSource = {
+    kind: 'marketplace' as const,
+    id: 'official',
+    name: '官方源',
+    url: 'https://github.com/author/catalog',
+    platform: 'windows' as const,
+    arch: 'x64' as const,
+  };
+  // 换到同平台 arm64 宿主：manifest 本身支持 arm64，但已装的 x64 包需重装
+  const dualArchWindowsManifest = {
+    ...DISTRIBUTION_MANIFEST,
+    distribution: {
+      ...DISTRIBUTION_MANIFEST.distribution,
+      targets: {
+        ...DISTRIBUTION_MANIFEST.distribution.targets,
+        windows: { x64: true, arm64: true },
+      },
+    },
+  };
+  withHost('win32', 'arm64', () => {
+    const compatibility = getEchoMusicCompatibility(dualArchWindowsManifest, installSource);
+    assert.equal(compatibility.installedPackageMismatch, true);
+    assert.equal(compatibility.compatible, false);
+    assert.equal(compatibility.platformIncompatible, false);
+    assert.equal(compatibility.archIncompatible, false);
+    assert.match(compatibility.message, /已安装包为 Windows x64/);
+    assert.match(compatibility.message, /重新安装/);
+    assert.equal(isMarketplaceUpdateAvailable(compatibility, '2.0.0', '1.2.0'), false);
+  });
+
+  // 换回记录的 x64 架构后恢复兼容
+  withHost('win32', 'x64', () => {
+    const compatibility = getEchoMusicCompatibility(DISTRIBUTION_MANIFEST, installSource);
+    assert.equal(compatibility.installedPackageMismatch, false);
+    assert.equal(compatibility.compatible, true);
+  });
+
+  // 跨平台迁移安装目录同样按记录平台识别不匹配
+  withHost('darwin', 'arm64', () => {
+    const compatibility = getEchoMusicCompatibility(DISTRIBUTION_MANIFEST, installSource);
+    assert.equal(compatibility.installedPackageMismatch, true);
+    assert.equal(compatibility.compatible, false);
+    assert.match(compatibility.message, /当前平台 macOS ARM64/);
+  });
+});
+
+test('安装目标不匹配判定只针对分包插件并容错旧记录与脏数据', () => {
+  const recorded = { kind: 'local' as const, platform: 'windows' as const, arch: 'x64' as const };
+  assert.equal(
+    isPluginInstallTargetMismatch(DISTRIBUTION_MANIFEST, recorded, 'windows', 'arm64'),
+    true,
+  );
+  assert.equal(
+    isPluginInstallTargetMismatch(DISTRIBUTION_MANIFEST, undefined, 'windows', 'arm64'),
+    false,
+  );
+  assert.equal(
+    isPluginInstallTargetMismatch(DISTRIBUTION_MANIFEST, { kind: 'local' }, 'windows', 'arm64'),
+    false,
+  );
+  assert.equal(
+    isPluginInstallTargetMismatch(
+      { id: 'demo', name: 'demo', version: '1.0.0' },
+      recorded,
+      'windows',
+      'arm64',
+    ),
+    false,
+    '未激活分包的插件不因记录架构不同而判不匹配',
+  );
+  assert.equal(
+    isPluginInstallTargetMismatch(
+      DISTRIBUTION_MANIFEST,
+      { kind: 'local', platform: 'win32' as never, arch: 'ia32' as never },
+      'windows',
+      'arm64',
+    ),
+    false,
+  );
+  assert.equal(isPluginInstallTargetMismatch(DISTRIBUTION_MANIFEST, recorded, '', ''), false);
 });

@@ -1050,6 +1050,24 @@ export const isPluginArchSupported = (
   return Boolean(arch && declared[arch] === true);
 };
 
+/**
+ * 已安装分包的平台/架构是否与当前宿主不一致。
+ * 仅针对 distribution 激活的分包插件判定，纯 JS 插件换架构不受影响；
+ * 旧安装记录未保存平台/架构时无法判定，返回 false。
+ */
+export const isPluginInstallTargetMismatch = (
+  manifest: EchoPluginManifest,
+  installSource: PluginInstallSource | undefined,
+  currentPlatform: PluginPlatform | '',
+  currentArch: PluginArch | '',
+): boolean => {
+  if (!installSource || !isPluginDistributionActive(manifest)) return false;
+  const installedPlatform = normalizePluginPlatform(installSource.platform);
+  const installedArch = normalizePluginArch(installSource.arch);
+  if (installedPlatform && currentPlatform && installedPlatform !== currentPlatform) return true;
+  return Boolean(installedArch && currentArch && installedArch !== currentArch);
+};
+
 /** 支持范围的展示文本：列出了架构包的平台追加架构后缀，如 "Windows x64、Windows ARM64、macOS" */
 export const getPluginSupportLabel = (
   platforms: readonly PluginPlatform[],
@@ -1140,11 +1158,29 @@ export interface EchoPluginCompatibility {
   archDeclared: boolean;
   /** 当前平台被支持但未提供当前架构的安装包时为 true */
   archIncompatible: boolean;
+  /** 已安装分包记录的平台/架构与当前宿主不一致，需要重新安装适配当前环境的包时为 true */
+  installedPackageMismatch: boolean;
 }
 
 export type PluginInstallSource =
-  | { kind: 'local' }
-  | { kind: 'marketplace'; id: string; name: string; url: string; origin?: string };
+  | {
+      kind: 'local';
+      /** 安装时宿主平台（分包插件用于检测跨平台/架构更换） */
+      platform?: PluginPlatform;
+      /** 安装时宿主架构 */
+      arch?: PluginArch;
+    }
+  | {
+      kind: 'marketplace';
+      id: string;
+      name: string;
+      url: string;
+      origin?: string;
+      /** 安装时宿主平台（分包插件用于检测跨平台/架构更换） */
+      platform?: PluginPlatform;
+      /** 安装时宿主架构 */
+      arch?: PluginArch;
+    };
 
 export interface EchoPluginDescriptor {
   tags?: string[];
@@ -1246,6 +1282,10 @@ export interface PluginMarketplacePlugin {
   updateAvailable: boolean;
   /** 已安装但当前发布仓库不同于已安装来源，可手动覆盖安装切换来源 */
   replacementAvailable?: boolean;
+  /** 已安装分包与当前宿主平台/架构不匹配且当前发布条目可安装时为 true，提示重新安装 */
+  reinstallAvailable?: boolean;
+  /** 需要重新安装的原因说明，仅 reinstallAvailable 为 true 时填充 */
+  reinstallMessage?: string;
   compatibility: EchoPluginCompatibility;
   stats: PluginMarketplaceStats;
   manifest: EchoPluginManifest;

@@ -60,6 +60,7 @@ const versionLabel = computed(() => {
   const plugin = props.plugin;
   if (!plugin.installed) return `v${plugin.version}`;
   const installedVersion = plugin.installedVersion ? `v${plugin.installedVersion}` : '版本未知';
+  if (plugin.reinstallAvailable) return installedVersion;
   return plugin.updateAvailable ? `${installedVersion} → v${plugin.version}` : installedVersion;
 });
 
@@ -117,7 +118,9 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
         >
         <Tag
           as-child
-          v-if="plugin.updateAvailable || !plugin.compatibility.compatible"
+          v-if="
+            plugin.updateAvailable || plugin.reinstallAvailable || !plugin.compatibility.compatible
+          "
           size="sm"
           class="plugin-status-badge is-warning"
           ><span v-tooltip="statusTitle !== statusLabel ? statusTitle : undefined">

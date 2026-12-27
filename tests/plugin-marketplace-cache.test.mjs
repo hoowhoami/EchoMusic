@@ -502,6 +502,60 @@ test('replacement install label stays actionable only when the publisher differs
   );
 });
 
+test('installed package mismatch offers reinstall on same version and explains reason', async () => {
+  const manifest = distributionManifest({
+    targets: { windows: { x64: true, arm64: true } },
+  });
+  const host = { compatible: true, currentPlatform: 'windows', currentArch: 'arm64' };
+  const hydrate = createHydrate(manifest, host, {
+    listPlugins: () => ({
+      plugins: [
+        {
+          id: 'demo',
+          version: '1.2.0',
+          compatibility: {
+            installedPackageMismatch: true,
+            message: '已安装包为 Windows x64，请在插件市场重新安装',
+          },
+        },
+      ],
+    }),
+    isMarketplaceUpdateAvailable: () => false,
+  });
+  const [row] = await hydrate(
+    [
+      {
+        id: 'demo',
+        sourceId: 'official',
+        version: '1.2.0',
+        manifest,
+        downloadUrl: 'https://index.example.com/demo.zip',
+      },
+    ],
+    sources,
+    undefined,
+    true,
+    false,
+  );
+  assert.equal(row.updateAvailable, false);
+  assert.equal(row.reinstallAvailable, true);
+  assert.equal(row.reinstallMessage, '已安装包为 Windows x64，请在插件市场重新安装');
+
+  const t = setupView();
+  assert.equal(t.view.getMarketplaceInstallLabel(row), '重新安装');
+  assert.equal(t.view.getMarketplaceStatusLabel(row), '需重新安装');
+  assert.equal(t.view.getMarketplaceCompatibilityMessage(row), row.reinstallMessage);
+  assert.equal(t.view.canInstallMarketplacePlugin(row), true);
+
+  // 候选包本身也不兼容时不提供重装入口
+  const incompatibleRow = {
+    ...row,
+    compatibility: { compatible: false },
+    reinstallAvailable: false,
+  };
+  assert.equal(t.view.canInstallMarketplacePlugin(incompatibleRow), false);
+});
+
 test('automatic checks only run on visible marketplace and clean up on unmount', async () => {
   const t = setupView();
   t.mounts.forEach((fn) => fn());

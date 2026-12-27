@@ -20,7 +20,12 @@ import {
   PLUGIN_MARKETPLACE_EXTRACT_TIMEOUT_MS,
   normalizePluginId,
 } from './common';
-import { readManifest, toDescriptor } from './descriptor';
+import {
+  getCurrentPluginArch,
+  getCurrentPluginPlatform,
+  readManifest,
+  toDescriptor,
+} from './descriptor';
 import { getPluginRoot, isPathInside } from './path';
 import {
   createInstallTransaction,
@@ -259,6 +264,15 @@ export const createPluginInstaller = ({
       throw new Error(`插件清单 id 与索引不一致: ${pluginId || '空'} / ${expectedPluginId}`);
     }
 
+    // 安装来源记录安装时的平台与架构，供分包插件在宿主换平台/架构后识别已装包不匹配
+    const installPlatform = getCurrentPluginPlatform();
+    const installArch = getCurrentPluginArch();
+    const installSource: NonNullable<EchoPluginDescriptor['installSource']> = {
+      ...(options.source ?? { kind: 'local' }),
+      ...(installPlatform ? { platform: installPlatform } : {}),
+      ...(installArch ? { arch: installArch } : {}),
+    };
+
     const root = resolve(getPluginRoot());
     await fs.mkdir(root, { recursive: true });
     return withInstallLock(pluginId, async () => {
@@ -282,10 +296,15 @@ export const createPluginInstaller = ({
         await validateProgramDirectory(sourceDirectory);
         await fs.cp(sourceDirectory, stagingDirectory, { recursive: true });
         await validateProgramDirectory(stagingDirectory);
-        const descriptor = await toDescriptor(stagingDirectory, pluginId, {
-          ...getEnabledState(),
-          ...(enableAfterInstall ? { [pluginId]: true } : {}),
-        });
+        const descriptor = await toDescriptor(
+          stagingDirectory,
+          pluginId,
+          {
+            ...getEnabledState(),
+            ...(enableAfterInstall ? { [pluginId]: true } : {}),
+          },
+          installSource,
+        );
         if (descriptor.invalid) throw new Error(descriptor.error || '插件清单无效');
         if (!descriptor.compatibility.compatible) {
           throw new Error(descriptor.compatibility.message || '插件与当前 EchoMusic 版本不兼容');
@@ -298,7 +317,7 @@ export const createPluginInstaller = ({
           (fn) => withMetadataMutation(pluginId, fn),
           async () => {
             await terminatePluginProcesses(pluginId);
-            setPluginInstallSource(pluginId, options.source ?? { kind: 'local' });
+            setPluginInstallSource(pluginId, installSource);
             setPluginTags(pluginId, options.tags ?? descriptor.manifest.tags);
             if (!existingPlugin) setPluginInstalledAt(pluginId, Date.now());
             // Read current preferences after async work, preserving changes to other plugins.

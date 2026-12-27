@@ -649,6 +649,12 @@ const scanPluginDescriptors = async (): Promise<EchoPluginDescriptor[]> => {
         EchoPluginDescriptor['installSource'] | null;
       if (source?.kind === 'local' || source?.kind === 'marketplace') {
         descriptor.installSource = source;
+        // 安装来源带平台/架构信息，挂载后重算已装包是否与当前宿主匹配
+        descriptor.compatibility = getEchoMusicCompatibility(descriptor.manifest, source);
+        descriptor.enabled =
+          !descriptor.invalid &&
+          descriptor.compatibility.compatible &&
+          Boolean(enabledState[descriptor.id]);
       }
       const savedTags = getKvStorage().get(getPluginTagsKey(descriptor.id));
       if (Array.isArray(savedTags)) {
@@ -1863,6 +1869,9 @@ const hydrateMarketplacePlugins = async (
         : false;
       // 分包下载地址在 hydrate 时按当前宿主与已计算的兼容性解析一次，不改写目录缓存
       const distribution = resolveMarketplaceDistribution(plugin.manifest, compatibility);
+      const reinstallAvailable = Boolean(
+        installed?.compatibility?.installedPackageMismatch && compatibility.compatible,
+      );
       return {
         ...plugin,
         ...(distribution
@@ -1871,6 +1880,11 @@ const hydrateMarketplacePlugins = async (
         iconUrl: applyGithubProxyUrl(plugin.iconUrl, githubProxyUrl),
         installed: Boolean(installed),
         installedVersion: installed?.version ?? '',
+        reinstallAvailable,
+        reinstallMessage: reinstallAvailable
+          ? installed?.compatibility?.message ||
+            '已安装包与当前平台或架构不匹配，请在插件市场重新安装'
+          : '',
         updateAvailable: installed
           ? // 目录版本不兼容（主程序版本或平台）时不视为可更新，由兼容性提示统一解释
             samePublisher &&
