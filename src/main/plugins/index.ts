@@ -1,4 +1,5 @@
 import { findInstalledPluginCatalogTags } from '../../shared/pluginSource';
+import { fillPluginTemplateUrl, isPluginDistributionActive } from '../../shared/plugins';
 import { getPluginResources, peekPluginResources } from './resources';
 import { recoverInstallTransactions, withInstallLock } from './installTransaction';
 import { app, shell, type WebContents } from 'electron';
@@ -1465,6 +1466,27 @@ const getMarketplaceEntryDownloadUrl = (
   normalizeMarketplaceDownloadUrl(manifest.downloadUrl) ||
   toGithubArchiveUrl(pluginRepo);
 
+/**
+ * 按系统和架构分包时的下载地址：distribution 激活且提供了 templateUrl 才接管，
+ * 当前宿主兼容时填充模板并放弃校验（分包后索引里的单一 checksum 不再适用），
+ * 不兼容时清空地址避免装错包；未激活返回 null，沿用原有下载地址来源。
+ */
+const resolveMarketplaceDistribution = (manifest: EchoPluginManifest) => {
+  const templateUrl = manifest.distribution?.templateUrl;
+  if (!templateUrl || !isPluginDistributionActive(manifest)) return null;
+  const compatibility = getEchoMusicCompatibility(manifest);
+  if (!compatibility.compatible) return { downloadUrl: '', checksum: '' };
+  return {
+    downloadUrl: fillPluginTemplateUrl(templateUrl, {
+      'plugins.id': manifest.id,
+      'plugins.version': manifest.version,
+      'plugins.platform': compatibility.currentPlatform,
+      'plugins.arch': compatibility.currentArch,
+    }),
+    checksum: '',
+  };
+};
+
 const resolveMarketplaceAssetUrl = (
   sourceRepo: GithubRepository,
   packagePath: string,
@@ -1534,6 +1556,7 @@ const normalizeMarketplaceIndexPlugin = async (
     resolveMarketplaceAssetUrl(pluginRepo, packagePath, icon),
     `${pluginId}-${version}`,
   );
+  const distribution = resolveMarketplaceDistribution(manifest);
 
   return {
     id: pluginId,
@@ -1546,9 +1569,13 @@ const normalizeMarketplaceIndexPlugin = async (
     tags: normalizeMarketplaceTags(rawEntry.tags),
     repo,
     homepage,
-    downloadUrl: getMarketplaceEntryDownloadUrl(pluginRepo, rawEntry, manifest),
+    downloadUrl: distribution
+      ? distribution.downloadUrl
+      : getMarketplaceEntryDownloadUrl(pluginRepo, rawEntry, manifest),
     packagePath,
-    checksum: normalizeMarketplaceChecksum(rawEntry.checksum),
+    checksum: distribution
+      ? distribution.checksum
+      : normalizeMarketplaceChecksum(rawEntry.checksum),
     sourceId: source.id,
     sourceName: source.name,
     sourceUrl: source.url,
@@ -1827,8 +1854,13 @@ const hydrateMarketplacePlugins = async (
       const samePublisher = installed
         ? isSameMarketplacePublisher(installed.installSource, plugin.repo)
         : false;
+      // 目录缓存可能由其他架构的宿主写入，分包下载地址按当前宿主重新选择
+      const distribution = resolveMarketplaceDistribution(plugin.manifest);
       return {
         ...plugin,
+        ...(distribution
+          ? { downloadUrl: distribution.downloadUrl, checksum: distribution.checksum }
+          : {}),
         iconUrl: applyGithubProxyUrl(plugin.iconUrl, githubProxyUrl),
         installed: Boolean(installed),
         installedVersion: installed?.version ?? '',

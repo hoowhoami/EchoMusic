@@ -3,9 +3,15 @@ import { test } from 'node:test';
 import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 import {
+  fillPluginTemplateUrl,
   getManifestPluginPlatforms,
   getPluginPlatformLabel,
+  getPluginSupportLabel,
+  isPluginArchSupported,
+  isPluginDistributionActive,
+  normalizePluginArch,
   normalizePluginPlatform,
+  validatePluginDistribution,
   validatePluginPlatformsRequirement,
 } from '../src/shared/plugins.ts';
 
@@ -82,6 +88,30 @@ const withPlatform = (platform: string, run: () => void) => {
   } finally {
     Object.defineProperty(process, 'platform', { value: original, configurable: true });
   }
+};
+
+// process.arch 同样在用例间切换，模拟不同构建架构的宿主
+const withHost = (platform: string, arch: string, run: () => void) =>
+  withPlatform(platform, () => {
+    const original = process.arch;
+    Object.defineProperty(process, 'arch', { value: arch, configurable: true });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(process, 'arch', { value: original, configurable: true });
+    }
+  });
+
+const DISTRIBUTION_MANIFEST = {
+  id: 'demo',
+  name: 'demo',
+  version: '1.2.0',
+  requires: { platforms: ['windows', 'macos'] },
+  distribution: {
+    templateUrl:
+      'https://github.com/demo/demo/releases/latest/download/{$plugins.id}-{$plugins.version}-{$plugins.platform}-{$plugins.arch}.zip',
+    targets: { windows: { x64: true, arm64: false }, macos: { arm64: true } },
+  },
 };
 
 test('平台归一化只接受规范名，不解析别名', () => {
@@ -270,4 +300,226 @@ test('manifest 平台声明格式错误按无效清单拒绝', () => {
     ),
     '',
   );
+});
+
+test('架构归一化只接受 x64 与 arm64', () => {
+  assert.equal(normalizePluginArch('x64'), 'x64');
+  assert.equal(normalizePluginArch('arm64'), 'arm64');
+  assert.equal(normalizePluginArch('ia32'), '');
+  assert.equal(normalizePluginArch('arm'), '');
+  assert.equal(normalizePluginArch('x86_64'), '');
+  assert.equal(normalizePluginArch(undefined), '');
+});
+
+test('distribution 在未声明平台时整体不激活也不校验', () => {
+  const manifest = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    distribution: { targets: { win32: { x64: 'yes' } } },
+  };
+  assert.equal(validatePluginDistribution(manifest), '');
+  assert.equal(isPluginDistributionActive(manifest), false);
+  assert.equal(validateManifest(manifest, ''), '');
+  withHost('win32', 'arm64', () => {
+    const compatibility = getEchoMusicCompatibility(manifest);
+    assert.equal(compatibility.compatible, true);
+    assert.equal(compatibility.archDeclared, false);
+    assert.equal(compatibility.platformLabel, '');
+  });
+});
+
+test('distribution 结构校验', () => {
+  const base = {
+    id: 'demo',
+    name: 'demo',
+    version: '1.0.0',
+    requires: { platforms: ['windows'] },
+  };
+  const withDistribution = (distribution: unknown) => ({ ...base, distribution });
+
+  // 合法：只写 false 的架构与省略等价；requires 之外的平台键忽略而不报错；不含 templateUrl 时只做兼容约束
+  for (const distribution of [
+    { targets: { windows: { x64: true } } },
+    { targets: { windows: { x64: true, arm64: false } } },
+    { targets: { windows: { x64: true }, linux: { x64: true } } },
+    { targets: { windows: { x64: true } }, templateUrl: 'https://example.com/{$plugins.id}.zip' },
+  ]) {
+    assert.equal(validatePluginDistribution(withDistribution(distribution)), '');
+    assert.equal(validateManifest(withDistribution(distribution), ''), '');
+  }
+
+  const invalid: unknown[] = [
+    'windows',
+    [],
+    { targets: { windows: { x64: true } }, extra: 1 },
+    {},
+    { targets: [] },
+    { targets: {} },
+    { targets: { win32: { x64: true } } },
+    { targets: { windows: [] } },
+    { targets: { windows: {} } },
+    { targets: { windows: { x86: true } } },
+    { targets: { windows: { x64: 'true' } } },
+    { targets: { windows: { x64: false, arm64: false } } },
+    { targets: { windows: { x64: true } }, templateUrl: 'ftp://example.com/a.zip' },
+    { targets: { windows: { x64: true } }, templateUrl: 1 },
+    { targets: { windows: { x64: true } }, templateUrl: 'https://example.com/{$plugins.name}.zip' },
+    { targets: { windows: { x64: true } }, templateUrl: 'https://example.com/{$plugins.id.zip' },
+  ];
+  for (const distribution of invalid) {
+    assert.notEqual(
+      validatePluginDistribution(withDistribution(distribution)),
+      '',
+      JSON.stringify(distribution),
+    );
+    assert.notEqual(validateManifest(withDistribution(distribution), ''), '');
+  }
+});
+
+test('下载地址模板按当前宿主填充并做 URL 编码', () => {
+  const template =
+    'https://example.com/{$plugins.id}/{$plugins.version}/{$plugins.platform}-{$plugins.arch}.zip?v={$plugins.version}';
+  assert.equal(
+    fillPluginTemplateUrl(template, {
+      'plugins.id': 'demo plugin',
+      'plugins.version': '1.2.0',
+      'plugins.platform': 'windows',
+      'plugins.arch': 'arm64',
+    }),
+    'https://example.com/demo%20plugin/1.2.0/windows-arm64.zip?v=1.2.0',
+  );
+  assert.equal(fillPluginTemplateUrl('https://example.com/a.zip', {}), 'https://example.com/a.zip');
+});
+
+test('架构兼容判定只在平台列出了架构包时检查', () => {
+  const manifest = DISTRIBUTION_MANIFEST;
+  // 列出架构的平台：当前架构必须为 true，未列出即 false
+  assert.equal(isPluginArchSupported(manifest, 'windows', 'x64'), true);
+  assert.equal(isPluginArchSupported(manifest, 'windows', 'arm64'), false);
+  assert.equal(isPluginArchSupported(manifest, 'windows', ''), false);
+  // 未列出架构的平台不检查
+  assert.equal(
+    isPluginArchSupported(
+      { ...manifest, distribution: { targets: { windows: { x64: true } } } },
+      'macos',
+      'x64',
+    ),
+    true,
+  );
+  // 列出了该平台但架构全为 false 时该平台不可用
+  assert.equal(
+    isPluginArchSupported(
+      { ...manifest, distribution: { targets: { macos: { arm64: false } } } },
+      'macos',
+      'arm64',
+    ),
+    false,
+  );
+  // 未知平台或不激活时一律通过
+  assert.equal(isPluginArchSupported(manifest, '', 'x64'), true);
+  assert.equal(
+    isPluginArchSupported({ id: 'demo', name: 'demo', version: '1.0.0' }, 'windows', 'x64'),
+    true,
+  );
+});
+
+test('支持范围标签对列出架构的平台追加架构后缀', () => {
+  const platforms = getManifestPluginPlatforms(DISTRIBUTION_MANIFEST.requires.platforms);
+  assert.equal(getPluginSupportLabel(platforms, DISTRIBUTION_MANIFEST), 'Windows x64、macOS ARM64');
+  assert.equal(
+    getPluginSupportLabel(platforms, {
+      ...DISTRIBUTION_MANIFEST,
+      distribution: { targets: { windows: { x64: true, arm64: true } } },
+    }),
+    'Windows x64、Windows ARM64、macOS',
+  );
+  // 平台列出但架构全为 false 时只显示平台名
+  assert.equal(
+    getPluginSupportLabel(['windows'], {
+      ...DISTRIBUTION_MANIFEST,
+      requires: { platforms: ['windows'] },
+      distribution: {
+        targets: { macos: { x64: true }, windows: { x64: false, arm64: false } },
+      },
+    }),
+    'Windows',
+  );
+});
+
+test('按架构分包：当前架构有包时兼容并显示架构标签', () => {
+  withHost('win32', 'x64', () => {
+    const compatibility = getEchoMusicCompatibility(DISTRIBUTION_MANIFEST);
+    assert.equal(compatibility.compatible, true);
+    assert.equal(compatibility.platformIncompatible, false);
+    assert.equal(compatibility.archIncompatible, false);
+    assert.equal(compatibility.archDeclared, true);
+    assert.equal(compatibility.currentArch, 'x64');
+    assert.equal(compatibility.platformLabel, 'Windows x64、macOS ARM64');
+    assert.equal(compatibility.message, '');
+  });
+  withHost('darwin', 'arm64', () => {
+    assert.equal(getEchoMusicCompatibility(DISTRIBUTION_MANIFEST).compatible, true);
+  });
+});
+
+test('按架构分包：当前架构没有包时不兼容并提示架构', () => {
+  withHost('win32', 'arm64', () => {
+    const compatibility = getEchoMusicCompatibility(DISTRIBUTION_MANIFEST);
+    assert.equal(compatibility.compatible, false);
+    assert.equal(compatibility.platformIncompatible, false);
+    assert.equal(compatibility.archIncompatible, true);
+    assert.equal(
+      compatibility.message,
+      '此插件仅支持 Windows x64、macOS ARM64，当前平台为 Windows ARM64',
+    );
+    // 架构不兼容的更新保留现有版本
+    assert.equal(isMarketplaceUpdateAvailable(compatibility, '2.0.0', '1.0.0'), false);
+  });
+  // 未知架构宿主同样视为未提供
+  withHost('win32', 'ia32', () => {
+    const compatibility = getEchoMusicCompatibility(DISTRIBUTION_MANIFEST);
+    assert.equal(compatibility.archIncompatible, true);
+    assert.equal(compatibility.currentArch, '');
+    // 未知架构时无法显示架构后缀
+    assert.equal(
+      compatibility.message,
+      '此插件仅支持 Windows x64、macOS ARM64，当前平台为 Windows',
+    );
+  });
+});
+
+test('按架构分包：平台未列出架构时不检查架构，当前平台不带架构后缀', () => {
+  withHost('darwin', 'x64', () => {
+    const compatibility = getEchoMusicCompatibility({
+      ...DISTRIBUTION_MANIFEST,
+      distribution: { targets: { windows: { x64: true } } },
+    });
+    assert.equal(compatibility.compatible, true);
+    assert.equal(compatibility.archDeclared, true);
+    assert.equal(compatibility.platformLabel, 'Windows x64、macOS');
+  });
+});
+
+test('按架构分包：平台不支持时沿用平台提示且不带架构后缀', () => {
+  withHost('linux', 'x64', () => {
+    const compatibility = getEchoMusicCompatibility(DISTRIBUTION_MANIFEST);
+    assert.equal(compatibility.compatible, false);
+    assert.equal(compatibility.platformIncompatible, true);
+    assert.equal(compatibility.archIncompatible, false);
+    assert.equal(compatibility.message, '此插件仅支持 Windows x64、macOS ARM64，当前平台为 Linux');
+  });
+});
+
+test('按架构分包：版本不满足时平台原因仍优先展示', () => {
+  withHost('win32', 'arm64', () => {
+    const compatibility = getEchoMusicCompatibility({
+      ...DISTRIBUTION_MANIFEST,
+      requires: { ...DISTRIBUTION_MANIFEST.requires, echoMusicVersion: '>=99' },
+    });
+    assert.equal(
+      compatibility.message,
+      '此插件仅支持 Windows x64、macOS ARM64，当前平台为 Windows ARM64',
+    );
+  });
 });

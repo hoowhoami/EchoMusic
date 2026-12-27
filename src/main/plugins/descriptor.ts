@@ -12,14 +12,21 @@ import type {
   EchoPluginCompatibility,
   EchoPluginDescriptor,
   EchoPluginManifest,
+  PluginArch,
   PluginPlatform,
   PluginWindowDescriptor,
   PluginWindowManifest,
 } from '../../shared/plugins';
 import {
+  PLUGIN_ARCH_LABELS,
+  PLUGIN_PLATFORM_LABELS,
   getManifestPluginPlatforms,
   getPluginPlatformLabel,
-  PLUGIN_PLATFORM_LABELS,
+  getPluginSupportLabel,
+  isPluginArchSupported,
+  isPluginDistributionActive,
+  normalizePluginArch,
+  validatePluginDistribution,
   validatePluginPlatformsRequirement,
 } from '../../shared/plugins';
 import {
@@ -193,8 +200,11 @@ const HOST_PLUGIN_PLATFORM_MAP: Record<string, PluginPlatform> = {
   linux: 'linux',
 };
 
-const getCurrentPluginPlatform = (): PluginPlatform | '' =>
+export const getCurrentPluginPlatform = (): PluginPlatform | '' =>
   HOST_PLUGIN_PLATFORM_MAP[process.platform] ?? '';
+
+/** 宿主架构取二进制的构建架构（模拟运行的进程仍按构建架构分包），非 x64/arm64 为空 */
+export const getCurrentPluginArch = (): PluginArch | '' => normalizePluginArch(process.arch);
 
 const normalizeEchoMusicVersionRequirement = (value: unknown) => {
   const text = String(value ?? '').trim();
@@ -299,10 +309,27 @@ export const getEchoMusicCompatibility = (
   const requirement = String(manifest.requires?.echoMusicVersion ?? '').trim();
   const hostVersion = getHostVersion();
   const currentPlatform = getCurrentPluginPlatform();
+  const currentArch = getCurrentPluginArch();
   const platforms = getManifestPluginPlatforms(manifest.requires?.platforms);
-  const platformLabel = getPluginPlatformLabel(platforms);
+  const archDeclared = isPluginDistributionActive(manifest);
+  const platformLabel = archDeclared
+    ? getPluginSupportLabel(platforms, manifest)
+    : getPluginPlatformLabel(platforms);
   const platformIncompatible =
     platforms.length > 0 && (!currentPlatform || !platforms.includes(currentPlatform));
+  // 平台被支持且 distribution 列出了该平台的架构包时，还要求提供当前架构的包
+  const archIncompatible =
+    !platformIncompatible &&
+    archDeclared &&
+    !isPluginArchSupported(manifest, currentPlatform, currentArch);
+  const currentArchListed =
+    archDeclared && Boolean(currentArch) && currentPlatform
+      ? Boolean(manifest.distribution?.targets?.[currentPlatform])
+      : false;
+  const currentLabel = currentPlatform
+    ? PLUGIN_PLATFORM_LABELS[currentPlatform] +
+      (currentArchListed && currentArch ? ` ${PLUGIN_ARCH_LABELS[currentArch]}` : '')
+    : process.platform;
 
   let versionCompatible = true;
   let versionMessage = '';
@@ -322,12 +349,11 @@ export const getEchoMusicCompatibility = (
     }
   }
 
-  const compatible = versionCompatible && !platformIncompatible;
-  const message = platformIncompatible
-    ? `此插件仅支持 ${platformLabel}，当前平台为 ${
-        currentPlatform ? PLUGIN_PLATFORM_LABELS[currentPlatform] : process.platform
-      }`
-    : versionMessage;
+  const compatible = versionCompatible && !platformIncompatible && !archIncompatible;
+  const message =
+    platformIncompatible || archIncompatible
+      ? `此插件仅支持 ${platformLabel}，当前平台为 ${currentLabel}`
+      : versionMessage;
 
   return {
     compatible,
@@ -335,9 +361,12 @@ export const getEchoMusicCompatibility = (
     requiredEchoMusicVersion,
     message,
     currentPlatform,
+    currentArch,
     platforms,
     platformLabel,
     platformIncompatible,
+    archDeclared,
+    archIncompatible,
   };
 };
 
@@ -361,7 +390,7 @@ export const validateManifest = (manifest: EchoPluginManifest, manifestError: st
     manifest.requires?.platforms,
   );
   if (platformsRequirementError) return platformsRequirementError;
-  return '';
+  return validatePluginDistribution(manifest);
 };
 
 export const toDescriptor = async (

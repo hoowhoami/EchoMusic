@@ -356,7 +356,9 @@ export const usePluginMarketplace = ({
 
   const getMarketplaceStatusLabel = (plugin: PluginMarketplacePlugin) => {
     if (!plugin.compatibility.compatible) {
-      return plugin.compatibility.platformIncompatible ? '平台不支持' : '版本要求';
+      return plugin.compatibility.platformIncompatible || plugin.compatibility.archIncompatible
+        ? '平台不支持'
+        : '版本要求';
     }
     if (plugin.updateAvailable) return '可更新';
     if (plugin.installed) return '已安装';

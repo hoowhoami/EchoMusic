@@ -836,6 +836,22 @@ export const PLUGIN_PLATFORM_LABELS: Record<PluginPlatform, string> = {
   linux: 'Linux',
 };
 
+/** 分发包可区分的处理器架构，与 process.arch 的取值一致 */
+export type PluginArch = 'x64' | 'arm64';
+
+export const PLUGIN_ARCHES: readonly PluginArch[] = ['x64', 'arm64'];
+
+export const PLUGIN_ARCH_LABELS: Record<PluginArch, string> = {
+  x64: 'x64',
+  arm64: 'ARM64',
+};
+
+/** 归一化 manifest 中声明的架构标识，非合法取值返回空串 */
+export const normalizePluginArch = (value: unknown): PluginArch | '' => {
+  const text = String(value ?? '').trim();
+  return PLUGIN_ARCHES.includes(text as PluginArch) ? (text as PluginArch) : '';
+};
+
 /** 归一化 manifest 中声明的平台标识，非合法取值返回空串 */
 export const normalizePluginPlatform = (value: unknown): PluginPlatform | '' => {
   const text = String(value ?? '').trim();
@@ -878,6 +894,145 @@ export const getManifestPluginPlatforms = (value: unknown): PluginPlatform[] => 
   }
   return platforms;
 };
+
+/** 按系统和架构分包的下载描述；仅在 requires.platforms 非空时生效 */
+export interface EchoPluginDistribution {
+  /** 下载地址模板，占位符限定见 PLUGIN_TEMPLATE_VARIABLES，可重复出现、不支持嵌套 */
+  templateUrl?: string;
+  /** 各平台提供的架构包；值为 false 或未列出的架构表示不提供 */
+  targets: Record<string, Record<string, boolean>>;
+}
+
+/** templateUrl 允许使用的占位符（不含花括号与美元符） */
+export const PLUGIN_TEMPLATE_VARIABLES: readonly string[] = [
+  'plugins.id',
+  'plugins.version',
+  'plugins.platform',
+  'plugins.arch',
+];
+
+const PLUGIN_TEMPLATE_PATTERN = /\{\$([^{}]*)\}/g;
+
+const validatePluginTemplateUrl = (template: string): string => {
+  if (!/^https?:\/\//i.test(template))
+    return 'manifest.distribution.templateUrl 必须是 http(s) 地址';
+  let match: RegExpExecArray | null;
+  PLUGIN_TEMPLATE_PATTERN.lastIndex = 0;
+  while ((match = PLUGIN_TEMPLATE_PATTERN.exec(template))) {
+    if (!PLUGIN_TEMPLATE_VARIABLES.includes(match[1]))
+      return `manifest.distribution.templateUrl 包含不支持的占位符: {$${match[1]}}`;
+  }
+  // 未闭合或嵌套的 "{$" 不是合法占位符
+  if (template.replace(PLUGIN_TEMPLATE_PATTERN, '').includes('{$'))
+    return 'manifest.distribution.templateUrl 占位符格式无效';
+  return '';
+};
+
+/** 用给定值填充下载地址模板，填入值做 URL 编码 */
+export const fillPluginTemplateUrl = (template: string, values: Record<string, string>): string => {
+  PLUGIN_TEMPLATE_PATTERN.lastIndex = 0;
+  return template.replace(PLUGIN_TEMPLATE_PATTERN, (_match, name: string) =>
+    encodeURIComponent(values[name] ?? ''),
+  );
+};
+
+/**
+ * 校验 manifest.distribution 声明格式，返回错误文案。
+ * requires.platforms 省略时 distribution 整体不激活，直接视为合法。
+ */
+export const validatePluginDistribution = (manifest: EchoPluginManifest): string => {
+  const distribution = manifest.distribution;
+  if (distribution === undefined) return '';
+  if (!getManifestPluginPlatforms(manifest.requires?.platforms).length) return '';
+  if (!distribution || typeof distribution !== 'object' || Array.isArray(distribution))
+    return 'manifest.distribution 必须是对象';
+  for (const key of Object.keys(distribution)) {
+    if (key !== 'templateUrl' && key !== 'targets')
+      return `manifest.distribution 包含不支持的字段: ${key}`;
+  }
+  const targets = distribution.targets;
+  if (!targets || typeof targets !== 'object' || Array.isArray(targets))
+    return 'manifest.distribution.targets 必须是对象';
+  const platformEntries = Object.entries(targets);
+  if (!platformEntries.length) return 'manifest.distribution.targets 不能为空';
+  let anyEnabled = false;
+  for (const [platform, arches] of platformEntries) {
+    if (!normalizePluginPlatform(platform))
+      return `manifest.distribution.targets 包含不支持的平台: ${platform}`;
+    if (!arches || typeof arches !== 'object' || Array.isArray(arches))
+      return `manifest.distribution.targets.${platform} 必须是对象`;
+    const archEntries = Object.entries(arches);
+    if (!archEntries.length) return `manifest.distribution.targets.${platform} 至少声明一个架构`;
+    for (const [arch, enabled] of archEntries) {
+      if (!normalizePluginArch(arch))
+        return `manifest.distribution.targets.${platform} 包含不支持的架构: ${arch}`;
+      if (typeof enabled !== 'boolean')
+        return `manifest.distribution.targets.${platform}.${arch} 必须是布尔值`;
+      if (enabled) anyEnabled = true;
+    }
+  }
+  if (!anyEnabled) return 'manifest.distribution.targets 至少需要一个架构为 true';
+  if (distribution.templateUrl !== undefined) {
+    if (typeof distribution.templateUrl !== 'string')
+      return 'manifest.distribution.templateUrl 必须是字符串';
+    return validatePluginTemplateUrl(distribution.templateUrl);
+  }
+  return '';
+};
+
+/** distribution 是否参与兼容判定与下载：要求声明了平台且提供了 targets */
+export const isPluginDistributionActive = (manifest: EchoPluginManifest): boolean =>
+  getManifestPluginPlatforms(manifest.requires?.platforms).length > 0 &&
+  Boolean(manifest.distribution?.targets);
+
+/** 当前平台是否在 distribution.targets 中列出了架构包 */
+export const pluginDistributionDeclaresArch = (
+  manifest: EchoPluginManifest,
+  platform: PluginPlatform | '',
+): boolean =>
+  Boolean(platform) &&
+  isPluginDistributionActive(manifest) &&
+  Boolean(manifest.distribution?.targets?.[platform as PluginPlatform]);
+
+/** 指定平台在 distribution.targets 中声明提供的架构（按 PLUGIN_ARCHES 顺序） */
+export const getPluginDistributionArchs = (
+  manifest: EchoPluginManifest,
+  platform: PluginPlatform,
+): PluginArch[] => {
+  const arches = manifest.distribution?.targets?.[platform];
+  if (!isPluginDistributionActive(manifest) || !arches) return [];
+  return PLUGIN_ARCHES.filter((arch) => arches[arch] === true);
+};
+
+/**
+ * 当前架构能否运行插件：只在 distribution 激活且当前平台列出了架构包时检查，
+ * 未列出该平台时不检查（任意架构可用）；列出的架构全为 false 时该平台不可用。
+ */
+export const isPluginArchSupported = (
+  manifest: EchoPluginManifest,
+  platform: PluginPlatform | '',
+  arch: PluginArch | '',
+): boolean => {
+  if (!platform || !isPluginDistributionActive(manifest)) return true;
+  const declared = manifest.distribution?.targets?.[platform];
+  if (!declared) return true;
+  return Boolean(arch) && declared[arch] === true;
+};
+
+/** 支持范围的展示文本：列出了架构包的平台追加架构后缀，如 "Windows x64、Windows ARM64、macOS" */
+export const getPluginSupportLabel = (
+  platforms: readonly PluginPlatform[],
+  manifest: EchoPluginManifest,
+): string =>
+  platforms
+    .flatMap((platform) => {
+      const label = PLUGIN_PLATFORM_LABELS[platform];
+      const archs = getPluginDistributionArchs(manifest, platform);
+      if (!isPluginDistributionActive(manifest) || !manifest.distribution?.targets?.[platform])
+        return [label];
+      return archs.length ? archs.map((arch) => `${label} ${PLUGIN_ARCH_LABELS[arch]}`) : [label];
+    })
+    .join('、');
 
 export interface EchoPluginManifest {
   tags?: string[];
@@ -926,6 +1081,8 @@ export interface EchoPluginManifest {
     /** 声明插件支持的平台（windows/macos/linux），省略表示全部平台 */
     platforms?: PluginPlatform[];
   };
+  /** 按系统和架构分包下载；仅在 requires.platforms 非空时生效 */
+  distribution?: EchoPluginDistribution;
 }
 
 export interface EchoPluginCompatibility {
@@ -935,12 +1092,18 @@ export interface EchoPluginCompatibility {
   message: string;
   /** 当前宿主平台（windows/macos/linux），未知平台为空 */
   currentPlatform: PluginPlatform | '';
+  /** 当前宿主架构（x64/arm64），取自二进制的构建架构；其他架构为空 */
+  currentArch: PluginArch | '';
   /** manifest 声明的支持平台，空数组表示不限平台 */
   platforms: PluginPlatform[];
-  /** 支持平台的展示文本，如 "Windows、macOS"；未声明时为空 */
+  /** 支持范围的展示文本，如 "Windows、macOS" 或 "Windows x64、Windows ARM64"；未声明时为空 */
   platformLabel: string;
   /** 当前平台不被 manifest 声明支持时为 true */
   platformIncompatible: boolean;
+  /** distribution 激活并参与架构判定时为 true */
+  archDeclared: boolean;
+  /** 当前平台被支持但未提供当前架构的安装包时为 true */
+  archIncompatible: boolean;
 }
 
 export type PluginInstallSource =

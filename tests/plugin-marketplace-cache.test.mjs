@@ -8,6 +8,7 @@ import {
   mergeMarketplaceOffers,
 } from '../src/main/plugins/marketplaceCatalog.ts';
 import { resolveMarketplacePluginForSource } from '../src/shared/pluginSource.ts';
+import { fillPluginTemplateUrl, isPluginDistributionActive } from '../src/shared/plugins.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const compile = (source) =>
@@ -106,6 +107,7 @@ test('hydration forwards manual statistics refresh and preserves cached-only pri
       isSameMarketplacePublisher: () => false,
       applyGithubProxyUrl: (url) => url,
       getEchoMusicCompatibility: () => ({ compatible: true }),
+      resolveMarketplaceDistribution: () => null,
       getEmptyMarketplaceStats: () => ({}),
       getMarketplaceStatsKey: (sourceId, pluginId) => `${sourceId}:${pluginId}`,
       isMarketplaceUpdateAvailable: () => false,
@@ -155,6 +157,7 @@ test('hydration merges cross-source IDs and only marks updates from the installe
         compatibility.compatible && isMarketplaceVersionGreater(candidate, installed),
       applyGithubProxyUrl: (url) => url,
       getEchoMusicCompatibility: () => ({ compatible: true }),
+      resolveMarketplaceDistribution: () => null,
       getEmptyMarketplaceStats: () => ({
         installCount: 0,
         updateCount: 0,
@@ -571,4 +574,181 @@ test('index filtering skips uninstalled entries but resolves legacy entries with
     log: { info() {} },
   });
   await fetchIndex(sources[0], undefined, [], true, new Set(['installed']));
+});
+
+// 按系统和架构分包：模板下载地址的选择、兼容门禁与缓存重选
+const distributionCode = slice(
+  'const resolveMarketplaceDistribution =',
+  'const normalizeMarketplaceIndexPlugins =',
+);
+const distributionManifest = (distribution, requires = { platforms: ['windows'] }) => ({
+  id: 'demo',
+  name: 'demo',
+  version: '1.2.0',
+  downloadUrl: 'https://legacy.example.com/manifest.zip',
+  requires,
+  ...(distribution ? { distribution } : {}),
+});
+const distributionDeps = (host, manifest) => ({
+  isPluginDistributionActive,
+  fillPluginTemplateUrl,
+  getEchoMusicCompatibility: () => host,
+  normalizeMarketplaceDownloadUrl: (value) =>
+    /^https?:\/\//.test(String(value ?? '')) ? String(value) : '',
+  normalizeMarketplaceChecksum: (value) => String(value ?? '').trim(),
+  getMarketplaceEntryDownloadUrl: (_repo, entry, manifest_) =>
+    entry.downloadUrl || manifest_.downloadUrl || 'https://archive.example.com/repo.zip',
+  getManifestIconSource: () => '',
+  appendUrlCacheKey: (url) => url,
+  normalizeMarketplaceTags: () => [],
+  normalizeMarketplacePackagePath: (value) => String(value ?? ''),
+  isSafeMarketplacePackagePath: () => true,
+  getMarketplaceEntryRepository: (sourceRepo) => sourceRepo,
+  toRawGithubUrl: () => 'manifest',
+  PLUGIN_MANIFEST_FILE: 'manifest.json',
+  fetchMarketplaceText: async () => JSON.stringify(manifest),
+  validateManifest: () => '',
+  normalizePluginId: (value) => String(value ?? ''),
+});
+const TEMPLATE =
+  'https://github.com/demo/demo/releases/download/{$plugins.version}/{$plugins.id}-{$plugins.platform}-{$plugins.arch}.zip';
+const distributionSource = {
+  id: 'official',
+  name: '官方源',
+  url: 'https://github.com/hoowhoami/EchoMusicPlugins',
+};
+
+test('per-arch distribution fills the template and ignores legacy download url and checksum', async () => {
+  const manifest = distributionManifest({
+    templateUrl: TEMPLATE,
+    targets: { windows: { x64: true, arm64: true } },
+  });
+  const normalize = create(
+    distributionCode,
+    'normalizeMarketplaceIndexPlugin',
+    distributionDeps(
+      { compatible: true, currentPlatform: 'windows', currentArch: 'arm64' },
+      manifest,
+    ),
+  );
+  const entry = { id: 'demo', downloadUrl: 'https://index.example.com/index.zip', checksum: 'abc' };
+  const plugin = await normalize(distributionSource, {}, entry, undefined, false);
+  assert.equal(
+    plugin.downloadUrl,
+    'https://github.com/demo/demo/releases/download/1.2.0/demo-windows-arm64.zip',
+  );
+  assert.equal(plugin.checksum, '');
+  assert.deepEqual(plugin.manifest.distribution, manifest.distribution);
+});
+
+test('per-arch distribution without a matching package clears the download url', async () => {
+  const manifest = distributionManifest({
+    templateUrl: TEMPLATE,
+    targets: { windows: { x64: true } },
+  });
+  const normalize = create(
+    distributionCode,
+    'normalizeMarketplaceIndexPlugin',
+    distributionDeps(
+      { compatible: false, currentPlatform: 'windows', currentArch: 'arm64' },
+      manifest,
+    ),
+  );
+  const plugin = await normalize(
+    distributionSource,
+    {},
+    { id: 'demo', downloadUrl: 'https://index.example.com/index.zip', checksum: 'abc' },
+    undefined,
+    false,
+  );
+  assert.equal(plugin.downloadUrl, '');
+  assert.equal(plugin.checksum, '');
+});
+
+test('distribution without templateUrl or inactive keeps the legacy download sources', async () => {
+  // 有 targets 但无模板：只做兼容约束，沿用索引条目的下载地址与校验值
+  const constrained = distributionManifest({ targets: { windows: { x64: true } } });
+  const normalize = create(
+    distributionCode,
+    'normalizeMarketplaceIndexPlugin',
+    distributionDeps(
+      { compatible: true, currentPlatform: 'windows', currentArch: 'x64' },
+      constrained,
+    ),
+  );
+  const plugin = await normalize(
+    distributionSource,
+    {},
+    { id: 'demo', downloadUrl: 'https://index.example.com/index.zip', checksum: 'abc' },
+    undefined,
+    false,
+  );
+  assert.equal(plugin.downloadUrl, 'https://index.example.com/index.zip');
+  assert.equal(plugin.checksum, 'abc');
+
+  // 未声明平台时 distribution 不激活：忽略模板，回退到清单 downloadUrl
+  const inactive = distributionManifest(
+    { templateUrl: TEMPLATE, targets: { windows: { x64: true } } },
+    {},
+  );
+  const normalizeInactive = create(
+    distributionCode,
+    'normalizeMarketplaceIndexPlugin',
+    distributionDeps(
+      { compatible: true, currentPlatform: 'windows', currentArch: 'x64' },
+      inactive,
+    ),
+  );
+  const legacy = await normalizeInactive(distributionSource, {}, { id: 'demo' }, undefined, false);
+  assert.equal(legacy.downloadUrl, 'https://legacy.example.com/manifest.zip');
+});
+
+test('hydration reselects the per-arch download url for the current host', async () => {
+  const manifest = distributionManifest({
+    templateUrl: TEMPLATE,
+    targets: { windows: { x64: true, arm64: true } },
+  });
+  const host = { compatible: true, currentPlatform: 'windows', currentArch: 'x64' };
+  const deps = distributionDeps(host, manifest);
+  const hydrate = create(
+    slice('const hydrateMarketplacePlugins =', 'const refreshMarketplaceCatalog ='),
+    'hydrateMarketplacePlugins',
+    {
+      listPlugins: () => ({ plugins: [] }),
+      fetchMarketplacePluginStats: async () => new Map(),
+      mergeMarketplaceOffers: (offers) => offers,
+      isSameMarketplacePublisher: () => false,
+      applyGithubProxyUrl: (url) => url,
+      getEchoMusicCompatibility: () => host,
+      resolveMarketplaceDistribution: create(
+        distributionCode,
+        'resolveMarketplaceDistribution',
+        deps,
+      ),
+      getEmptyMarketplaceStats: () => ({}),
+      getMarketplaceStatsKey: (sourceId, pluginId) => `${sourceId}:${pluginId}`,
+      isMarketplaceUpdateAvailable: () => false,
+    },
+  );
+  // 缓存由其他架构宿主写入时地址已过期，按当前宿主重选
+  const [plugin] = await hydrate(
+    [
+      {
+        id: 'demo',
+        sourceId: 'official',
+        downloadUrl: 'https://github.com/demo/demo/releases/download/1.2.0/demo-windows-arm64.zip',
+        checksum: 'stale',
+        manifest,
+      },
+    ],
+    sources,
+    undefined,
+    true,
+    false,
+  );
+  assert.equal(
+    plugin.downloadUrl,
+    'https://github.com/demo/demo/releases/download/1.2.0/demo-windows-x64.zip',
+  );
+  assert.equal(plugin.checksum, '');
 });
