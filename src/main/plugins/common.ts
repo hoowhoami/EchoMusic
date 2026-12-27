@@ -12,7 +12,8 @@ export const PLUGIN_MARKETPLACE_CACHE_KEY = 'plugins:marketplace:cache';
 export const PLUGIN_PROCESS_CONSENTS_KEY = 'plugins:process-consents';
 export const PLUGIN_MANIFEST_FILE = 'manifest.json';
 export const PLUGIN_MARKETPLACE_INDEX_FILE = 'echo-plugins.json';
-export const PLUGIN_MARKETPLACE_CACHE_VERSION = 5;
+// v6：目录缓存不再保存按宿主架构填写的分包下载地址，避免跨架构复用旧地址
+export const PLUGIN_MARKETPLACE_CACHE_VERSION = 6;
 export const DEFAULT_PLUGIN_MARKETPLACE_SOURCE_URL =
   'https://github.com/hoowhoami/EchoMusicPlugins';
 export const DEFAULT_PLUGIN_MARKETPLACE_SOURCE_ID = 'github:hoowhoami/echomusicplugins';

@@ -8,7 +8,11 @@ import {
   mergeMarketplaceOffers,
 } from '../src/main/plugins/marketplaceCatalog.ts';
 import { resolveMarketplacePluginForSource } from '../src/shared/pluginSource.ts';
-import { fillPluginTemplateUrl, isPluginDistributionActive } from '../src/shared/plugins.ts';
+import {
+  fillPluginTemplateUrl,
+  isPluginArchSupported,
+  isPluginDistributionActive,
+} from '../src/shared/plugins.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const compile = (source) =>
@@ -591,10 +595,19 @@ const distributionManifest = (distribution, requires = { platforms: ['windows'] 
 });
 const distributionDeps = (host, manifest) => ({
   isPluginDistributionActive,
+  isPluginArchSupported,
   fillPluginTemplateUrl,
   getEchoMusicCompatibility: () => host,
-  normalizeMarketplaceDownloadUrl: (value) =>
-    /^https?:\/\//.test(String(value ?? '')) ? String(value) : '',
+  normalizeMarketplaceDownloadUrl: (value) => {
+    const text = String(value ?? '').trim();
+    if (!/^https?:\/\//i.test(text)) return '';
+    try {
+      const url = new URL(text);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.toString() : '';
+    } catch {
+      return '';
+    }
+  },
   normalizeMarketplaceChecksum: (value) => String(value ?? '').trim(),
   getMarketplaceEntryDownloadUrl: (_repo, entry, manifest_) =>
     entry.downloadUrl || manifest_.downloadUrl || 'https://archive.example.com/repo.zip',
@@ -608,7 +621,7 @@ const distributionDeps = (host, manifest) => ({
   PLUGIN_MANIFEST_FILE: 'manifest.json',
   fetchMarketplaceText: async () => JSON.stringify(manifest),
   validateManifest: () => '',
-  normalizePluginId: (value) => String(value ?? ''),
+  normalizePluginId: (value) => String(value ?? '').trim(),
 });
 const TEMPLATE =
   'https://github.com/demo/demo/releases/download/{$plugins.version}/{$plugins.id}-{$plugins.platform}-{$plugins.arch}.zip';
@@ -617,28 +630,82 @@ const distributionSource = {
   name: '官方源',
   url: 'https://github.com/hoowhoami/EchoMusicPlugins',
 };
-
-test('per-arch distribution fills the template and ignores legacy download url and checksum', async () => {
-  const manifest = distributionManifest({
-    templateUrl: TEMPLATE,
-    targets: { windows: { x64: true, arm64: true } },
-  });
-  const normalize = create(
-    distributionCode,
-    'normalizeMarketplaceIndexPlugin',
-    distributionDeps(
-      { compatible: true, currentPlatform: 'windows', currentArch: 'arm64' },
-      manifest,
-    ),
+const createHydrate = (manifest, host, overrides = {}) => {
+  const deps = distributionDeps(host, manifest);
+  return create(
+    slice('const hydrateMarketplacePlugins =', 'const refreshMarketplaceCatalog ='),
+    'hydrateMarketplacePlugins',
+    {
+      listPlugins: () => ({ plugins: [] }),
+      fetchMarketplacePluginStats: async () => new Map(),
+      mergeMarketplaceOffers: (offers) => offers,
+      isSameMarketplacePublisher: () => false,
+      applyGithubProxyUrl: (url) => url,
+      getEchoMusicCompatibility: () => host,
+      resolveMarketplaceDistribution: create(
+        distributionCode,
+        'resolveMarketplaceDistribution',
+        deps,
+      ),
+      getEmptyMarketplaceStats: () => ({}),
+      getMarketplaceStatsKey: (sourceId, pluginId) => `${sourceId}:${pluginId}`,
+      isMarketplaceUpdateAvailable: () => false,
+      ...overrides,
+    },
   );
+};
+
+test('directory cache stays host-independent and hydrate fills template once with normalized id', async () => {
+  const manifest = {
+    ...distributionManifest({
+      templateUrl: TEMPLATE,
+      targets: { windows: { x64: true, arm64: true } },
+    }),
+    id: ' demo ',
+  };
+  const host = { compatible: true, currentPlatform: 'windows', currentArch: 'x64' };
+  let compatCallsDuringNormalize = 0;
+  const normalize = create(distributionCode, 'normalizeMarketplaceIndexPlugin', {
+    ...distributionDeps(host, manifest),
+    getEchoMusicCompatibility: () => {
+      compatCallsDuringNormalize += 1;
+      return host;
+    },
+  });
   const entry = { id: 'demo', downloadUrl: 'https://index.example.com/index.zip', checksum: 'abc' };
-  const plugin = await normalize(distributionSource, {}, entry, undefined, false);
+  const cached = await normalize(distributionSource, {}, entry, undefined, false);
+  assert.equal(compatCallsDuringNormalize, 0);
+  assert.equal(cached.downloadUrl, 'https://index.example.com/index.zip');
+  assert.equal(cached.checksum, 'abc');
+  assert.equal(cached.manifest.id, 'demo');
+
+  const resolvedArgs = [];
+  const baseDeps = distributionDeps(host, cached.manifest);
+  const resolveDistribution = create(distributionCode, 'resolveMarketplaceDistribution', baseDeps);
+  let compatCallsDuringHydrate = 0;
+  const compatibility = { ...host, marker: true };
+  const hydrate = createHydrate(cached.manifest, compatibility, {
+    getEchoMusicCompatibility: () => {
+      compatCallsDuringHydrate += 1;
+      return compatibility;
+    },
+    resolveMarketplaceDistribution: (...args) => {
+      resolvedArgs.push(args);
+      return resolveDistribution(...args);
+    },
+  });
+  const [plugin] = await hydrate([cached], sources, undefined, true, false);
+  assert.equal(compatCallsDuringHydrate, 1);
+  assert.equal(resolvedArgs.length, 1);
+  assert.equal(resolvedArgs[0][1], compatibility);
   assert.equal(
     plugin.downloadUrl,
-    'https://github.com/demo/demo/releases/download/1.2.0/demo-windows-arm64.zip',
+    'https://github.com/demo/demo/releases/download/1.2.0/demo-windows-x64.zip',
   );
   assert.equal(plugin.checksum, '');
-  assert.deepEqual(plugin.manifest.distribution, manifest.distribution);
+  // hydrate 返回新对象，不反向污染目录缓存中的条目
+  assert.equal(cached.downloadUrl, 'https://index.example.com/index.zip');
+  assert.equal(cached.checksum, 'abc');
 });
 
 test('per-arch distribution without a matching package clears the download url', async () => {
@@ -646,23 +713,57 @@ test('per-arch distribution without a matching package clears the download url',
     templateUrl: TEMPLATE,
     targets: { windows: { x64: true } },
   });
-  const normalize = create(
-    distributionCode,
-    'normalizeMarketplaceIndexPlugin',
-    distributionDeps(
-      { compatible: false, currentPlatform: 'windows', currentArch: 'arm64' },
-      manifest,
-    ),
-  );
-  const plugin = await normalize(
-    distributionSource,
-    {},
-    { id: 'demo', downloadUrl: 'https://index.example.com/index.zip', checksum: 'abc' },
+  const host = { compatible: false, currentPlatform: 'windows', currentArch: 'arm64' };
+  const hydrate = createHydrate(manifest, host);
+  const [plugin] = await hydrate(
+    [
+      {
+        id: 'demo',
+        sourceId: 'official',
+        downloadUrl: 'https://index.example.com/index.zip',
+        checksum: 'abc',
+        manifest,
+      },
+    ],
+    sources,
     undefined,
+    true,
     false,
   );
   assert.equal(plugin.downloadUrl, '');
   assert.equal(plugin.checksum, '');
+});
+
+test('per-arch distribution never fills template for undeclared platform or empty arch', () => {
+  const manifest = distributionManifest({
+    templateUrl: TEMPLATE,
+    targets: { windows: { x64: true } },
+  });
+  const resolve = create(
+    distributionCode,
+    'resolveMarketplaceDistribution',
+    distributionDeps({ compatible: true, currentPlatform: 'macos', currentArch: 'x64' }, manifest),
+  );
+  assert.deepEqual(
+    resolve(manifest, { compatible: true, currentPlatform: 'macos', currentArch: 'x64' }),
+    { downloadUrl: '', checksum: '' },
+  );
+  assert.deepEqual(
+    resolve(manifest, { compatible: true, currentPlatform: 'windows', currentArch: '' }),
+    { downloadUrl: '', checksum: '' },
+  );
+  const badTemplateManifest = {
+    ...manifest,
+    distribution: { ...manifest.distribution, templateUrl: 'https://' },
+  };
+  assert.deepEqual(
+    resolve(badTemplateManifest, {
+      compatible: true,
+      currentPlatform: 'windows',
+      currentArch: 'x64',
+    }),
+    { downloadUrl: '', checksum: '' },
+  );
 });
 
 test('distribution without templateUrl or inactive keeps the legacy download sources', async () => {
@@ -676,15 +777,19 @@ test('distribution without templateUrl or inactive keeps the legacy download sou
       constrained,
     ),
   );
-  const plugin = await normalize(
-    distributionSource,
-    {},
-    { id: 'demo', downloadUrl: 'https://index.example.com/index.zip', checksum: 'abc' },
-    undefined,
-    false,
-  );
-  assert.equal(plugin.downloadUrl, 'https://index.example.com/index.zip');
-  assert.equal(plugin.checksum, 'abc');
+  const entry = { id: 'demo', downloadUrl: 'https://index.example.com/index.zip', checksum: 'abc' };
+  const cached = await normalize(distributionSource, {}, entry, undefined, false);
+  assert.equal(cached.downloadUrl, 'https://index.example.com/index.zip');
+  assert.equal(cached.checksum, 'abc');
+
+  const hydrate = createHydrate(constrained, {
+    compatible: true,
+    currentPlatform: 'windows',
+    currentArch: 'x64',
+  });
+  const [hydrated] = await hydrate([cached], sources, undefined, true, false);
+  assert.equal(hydrated.downloadUrl, 'https://index.example.com/index.zip');
+  assert.equal(hydrated.checksum, 'abc');
 
   // 未声明平台时 distribution 不激活：忽略模板，回退到清单 downloadUrl
   const inactive = distributionManifest(
@@ -709,28 +814,8 @@ test('hydration reselects the per-arch download url for the current host', async
     targets: { windows: { x64: true, arm64: true } },
   });
   const host = { compatible: true, currentPlatform: 'windows', currentArch: 'x64' };
-  const deps = distributionDeps(host, manifest);
-  const hydrate = create(
-    slice('const hydrateMarketplacePlugins =', 'const refreshMarketplaceCatalog ='),
-    'hydrateMarketplacePlugins',
-    {
-      listPlugins: () => ({ plugins: [] }),
-      fetchMarketplacePluginStats: async () => new Map(),
-      mergeMarketplaceOffers: (offers) => offers,
-      isSameMarketplacePublisher: () => false,
-      applyGithubProxyUrl: (url) => url,
-      getEchoMusicCompatibility: () => host,
-      resolveMarketplaceDistribution: create(
-        distributionCode,
-        'resolveMarketplaceDistribution',
-        deps,
-      ),
-      getEmptyMarketplaceStats: () => ({}),
-      getMarketplaceStatsKey: (sourceId, pluginId) => `${sourceId}:${pluginId}`,
-      isMarketplaceUpdateAvailable: () => false,
-    },
-  );
-  // 缓存由其他架构宿主写入时地址已过期，按当前宿主重选
+  const hydrate = createHydrate(manifest, host);
+  // 旧缓存由其他架构宿主写入时地址已过期，按当前宿主重选
   const [plugin] = await hydrate(
     [
       {
