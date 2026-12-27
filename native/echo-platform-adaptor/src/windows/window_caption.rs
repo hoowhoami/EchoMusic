@@ -11,7 +11,13 @@
 //! 这里绝不改写 GWL_STYLE（Electron 无边框样式带 WS_CAPTION 但无 WS_SYSMENU；补 WS_SYSMENU 会凑成
 //! WS_OVERLAPPEDWINDOW 导致 DWM 在自绘标题栏上叠加绘制原生按钮）。只按参考口径修正 WM_INITMENU
 //! 菜单项启用态，并把菜单循环内部发出的 SC_MAXIMIZE/SC_RESTORE 转交 BrowserWindow.maximize()/
-//! unmaximize()（兼容透明窗口模拟最大化）。GetSystemMenu 在无 WS_SYSMENU 时同样有效。
+//! 菜单项启用态。GetSystemMenu 在无 WS_SYSMENU 时同样有效。
+//! 透明窗口没有 WS_MAXIMIZEBOX，但 Electron 仍按工作区模拟最大化，由调用方传入
+//! `emulated_maximize` 让菜单的「最大化」保持可用，命令经回调走同一条模拟路径。
+//!
+//! 菜单循环内部发出的 SC_MAXIMIZE/SC_RESTORE 每轮嵌套只转交一条：转交后 JS 调用
+//! BrowserWindow.maximize() 会在同一轮模态循环（菜单尚未关闭、标题栏拖动中）内再次发出
+//! 同名命令，若继续转交会形成「回调 → 最大化 → 拦截 → 回调」的空转循环。
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use std::cell::Cell;
@@ -73,7 +79,6 @@ extern "system" {
 }
 
 const GWL_STYLE: i32 = -16;
-const WS_SYSMENU: i32 = 0x0008_0000;
 const WS_THICKFRAME: i32 = 0x0004_0000;
 const WS_MINIMIZEBOX: i32 = 0x0002_0000;
 const WS_MAXIMIZEBOX: i32 = 0x0001_0000;
@@ -121,10 +126,14 @@ thread_local! {
 
 struct RootCaptionState {
     snap_layouts: bool,
+    /// 透明窗口：Electron 按工作区模拟最大化，菜单「最大化」不受 WS_MAXIMIZEBOX 限制。
+    emulated_maximize: bool,
     maximized: bool,
     fullscreen: bool,
     interaction_suspended: bool,
     snap_hover: bool,
+    /// 本轮嵌套消息循环内已转交过一条最大化类系统命令，后续同名命令视为 JS 侧的回声。
+    menu_command_forwarded: bool,
     rects: Vec<WindowCaptionRect>,
     on_sys_maximize: ThreadsafeFunction<bool>,
     children: Vec<usize>,
@@ -137,18 +146,6 @@ pub struct WindowCaptionRect {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
-}
-
-#[napi(object)]
-pub struct WindowCaptionDiagnostics {
-    pub installed: bool,
-    pub child_subclasses: u32,
-    pub rect_count: u32,
-    pub maximized: bool,
-    pub fullscreen: bool,
-    pub interaction_suspended: bool,
-    pub snap_layouts: bool,
-    pub sys_menu_style: bool,
 }
 
 fn parse_hwnd(value: &str) -> Option<*mut c_void> {
@@ -186,14 +183,36 @@ fn rects_contain(rects: &[WindowCaptionRect], x: i32, y: i32) -> bool {
 }
 
 /// 与 Next 原生系统菜单启用口径一致：最大化/移动/大小/最小化按最大化态与样式位决定。
-fn menu_item_allowed(command: u32, maximized: bool, style: i32) -> bool {
+/// 模拟最大化的透明窗口没有 WS_MAXIMIZEBOX，其「最大化」按 emulated_maximize 放行。
+fn menu_item_allowed(command: u32, maximized: bool, style: i32, emulated_maximize: bool) -> bool {
     match command {
         SC_RESTORE => maximized,
         SC_MOVE => !maximized,
         SC_SIZE => !maximized && style & WS_THICKFRAME != 0,
-        SC_MAXIMIZE => !maximized && style & WS_MAXIMIZEBOX != 0,
+        SC_MAXIMIZE => !maximized && (emulated_maximize || style & WS_MAXIMIZEBOX != 0),
         SC_MINIMIZE => style & WS_MINIMIZEBOX != 0,
         _ => false,
+    }
+}
+
+/// 嵌套消息循环内的最大化类系统命令如何处理。
+#[derive(Debug, PartialEq, Eq)]
+enum MenuCommandDecision {
+    /// 来自原生菜单循环：吞下并异步转交 JS。
+    Forward,
+    /// 本轮已转交过一条，这条是 JS 侧 maximize()/unmaximize() 的回声，吞下即可。
+    Suppress,
+    /// 非嵌套路径（JS 或系统直接发出），交给默认处理。
+    PassThrough,
+}
+
+fn menu_command_decision(nested: bool, already_forwarded: bool) -> MenuCommandDecision {
+    if !nested {
+        MenuCommandDecision::PassThrough
+    } else if already_forwarded {
+        MenuCommandDecision::Suppress
+    } else {
+        MenuCommandDecision::Forward
     }
 }
 
@@ -273,14 +292,19 @@ fn snap_button_at(
 
 /// 应用 Next 的菜单启用态。必须在 DefSubclassProc 之后调用，
 /// 因为 Chromium 的 `OnInitMenu` 与 Electron 透明窗口的 `WM_INITMENU` 钩子都会改写菜单项。
-unsafe fn apply_menu_policy(hwnd: *mut c_void, menu: *mut c_void, maximized: bool) {
+unsafe fn apply_menu_policy(
+    hwnd: *mut c_void,
+    menu: *mut c_void,
+    maximized: bool,
+    emulated_maximize: bool,
+) {
     if menu.is_null() {
         return;
     }
     let style = GetWindowLongW(hwnd, GWL_STYLE);
     for command in [SC_RESTORE, SC_MOVE, SC_SIZE, SC_MAXIMIZE, SC_MINIMIZE] {
         let flags = MF_BYCOMMAND
-            | if menu_item_allowed(command, maximized, style) {
+            | if menu_item_allowed(command, maximized, style, emulated_maximize) {
                 MF_ENABLED
             } else {
                 MF_GRAYED
@@ -341,6 +365,11 @@ unsafe extern "system" fn root_subclass_proc(
             drop(Box::from_raw(state));
         }
         return root_defproc(hwnd, message, wparam, lparam);
+    }
+
+    // 任何非嵌套消息都说明上一轮模态循环（系统菜单 / 标题栏拖动）已经结束，重新允许转交。
+    if !state.is_null() && DEFPROC_DEPTH.with(|depth| depth.get()) == 0 {
+        (*state).menu_command_forwarded = false;
     }
 
     if message == WM_PARENTNOTIFY && (wparam as u32 & 0xffff) == WM_CREATE {
@@ -437,25 +466,36 @@ unsafe extern "system" fn root_subclass_proc(
         // DefSubclassProc 期间窗口可能已被销毁，必须重新查表而不能复用旧指针。
         state = root_state_for(hwnd);
         if !state.is_null() {
-            apply_menu_policy(hwnd, wparam as *mut c_void, (*state).maximized);
+            apply_menu_policy(
+                hwnd,
+                wparam as *mut c_void,
+                (*state).maximized,
+                (*state).emulated_maximize,
+            );
         }
         return result;
     }
 
     if message == WM_SYSCOMMAND {
         let command = (wparam as u32) & 0xfff0;
-        if matches!(command, SC_MAXIMIZE | SC_RESTORE)
-            && DEFPROC_DEPTH.with(|depth| depth.get()) > 0
-            && !state.is_null()
-            && !(*state).fullscreen
-        {
-            let restore = command == SC_RESTORE;
-            // 菜单循环（TrackPopupMenu / DefWindowProc）在 DefSubclassProc 内部同步发出
-            // WM_SYSCOMMAND。仅拦截这类菜单来源命令并异步转交 Electron 的
-            // maximize()/unmaximize()，避免递归重入，也不影响透明窗口模拟最大化。
-            (*state)
-                .on_sys_maximize
-                .call(Ok(restore), ThreadsafeFunctionCallMode::NonBlocking);
+        if matches!(command, SC_MAXIMIZE | SC_RESTORE) && !state.is_null() && !(*state).fullscreen {
+            let nested = DEFPROC_DEPTH.with(|depth| depth.get()) > 0;
+            match menu_command_decision(nested, (*state).menu_command_forwarded) {
+                // 菜单循环（TrackPopupMenu / DefWindowProc）在 DefSubclassProc 内部同步发出
+                // WM_SYSCOMMAND。仅拦截这类菜单来源命令并异步转交 Electron 的
+                // maximize()/unmaximize()，避免递归重入，也不影响透明窗口模拟最大化。
+                MenuCommandDecision::Forward => {
+                    (*state).menu_command_forwarded = true;
+                    (*state).on_sys_maximize.call(
+                        Ok(command == SC_RESTORE),
+                        ThreadsafeFunctionCallMode::NonBlocking,
+                    );
+                }
+                MenuCommandDecision::Suppress => {}
+                MenuCommandDecision::PassThrough => {
+                    return root_defproc(hwnd, message, wparam, lparam)
+                }
+            }
             return 0;
         }
     }
@@ -475,6 +515,7 @@ unsafe extern "system" fn root_subclass_proc(
 pub fn install_window_caption(
     hwnd: String,
     snap_layouts: bool,
+    emulated_maximize: bool,
     on_sys_maximize: ThreadsafeFunction<bool>,
 ) -> bool {
     let Some(handle) = parse_hwnd(&hwnd) else {
@@ -487,6 +528,7 @@ pub fn install_window_caption(
         let existing = root_state_for(handle);
         if !existing.is_null() {
             (*existing).snap_layouts = snap_layouts;
+            (*existing).emulated_maximize = emulated_maximize;
             (*existing).on_sys_maximize = on_sys_maximize;
             return true;
         }
@@ -502,10 +544,12 @@ pub fn install_window_caption(
 
         let state = Box::new(RootCaptionState {
             snap_layouts,
+            emulated_maximize,
             maximized: false,
             fullscreen: false,
             interaction_suspended: false,
             snap_hover: false,
+            menu_command_forwarded: false,
             rects: Vec::new(),
             on_sys_maximize,
             children: Vec::new(),
@@ -580,50 +624,6 @@ pub fn uninstall_window_caption(hwnd: String) -> bool {
     }
 }
 
-#[napi]
-pub fn get_window_caption_diagnostics(hwnd: String) -> Option<WindowCaptionDiagnostics> {
-    let handle = parse_hwnd(&hwnd)?;
-    unsafe {
-        if handle.is_null() || IsWindow(handle) == 0 {
-            return None;
-        }
-        let state = root_state_for(handle);
-        let mut child_count = 0;
-        let mut children: Vec<usize> = Vec::new();
-        let mut child = GetWindow(handle, GW_CHILD);
-        while !child.is_null() {
-            children.push(child as usize);
-            child = GetWindow(child, GW_HWNDNEXT);
-        }
-        for child in &children {
-            let mut data: usize = 0;
-            if GetWindowSubclass(
-                *child as *mut c_void,
-                child_subclass_proc,
-                CHILD_SUBCLASS_ID,
-                &mut data,
-            ) != 0
-            {
-                child_count += 1;
-            }
-        }
-        Some(WindowCaptionDiagnostics {
-            installed: !state.is_null(),
-            child_subclasses: child_count,
-            rect_count: if state.is_null() {
-                0
-            } else {
-                (*state).rects.len() as u32
-            },
-            maximized: !state.is_null() && (*state).maximized,
-            fullscreen: !state.is_null() && (*state).fullscreen,
-            interaction_suspended: !state.is_null() && (*state).interaction_suspended,
-            snap_layouts: !state.is_null() && (*state).snap_layouts,
-            sys_menu_style: GetWindowLongW(handle, GWL_STYLE) & WS_SYSMENU != 0,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,23 +645,58 @@ mod tests {
     #[test]
     fn menu_policy_matches_reference_rules() {
         let restored_style = WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
-        assert!(!menu_item_allowed(SC_RESTORE, false, restored_style));
-        assert!(menu_item_allowed(SC_MOVE, false, restored_style));
-        assert!(menu_item_allowed(SC_SIZE, false, restored_style));
-        assert!(menu_item_allowed(SC_MAXIMIZE, false, restored_style));
-        assert!(menu_item_allowed(SC_MINIMIZE, false, restored_style));
+        assert!(!menu_item_allowed(SC_RESTORE, false, restored_style, false));
+        assert!(menu_item_allowed(SC_MOVE, false, restored_style, false));
+        assert!(menu_item_allowed(SC_SIZE, false, restored_style, false));
+        assert!(menu_item_allowed(SC_MAXIMIZE, false, restored_style, false));
+        assert!(menu_item_allowed(SC_MINIMIZE, false, restored_style, false));
 
-        assert!(menu_item_allowed(SC_RESTORE, true, restored_style));
-        assert!(!menu_item_allowed(SC_MOVE, true, restored_style));
-        assert!(!menu_item_allowed(SC_SIZE, true, restored_style));
-        assert!(!menu_item_allowed(SC_MAXIMIZE, true, restored_style));
-        assert!(menu_item_allowed(SC_MINIMIZE, true, restored_style));
+        assert!(menu_item_allowed(SC_RESTORE, true, restored_style, false));
+        assert!(!menu_item_allowed(SC_MOVE, true, restored_style, false));
+        assert!(!menu_item_allowed(SC_SIZE, true, restored_style, false));
+        assert!(!menu_item_allowed(SC_MAXIMIZE, true, restored_style, false));
+        assert!(menu_item_allowed(SC_MINIMIZE, true, restored_style, false));
 
         // 无 WS_THICKFRAME 时大小禁用、最大化/最小化按各自样式位判定。
         let thin = WS_MAXIMIZEBOX;
-        assert!(!menu_item_allowed(SC_SIZE, false, thin));
-        assert!(menu_item_allowed(SC_MAXIMIZE, false, thin));
-        assert!(!menu_item_allowed(SC_MINIMIZE, false, thin));
+        assert!(!menu_item_allowed(SC_SIZE, false, thin, false));
+        assert!(menu_item_allowed(SC_MAXIMIZE, false, thin, false));
+        assert!(!menu_item_allowed(SC_MINIMIZE, false, thin, false));
+    }
+
+    #[test]
+    fn transparent_window_keeps_menu_maximize_enabled_only_with_emulated_maximize() {
+        // 透明窗口：没有 WS_THICKFRAME / WS_MAXIMIZEBOX，最大化只能靠 Electron 模拟
+        let transparent = 0;
+        assert!(!menu_item_allowed(SC_MAXIMIZE, false, transparent, false));
+        assert!(menu_item_allowed(SC_MAXIMIZE, false, transparent, true));
+        // 已最大化时「还原」可用、「最大化」仍禁用
+        assert!(menu_item_allowed(SC_RESTORE, true, transparent, true));
+        assert!(!menu_item_allowed(SC_MAXIMIZE, true, transparent, true));
+        assert!(!menu_item_allowed(SC_SIZE, false, transparent, true));
+    }
+
+    #[test]
+    fn menu_command_is_forwarded_once_per_nested_loop_and_echo_is_suppressed() {
+        // 非嵌套路径：JS maximize() 或系统直接发出，交给默认处理
+        assert_eq!(
+            menu_command_decision(false, false),
+            MenuCommandDecision::PassThrough
+        );
+        assert_eq!(
+            menu_command_decision(false, true),
+            MenuCommandDecision::PassThrough
+        );
+        // 菜单循环内第一条命令转交 JS
+        assert_eq!(
+            menu_command_decision(true, false),
+            MenuCommandDecision::Forward
+        );
+        // 同一轮嵌套内的后续命令是 JS 侧 maximize() 的回声，吞下避免空转循环
+        assert_eq!(
+            menu_command_decision(true, true),
+            MenuCommandDecision::Suppress
+        );
     }
 
     #[test]

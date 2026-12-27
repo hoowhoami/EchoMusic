@@ -114,7 +114,10 @@ for (const platform of ['darwin', 'linux', 'win32']) {
         if (name === 'node:os') return { release: () => '10.0.22631' };
         if (name === '../window/fullscreen') return { isWindowFullscreen: () => fullscreen };
         if (name === '../window/captionSupport')
-          return { isWindowCaptionSnapLayoutsActive: () => platform === 'win32' };
+          return {
+            isWindowCaptionSnapLayoutsActive: () => platform === 'win32',
+            toggleWindowMaximize: (win) => win.toggleMaximize(),
+          };
         if (name === './registry')
           return {
             ipcRegistry: {

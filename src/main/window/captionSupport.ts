@@ -30,6 +30,8 @@ export interface WindowCaptionSupportOptions {
    * 默认 false。只有原生安装成功后才会对外报告贴靠可用。
    */
   snapLayouts?: boolean;
+  /** 透明窗口按工作区模拟最大化，原生系统菜单的「最大化」需按此放行。 */
+  emulatedMaximize?: boolean;
 }
 
 export interface WindowCaptionSupportController {
@@ -108,23 +110,25 @@ export function computeCaptionPhysicalRects(
   return result;
 }
 
+/** 最大化 / 还原的唯一切换入口：Vue 标题栏按钮与原生系统菜单共用。 */
+export type MaximizableWindow = Pick<
+  BrowserWindow,
+  'isDestroyed' | 'isMaximized' | 'maximize' | 'unmaximize'
+>;
+
 /**
- * 菜单来源的 SC_MAXIMIZE / SC_RESTORE 统一走 Electron 的 maximize()/unmaximize()：
- * 与 Vue 按钮的 windowControl('maximize') 同一 API，兼容透明窗口的模拟最大化。
+ * 切换窗口最大化。不检查 isMaximizable()：Windows 上它只反映 WS_MAXIMIZEBOX，
+ * 透明窗口没有该样式位，但 Electron 仍按工作区模拟 maximize()/unmaximize()。
+ * restore 省略时按当前状态切换，显式传入时用于菜单的「最大化」/「还原」命令。
  */
-export function runCaptionMaximizeCommand(
-  win: Pick<
-    BrowserWindow,
-    'isDestroyed' | 'isMaximized' | 'isMaximizable' | 'maximize' | 'unmaximize'
-  >,
-  restore: boolean,
-) {
+export function toggleWindowMaximize(win: MaximizableWindow, restore?: boolean) {
   if (win.isDestroyed()) return;
-  if (restore) {
+  const shouldRestore = restore ?? win.isMaximized();
+  if (shouldRestore) {
     if (win.isMaximized()) win.unmaximize();
     return;
   }
-  if (!win.isMaximized() && win.isMaximizable()) win.maximize();
+  if (!win.isMaximized()) win.maximize();
 }
 
 const noopController: WindowCaptionSupportController = {
@@ -180,18 +184,23 @@ export function installWindowCaptionSupport(
 
   const installed = (() => {
     try {
-      return native.installWindowCaption(handle, snapLayouts, (error, restore) => {
-        if (error) {
-          log.warn('[WindowCaption] 原生菜单最大化命令回调异常:', error);
-          return;
-        }
-        try {
-          runCaptionMaximizeCommand(win, Boolean(restore));
-        } catch (commandError) {
-          // 菜单关闭到异步回调执行之间窗口可能已销毁，退出路径绝不向外抛异常。
-          log.warn('[WindowCaption] 菜单最大化命令执行失败:', commandError);
-        }
-      });
+      return native.installWindowCaption(
+        handle,
+        snapLayouts,
+        options.emulatedMaximize === true,
+        (error, restore) => {
+          if (error) {
+            log.warn('[WindowCaption] 原生菜单最大化命令回调异常:', error);
+            return;
+          }
+          try {
+            toggleWindowMaximize(win, Boolean(restore));
+          } catch (commandError) {
+            // 菜单关闭到异步回调执行之间窗口可能已销毁，退出路径绝不向外抛异常。
+            log.warn('[WindowCaption] 菜单最大化命令执行失败:', commandError);
+          }
+        },
+      );
     } catch (error) {
       log.warn('[WindowCaption] 安装原生标题栏子类失败:', error);
       return false;

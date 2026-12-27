@@ -19,7 +19,7 @@ import type { IpcContext } from './types';
 import type { SleepTimerActionResult } from '../../shared/sleepTimer';
 import { requestSystemShutdown } from '../systemShutdown';
 import { isWindowFullscreen, setWindowFullscreen } from '../window/fullscreen';
-import { isWindowCaptionSnapLayoutsActive } from '../window/captionSupport';
+import { isWindowCaptionSnapLayoutsActive, toggleWindowMaximize } from '../window/captionSupport';
 
 export const registerWindowHandlers = ({ getMainWindow }: IpcContext) => {
   ipcRegistry.registerHandler(
@@ -102,8 +102,8 @@ export const registerWindowHandlers = ({ getMainWindow }: IpcContext) => {
       if (!browserWindow) return;
       if (action === 'minimize') browserWindow.minimize();
       else if (action === 'maximize') {
-        if (browserWindow.isMaximized()) browserWindow.unmaximize();
-        else browserWindow.maximize();
+        // 与原生系统菜单共用同一个切换入口（兼容透明窗口的模拟最大化）
+        toggleWindowMaximize(browserWindow);
       } else if (action === 'fullscreen') {
         setWindowFullscreen(browserWindow, !isWindowFullscreen(browserWindow));
       } else if (action === 'close') {

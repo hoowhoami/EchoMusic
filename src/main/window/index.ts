@@ -584,6 +584,7 @@ export async function createWindow() {
     // 透明窗口没有 WS_MAXIMIZEBOX，系统不会为它弹出贴靠面板，不报告该能力
     snapLayouts:
       supportsWindowSnapLayouts(process.platform, osBuild) && !activeComposition.transparent,
+    emulatedMaximize: emulatedWindowChrome,
   });
   windowStateTracker = trackMainWindowState(win, {
     initial: initialWindowState,

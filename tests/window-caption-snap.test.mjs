@@ -171,8 +171,8 @@ test('main controller installs native subclass, bridges menu commands and cleans
     updates: [],
     uninstalls: [],
     menuCallback: null,
-    installWindowCaption(handle, snapLayouts, onSysMaximize) {
-      this.installs.push([handle, snapLayouts]);
+    installWindowCaption(handle, snapLayouts, emulatedMaximize, onSysMaximize) {
+      this.installs.push([handle, snapLayouts, emulatedMaximize]);
       this.menuCallback = onSysMaximize;
       return true;
     },
@@ -195,7 +195,7 @@ test('main controller installs native subclass, bridges menu commands and cleans
     snapLayouts: true,
   });
 
-  assert.deepEqual(native.installs, [['987654', true]]);
+  assert.deepEqual(native.installs, [['987654', true, false]]);
   // 能力只在原生安装成功后登记，供 window:frame-state 下发
   assert.equal(mod.isWindowCaptionSnapLayoutsActive(win), true);
   assert.equal(native.updates.length, 1);
@@ -249,6 +249,12 @@ test('main controller installs native subclass, bridges menu commands and cleans
   native.menuCallback(new Error('boom'), false);
   assert.equal(win.maximizeCalls, 1);
 
+  // 透明窗口没有 WS_MAXIMIZEBOX，isMaximizable 为 false 时菜单「最大化」仍走模拟最大化
+  win.maximizable = false;
+  native.menuCallback(null, false);
+  assert.equal(win.maximizeCalls, 2);
+  win.maximizable = true;
+
   // 主进程窗口状态变化与全屏函数值变化同步原生
   win.maximized = true;
   fullscreen = true;
@@ -287,13 +293,37 @@ test('main controller installs native subclass, bridges menu commands and cleans
   assert.equal(native.updates.length, afterDisposeUpdates);
 });
 
+test('toggleWindowMaximize is the shared switch for caption button and native menu commands', () => {
+  const { mod } = loadMainModule();
+  const win = new FakeMainWindow(314);
+  win.maximizable = false;
+  // 省略 restore：按当前状态切换；透明窗口 isMaximizable 为 false 也照样最大化
+  mod.toggleWindowMaximize(win);
+  assert.equal(win.maximized, true);
+  assert.equal(win.maximizeCalls, 1);
+  mod.toggleWindowMaximize(win);
+  assert.equal(win.maximized, false);
+  assert.equal(win.unmaximizeCalls, 1);
+  // 显式 restore：与最大化状态一致时不重复调用
+  mod.toggleWindowMaximize(win, false);
+  assert.equal(win.maximizeCalls, 2);
+  mod.toggleWindowMaximize(win, false);
+  assert.equal(win.maximizeCalls, 2);
+  mod.toggleWindowMaximize(win, true);
+  assert.equal(win.unmaximizeCalls, 2);
+  // 已销毁窗口不动作
+  win.destroyed = true;
+  mod.toggleWindowMaximize(win);
+  assert.equal(win.maximizeCalls, 2);
+});
+
 test('窗口 closed 与菜单异步回调竞态遇到 Object has been destroyed 时绝不向外抛异常', () => {
   const { mod } = loadMainModule();
   const native = {
     installs: [],
     uninstalls: [],
     menuCallback: null,
-    installWindowCaption(handle, _snap, cb) {
+    installWindowCaption(handle, _snap, _emulated, cb) {
       this.installs.push(handle);
       this.menuCallback = cb;
       return true;

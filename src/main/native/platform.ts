@@ -105,9 +105,11 @@ export interface NativeWindowCaptionRect {
 }
 
 export interface NativeWindowCaption {
+  /** emulatedMaximize：透明窗口没有 WS_MAXIMIZEBOX，系统菜单的「最大化」按模拟最大化放行。 */
   installWindowCaption(
     handle: string,
     snapLayouts: boolean,
+    emulatedMaximize: boolean,
     onSysMaximize: (error: Error | null, restore: boolean) => void,
   ): boolean;
   updateWindowCaption(
