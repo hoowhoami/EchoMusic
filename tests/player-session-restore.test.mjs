@@ -366,7 +366,11 @@ for (const stemState of ['attached', 'legacy', 'disabled', 'cold']) {
     const settings = {
       stemMixingEnabled: stemState !== 'disabled',
       dspProviderPresetJson: '',
+      impulseResponseEnabled: false,
+      artistAutoEffectOverrideId: null,
       getSelectedImpulseResponse: () => null,
+      getEffectiveSelectedImpulseResponse: () => null,
+      getEffectiveImpulseResponseEnabled: () => false,
       reconcileSpatialAudioEffects: async () => {},
       $subscribe: () => noop,
       syncPreventSleep: noop,
@@ -702,7 +706,11 @@ test('计分成功后真实会话监听自动同步去重标记，刷新主窗�
     const settings = {
       stemMixingEnabled: false,
       dspProviderPresetJson: '',
+      impulseResponseEnabled: false,
+      artistAutoEffectOverrideId: null,
       getSelectedImpulseResponse: () => null,
+      getEffectiveSelectedImpulseResponse: () => null,
+      getEffectiveImpulseResponseEnabled: () => false,
       reconcileSpatialAudioEffects: async () => {},
       $subscribe: () => noop,
       syncPreventSleep: noop,

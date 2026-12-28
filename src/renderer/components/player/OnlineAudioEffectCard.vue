@@ -13,7 +13,7 @@ const unavailable = computed(() => support.value.status !== 'supported');
 const unavailableReason = computed(() =>
   unavailable.value ? support.value.reason || '当前音效暂不可用' : '',
 );
-// 歌手音效只展示介绍，去掉原平台的自动匹配范围说明。
+// 简介截去上游固定生效范围文案；歌手自动切换由应用内独立开关控制，介绍只展示音效本身。
 const description = computed(
   () =>
     (props.effect.artistName

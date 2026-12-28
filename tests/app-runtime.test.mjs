@@ -162,6 +162,9 @@ function setup(
     '@/services/contentBlacklistIntegration': {
       registerContentBlacklistIntegration: subscribe('blacklist'),
     },
+    '@/services/artistEffectAutoSwitch': {
+      startArtistEffectAutoSwitch: () => subscribe('artist.auto.effect')(),
+    },
     '@/utils/windowFrame': { installWindowFrame: subscribe('frame') },
     '@/theme/registry': { setOpenThemesHandler() {} },
     '@/composables/useSettingsDialog': { settingsDialogOpen: vue.ref(false) },
@@ -317,6 +320,7 @@ test('main startup preserves hydration order and owns each auxiliary-window publ
   }
   assert.ok(f.events.indexOf('user.fetch') > f.events.indexOf('hydrate'));
   assert.ok(f.events.indexOf('player.init') > f.events.indexOf('queue.hydrate'));
+  assert.ok(f.events.indexOf('artist.auto.effect') > f.events.indexOf('player.init'));
   assert.ok(f.events.indexOf('appearance.apply') > f.events.indexOf('player.init'));
   assert.ok(f.events.indexOf('plugins.main') > f.events.indexOf('plugin.updates'));
   f.stop();
@@ -333,6 +337,7 @@ test('main startup preserves hydration order and owns each auxiliary-window publ
     'power.resume',
     'plugin.reload',
     'blacklist',
+    'artist.auto.effect',
     'update',
   ]) {
     assert.equal(f.disposals.filter((event) => event === name).length, 1, name);

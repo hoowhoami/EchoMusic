@@ -191,10 +191,10 @@ const eqPresets = [
 
 const frequencies = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'];
 const gains = computed(() => player.equalizerGains);
-const selectedImpulseResponse = computed(() => settingStore.getSelectedImpulseResponse());
+const selectedImpulseResponse = computed(() => settingStore.getEffectiveSelectedImpulseResponse());
 const impulseResponseActive = computed(
   () =>
-    settingStore.impulseResponseEnabled &&
+    settingStore.getEffectiveImpulseResponseEnabled() &&
     !!selectedImpulseResponse.value &&
     player.getSpatialAudioEffectSupport(selectedImpulseResponse.value).status === 'supported',
 );
@@ -204,7 +204,7 @@ const providerConfigured = computed(
     !!(settingStore.dspProviderId?.trim() || settingStore.dspProviderPath?.trim()),
 );
 const impulseResponseSelectionKey = computed(() =>
-  settingStore.impulseResponseEnabled && selectedImpulseResponse.value
+  settingStore.getEffectiveImpulseResponseEnabled() && selectedImpulseResponse.value
     ? JSON.stringify([
         providerConfigured.value ? settingStore.dspProviderPath : '',
         providerConfigured.value ? settingStore.dspProviderId : '',
@@ -644,6 +644,7 @@ const setProviderPreset = (presetId: string) => {
   const preset = providerPresets.value.find((item) => item.id === presetId);
   if (!preset) return;
   if (
+    !settingStore.artistAutoEffectOverrideId &&
     !impulseResponseActive.value &&
     providerEffectActive.value &&
     activeProviderPresetId.value === presetId
@@ -701,13 +702,17 @@ const resetGains = () => {
 const resetImpulseResponse = () => {
   // A pending saved selection can also be canceled before capability discovery
   // completes; checking must not make the original-sound button a no-op.
-  if (!settingStore.impulseResponseEnabled && !providerEffectActive.value) return;
+  // 自动覆盖生效期间底层也可能是原声，必须按 effective 判断以保证手动点原声能结束套用。
+  if (!settingStore.getEffectiveImpulseResponseEnabled() && !providerEffectActive.value) return;
   settingStore.rememberDspProviderPreset(providerEngineId.value);
   settingStore.selectOriginalSpatialAudio();
 };
 
 const selectImpulseResponse = (id: string) => {
   player.selectSpatialAudioEffect(id);
+};
+const setArtistEffectAutoSwitch = (enabled: boolean) => {
+  settingStore.artistEffectAutoSwitchEnabled = Boolean(enabled);
 };
 const impulseResponseSupport = (file: SpatialAudioEffectEntry) =>
   player.getSpatialAudioEffectSupport(file);
@@ -749,10 +754,11 @@ const currentPlaybackEffectSelection = computed(() => {
       name: getImpulseResponseDisplayName(effect.name),
       type,
       location: `我的音效 · ${getMyEffectSourceLabel(source)}`,
-      detail:
+      detail: `${settingStore.artistAutoEffectOverrideId ? '歌手自动启用 · ' : ''}${
         providerConfigured.value || player.playbackDiagnostics.graph?.providerId
           ? `由 ${providerDisplayName.value} 处理`
-          : '由内置音效引擎处理',
+          : '由内置音效引擎处理'
+      }`,
     };
   }
 
@@ -821,16 +827,24 @@ const showCurrentSpatialEffect = () => {
     activeImpulseResponseLibraryTab.value = 'engine';
   }
 };
+// Tab 自动定位只跟踪底层手动选择，忽略歌手自动覆盖的变化，避免自动切换抢走用户正在浏览的分类。
+const manualSelectedImpulseResponse = computed(() => settingStore.getSelectedImpulseResponse());
+const manualImpulseResponseActive = computed(
+  () =>
+    settingStore.impulseResponseEnabled &&
+    !!manualSelectedImpulseResponse.value &&
+    player.getSpatialAudioEffectSupport(manualSelectedImpulseResponse.value).status === 'supported',
+);
 const activeSpatialSelectionKey = computed(() => {
   // Track the saved selection, not transient capability checks during graph rebuilds.
-  if (settingStore.impulseResponseEnabled && selectedImpulseResponse.value)
-    return `mine:${selectedImpulseResponse.value.id}`;
+  if (settingStore.impulseResponseEnabled && manualSelectedImpulseResponse.value)
+    return `mine:${manualSelectedImpulseResponse.value.id}`;
   if (providerEffectActive.value) return `engine:${activeProviderPresetId.value || 'custom'}`;
   return 'original';
 });
 let lastLocatedSpatialSelection = 'original';
 watch(
-  [activeSpatialSelectionKey, impulseResponseActive, engineLibraryContainsActive],
+  [activeSpatialSelectionKey, manualImpulseResponseActive, providerEffectActive],
   ([selection, mineActive, engineActive]) => {
     if (selection === 'original') {
       lastLocatedSpatialSelection = selection;
@@ -1207,6 +1221,18 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
               :value="group.id"
               class="my-effect-tab-panel"
             >
+              <div v-if="group.id === 'artist'" class="artist-auto-switch-row">
+                <div class="artist-auto-switch-copy">
+                  <span>歌手音效自动切换</span>
+                  <small>匹配歌手自动启用，离开该歌手或停止后恢复原音效</small>
+                </div>
+                <Switch
+                  size="sm"
+                  :model-value="settingStore.artistEffectAutoSwitchEnabled"
+                  aria-label="歌手音效自动切换"
+                  @update:model-value="setArtistEffectAutoSwitch"
+                />
+              </div>
               <Scrollbar
                 class="panel-scroll irs-panel-scroll"
                 :content-props="{ class: 'irs-scroll-wrap' }"
@@ -1221,15 +1247,13 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                       type="button"
                       size="none"
                       :variant="
-                        file.id === settingStore.selectedImpulseResponseId &&
-                        impulseResponseSelected
+                        file.id === selectedImpulseResponse?.id && impulseResponseSelected
                           ? 'soft-primary'
                           : 'soft-secondary'
                       "
                       class="effect-preset-button irs-preset-item"
                       :aria-pressed="
-                        file.id === settingStore.selectedImpulseResponseId &&
-                        impulseResponseSelected
+                        file.id === selectedImpulseResponse?.id && impulseResponseSelected
                       "
                       :aria-label="
                         impulseResponseSupport(file).reason ||
@@ -2349,6 +2373,31 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 
 .my-effect-tab-panel[data-state='inactive'] {
   display: none;
+}
+
+.artist-auto-switch-row {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px 10px;
+}
+.artist-auto-switch-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.artist-auto-switch-copy span {
+  color: var(--color-text-main);
+  font-size: 12px;
+  font-weight: 600;
+}
+.artist-auto-switch-copy small {
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .my-effect-source-tabs {

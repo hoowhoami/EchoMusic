@@ -9,6 +9,7 @@ import Tabs from '@/components/ui/Tabs.vue';
 import TabsList from '@/components/ui/TabsList.vue';
 import TabsTrigger from '@/components/ui/TabsTrigger.vue';
 import Input from '@/components/ui/Input.vue';
+import Switch from '@/components/ui/Switch.vue';
 import OnlineAudioEffectCard from './OnlineAudioEffectCard.vue';
 import type { AudioEffectPlazaState, EffectPlazaCategory } from '@/composables/useAudioEffectPlaza';
 import type { CommunityAudioEffectSort } from '@/api/audioEffect';
@@ -126,9 +127,18 @@ const refresh = () => {
         }}<span v-if="plaza.currentPage.loaded"> · {{ plaza.currentPage.total }} 款</span></strong
       >
     </div>
-    <p v-else-if="plaza.category === 'artist'" class="plaza-note">
-      手动应用于播放，不会按歌曲歌手自动切换。
-    </p>
+    <div v-else-if="plaza.category === 'artist'" class="plaza-auto-switch">
+      <div class="plaza-auto-switch-copy">
+        <strong>歌手音效自动切换</strong>
+        <span>匹配歌手自动启用，离开该歌手或停止后恢复原音效</span>
+      </div>
+      <Switch
+        size="sm"
+        :model-value="plaza.artistEffectAutoSwitchEnabled"
+        aria-label="歌手音效自动切换"
+        @update:model-value="plaza.setArtistEffectAutoSwitchEnabled"
+      />
+    </div>
     <Scrollbar ref="scroll" class="plaza-scroll">
       <div class="plaza-body" :aria-busy="loading">
         <template v-if="plaza.isBrandDirectory">
@@ -298,7 +308,7 @@ const refresh = () => {
         </template>
       </div>
     </Scrollbar>
-    <footer class="plaza-footer">下载后可在「音效 · 我的音效」中使用</footer>
+    <footer class="plaza-footer">下载后可在「音效 · 我的音效」中使用；歌手音效支持自动切换</footer>
   </section>
 </template>
 
@@ -402,12 +412,29 @@ const refresh = () => {
   font-size: 10px;
   cursor: pointer;
 }
-.plaza-note {
+.plaza-auto-switch {
+  display: flex;
   flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin: 0 14px 9px;
+}
+.plaza-auto-switch-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.plaza-auto-switch-copy strong {
+  color: var(--color-text-main);
+  font-size: 11px;
+  font-weight: 600;
+}
+.plaza-auto-switch-copy span {
   color: var(--color-text-secondary);
   font-size: 10px;
-  line-height: 1.5;
+  line-height: 1.4;
 }
 .plaza-scroll {
   flex: 1;

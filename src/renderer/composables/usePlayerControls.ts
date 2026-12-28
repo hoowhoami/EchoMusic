@@ -303,8 +303,13 @@ export function usePlayerControls() {
     if (player.stemMixStream && settingStore.stemMixingEnabled) return 'MIX';
     if (player.currentResolvedAudioEffect !== 'none') return 'FX';
     if (player.playbackDiagnostics.graph?.providerPresetJson) return 'FX';
-    if (settingStore.impulseResponseEnabled && settingStore.getSelectedImpulseResponse())
-      return 'IR';
+    const irEnabled =
+      (settingStore.getEffectiveImpulseResponseEnabled?.() as boolean | undefined) ??
+      settingStore.impulseResponseEnabled;
+    const irSelected =
+      settingStore.getEffectiveSelectedImpulseResponse?.() ??
+      settingStore.getSelectedImpulseResponse();
+    if (irEnabled && irSelected) return 'IR';
     if (player.equalizerGains.some((g) => g !== 0)) return 'EQ';
     return null;
   });

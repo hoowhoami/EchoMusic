@@ -169,10 +169,14 @@ const activateProvider = async (
 
 const deactivateProvider = async (provider: DspProviderRecord) => {
   if (provider.providerId !== currentProviderId.value) return;
-  const selectedEffect = settingStore.getSelectedImpulseResponse();
+  const selectedEffect =
+    settingStore.getEffectiveSelectedImpulseResponse?.() ??
+    settingStore.getSelectedImpulseResponse();
   const requiresEngine = !!selectedEffect?.vpfPath;
+  const irEnabled =
+    settingStore.getEffectiveImpulseResponseEnabled?.() ?? settingStore.impulseResponseEnabled;
   const fallbackEffect =
-    settingStore.impulseResponseEnabled && !requiresEngine && selectedEffect?.impulseResponsePath
+    irEnabled && !requiresEngine && selectedEffect?.impulseResponsePath
       ? { impulseResponsePath: selectedEffect.impulseResponsePath }
       : null;
   try {

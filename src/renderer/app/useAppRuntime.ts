@@ -16,6 +16,7 @@ import {
   loadPersonalFmProfile,
 } from '@/stores/playlist/personalFmProfile';
 import { registerContentBlacklistIntegration } from '@/services/contentBlacklistIntegration';
+import { startArtistEffectAutoSwitch } from '@/services/artistEffectAutoSwitch';
 import { installWindowFrame } from '@/utils/windowFrame';
 import {
   RESUME_HINT_MAX_SECS,
@@ -154,6 +155,8 @@ export function useAppRuntime(
     }
     const recoveredLiveSession = await activePlayer.init();
     if (!lifetime.active) return;
+    // 主窗口常驻歌手音效自动切换：已过持久化水合与队列恢复，壁纸/Mini 窗口走上方早退不挂载。
+    lifetime.add(startArtistEffectAutoSwitch({ settings, player: activePlayer }));
 
     // 续播记录跟播放历史共用一份容量：历史里已经没有的曲目，续播进度与桶一并清掉。
     // 两个前提：历史必须真的读成功了（读失败/未读完时 entries 是空的，据此裁剪会把数据全删），

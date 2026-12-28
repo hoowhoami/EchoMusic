@@ -20,6 +20,35 @@ new Function(
   }).code,
 )(tooltipOwnership, tooltipOwnership.exports);
 
+// 给音效弹窗测试桩补齐与真实 store 一致的 effective 读取方法；默认不设置 override 时行为与旧桩完全一致。
+function withEffectiveSpatialStore(store) {
+  if (!store || (typeof store !== 'object' && typeof store !== 'function')) return store;
+  if (typeof store.getEffectiveSelectedImpulseResponse !== 'function') {
+    store.getEffectiveSelectedImpulseResponse = () => {
+      const overrideId = store.artistAutoEffectOverrideId;
+      if (overrideId) {
+        const found = (store.impulseResponseFiles ?? []).find((item) => item.id === overrideId);
+        if (found) return found;
+      }
+      return typeof store.getSelectedImpulseResponse === 'function'
+        ? store.getSelectedImpulseResponse()
+        : ((store.impulseResponseFiles ?? []).find(
+            (item) => item.id === store.selectedImpulseResponseId,
+          ) ?? null);
+    };
+  }
+  if (typeof store.getEffectiveImpulseResponseEnabled !== 'function') {
+    store.getEffectiveImpulseResponseEnabled = () => {
+      const overrideId = store.artistAutoEffectOverrideId;
+      if (overrideId && (store.impulseResponseFiles ?? []).some((item) => item.id === overrideId)) {
+        return true;
+      }
+      return Boolean(store.impulseResponseEnabled);
+    };
+  }
+  return store;
+}
+
 function setupComponent(t, file, props, imports = {}) {
   const source = readFileSync(new URL(file, import.meta.url), 'utf8');
   const { descriptor } = parse(source);
@@ -44,7 +73,31 @@ function setupComponent(t, file, props, imports = {}) {
     ...imports,
   };
   new Function('require', 'module', 'exports', code)(
-    (id) => modules[id] ?? {},
+    (id) => {
+      const mod = modules[id] ?? {};
+      if (id === '@/stores/setting' && typeof mod.useSettingStore === 'function') {
+        return {
+          ...mod,
+          useSettingStore: (...args) => withEffectiveSpatialStore(mod.useSettingStore(...args)),
+        };
+      }
+      if (id === '@/composables/usePlayerControls' && typeof mod.usePlayerControls === 'function') {
+        return {
+          ...mod,
+          usePlayerControls: (...args) => {
+            const controls = mod.usePlayerControls(...args);
+            if (controls && controls.settingStore) {
+              return {
+                ...controls,
+                settingStore: withEffectiveSpatialStore(controls.settingStore),
+              };
+            }
+            return controls;
+          },
+        };
+      }
+      return mod;
+    },
     module,
     module.exports,
   );
@@ -1245,4 +1298,101 @@ test('歌曲音效面板将原声、人声、伴奏合并为伴唱开关与无�
   assert.match(descriptor.template.content, />原声</);
   assert.match(descriptor.template.content, />伴奏</);
   assert.match(descriptor.template.content, /:disabled="effectPresetDisabled"/);
+});
+
+test('歌手自动覆盖在音效弹窗中按 effective 展示、可手动切原声且不抢走当前浏览 tab', async (t) => {
+  const manualFile = {
+    id: 'community-effect-7',
+    name: '日常音效',
+    kind: 'community-ir',
+    source: 'market',
+    impulseResponsePath: '/daily.wav',
+  };
+  const artistFile = {
+    id: 'community-effect-9',
+    name: '歌手现场',
+    kind: 'community-ir',
+    source: 'artist',
+    artistId: '6811',
+    artistName: '张韶涵',
+    impulseResponsePath: '/artist.wav',
+  };
+  const store = vue.reactive({
+    dspProviderEnabled: false,
+    dspProviderPath: '',
+    dspProviderMode: 'speaker',
+    dspProviderPresetJson: '',
+    impulseResponseEnabled: false,
+    selectedImpulseResponseId: '',
+    impulseResponseFiles: [manualFile, artistFile],
+    artistAutoEffectOverrideId: null,
+    artistEffectAutoSwitchEnabled: false,
+    getSelectedImpulseResponse() {
+      return (
+        this.impulseResponseFiles.find((item) => item.id === this.selectedImpulseResponseId) ?? null
+      );
+    },
+    getImpulseResponseMix: () => 1,
+    getDspProviderPreset: () => '',
+    rememberDspProviderPreset() {},
+    selectOriginalSpatialAudio() {
+      this.artistAutoEffectOverrideId = null;
+      this.impulseResponseEnabled = false;
+    },
+  });
+  const player = vue.reactive({
+    playbackDiagnostics: { graph: null },
+    getSpatialAudioEffectSupport: () => ({ status: 'supported', reason: '' }),
+    selectSpatialAudioEffect: () => true,
+  });
+  const { api, descriptor } = setupComponent(
+    t,
+    '../src/renderer/components/player/EffectPopover.vue',
+    {},
+    {
+      '@/composables/usePlayerControls': {
+        usePlayerControls: () => ({ player, settingStore: store }),
+      },
+      '@/composables/useAudioEffectPlaza': {
+        useAudioEffectPlaza: () => ({ ensureLoaded() {}, selectCategory() {} }),
+      },
+    },
+  );
+
+  api.selectTab('plaza');
+  assert.equal(api.activeTab.value, 'plaza');
+
+  store.artistAutoEffectOverrideId = artistFile.id;
+  await vue.nextTick();
+  assert.equal(api.selectedImpulseResponse.value?.id, artistFile.id);
+  assert.equal(api.impulseResponseActive.value, true);
+  assert.equal(api.impulseResponseSelected.value, true);
+  assert.equal(api.currentPlaybackEffectSelection.value.name, '歌手现场');
+  assert.match(api.currentPlaybackEffectSelection.value.detail, /歌手自动启用/);
+  assert.equal(api.activeTab.value, 'plaza', '自动套用不得把用户从音效广场切走');
+  assert.equal(store.selectedImpulseResponseId, '', '底层手动选择保持不变');
+
+  // 底层是原声时点击原声按钮也必须能结束自动覆盖。
+  api.resetImpulseResponse();
+  assert.equal(store.artistAutoEffectOverrideId, null);
+  assert.equal(api.currentPlaybackEffectSelection.value.active, false);
+
+  api.setArtistEffectAutoSwitch(true);
+  assert.equal(store.artistEffectAutoSwitchEnabled, true);
+  api.setArtistEffectAutoSwitch(false);
+  assert.equal(store.artistEffectAutoSwitchEnabled, false);
+
+  assert.match(
+    descriptor.template.content,
+    /v-if="group\.id === 'artist'" class="artist-auto-switch-row"/,
+  );
+  assert.match(descriptor.template.content, /@update:model-value="setArtistEffectAutoSwitch"/);
+
+  const plazaSource = readFileSync(
+    new URL('../src/renderer/components/player/EffectPlaza.vue', import.meta.url),
+    'utf8',
+  );
+  assert.match(plazaSource, /:model-value="plaza\.artistEffectAutoSwitchEnabled"/);
+  assert.match(plazaSource, /@update:model-value="plaza\.setArtistEffectAutoSwitchEnabled"/);
+  assert.ok(!plazaSource.includes('不会按歌曲歌手自动切换'));
 });

@@ -10,6 +10,10 @@ export interface SpatialAudioEffectEntry {
   impulseResponsePath?: string;
   vpfPath?: string;
   source?: OnlineAudioEffectSource;
+  /** 歌手音效的酷狗 singerid（仅 source === 'artist' 使用），规范化十进制字符串。 */
+  artistId?: string;
+  /** 歌手音效的歌手名（source === 'artist' 时记录，用于缺 ID 回退匹配）。 */
+  artistName?: string;
 }
 
 export interface ImportImpulseResponseResult {
