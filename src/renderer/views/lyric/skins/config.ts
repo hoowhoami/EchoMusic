@@ -3,6 +3,9 @@ import { LYRIC_COVER_COLOR_VALUE } from '@/stores/lyric';
 import { LYRIC_PAGE_INK, resolveLyricPageIsDark, useSettingStore } from '@/stores/setting';
 import { getNormalizedAccent, DEFAULT_ACCENT } from '@/utils/color';
 
+/** 内置歌词页皮肤键前缀；第三方插件皮肤 key 为 JSON([pluginId, id])，不会带此前缀。 */
+export const HOST_SKIN_PREFIX = 'host:';
+
 export const HOST_SKIN_KEYS = {
   cover: 'host:cover',
   portrait: 'host:portrait',

@@ -548,3 +548,116 @@ test('validateKtvSettings 与规范化数值语义一致：undefined 回退默�
   assert.equal(handle.patch({ videoQuality: '2', fontScale: '1.1' }).ok, true);
   settingStore.lyricsPageSkinConfigs = {};
 });
+
+test('插件皮肤 fontScale/alignPosition 不按内置范围钳制，patch 不污染未改字段且可恢复默认', () => {
+  const useLyricSkin = loadUseLyricSkin();
+  // apple-music-style 类插件：百分比单位 fontScale(50~200，默认 100)、alignPosition(0~100，默认 48)
+  const defaults = { fontScale: 100, alignPosition: 48, fontWeight: 850 };
+  const pluginKey = JSON.stringify(['apple-music-style', 'default']);
+  const validate = (values) => {
+    if (values.fontScale < 50 || values.fontScale > 200) return { errors: ['字号超范围'] };
+    if (values.alignPosition < 0 || values.alignPosition > 100) return false;
+    return true;
+  };
+
+  settingStore.lyricsPageSkinConfigs = {
+    [pluginKey]: { fontScale: 106, alignPosition: 35 },
+  };
+  const handle = useLyricSkin(pluginKey, defaults, { validate });
+  assert.equal(handle.settings.value.fontScale, 106);
+  assert.equal(handle.settings.value.alignPosition, 35);
+
+  // patch 其它字段时，存储里未改的 fontScale=106 必须原样保留，不被读坏的中间值污染
+  assert.equal(handle.patch({ fontWeight: 700 }).ok, true);
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs[pluginKey], {
+    fontScale: 106,
+    alignPosition: 35,
+    fontWeight: 700,
+  });
+
+  assert.equal(handle.patch({ fontScale: 120, alignPosition: 65 }).ok, true);
+  assert.deepEqual(handle.settings.value, { fontScale: 120, alignPosition: 65, fontWeight: 700 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs[pluginKey], handle.settings.value);
+
+  // 插件 validate 仍生效（校验拿到的是未经宿主钳制的原始值）
+  const beforeReject = settingStore.lyricsPageSkinConfigs[pluginKey];
+  assert.equal(handle.patch({ fontScale: 30 }).ok, false);
+  assert.equal(handle.patch({ alignPosition: 120 }).ok, false);
+  assert.equal(settingStore.lyricsPageSkinConfigs[pluginKey], beforeReject);
+
+  // defaults 超出内置钳制范围（100 > 1.4）时，恢复默认仍能剔除覆盖项并在全默认时清空存储
+  assert.equal(handle.patch({ fontScale: 100, alignPosition: 48, fontWeight: 850 }).ok, true);
+  assert.deepEqual(handle.settings.value, defaults);
+  assert.equal(pluginKey in settingStore.lyricsPageSkinConfigs, false);
+
+  // 单独恢复一个超出内置范围的默认值字段，不应被钳成 1.4 而留在 overrides 里
+  settingStore.lyricsPageSkinConfigs = { [pluginKey]: { fontScale: 106 } };
+  handle.patch({ fontScale: 100 });
+  assert.equal(pluginKey in settingStore.lyricsPageSkinConfigs, false);
+  settingStore.lyricsPageSkinConfigs = {};
+});
+
+test('插件皮肤自定义颜色与 __cover__ 不被宿主改写，patch 其它字段不丢颜色', () => {
+  const useLyricSkin = loadUseLyricSkin();
+  const defaults = { fontScale: 100, textColor: '', secondaryTextColor: '' };
+  const pluginKey = JSON.stringify(['third-party-skin', 'main']);
+  settingStore.lyricsPageSkinConfigs = {
+    [pluginKey]: {
+      fontScale: 110,
+      textColor: 'oklch(0.7 0.1 200)',
+      secondaryTextColor: '__cover__',
+    },
+  };
+  const handle = useLyricSkin(pluginKey, defaults);
+  assert.equal(handle.settings.value.textColor, 'oklch(0.7 0.1 200)');
+  assert.equal(handle.settings.value.secondaryTextColor, '__cover__');
+  assert.equal('secondaryUseCoverColor' in handle.settings.value, false);
+
+  // patchLyricSkinConfig 在真实 store 中是整体替换：未改的自定义颜色必须随 diff 一起保留写回
+  handle.patch({ fontScale: 120 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs[pluginKey], {
+    fontScale: 120,
+    textColor: 'oklch(0.7 0.1 200)',
+    secondaryTextColor: '__cover__',
+  });
+  settingStore.lyricsPageSkinConfigs = {};
+});
+
+test('插件皮肤仍遵守 defaults 键白名单与 preserveExtraFields 契约', () => {
+  const useLyricSkin = loadUseLyricSkin();
+  const defaults = { fontScale: 100 };
+  const pluginKey = JSON.stringify(['third-party-skin', 'whitelist']);
+  settingStore.lyricsPageSkinConfigs = {
+    [pluginKey]: { fontScale: 120, legacyDirty: 'stale', otherOption: 7 },
+  };
+  // preserveExtraFields 开启时透传额外字段，但 defaults 字段仍不做内置钳制（在严格模式写入前断言）
+  const preserveHandle = useLyricSkin(pluginKey, defaults, { preserveExtraFields: true });
+  assert.deepEqual(preserveHandle.settings.value, {
+    fontScale: 120,
+    legacyDirty: 'stale',
+    otherOption: 7,
+  });
+
+  const strictHandle = useLyricSkin(pluginKey, defaults);
+  assert.deepEqual(strictHandle.settings.value, { fontScale: 120 });
+  strictHandle.patch({ extraField: 1 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs[pluginKey], { fontScale: 120 });
+
+  // undefined 值回退 defaults
+  settingStore.lyricsPageSkinConfigs = { [pluginKey]: { fontScale: undefined } };
+  assert.equal(useLyricSkin(pluginKey, defaults).settings.value.fontScale, 100);
+  settingStore.lyricsPageSkinConfigs = {};
+});
+
+test('内置 host: 皮肤仍按原规则钳制数值与颜色', () => {
+  const useLyricSkin = loadUseLyricSkin();
+  const defaults = { fontScale: 1, alignPosition: 0.48, textColor: '' };
+  const handle = useLyricSkin('host:amll', defaults);
+  settingStore.lyricsPageSkinConfigs = {
+    'host:amll': { fontScale: 106, alignPosition: 35, textColor: 'oklch(0.7 0.1 200)' },
+  };
+  assert.deepEqual(handle.settings.value, { fontScale: 1.4, alignPosition: 1, textColor: '' });
+  handle.patch({ fontScale: 2 });
+  assert.equal(handle.settings.value.fontScale, 1.4);
+  settingStore.lyricsPageSkinConfigs = {};
+});

@@ -2,7 +2,7 @@ import { computed } from 'vue';
 import type { ComputedRef, Ref } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import type { LyricsSkinSettings } from '@/plugins/lyricsPage';
-import { normalizeLyricSkinSettings } from '../skins/config';
+import { HOST_SKIN_PREFIX, normalizeLyricSkinSettings } from '../skins/config';
 
 const sameSkinValue = (left: unknown, right: unknown): boolean => {
   if (Object.is(left, right)) return true;
@@ -44,6 +44,34 @@ const mergePreservedFields = <T extends Record<string, unknown>>(
   return { ...extra, ...normalized } as T;
 };
 
+/**
+ * 第三方插件皮肤的配置合并：只按 defaults 声明的键合并已存值（跳过 undefined），
+ * 不套用宿主内置皮肤的数值范围钳制、字重/档位取整、颜色格式白名单或 __cover__ 哨兵迁移。
+ * 插件的同名字段可能有不同单位与范围（如 fontScale 为百分比 50–200、alignPosition 为 0–100）
+ * 或自定义颜色格式，取值解释与合法性校验交给插件的 defaults / validate 与自身归一化。
+ */
+const normalizePluginLyricSkinSettings = <T extends Record<string, unknown>>(
+  defaults: T,
+  stored: Record<string, unknown> | undefined,
+): T => {
+  const result: Record<string, unknown> = { ...defaults };
+  if (!stored || typeof stored !== 'object') return result as T;
+  for (const key of Object.keys(defaults)) {
+    if (!(key in stored) || stored[key] === undefined) continue;
+    result[key] = stored[key];
+  }
+  return result as T;
+};
+
+const normalizeForSkinKey = <T extends Record<string, unknown>>(
+  skinKey: string,
+  defaults: T,
+  source: Record<string, unknown> | undefined,
+): T =>
+  skinKey.startsWith(HOST_SKIN_PREFIX)
+    ? normalizeLyricSkinSettings(defaults, source)
+    : normalizePluginLyricSkinSettings(defaults, source);
+
 export interface UseLyricSkinOptions {
   validate?: LyricsSkinSettings['validate'];
   /**
@@ -76,8 +104,9 @@ export function useLyricSkin<T extends Record<string, unknown> = Record<string, 
   const preserveExtraFields = Boolean(options?.preserveExtraFields);
   const key = computed(() => (typeof skinKey === 'string' ? skinKey : skinKey.value));
   const settings = computed<T>(() => {
-    const stored = settingStore.lyricsPageSkinConfigs[key.value];
-    const normalized = normalizeLyricSkinSettings(defaults, stored);
+    const activeKey = key.value;
+    const stored = settingStore.lyricsPageSkinConfigs[activeKey];
+    const normalized = normalizeForSkinKey(activeKey, defaults, stored);
     return preserveExtraFields ? mergePreservedFields(defaults, normalized, stored) : normalized;
   });
 
@@ -89,7 +118,7 @@ export function useLyricSkin<T extends Record<string, unknown> = Record<string, 
       const errors = (result as { errors?: string[] }).errors;
       if (errors?.length) return { ok: false, errors };
     }
-    const normalized = normalizeLyricSkinSettings(defaults, rawNext);
+    const normalized = normalizeForSkinKey(key.value, defaults, rawNext);
     const next = preserveExtraFields
       ? mergePreservedFields(defaults, normalized, rawNext)
       : normalized;
