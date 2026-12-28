@@ -1224,7 +1224,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
               <div v-if="group.id === 'artist'" class="artist-auto-switch-row">
                 <div class="artist-auto-switch-copy">
                   <span>歌手音效自动切换</span>
-                  <small>匹配歌手自动启用，离开该歌手或停止后恢复原音效</small>
+                  <small>匹配歌手自动启用（多歌手歌曲除外），离开或停止后恢复原音效</small>
                 </div>
                 <Switch
                   size="sm"

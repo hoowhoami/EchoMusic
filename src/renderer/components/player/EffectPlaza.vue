@@ -130,7 +130,7 @@ const refresh = () => {
     <div v-else-if="plaza.category === 'artist'" class="plaza-auto-switch">
       <div class="plaza-auto-switch-copy">
         <strong>歌手音效自动切换</strong>
-        <span>匹配歌手自动启用，离开该歌手或停止后恢复原音效</span>
+        <span>匹配歌手自动启用（多歌手歌曲除外），离开或停止后恢复原音效</span>
       </div>
       <Switch
         size="sm"

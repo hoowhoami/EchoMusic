@@ -720,3 +720,78 @@ test('dispose 后所有 watch 与定时器停止，不再修改 override', async
   assert.equal(f.settings.artistAutoEffectOverrideId, 'community-effect-101', 'dispose 后不再重估');
   dispose(); // 幂等
 });
+
+test('控制器：多歌手/合唱歌曲不激活歌手音效并维持用户设置，切回独唱歌手后再自动套用', async (t) => {
+  const f = controllerFixture(t, {
+    initialFiles: [
+      makeFile('base-ir'),
+      makeFile('manual-ir', { source: 'local' }),
+      artistFile(101, '1', '歌手A'),
+      artistFile(102, '2', '歌手B'),
+    ],
+  });
+  f.settings.artistEffectAutoSwitchEnabled = true;
+  f.start();
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, 'community-effect-101');
+
+  // 独唱 A 正在自动套用 -> 切到 A+B 合唱：清 override 回到底层 base-ir。
+  f.player.currentTrackId = 'duet-1';
+  f.player.currentTrackSnapshot = {
+    id: 'duet-1',
+    artist: '歌手A, 歌手B',
+    artists: [
+      { id: '1', name: '歌手A' },
+      { id: '2', name: '歌手B' },
+    ],
+  };
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, null);
+  assert.equal(f.settings.getEffectiveSelectedImpulseResponse()?.id, 'base-ir');
+  assert.equal(f.settings.impulseResponseEnabled, true);
+
+  // 兜底单个 artists 项、name 为组合串的合唱：不被主歌手 ID 误配。
+  f.player.currentTrackId = 'duet-2';
+  f.player.currentTrackSnapshot = {
+    id: 'duet-2',
+    artist: '歌手A/歌手B',
+    artists: [{ id: '1', name: '歌手A/歌手B' }],
+  };
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, null);
+
+  // 合唱上用户手动切换音效：维持手动选择，不套用任何歌手音效。
+  f.settings.setSelectedImpulseResponse('manual-ir');
+  f.player.currentTrackId = 'duet-3';
+  f.player.currentTrackSnapshot = {
+    id: 'duet-3',
+    artist: '歌手B, 歌手A',
+    artists: [
+      { id: '2', name: '歌手B' },
+      { id: '1', name: '歌手A' },
+    ],
+  };
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, null);
+  assert.equal(f.settings.getEffectiveSelectedImpulseResponse()?.id, 'manual-ir');
+
+  // 切到独唱歌手 B：恢复正常自动套用 B 音效；底层 manual-ir 仍保留，离开 B 后回到 manual-ir。
+  f.player.currentTrackId = 'solo-b';
+  f.player.currentTrackSnapshot = track('solo-b', '2', '歌手B');
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, 'community-effect-102');
+  assert.equal(f.settings.selectedImpulseResponseId, 'manual-ir');
+
+  f.player.currentTrackId = 'duet-4';
+  // artists 为空时按 artist 文本拆分识别多歌手。
+  f.player.currentTrackSnapshot = {
+    id: 'duet-4',
+    artist: '歌手B & 歌手A',
+    artists: [],
+  };
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, null);
+  assert.equal(f.settings.getEffectiveSelectedImpulseResponse()?.id, 'manual-ir');
+
+  f.stop();
+});

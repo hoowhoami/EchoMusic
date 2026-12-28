@@ -104,30 +104,56 @@ const identityMatches = (
   };
 };
 
+/**
+ * 判断是否为多歌手/合唱曲目：
+ * 除 artists/singers 多数组与 artist 分隔串外，还需覆盖 buildArtists 兜底只产单个项
+ * （name 为「A/B」组合串、id 为主歌手 ID）的情况，避免多歌手被主歌手 ID 误配。
+ */
+export const isMultiArtistTrack = (track?: TrackArtistSource | null): boolean => {
+  const countDistinctNames = (text: string) =>
+    new Set(
+      text
+        .split(ARTIST_SPLIT_PATTERN)
+        .map((part) => normalizeArtistName(part))
+        .filter(Boolean),
+    ).size;
+
+  const artists = extractTrackArtists(track);
+  if (artists.length > 1) return true;
+  if (artists.length === 1 && countDistinctNames(artists[0].name) > 1) return true;
+  if (
+    typeof track?.artist === 'string' &&
+    track.artist.trim() &&
+    countDistinctNames(track.artist) > 1
+  ) {
+    return true;
+  }
+  return false;
+};
+
 export const matchArtistEffect = (
   file: SpatialAudioEffectEntry,
   trackArtists: readonly ArtistIdentity[],
 ): { artistOrder: number; matchedBy: 'id' | 'name'; trackArtist: ArtistIdentity } | null => {
-  if (file.source !== 'artist') return null;
+  // 多歌手（或歌手信息缺失）不参与歌手音效自动匹配。
+  if (trackArtists.length !== 1 || file.source !== 'artist') return null;
   const effectId = normalizeArtistId(file.artistId);
   const effectNormName = normalizeArtistName(file.artistName);
   if (!effectId && !effectNormName) return null;
 
-  for (let index = 0; index < trackArtists.length; index += 1) {
-    const entry = trackArtists[index];
-    const { matched, by } = identityMatches(effectId, effectNormName, entry.id, entry.normName);
-    if (matched) return { artistOrder: index, matchedBy: by, trackArtist: entry };
-  }
-  return null;
+  const entry = trackArtists[0];
+  const { matched, by } = identityMatches(effectId, effectNormName, entry.id, entry.normName);
+  return matched ? { artistOrder: 0, matchedBy: by, trackArtist: entry } : null;
 };
 
-/** 候选排序：曲目歌手顺序优先，其次导入时间最新，最后按文件 id 保证完全确定性。 */
+/** 候选排序：仅单一演唱歌手曲目参与，同歌手多个已下载音效按导入时间最新优先、id 兜底。 */
 export const rankArtistEffectsForTrack = (
   track: TrackArtistSource | null | undefined,
   files: readonly SpatialAudioEffectEntry[],
 ): ArtistEffectCandidate[] => {
+  if (isMultiArtistTrack(track)) return [];
   const trackArtists = extractTrackArtists(track);
-  if (!trackArtists.length) return [];
+  if (trackArtists.length !== 1) return [];
   const candidates: ArtistEffectCandidate[] = [];
   for (const file of files) {
     const matched = matchArtistEffect(file, trackArtists);

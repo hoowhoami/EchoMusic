@@ -14,6 +14,7 @@ const {
   trackMatchesArtistIdentity,
   artistIdentityKey,
   classifyArtistAutoSwitchPlayback,
+  isMultiArtistTrack,
 } = artistEffect;
 
 test('歌手 ID 与名称规范化', () => {
@@ -106,24 +107,19 @@ test('歌手匹配：双方有 ID 严格比 ID，任一方缺 ID 回退规范化
   );
 });
 
-test('多候选优先级：曲目歌手顺序 > importedAt 最新 > id 字典序，并提供锁存判定辅助', () => {
-  const track = {
-    artists: [
-      { id: '2', name: '合唱B' },
-      { id: '1', name: '合唱A' },
-    ],
-  };
-  const ranked = rankArtistEffectsForTrack(track, [
-    file('a-new', '1', '合唱A', 100),
-    file('a-old', '1', '合唱A', 10),
-    file('b', '2', '合唱B', 999),
+test('同一歌手多个音效按导入时间最新优先并提供锁存辅助；多歌手曲目候选恒为空', () => {
+  const soloTrack = { artists: [{ id: '1', name: '歌手A' }] };
+  const ranked = rankArtistEffectsForTrack(soloTrack, [
+    file('a-b', '1', '歌手A', 100),
+    file('a-c', '1', '歌手A', 100),
+    file('a-old', '1', '歌手A', 10),
   ]);
   assert.deepEqual(
     ranked.map((item) => item.file.id),
-    ['b', 'a-new', 'a-old'],
+    ['a-b', 'a-c', 'a-old'],
   );
 
-  const artists = extractTrackArtists({ artists: [{ id: '1', name: '歌手A' }] });
+  const artists = extractTrackArtists(soloTrack);
   const identity = { id: '1', normName: '歌手a' };
   assert.equal(trackMatchesArtistIdentity(artists, identity), true);
   assert.equal(
@@ -219,4 +215,44 @@ test('歌手音效接口归一化提取 singerid 为 artistId', async () => {
   assert.equal(page.items[0].artistId, '6811');
   assert.equal(page.items[0].artistName, '张韶涵');
   assert.equal(page.items[1].artistId, undefined);
+});
+
+test('多歌手/合唱判定覆盖多数组、拼接串与单 name 组合兜底，主歌手 ID 命中也不激活', () => {
+  const effectA = file('community-effect-a', '1', '歌手A');
+  const effectB = file('community-effect-b', '2', '歌手B');
+  const multiTracks = [
+    {
+      artist: '歌手A, 歌手B',
+      artists: [
+        { id: '1', name: '歌手A' },
+        { id: '2', name: '歌手B' },
+      ],
+    },
+    { artist: '歌手A & 歌手B' },
+    // buildArtists 兜底：只有单个 artists 项，name 为组合串，id 是主歌手 id。
+    { artist: '歌手A/歌手B', artists: [{ id: '1', name: '歌手A/歌手B' }] },
+    { artist: '歌手A, 歌手B', artists: [{ id: '1', name: '歌手A' }] },
+    { artist: '歌手A feat. 歌手B' },
+  ];
+  for (const track of multiTracks) {
+    assert.equal(isMultiArtistTrack(track), true, JSON.stringify(track));
+    assert.equal(
+      rankArtistEffectsForTrack(track, [effectA, effectB]).length,
+      0,
+      JSON.stringify(track),
+    );
+  }
+
+  // artists 与 singers 同一单人重复引用合并后仍是独唱。
+  assert.equal(
+    isMultiArtistTrack({
+      artist: '歌手A',
+      artists: [{ id: '1', name: '歌手A' }],
+      singers: [{ id: '1', name: '歌手A' }],
+    }),
+    false,
+  );
+  // 歌手信息完全缺失不算多歌手，但同样无候选。
+  assert.equal(isMultiArtistTrack({}), false);
+  assert.equal(rankArtistEffectsForTrack({}, [effectA]).length, 0);
 });
