@@ -303,12 +303,8 @@ export function usePlayerControls() {
     if (player.stemMixStream && settingStore.stemMixingEnabled) return 'MIX';
     if (player.currentResolvedAudioEffect !== 'none') return 'FX';
     if (player.playbackDiagnostics.graph?.providerPresetJson) return 'FX';
-    const irEnabled =
-      (settingStore.getEffectiveImpulseResponseEnabled?.() as boolean | undefined) ??
-      settingStore.impulseResponseEnabled;
-    const irSelected =
-      settingStore.getEffectiveSelectedImpulseResponse?.() ??
-      settingStore.getSelectedImpulseResponse();
+    const irEnabled = settingStore.getEffectiveImpulseResponseEnabled();
+    const irSelected = settingStore.getEffectiveSelectedImpulseResponse();
     if (irEnabled && irSelected) return 'IR';
     if (player.equalizerGains.some((g) => g !== 0)) return 'EQ';
     return null;

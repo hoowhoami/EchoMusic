@@ -19,6 +19,16 @@ export interface WallpaperPaintInput {
 /** 预热期间没有可用预算时的兜底帧率。 */
 export const DEFAULT_WARM_UP_FPS = 60;
 
+/** 插件自绘 iframe 选择器：可经 postMessage 接收帧率/冻结信号的插件画面载体。 */
+export const PLUGIN_FRAME_SELECTOR = 'iframe';
+/** 同文档插件画布选择器：插件经 ctx.graphics 在宿主文档创建的 canvas 标记。 */
+export const PLUGIN_GRAPHICS_SELECTOR = '[data-echo-plugin-graphics]';
+/**
+ * 壁纸预热时需要藏起来的插件自绘面唯一口径：
+ * 与 WallpaperPage.vue 底部 `body.wallpaper-warming :is(...)` 内的选择器列表一致（单测强校验）。
+ */
+export const WALLPAPER_PLUGIN_SURFACE_SELECTOR = `${PLUGIN_FRAME_SELECTOR}, ${PLUGIN_GRAPHICS_SELECTOR}`;
+
 export const resolvePaintMode = (input: WallpaperPaintInput): WallpaperPaintMode => {
   if (!input.frozen) return 'live';
   return input.warmingUp ? 'warming' : 'frozen';

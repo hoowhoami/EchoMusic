@@ -256,3 +256,43 @@ test('多歌手/合唱判定覆盖多数组、拼接串与单 name 组合兜底�
   assert.equal(isMultiArtistTrack({}), false);
   assert.equal(rankArtistEffectsForTrack({}, [effectA]).length, 0);
 });
+
+test('本名含分隔符的单一歌手在整名与音效歌手名相等时放行，其它合唱仍拦截且候选无 artistOrder', () => {
+  const acdcEffect = file('community-effect-acdc', '99', 'AC/DC');
+  const simonEffect = file('community-effect-simon', '88', 'Simon & Garfunkel');
+  const artistAEffect = file('community-effect-a', '1', '歌手A');
+
+  const cases = [
+    { track: { artist: 'AC/DC' }, effect: acdcEffect },
+    { track: { artist: 'AC/DC', artists: [{ id: '99', name: 'AC/DC' }] }, effect: acdcEffect },
+    { track: { artist: 'ac/dc', artists: [{ name: 'AC/DC' }] }, effect: acdcEffect },
+    {
+      track: {
+        artist: 'Simon & Garfunkel',
+        artists: [{ name: 'Simon' }, { name: 'Garfunkel' }],
+      },
+      effect: simonEffect,
+    },
+  ];
+  for (const { track, effect } of cases) {
+    const ranked = rankArtistEffectsForTrack(track, [effect, artistAEffect]);
+    assert.equal(ranked.length, 1, JSON.stringify(track));
+    assert.equal(ranked[0].file.id, effect.id);
+    assert.equal(ranked[0].matchedBy, 'name');
+    assert.equal(ranked[0].trackArtist.normName, effect.artistName.toLowerCase());
+    assert.equal('artistOrder' in ranked[0], false, '候选不再携带恒为 0 的 artistOrder');
+  }
+
+  // 整名不相等时，即便带主歌手 ID 也不放行真合唱。
+  assert.equal(
+    rankArtistEffectsForTrack({ artist: 'AC/DC & 歌手A' }, [acdcEffect, artistAEffect]).length,
+    0,
+  );
+  assert.equal(
+    rankArtistEffectsForTrack(
+      { artist: '歌手A/歌手B', artists: [{ id: '1', name: '歌手A/歌手B' }] },
+      [artistAEffect],
+    ).length,
+    0,
+  );
+});

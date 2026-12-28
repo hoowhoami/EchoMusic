@@ -2,7 +2,7 @@ import { computed, getCurrentInstance, inject, isRef, markRaw, shallowReactive }
 import type { Component, InjectionKey } from 'vue';
 import type { LyricsPageContext } from '../views/lyric/composables/useLyricsPageContext';
 import type { LyricSkinHandle } from '../views/lyric/composables/useLyricSkin';
-import { HOST_SKIN_PREFIX } from '../views/lyric/skins/config';
+import { HOST_SKIN_PREFIX } from '../../shared/lyricSkin';
 
 export { HOST_SKIN_PREFIX };
 export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover' | 'ktv';

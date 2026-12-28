@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as paintMode from '../src/renderer/wallpaper/paintMode.ts';
+
+const queriedSelectors = [];
 
 const listeners = new Map();
 const documentListeners = new Map();
@@ -12,7 +15,10 @@ const windowStub = {
   removeEventListener: (type) => listeners.delete(type),
 };
 const documentStub = {
-  querySelectorAll: () => frames,
+  querySelectorAll: (selector) => {
+    queriedSelectors.push(selector);
+    return frames;
+  },
   addEventListener: (type, handler) => documentListeners.set(type, handler),
   removeEventListener: (type) => documentListeners.delete(type),
   head: { appendChild() {} },
@@ -29,6 +35,7 @@ const load = () => {
       onWallpaperFrameModeChange: () => () => {},
       readWallpaperFrameMode: () => ({ fps: 60, frozen: true }),
     },
+    './paintMode': paintMode,
   };
   const factory = new Function(
     'module',
@@ -69,7 +76,14 @@ test('页面里的 iframe 都算插件画面，同源也要发（打包后宿主
   const same = { contentDocument: {}, contentWindow: {} };
   const cross = frame();
   frames.splice(0, frames.length, same, cross);
+  queriedSelectors.length = 0;
   assert.deepEqual(api.pluginFrames(documentStub), [same, cross]);
+  assert.ok(queriedSelectors.length > 0);
+  assert.ok(queriedSelectors.every((selector) => selector === paintMode.PLUGIN_FRAME_SELECTOR));
+  assert.deepEqual(
+    paintMode.WALLPAPER_PLUGIN_SURFACE_SELECTOR.split(',').map((item) => item.trim()),
+    [paintMode.PLUGIN_FRAME_SELECTOR, paintMode.PLUGIN_GRAPHICS_SELECTOR],
+  );
 });
 
 test('同源插件帧也要收得到设定，ack 之后照样报受控', () => {

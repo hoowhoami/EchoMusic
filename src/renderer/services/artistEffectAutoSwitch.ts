@@ -5,10 +5,10 @@ import {
   artistIdentityKey,
   buildTrackArtistSignature,
   classifyArtistAutoSwitchPlayback,
-  extractTrackArtists,
+  createTrackArtistContext,
   normalizeArtistId,
   rankArtistEffectsForTrack,
-  trackMatchesArtistIdentity,
+  trackContextMatchesArtistIdentity,
 } from '../../shared/artistAudioEffect';
 import type { SpatialAudioEffectEntry } from '../../shared/audio';
 
@@ -147,8 +147,7 @@ export const createArtistEffectAutoSwitchController = (
 
   const getCandidates = () => {
     const track = player.currentTrackSnapshot;
-    const artistFiles = settings.impulseResponseFiles.filter((file) => file.source === 'artist');
-    return track ? rankArtistEffectsForTrack(track, artistFiles) : [];
+    return track ? rankArtistEffectsForTrack(track, settings.impulseResponseFiles) : [];
   };
 
   const evaluate = (allowEofStopConfirm = false) => {
@@ -193,11 +192,16 @@ export const createArtistEffectAutoSwitchController = (
     }
 
     // 以下仅为 active / advancing：播放会话仍在（含普通暂停）。
+    // 歌手上下文在一次评估内只提取一次，候选排序、整名签名与抑制释放共用同一份结果。
     const track = player.currentTrackSnapshot;
-    const trackArtists = extractTrackArtists(track);
-    const candidates = rankArtistEffectsForTrack(track, settings.impulseResponseFiles);
+    const artistContext = createTrackArtistContext(track);
+    const candidates = rankArtistEffectsForTrack(
+      track,
+      settings.impulseResponseFiles,
+      artistContext,
+    );
 
-    if (suppressedArtist && !trackMatchesArtistIdentity(trackArtists, suppressedArtist)) {
+    if (suppressedArtist && !trackContextMatchesArtistIdentity(artistContext, suppressedArtist)) {
       suppressedArtist = null;
     }
 
@@ -275,8 +279,9 @@ export const createArtistEffectAutoSwitchController = (
     watch(
       () => {
         const snapshot = player.currentTrackSnapshot;
+        const artistContext = snapshot ? createTrackArtistContext(snapshot) : undefined;
         const candidates = snapshot
-          ? rankArtistEffectsForTrack(snapshot, settings.impulseResponseFiles)
+          ? rankArtistEffectsForTrack(snapshot, settings.impulseResponseFiles, artistContext)
           : [];
         const candidateSignature = candidates.map((candidate) => [
           candidate.file.id,
@@ -293,7 +298,7 @@ export const createArtistEffectAutoSwitchController = (
           settings.artistAutoEffectManualRevision,
           settings.artistAutoEffectCooldownIds,
           player.currentTrackId,
-          buildTrackArtistSignature(snapshot),
+          buildTrackArtistSignature(snapshot, artistContext),
           Boolean(player.playbackEnded),
           player.enginePlayback?.status ?? '',
           player.playbackIntent?.phase ?? '',

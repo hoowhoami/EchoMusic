@@ -795,3 +795,42 @@ test('控制器：多歌手/合唱歌曲不激活歌手音效并维持用户设�
 
   f.stop();
 });
+
+test('控制器：本名含分隔符的 AC/DC 整名放行自动套用，手动抑制在整名内保持、切歌后释放', async (t) => {
+  const f = controllerFixture(t, {
+    initialFiles: [
+      makeFile('base-ir'),
+      artistFile(201, '99', 'AC/DC'),
+      artistFile(202, '88', 'Simon & Garfunkel'),
+    ],
+  });
+  // 纯 artist 文本无结构化 artists：会被分隔符拆成 AC、DC，靠整名放行恢复自动切换。
+  f.player.currentTrackId = 'acdc-1';
+  f.player.currentTrackSnapshot = { id: 'acdc-1', title: 'Back In Black', artist: 'AC/DC' };
+  f.settings.artistEffectAutoSwitchEnabled = true;
+  f.start();
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, 'community-effect-201');
+
+  // 手动选原声后，在同一首 AC/DC 内触发状态重估，抑制锁存不应因拆分列表不匹配而提前释放。
+  f.settings.selectOriginalSpatialAudio();
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, null);
+  f.player.enginePlayback.status = 'paused';
+  await flush();
+  f.player.enginePlayback.status = 'playing';
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, null, '同一整名歌手内保持手动抑制');
+
+  // 切到 Simon & Garfunkel（同样含分隔符）：解除旧抑制并自动套用对应音效。
+  f.player.currentTrackId = 'simon-1';
+  f.player.currentTrackSnapshot = {
+    id: 'simon-1',
+    title: 'The Sound of Silence',
+    artist: 'Simon & Garfunkel',
+  };
+  await flush();
+  assert.equal(f.settings.artistAutoEffectOverrideId, 'community-effect-202');
+
+  f.stop();
+});

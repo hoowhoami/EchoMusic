@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import { computed, reactive } from 'vue';
+import * as lyricSkinLeaf from '../src/shared/lyricSkin.ts';
 
 const theme = { coverColor: '#123456', isDark: true };
 const setting = { lyricPageAppearanceMode: 'dark' };
@@ -31,6 +32,7 @@ const loadConfigModule = () => {
           getNormalizedAccent: (color, isDark) => `${isDark ? 'dark' : 'light'}:${color}`,
         };
       }
+      if (id === '../../../../shared/lyricSkin') return lyricSkinLeaf;
       return {};
     },
     module,
@@ -80,6 +82,17 @@ const loadUseLyricSkin = () => {
 
 const { normalizeLyricSkinSettings } = config;
 const defaultText = config.LYRIC_TEXT_STYLE_DEFAULTS;
+
+test('HOST_SKIN_PREFIX 来自零依赖叶子模块，插件注册层不反向依赖皮肤视图配置', () => {
+  assert.equal(config.HOST_SKIN_PREFIX, 'host:');
+  assert.equal(config.HOST_SKIN_PREFIX, lyricSkinLeaf.HOST_SKIN_PREFIX);
+  const registrySource = readFileSync(
+    new URL('../src/renderer/plugins/lyricsPage.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(registrySource, /from ['"]\.\.\/\.\.\/shared\/lyricSkin['"]/);
+  assert.doesNotMatch(registrySource, /skins\/config['"]/);
+});
 
 test('新增分皮肤默认值与 Next 口径一致', () => {
   assert.equal(defaultText.lineSpacingScale, 1);

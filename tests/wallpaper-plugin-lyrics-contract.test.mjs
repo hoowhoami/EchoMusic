@@ -88,17 +88,23 @@ function fixture(t, mode = 'follow', respond = () => {}, options = {}) {
   // 页面里的自绘面（'iframe' 或 'canvas'）；空数组代表纯 DOM 皮肤（如 AMLL DOM 插件）。
   const surfaces = [...(options.surfaces ?? [])];
   const observers = [];
+  const queriedSelectors = [];
   let frameGate = null;
   const initialFrameSupported = options.initialFrameSupported ?? true;
   class MockMutationObserver {
     constructor(callback) {
       this.callback = callback;
       this.disconnected = false;
+      this.observing = false;
       observers.push(this);
     }
-    observe() {}
+    observe() {
+      this.disconnected = false;
+      this.observing = true;
+    }
     disconnect() {
       this.disconnected = true;
+      this.observing = false;
     }
   }
   const window = new EventTarget();
@@ -126,7 +132,10 @@ function fixture(t, mode = 'follow', respond = () => {}, options = {}) {
     },
     documentElement: null,
     getElementById: () => null,
-    querySelector: () => (surfaces.length ? { nodeName: surfaces[0] } : null),
+    querySelector: (selector) => {
+      queriedSelectors.push(selector);
+      return surfaces.length ? { nodeName: surfaces[0] } : null;
+    },
   };
   const deps = {
     vue: {
@@ -200,6 +209,7 @@ function fixture(t, mode = 'follow', respond = () => {}, options = {}) {
     classes,
     questions,
     observers,
+    queriedSelectors,
     reply,
     clock,
     dispose,
@@ -491,7 +501,59 @@ test('卸载时断开自绘面 MutationObserver，不再响应 DOM 变化', asyn
   });
   await f.mount();
   assert.equal(f.observers.length, 1);
-  assert.equal(f.observers[0].disconnected, false);
+  assert.equal(f.observers[0].observing, true);
+  assert.ok(f.queriedSelectors.length > 0);
+  assert.ok(
+    f.queriedSelectors.every(
+      (selector) => selector === paintMode.WALLPAPER_PLUGIN_SURFACE_SELECTOR,
+    ),
+    '自绘面查询统一使用 paintMode 导出的选择器常量',
+  );
   f.dispose();
   assert.equal(f.observers[0].disconnected, true);
+  assert.equal(f.observers[0].observing, false);
+});
+
+test('自绘面 MutationObserver 只在未画出画面时监听，画出即断开、文档重载再恢复', async (t) => {
+  const f = fixture(t, 'follow', ({ reply }) => reply(true), {
+    reason: 'paused',
+    pauseBehavior: 'freeze',
+    surfaces: ['iframe'],
+  });
+  await f.mount();
+  assert.equal(f.view.warmUpSession.value, true);
+  assert.equal(f.observers.filter((observer) => observer.observing).length, 1);
+
+  await f.clock.advance(11500);
+  assert.equal(f.view.pluginPainted.value, true);
+  assert.equal(
+    f.observers.filter((observer) => observer.observing).length,
+    0,
+    'pluginPainted 置真后不再监听 body 子树',
+  );
+
+  // 未监听期间自绘面移除不会驱动 hasWarmUpSurface 变化；重载置回未画时会立即同步最新 DOM 结果。
+  await f.setSurfaces([]);
+  assert.equal(f.view.hasWarmUpSurface.value, true);
+  await f.triggerFrameReload();
+  assert.equal(f.view.pluginPainted.value, false);
+  assert.equal(f.view.hasWarmUpSurface.value, false);
+  assert.equal(f.observers.filter((observer) => observer.observing).length, 1);
+
+  f.dispose();
+  assert.ok(f.observers.every((observer) => observer.disconnected && !observer.observing));
+});
+
+test('预热隐藏 CSS 的自绘面选择器列表与 paintMode 常量保持一致', () => {
+  const source = readFileSync(
+    new URL('../src/renderer/views/wallpaper/WallpaperPage.vue', import.meta.url),
+    'utf8',
+  );
+  const match = source.match(/body\.wallpaper-warming\s*:is\(([^)]+)\)\s*\{\s*opacity:\s*0/);
+  assert.ok(match, '缺少 body.wallpaper-warming :is(...) 自绘面隐藏规则');
+  const cssSelectorList = match[1]
+    .split(',')
+    .map((item) => item.trim())
+    .join(', ');
+  assert.equal(cssSelectorList, paintMode.WALLPAPER_PLUGIN_SURFACE_SELECTOR);
 });

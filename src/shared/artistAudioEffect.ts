@@ -27,9 +27,18 @@ export interface ArtistIdentity {
 
 export interface ArtistEffectCandidate {
   file: SpatialAudioEffectEntry;
-  artistOrder: number;
   matchedBy: 'id' | 'name';
   trackArtist: ArtistIdentity;
+}
+
+/** 一次评估内复用的曲目歌手上下文：只提取一次，避免多歌手判定与候选排序重复拆分。 */
+export interface TrackArtistContext {
+  /** 合并 artists/singers 引用后（或回退拆分 artist 文本）的歌手身份列表。 */
+  trackArtists: ArtistIdentity[];
+  /** 未按分隔符拆开的完整歌手身份；无可用歌手名时为 null。 */
+  fullArtist: ArtistIdentity | null;
+  /** 结构或分隔符口径下是否为多歌手；含分隔符的本名单歌手由候选匹配按整名放行。 */
+  multiArtist: boolean;
 }
 
 export type ArtistAutoSwitchPlaybackPhase =
@@ -55,8 +64,7 @@ export const normalizeArtistId = (value: unknown): string => {
 export const normalizeArtistName = (value: unknown): string =>
   typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').toLowerCase() : '';
 
-/** 提取曲目演唱歌手身份列表：合并 artists/singers 重复引用与补全项，空时回退拆分 artist 文本。 */
-export const extractTrackArtists = (track?: TrackArtistSource | null): ArtistIdentity[] => {
+const mergeRefArtists = (track?: TrackArtistSource | null): ArtistIdentity[] => {
   const result: ArtistIdentity[] = [];
   for (const ref of [...(track?.artists ?? []), ...(track?.singers ?? [])]) {
     if (!ref || typeof ref !== 'object') continue;
@@ -75,18 +83,59 @@ export const extractTrackArtists = (track?: TrackArtistSource | null): ArtistIde
     }
     result.push({ id, name, normName });
   }
-  if (result.length > 0) return result;
-
-  return (typeof track?.artist === 'string' ? track.artist : '')
-    .split(ARTIST_SPLIT_PATTERN)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((name) => ({ id: '', name, normName: normalizeArtistName(name) }));
+  return result;
 };
 
+const countDistinctNames = (text: string) =>
+  new Set(
+    text
+      .split(ARTIST_SPLIT_PATTERN)
+      .map((part) => normalizeArtistName(part))
+      .filter(Boolean),
+  ).size;
+
+/**
+ * 构建一次评估共用的歌手上下文：
+ * - trackArtists 保持原合并/拆分口径；
+ * - fullArtist 保留未拆分的完整歌手名（artists 引用与整名一致时沿用其 ID），供含分隔符本名放行使用。
+ */
+export const createTrackArtistContext = (track?: TrackArtistSource | null): TrackArtistContext => {
+  const refs = mergeRefArtists(track);
+  const rawFullName = typeof track?.artist === 'string' ? track.artist.trim() : '';
+  const trackArtists =
+    refs.length > 0
+      ? refs
+      : rawFullName
+          .split(ARTIST_SPLIT_PATTERN)
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .map((name) => ({ id: '', name, normName: normalizeArtistName(name) }));
+  const fullName = rawFullName || (refs.length === 1 ? refs[0].name : '');
+  const fullNormName = normalizeArtistName(fullName);
+  const fullArtist: ArtistIdentity | null = fullNormName
+    ? {
+        id: refs.length === 1 && refs[0].normName === fullNormName ? refs[0].id : '',
+        name: fullName,
+        normName: fullNormName,
+      }
+    : null;
+  const multiArtist = Boolean(
+    trackArtists.length > 1 ||
+    (trackArtists.length === 1 && countDistinctNames(trackArtists[0].name) > 1) ||
+    (rawFullName && countDistinctNames(rawFullName) > 1),
+  );
+  return { trackArtists, fullArtist, multiArtist };
+};
+
+/** 提取曲目演唱歌手身份列表：合并 artists/singers 重复引用与补全项，空时回退拆分 artist 文本。 */
+export const extractTrackArtists = (track?: TrackArtistSource | null): ArtistIdentity[] =>
+  createTrackArtistContext(track).trackArtists;
+
 /** 歌手签名标量：仅歌手身份变化才驱动重估，避免 audioUrl 补齐替换快照时无谓触发。 */
-export const buildTrackArtistSignature = (track?: TrackArtistSource | null): string =>
-  JSON.stringify(extractTrackArtists(track).map((item) => [item.id, item.normName]));
+export const buildTrackArtistSignature = (
+  track?: TrackArtistSource | null,
+  context: TrackArtistContext = createTrackArtistContext(track),
+): string => JSON.stringify(context.trackArtists.map((item) => [item.id, item.normName]));
 
 /** 双方都有 ID 时严格比 ID；任一方缺 ID 才回退规范化名，防止同名不同歌手误配。 */
 const identityMatches = (
@@ -105,63 +154,52 @@ const identityMatches = (
 };
 
 /**
- * 判断是否为多歌手/合唱曲目：
+ * 判断是否为多歌手/合唱曲目（纯曲目结构判定，不含特定音效整名放行）：
  * 除 artists/singers 多数组与 artist 分隔串外，还需覆盖 buildArtists 兜底只产单个项
  * （name 为「A/B」组合串、id 为主歌手 ID）的情况，避免多歌手被主歌手 ID 误配。
  */
-export const isMultiArtistTrack = (track?: TrackArtistSource | null): boolean => {
-  const countDistinctNames = (text: string) =>
-    new Set(
-      text
-        .split(ARTIST_SPLIT_PATTERN)
-        .map((part) => normalizeArtistName(part))
-        .filter(Boolean),
-    ).size;
+export const isMultiArtistTrack = (track?: TrackArtistSource | null): boolean =>
+  createTrackArtistContext(track).multiArtist;
 
-  const artists = extractTrackArtists(track);
-  if (artists.length > 1) return true;
-  if (artists.length === 1 && countDistinctNames(artists[0].name) > 1) return true;
-  if (
-    typeof track?.artist === 'string' &&
-    track.artist.trim() &&
-    countDistinctNames(track.artist) > 1
-  ) {
-    return true;
-  }
-  return false;
-};
-
-export const matchArtistEffect = (
+const matchArtistEffectForContext = (
   file: SpatialAudioEffectEntry,
-  trackArtists: readonly ArtistIdentity[],
-): { artistOrder: number; matchedBy: 'id' | 'name'; trackArtist: ArtistIdentity } | null => {
-  // 多歌手（或歌手信息缺失）不参与歌手音效自动匹配。
-  if (trackArtists.length !== 1 || file.source !== 'artist') return null;
+  context: TrackArtistContext,
+): { matchedBy: 'id' | 'name'; trackArtist: ArtistIdentity } | null => {
+  if (file.source !== 'artist') return null;
   const effectId = normalizeArtistId(file.artistId);
   const effectNormName = normalizeArtistName(file.artistName);
   if (!effectId && !effectNormName) return null;
 
-  const entry = trackArtists[0];
+  if (context.multiArtist) {
+    // 本名自带分隔符的单一歌手（如 AC/DC、Simon & Garfunkel）会被分隔口径误判为合唱：
+    // 仅当曲目完整歌手名与音效歌手名规范化后整名相等时放行，且只按名称命中——
+    // 不能凭主歌手 ID 放行，否则「歌手A/歌手B」仍会被歌手 A 的音效误配。
+    if (!context.fullArtist || !effectNormName || context.fullArtist.normName !== effectNormName) {
+      return null;
+    }
+    return { matchedBy: 'name', trackArtist: context.fullArtist };
+  }
+
+  // 非多歌手（即单一歌手身份或缺失）才走常规 ID 优先匹配。
+  if (context.trackArtists.length !== 1) return null;
+  const entry = context.trackArtists[0];
   const { matched, by } = identityMatches(effectId, effectNormName, entry.id, entry.normName);
-  return matched ? { artistOrder: 0, matchedBy: by, trackArtist: entry } : null;
+  return matched ? { matchedBy: by, trackArtist: entry } : null;
 };
 
-/** 候选排序：仅单一演唱歌手曲目参与，同歌手多个已下载音效按导入时间最新优先、id 兜底。 */
+/** 候选排序：单一演唱歌手（或整名与音效歌手名相等的本名）参与，同歌手多个已下载音效按导入时间最新优先、id 兜底。 */
 export const rankArtistEffectsForTrack = (
   track: TrackArtistSource | null | undefined,
   files: readonly SpatialAudioEffectEntry[],
+  context: TrackArtistContext = createTrackArtistContext(track),
 ): ArtistEffectCandidate[] => {
-  if (isMultiArtistTrack(track)) return [];
-  const trackArtists = extractTrackArtists(track);
-  if (trackArtists.length !== 1) return [];
   const candidates: ArtistEffectCandidate[] = [];
   for (const file of files) {
-    const matched = matchArtistEffect(file, trackArtists);
+    const matched = matchArtistEffectForContext(file, context);
     if (matched) candidates.push({ file, ...matched });
   }
   return candidates.sort(
     (a, b) =>
-      a.artistOrder - b.artistOrder ||
       (Number(b.file.importedAt) || 0) - (Number(a.file.importedAt) || 0) ||
       a.file.id.localeCompare(b.file.id),
   );
@@ -174,6 +212,18 @@ export const trackMatchesArtistIdentity = (
 ): boolean =>
   trackArtists.some(
     (entry) => identityMatches(target.id, target.normName, entry.id, entry.normName).matched,
+  );
+
+/** 上下文版抑制释放判定：同时比对拆分列表与未拆分整名，保证「AC/DC」放行后的抑制锁存不提前释放。 */
+export const trackContextMatchesArtistIdentity = (
+  context: TrackArtistContext,
+  target: { id: string; normName: string },
+): boolean =>
+  trackMatchesArtistIdentity(context.trackArtists, target) ||
+  Boolean(
+    context.fullArtist &&
+    identityMatches(target.id, target.normName, context.fullArtist.id, context.fullArtist.normName)
+      .matched,
   );
 
 export const artistIdentityKey = (identity: { id: string; normName: string }): string =>
