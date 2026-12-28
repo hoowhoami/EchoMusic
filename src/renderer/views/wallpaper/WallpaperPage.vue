@@ -6,7 +6,11 @@ import { portraitLyricCollapsed } from '@/views/lyric/portraitCollapseState';
 import { setPageFrozen } from '@/utils/pageFreeze';
 import { setRenderFrameRate } from '@/utils/frameBudget';
 import { setWallpaperFrameMode } from '@/wallpaper/frameContract';
-import { resolvePaintFrame, type WallpaperPaintInput } from '@/wallpaper/paintMode';
+import {
+  resolvePaintFrame,
+  shouldWarmUpWallpaper,
+  type WallpaperPaintInput,
+} from '@/wallpaper/paintMode';
 import { startPluginFrameGate } from '@/wallpaper/pluginFrameGate';
 import { pluginRuntimeState } from '@/plugins/runtime';
 import WallpaperDim from './WallpaperDim.vue';
@@ -92,10 +96,26 @@ const pluginFrameActive = ref(false);
 // 这个窗口里的插件画出过画面没有。只有「从没画出来过」才值得预热：正常暂停时最后
 // 一帧就停在屏幕上，再放开一次只会让画面动一下停一下。
 const pluginPainted = ref(false);
-// 这一轮暂停迟早要预热（插件还没画过画面，且此刻是冻着的暂停态）。接管歌词要等它
-// 走完：预热期间插件画面是藏着的，这时候把宿主歌词让出去就是整整一段空白。
-const warmUpPending = computed(
-  () => frozen.value && state.value?.reason === 'paused' && !pluginPainted.value,
+// 页面上是否有会被预热样式藏起来的自绘画面（iframe 或 ctx.graphics 画布）。纯 DOM 皮肤
+// 不在隐藏选择器内、挂载即有内容，预热藏不住它，只会让它平白叠加内置歌词一整轮。
+// 选择器须与底部 body.wallpaper-warming 的 CSS 规则保持一致。
+const WARM_UP_SURFACE_SELECTOR = 'iframe, [data-echo-plugin-graphics]';
+const hasWarmUpSurface = ref(false);
+let warmUpSurfaceObserver: MutationObserver | null = null;
+const syncWarmUpSurface = () => {
+  hasWarmUpSurface.value = Boolean(document.querySelector(WARM_UP_SURFACE_SELECTOR));
+};
+// 这一轮暂停迟早要预热（与预热 watch 同一判据 shouldWarmUpWallpaper，确保只在真会预热时为真）。
+// 接管歌词要等它走完：预热期间插件自绘面是藏着的，这时候把宿主歌词让出去就是整整一段空白。
+const warmUpPending = computed(() =>
+  shouldWarmUpWallpaper({
+    frozen: frozen.value,
+    reason: state.value?.reason,
+    pauseBehavior: settings.value.pauseBehavior,
+    frameActive: pluginFrameActive.value,
+    hasSurface: hasWarmUpSurface.value,
+    painted: pluginPainted.value,
+  }),
 );
 // 预热期间插件已经声明要接管歌词：先记下来，等画面露出来再切，免得中途出现空白。
 let pendingPluginLyrics = false;
@@ -167,14 +187,24 @@ watch(
       state.value?.reason,
       settings.value.pauseBehavior,
       pluginFrameActive.value,
+      hasWarmUpSurface.value,
       pluginPainted.value,
     ] as const,
-  ([isFrozen, reason, pauseBehavior, frameActive, painted]) => {
+  ([isFrozen, reason, pauseBehavior, frameActive, hasSurface, painted]) => {
     // 播过就说明插件画得出来：之后暂停直接冻住最后那帧，不再预热。
     if (reason === 'playing' && !painted) pluginPainted.value = true;
-    // 只有「插件还没画出过画面」的暂停值得预热（冷启动那一刻）；其余暂停把最后一帧
-    // 冻住就好，再放开一次只会让人看到画面动一下停一下。
-    if (!isFrozen || reason !== 'paused' || pauseBehavior !== 'freeze' || !frameActive || painted) {
+    // 只有「有自绘面且没画出过画面」的暂停才预热（冷启动那一刻）；其余暂停直接冻住。
+    // 判据与 warmUpPending 共用 shouldWarmUpWallpaper，保证「不预热」与「不挂起接管」一致。
+    if (
+      !shouldWarmUpWallpaper({
+        frozen: isFrozen,
+        reason,
+        pauseBehavior,
+        frameActive,
+        hasSurface,
+        painted,
+      })
+    ) {
       endWarmUp();
       return;
     }
@@ -183,16 +213,9 @@ watch(
   },
   { immediate: true },
 );
-// 插件中途重载（换皮肤、重进壁纸页）：新文档要重新加载引擎，暂停状态下再补一轮唤醒。
-// 这里不重置「已画过」：active 抖动（页内 iframe 重载让 ack 短暂失效，true→false→true）
-// 不代表文档换过，重置它会让早画出内容的插件重跑整轮预热；重置挂在下面
-// startPluginFrameGate 的 onFrameReload（load 才是「文档被换掉」的信号）上。
-watch(pluginFrameActive, (active, previous) => {
-  if (active === previous) return;
-  if (!active || !frozen.value || state.value?.reason !== 'paused') return;
-  clearWarmUpTimers();
-  runWarmUpStep(0);
-});
+// 预热只由上面同一个 watch 驱动：插件文档真正重载（load）时由 onFrameReload 把 pluginPainted
+// 置回 false 触发补一轮唤醒；而帧门控 ack 抖动（active 短暂 true→false→true）不代表文档换过，
+// 已画过画面（painted 为 true）时不再重跑整轮预热，pauseBehavior 非 freeze 时也不强跑。
 // 预热期间插件照常排帧，但画面先藏起来：暂停时不该让人看到它反复动一下停一下。
 // 藏起来不影响绘制（实测 opacity:0 时插件仍按 60 帧在排 rAF）。
 watch(warmUpSession, (on) => document.body.classList.toggle('wallpaper-warming', on), {
@@ -204,6 +227,12 @@ watch(warmUpSession, (on) => document.body.classList.toggle('wallpaper-warming',
 // 交给主进程把窗口一起收起来 —— 隐藏窗口 Chromium 不出帧，插件也就停住了。
 let stopPluginFrameGate: (() => void) | null = null;
 onMounted(() => {
+  // 插件 iframe / 画布可能在父组件挂载后才插入（引擎异步就绪），用 MutationObserver 跟进。
+  syncWarmUpSurface();
+  if (typeof MutationObserver !== 'undefined') {
+    warmUpSurfaceObserver = new MutationObserver(syncWarmUpSurface);
+    warmUpSurfaceObserver.observe(document.body, { childList: true, subtree: true });
+  }
   stopPluginFrameGate = startPluginFrameGate({
     onSupportChange: (supported) => {
       pluginFrameActive.value = supported;
@@ -217,6 +246,8 @@ onMounted(() => {
   });
 });
 onUnmounted(() => {
+  warmUpSurfaceObserver?.disconnect();
+  warmUpSurfaceObserver = null;
   stopPluginFrameGate?.();
   stopPluginFrameGate = null;
 });
@@ -477,7 +508,7 @@ body.wallpaper-warming iframe {
 
 /* 同文档插件画布：插件经 ctx.graphics 在宿主文档里创建的 canvas（WebGPU/2D）带
    data-echo-plugin-graphics 标记，预热时与 iframe 一并藏起来 —— 不然 iframe 藏住了，
-   画布还在可见地闪动。 */
+   画布还在可见地闪动。选择器与脚本中的 WARM_UP_SURFACE_SELECTOR 保持一致。 */
 body.wallpaper-warming [data-echo-plugin-graphics] {
   opacity: 0;
 }

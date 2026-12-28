@@ -34,3 +34,31 @@ export const resolvePaintFrame = (input: WallpaperPaintInput): { fps: number; fr
   const mode = resolvePaintMode(input);
   return { fps: resolvePaintFps(input), frozen: mode === 'frozen' };
 };
+
+export interface WallpaperWarmUpInput {
+  /** 页面此刻是否冻结。 */
+  frozen: boolean;
+  /** 主进程帧策略原因：只有 'paused'（暂停且保留画面）才预热，最大化/隐藏/停用不预热。 */
+  reason: string | undefined;
+  /** 暂停时行为：只有 'freeze'（暂停壁纸）才预热，'hide'（关闭壁纸）不预热。 */
+  pauseBehavior: string | undefined;
+  /** 插件是否接上帧率契约（无 iframe 时帧门控也上报受控，所以还要再看 hasSurface）。 */
+  frameActive: boolean;
+  /** 页面里是否有会被预热样式藏起来的自绘画面（iframe 或 ctx.graphics 画布）。 */
+  hasSurface: boolean;
+  /** 插件是否已画出过画面。 */
+  painted: boolean;
+}
+
+/**
+ * 本轮暂停是否「确实会执行预热」的唯一判据：预热 watch 与 warmUpPending 必须共用同一份条件。
+ * 一旦两边分叉（不启动预热却仍按待预热算），插件的歌词接管会被无限期挂起成死锁。
+ * 纯 DOM 皮肤没有会被预热样式藏起来的自绘面，也不存在「画面藏着时让位会空白」，故不预热。
+ */
+export const shouldWarmUpWallpaper = (input: WallpaperWarmUpInput): boolean =>
+  input.frozen &&
+  input.reason === 'paused' &&
+  input.pauseBehavior === 'freeze' &&
+  input.frameActive &&
+  input.hasSurface &&
+  !input.painted;
