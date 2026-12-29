@@ -779,6 +779,25 @@ test('single natural EOF repeats through the common prepared commit path', async
   assert.deepEqual(e.calls.history, ['a']);
 });
 
+test('single natural EOF restarts from 0:00 instead of a stale tail resume position', async () => {
+  // #616：232s 的歌最后落盘在 230（未达到「已播完」守卫），续播位置会回退到 227。
+  // 单曲循环自然播完重播同一首时不能沿用它，否则每轮只播结尾几秒。
+  const e = setup({
+    resumePosition: (_state, id) => {
+      assert.equal(id, 'a');
+      return 97;
+    },
+  });
+  e.state.playMode = 'single';
+  e.settings.effectiveTrackTransitionMode = 'none';
+  await naturalEndHandler(e)();
+  assert.equal(e.state.currentTrackId, 'a');
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+  assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: undefined }]);
+  assert.equal(e.state.currentTime, 0);
+});
+
 test('switching playback mode keeps native auto-loop disabled and prepares the new target', async () => {
   const e = setup();
   const unwatch = watch(
