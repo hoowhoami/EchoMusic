@@ -1,7 +1,7 @@
 import { basename, extname } from 'path';
 import type { LocalAudioMetadata } from '../../shared/localMusic';
 
-// music-metadata 依赖树较重（strtok3/token-types/file-type 等），仅扫描本地音乐/云盘上传时需要，
+// music-metadata 依赖树较重（strtok3/token-types 等），仅扫描本地音乐/云盘上传时需要，
 // 惰性加载避免拖慢主进程冷启动。
 let parseFileImpl: typeof import('music-metadata').parseFile | null = null;
 const loadParseFile = async () => {
@@ -42,18 +42,18 @@ export const readAudioMetadata = async (filePath: string): Promise<LocalAudioMet
   const parseFile = await loadParseFile();
   const parsed = await parseFile(filePath, {
     duration: true,
+    // 无 Xing/VBRI 头的 MP3 按抽样估算时长，避免为统计帧数读完整个文件
+    estimateDuration: true,
     skipCovers: true,
   });
-  const track = parsed.common.track.no ?? undefined;
-  const disk = parsed.common.disk.no ?? undefined;
   return {
     title: parsed.common.title || undefined,
     artist: parsed.common.artist || undefined,
     album: parsed.common.album || undefined,
     duration: parsed.format.duration || undefined,
     year: parsed.common.year || undefined,
-    track,
-    disk,
-    genre: parsed.common.genre || undefined,
+    track: parsed.common.trackNumber,
+    disk: parsed.common.discNumber,
+    genre: parsed.common.genres,
   };
 };
