@@ -2694,12 +2694,22 @@ export const createPlaybackManager = (
       decision.queuedNextTrackIdsToConsume,
       decision.sourceQueueId ?? undefined,
     );
+    // 单曲循环自然播完重播当前曲目时显式从 0:00 开始，不能沿用续播位置：
+    // 续播进度按秒落盘且有「变化不足 3 秒不更新」的节流，最后一条记录常常停在
+    // [总长-3, 总长-1) 内，此时 resolveResumePosition 的「已播完」守卫不触发，
+    // 回退 3 秒后正好落在结尾前几秒，形成每轮只播结尾几秒的死循环。
+    // 无缝/淡入淡出等过渡模式在上面已由原生预准备提交接管，不会走到这里。
+    const restartFromZero =
+      automatic &&
+      state.playMode === 'single' &&
+      String(decision.targetTrackId) === String(state.currentTrackId);
     await playTrack(decision.targetTrackId, decision.list, {
       sourceQueueId: decision.sourceQueueId,
       // 三路混音过渡原生提交失败时必须走完整三路重载：
       // 单路预解析结果会让 lanes 会话试图用 switchSource 替换主轨而被拒绝。
       preResolved: prepared?.stemMix ? undefined : prepared?.resolved,
       preserveFailureChain: options?.preserveFailureChain,
+      ...(restartFromZero ? { startTime: 0 } : {}),
     });
   };
 
