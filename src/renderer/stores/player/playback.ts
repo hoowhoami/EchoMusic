@@ -1885,7 +1885,7 @@ export const createPlaybackManager = (
       resumeClaim?: ResumeClaim | null;
       /** AB 循环内部重开当前曲目时保留已打点区间。 */
       preserveAbLoop?: boolean;
-      /** 覆盖续播位置（秒）：AB 循环重开当前曲目时直接从 A 点加载。 */
+      /** 覆盖续播位置（秒）：AB 循环重开当前曲目时从 A 点加载，自然播完重播同一首时传 0 从头开始。 */
       startTime?: number;
     },
   ) => {
@@ -2694,15 +2694,14 @@ export const createPlaybackManager = (
       decision.queuedNextTrackIdsToConsume,
       decision.sourceQueueId ?? undefined,
     );
-    // 单曲循环自然播完重播当前曲目时显式从 0:00 开始，不能沿用续播位置：
-    // 续播进度按秒落盘且有「变化不足 3 秒不更新」的节流，最后一条记录常常停在
-    // [总长-3, 总长-1) 内，此时 resolveResumePosition 的「已播完」守卫不触发，
-    // 回退 3 秒后正好落在结尾前几秒，形成每轮只播结尾几秒的死循环。
-    // 无缝/淡入淡出等过渡模式在上面已由原生预准备提交接管，不会走到这里。
+    // 自然播完且下一目标仍是当前曲目（单曲循环，或列表循环下其余曲目均不可播而绕回自身）
+    // 重播时显式从 0:00 开始，不能沿用续播位置：续播进度按秒落盘且有「变化不足 3 秒不更新」
+    // 的节流，最后一条记录常常停在 [总长-3, 总长-1) 内，此时 resolveResumePosition 的
+    // 「已播完」守卫不触发，回退 3 秒后正好落在结尾前几秒，形成每轮只播结尾几秒的死循环。
+    // 预准备提交成功时已在上面 return；超时、未就绪或提交失败回退重载时同样会走到这里，
+    // 同曲重播也应从头开始。
     const restartFromZero =
-      automatic &&
-      state.playMode === 'single' &&
-      String(decision.targetTrackId) === String(state.currentTrackId);
+      automatic && String(decision.targetTrackId) === String(state.currentTrackId);
     await playTrack(decision.targetTrackId, decision.list, {
       sourceQueueId: decision.sourceQueueId,
       // 三路混音过渡原生提交失败时必须走完整三路重载：
