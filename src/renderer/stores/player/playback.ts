@@ -1339,6 +1339,10 @@ export const createPlaybackManager = (
           );
           void playTrack(recovery.targetTrackId, recovery.list, {
             sourceQueueId: recovery.sourceQueueId,
+            // 原生已把预准备源推到播放边界，同曲恢复等同自然重播，须从头开始而非沿用尾部续播位置
+            ...(String(recovery.targetTrackId) === String(state.currentTrackId)
+              ? { startTime: 0 }
+              : {}),
           });
         } else {
           setPlaybackIntentPlayback(state, false);
@@ -1376,6 +1380,10 @@ export const createPlaybackManager = (
         );
         void playTrack(currentDecision.targetTrackId, currentDecision.list, {
           sourceQueueId: currentDecision.sourceQueueId,
+          // 同上：边界处回退重载若仍是当前曲目，显式从 0 起播
+          ...(String(currentDecision.targetTrackId) === String(state.currentTrackId)
+            ? { startTime: 0 }
+            : {}),
         });
       } else if (!state.awaitingTrackLoad) {
         setPlaybackIntentPlayback(state, false);

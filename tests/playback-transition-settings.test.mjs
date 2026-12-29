@@ -834,6 +834,56 @@ test('natural EOF to a different track and manual next still use the resume posi
   assert.equal(manualSingle.state.currentTime, 41);
 });
 
+test('invalidated gapless boundary fallback restarts a same-track repeat from 0:00', async () => {
+  // 原生把已失效的预准备源推到边界后回退普通重载：若目标仍是当前曲目，不能沿用尾部续播位置。
+  const e = setup({
+    playable: (song) => song.id === 'a',
+    resumePosition: () => 97,
+  });
+  e.state.playMode = 'list';
+  await e.manager.prepareGaplessNext();
+  await flush();
+  e.manager.clearGaplessPreparedSource();
+  assert.equal(e.manager.activateGaplessPreparedTransition(101), true);
+  await flush();
+  assert.ok(
+    e.calls.warnings.some(
+      (args) => args[1] === 'Invalidated gapless source reached playback boundary',
+    ),
+  );
+  assert.equal(e.state.currentTrackId, 'a');
+  assert.deepEqual(e.calls.adopted, []);
+  assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: undefined }]);
+  assert.equal(e.state.currentTime, 0);
+
+  // 对照：失效边界恢复目标是其它曲目时仍按续播位置起播
+  const other = setup({ resumePosition: (_state, id) => (id === 'b' ? 41 : 97) });
+  await other.manager.prepareGaplessNext();
+  await flush();
+  other.manager.clearGaplessPreparedSource();
+  assert.equal(other.manager.activateGaplessPreparedTransition(101), true);
+  await flush();
+  assert.equal(other.state.currentTrackId, 'b');
+  assert.deepEqual(other.calls.loadOptions, [{ force: true, startPosition: 41 }]);
+  assert.equal(other.state.currentTime, 41);
+});
+
+test('stale gapless boundary fallback restarts a same-track repeat from 0:00', async () => {
+  // 预准备目标与当前决策不一致（如队列/模式变化后目标又回到当前曲目），拒绝转正并回退重载。
+  const e = setup({ resumePosition: () => 97 });
+  e.state.playMode = 'list';
+  await e.manager.prepareGaplessNext();
+  await flush();
+  e.state.playMode = 'single';
+  assert.equal(e.manager.activateGaplessPreparedTransition(101), true);
+  await flush();
+  assert.ok(e.calls.warnings.some((args) => args[1] === 'Rejecting stale gapless transition'));
+  assert.equal(e.state.currentTrackId, 'a');
+  assert.deepEqual(e.calls.adopted, []);
+  assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: undefined }]);
+  assert.equal(e.state.currentTime, 0);
+});
+
 test('switching playback mode keeps native auto-loop disabled and prepares the new target', async () => {
   const e = setup();
   const unwatch = watch(
