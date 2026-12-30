@@ -551,7 +551,7 @@ export function initOutputRuntime(getController: () => PlayerController | null):
   const gena = new GenaReceiver({
     resolveBindHost: () => pickLanIpv4(),
     log: outputLog,
-    onLastChange: (_sid, change) => getOutputHost()?.ingestLastChange(change.raw),
+    onLastChange: (sid, change) => getOutputHost()?.ingestLastChange(change.raw, sid),
   });
   discovery = createSsdpDiscovery({
     allowScan: () => getOutputHost()?.wantsScan === true,

@@ -21,6 +21,10 @@ export interface RemoteStopContext {
   /** 设备报告的 TransportState = STOPPED / NO_MEDIA_PRESENT 等 */
   reportedState: string;
   pendingCommand: 'play' | 'pause' | 'seek' | 'next' | 'stop' | 'none';
+  /** 刚下发 load/play/seek 等指令的保护窗口内（默认 false），窗口内不判 EOF。 */
+  commandWindowActive?: boolean;
+  /** 本曲是否已进入过 PLAYING（默认 true）；用户 Stop 后为 false，防止停在曲尾被反复当成自然结束。 */
+  seenPlaying?: boolean;
   sessionEpoch: number;
   activeEpoch: number;
   trackGeneration: number;
@@ -40,30 +44,46 @@ export type StopClassification =
 
 const STOPPED_STATES = ['STOPPED', 'NO_MEDIA_PRESENT', 'IDLE'];
 
+/** URI 等价比较：容忍设备回读时对百分号编码的归一化差异（如 %20/空格、中文转义、hex 大小写）。 */
+export function sameUpnpUri(left: string, right: string): boolean {
+  const a = left.trim();
+  const b = right.trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const decodeSafe = (value: string): string => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
+  return decodeSafe(a) === decodeSafe(b);
+}
+
 /**
  * EOF 判定：远端 STOPPED 不能直接当作 EOF。
  * 1) 旧会话/旧代事件 -> stale，丢弃。
- * 2) pending command 未了结 -> 不推进；由后续观测再判。
- * 3) 位置/URI 不吻合 -> other-controller 接管或错误。
- * 4) 贴近曲尾 -> eof；否则 user-stop/error。
+ * 2) pending command 未了结或处于指令保护窗 -> 不推进；由后续观测再判。
+ * 3) URI 不吻合 -> other-controller 接管或错误。
+ * 4) 未见过 PLAYING（如用户主动 Stop 或刚装载未播）-> user-stop。
+ * 5) 贴近曲尾 -> eof；否则 user-stop/error。
  */
 export function classifyRemoteStop(ctx: RemoteStopContext): StopClassification {
   if (ctx.sessionEpoch !== ctx.activeEpoch || ctx.trackGeneration !== ctx.activeGeneration) {
     return { kind: 'stale', proceed: false };
   }
-  if (ctx.currentUri && ctx.eventUri && ctx.eventUri !== ctx.currentUri) {
-    return { kind: 'other-controller', proceed: false };
-  }
-  if (ctx.pendingCommand !== 'none') {
-    // 我们自己的命令可能刚把设备带到 STOPPED（如 stop/seek 边界）。
+  if (ctx.pendingCommand !== 'none' || ctx.commandWindowActive) {
+    // 我们自己的命令可能刚把设备带到 STOPPED（如 stop/seek/load 边界）。
     return { kind: 'pending-command', proceed: false };
   }
   // 空字符串视为设备未上报有效 URI，不应误判为其他控制端接管。
-  if (ctx.eventUri && ctx.eventUri !== ctx.currentUri)
+  if (ctx.eventUri && ctx.currentUri && !sameUpnpUri(ctx.eventUri, ctx.currentUri)) {
     return { kind: 'other-controller', proceed: false };
+  }
 
   const stopped = STOPPED_STATES.some((s) => ctx.reportedState.toUpperCase().includes(s));
   if (!stopped) return { kind: 'user-stop', proceed: false };
+  if (ctx.seenPlaying === false) return { kind: 'user-stop', proceed: false };
 
   const atEnd =
     ctx.durationSec != null &&

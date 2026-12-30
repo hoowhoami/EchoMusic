@@ -418,11 +418,16 @@ test('DLNA targets expose a stable note for same-name devices', async () => {
 });
 
 test('natural STOPPED emits one EOF and a user stop or external URI does not', async () => {
-  const { host, player, transport, media } = harness();
+  const { host, player, transport, media, advanceNow } = harness();
   try {
     await host.connect('uuid:renderer-1');
+    await host.setTrackMeta({ durationMs: 120_000 });
     const requestId = host.beginSourceChange();
     await host.load('https://cdn.example/song.mp3', requestId);
+    transport.state = 'PLAYING';
+    transport.rel = '00:01:58';
+    await host.pollOnce();
+    advanceNow(3_000);
     transport.state = 'STOPPED';
     transport.rel = '00:02:00';
     transport.uri = 'https://cdn.example/song.mp3';
@@ -439,6 +444,8 @@ test('natural STOPPED emits one EOF and a user stop or external URI does not', a
     stopped.transport.state = 'STOPPED';
     stopped.transport.rel = '00:02:00';
     stopped.transport.uri = 'https://cdn.example/song.mp3';
+    // 用户 Stop 后设备停在 STOPPED 曲尾（位置未清零），连续多次轮询都不得误报 EOF。
+    await stopped.host.pollOnce();
     await stopped.host.pollOnce();
     assert.equal(stopped.player.filter((event) => event[0] === 'playback-end').length, 0);
     await stopped.media.stop();
@@ -447,12 +454,19 @@ test('natural STOPPED emits one EOF and a user stop or external URI does not', a
     await taken.host.connect('uuid:renderer-1');
     const takenRequest = taken.host.beginSourceChange();
     await taken.host.load('https://cdn.example/song.mp3', takenRequest);
+    taken.transport.state = 'PLAYING';
+    taken.transport.rel = '00:01:58';
+    await taken.host.pollOnce();
+    taken.advanceNow(3_000);
     taken.transport.state = 'STOPPED';
     taken.transport.rel = '00:02:00';
     taken.transport.uri = 'http://other.example/song.mp3';
     await taken.host.pollOnce();
     assert.equal(taken.player.filter((event) => event[0] === 'playback-end').length, 0);
     assert.match(taken.host.diagnosticMessage, /接管/);
+    // 即使曾提示接管，用户手动点播放仍能解除接管并下发 Play 恢复，不会卡死。
+    await taken.host.play();
+    assert.ok(taken.calls.some((call) => call.name === 'Play'));
     await taken.media.stop();
   } finally {
     await media.stop();
@@ -1348,5 +1362,181 @@ test('OutputHost 切换投放目标等待旧会话清理并容忍旧清理异常
   } finally {
     releaseOldStop({});
     await box.media.stop();
+  }
+});
+
+test('WiiM Pro 首曲 STOPPED 位置归零可自动上报 EOF，随后装载下一首可再次连播推进', async () => {
+  const { host, player, transport, advanceNow, media } = harness();
+  try {
+    await host.connect('uuid:renderer-1');
+    await host.setTrackMeta({ durationMs: 120_000 });
+    const requestId = host.beginSourceChange();
+    await host.load('https://cdn.example/first.mp3?x=1', requestId);
+    await host.play();
+
+    // 播放中：进度接近曲尾（1 秒轮询间隔）。
+    advanceNow(3_000);
+    transport.state = 'PLAYING';
+    transport.rel = '00:01:58';
+    transport.uri = 'https://cdn.example/first.mp3?x=1';
+    await host.pollOnce();
+    advanceNow(1_000);
+
+    // WiiM 自然播完进入 STOPPED：RelTime 清为 00:00:00，TrackURI 变空串。
+    transport.state = 'STOPPED';
+    transport.rel = '00:00:00';
+    transport.uri = '';
+    await host.pollOnce();
+    // 后续轮询设备仍停在 STOPPED 归零状态，不得重复上报 EOF。
+    advanceNow(1_000);
+    await host.pollOnce();
+
+    const firstEnds = player.filter((event) => event[0] === 'playback-end');
+    assert.equal(firstEnds.length, 1);
+    assert.equal(firstEnds[0][1], 'eof');
+    // trackSeq 必须是渲染层当前绑定的 nativeTrackSeq，否则渲染层 isCurrentNativePlaybackContext 会丢弃。
+    assert.equal(firstEnds[0][2].trackSeq, host.playerTrackSeq);
+
+    // 模拟渲染层 EOF 后切下一首：重新 beginSourceChange -> load -> play。
+    await host.setTrackMeta({ durationMs: 180_000 });
+    const nextRequest = host.beginSourceChange();
+    const loaded = await host.load('https://cdn.example/second.mp3?x=2', nextRequest);
+    assert.ok(loaded);
+    await host.play();
+    advanceNow(3_000);
+    transport.state = 'PLAYING';
+    transport.rel = '00:00:02';
+    transport.uri = 'https://cdn.example/second.mp3?x=2';
+    await host.pollOnce();
+
+    // 第二首播完同样归零 STOPPED，仍能再次推进（不被第一首的闩锁卡住）。
+    advanceNow(178_000);
+    transport.state = 'PLAYING';
+    transport.rel = '00:02:59';
+    await host.pollOnce();
+    advanceNow(1_000);
+    transport.state = 'STOPPED';
+    transport.rel = '00:00:00';
+    transport.uri = '';
+    await host.pollOnce();
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 2);
+  } finally {
+    await media.stop();
+  }
+});
+
+test('DLNA 轮询防重入且跨装载迟到的旧轮询结果被丢弃', async () => {
+  const { host, calls, player, advanceNow, media } = harness();
+  try {
+    await host.connect('uuid:renderer-1');
+    await host.setTrackMeta({ durationMs: 120_000 });
+    const requestId = host.beginSourceChange();
+    await host.load('https://cdn.example/old.mp3', requestId);
+    await host.play();
+    advanceNow(3_000);
+
+    // 挂起下一次 GetPositionInfo，模拟慢响应。
+    const native = host['deps'].native;
+    const originalAction = native.action.bind(native);
+    let releasePosition;
+    let holdNext = true;
+    const positionGate = new Promise((resolve) => {
+      releasePosition = resolve;
+    });
+    native.action = async (url, serviceId, name, args) => {
+      if (holdNext && name === 'GetPositionInfo') {
+        holdNext = false;
+        await positionGate;
+        return {
+          RelTime: '00:02:00',
+          TrackDuration: '00:02:00',
+          TrackURI: 'https://cdn.example/old.mp3',
+        };
+      }
+      return originalAction(url, serviceId, name, args);
+    };
+
+    const firstPoll = host.pollOnce();
+    await tick();
+    // 在途期间再次触发轮询：不得发出新的 GetPositionInfo 请求。
+    const positionCallsBefore = calls.filter((call) => call.name === 'GetPositionInfo').length;
+    await host.pollOnce();
+    const positionCallsAfter = calls.filter((call) => call.name === 'GetPositionInfo').length;
+    assert.equal(positionCallsBefore, positionCallsAfter);
+
+    // 旧轮询挂起期间切到新曲并起播（后续非挂起的 GetPositionInfo 走原逻辑）。
+    const nextRequest = host.beginSourceChange();
+    await host.load('https://cdn.example/new.mp3', nextRequest);
+    await host.play();
+
+    // 释放旧轮询：返回的是旧曲目的曲尾 STOPPED 状态，必须被整体丢弃。
+    releasePosition({});
+    await firstPoll;
+    assert.equal(player.filter((event) => event[0] === 'playback-end').length, 0);
+    assert.equal(host.originalUrl, 'https://cdn.example/new.mp3');
+    assert.equal(host.position, 0);
+  } finally {
+    await media.stop();
+  }
+});
+
+test('DLNA load 支持 startPositionSec 补 seek 且 GENA 校验当前订阅 SID', async () => {
+  const gena = {
+    start: async () => 8080,
+    stop: async () => {},
+    armToken() {},
+    disarmToken() {},
+    callbackUrl: (_instance, token) => `http://192.0.2.20/gena/avt/${token}`,
+    trackSubscription() {},
+    untrackSubscription() {},
+  };
+  const box = harness({
+    gena,
+    subscribe: async () => ({ sid: 'uuid:sub-current', timeoutSec: 300 }),
+    unsubscribe: async () => {},
+    native: {
+      async loadDevice(url) {
+        return {
+          descriptionUrl: url,
+          deviceType: 'urn:schemas-upnp-org:device:MediaRenderer:1',
+          friendlyName: 'WiiM Pro',
+          services: SERVICES.map((service) =>
+            service.serviceType.includes('AVTransport')
+              ? { ...service, eventSubUrl: 'http://192.0.2.10/events' }
+              : service,
+          ),
+        };
+      },
+      async action(_url, _serviceId, name, args) {
+        box.calls.push({ name, args });
+        if (name === 'GetProtocolInfo') return { Sink: 'http-get:*:audio/mpeg:*' };
+        if (name === 'GetVolume') return { CurrentVolume: '20' };
+        return {};
+      },
+      async clearDeviceCache() {},
+    },
+  });
+  const { host, calls, media } = box;
+  try {
+    await host.connect('uuid:renderer-1');
+    const requestId = host.beginSourceChange();
+    await host.load('https://cdn.example/song.mp3', requestId, undefined, 45);
+    assert.ok(
+      calls.some((call) => call.name === 'Seek' && call.args.Target === '00:00:45'),
+      'load 带 startPositionSec 应下发对应 Seek',
+    );
+
+    // 旧 SID 推送的位置不采纳，当前 SID 推送的位置正常更新。
+    const lastChange = (seconds) =>
+      `<Event><InstanceID val="0"><TransportState val="PLAYING"/><RelativeTimePosition val="00:00:${seconds}"/></InstanceID></Event>`;
+    host.ingestLastChange(lastChange('33'), 'uuid:sub-old');
+    await tick();
+    assert.notEqual(host.position, 33);
+    host.ingestLastChange(lastChange('22'), 'uuid:sub-current');
+    await tick();
+    assert.equal(host.position, 22);
+  } finally {
+    await host.shutdown();
+    await media.stop();
   }
 });
