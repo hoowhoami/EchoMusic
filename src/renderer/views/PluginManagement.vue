@@ -47,6 +47,7 @@ import { useToastStore } from '@/stores/toast';
 import { getPluginFeatureTags } from '@/views/plugins/pluginPresentation';
 import type { MarketplaceErrorDetail } from '../../shared/networkErrorClassifier';
 import type { PluginMarketplaceSource } from '../../shared/plugins';
+import { getPluginCompatibilityFailureLabel } from '../../shared/plugins';
 
 const route = useRoute();
 const toastStore = useToastStore();
@@ -60,6 +61,9 @@ const isSafeModeBusy = ref(false);
 const isUninstalling = ref(false);
 const pendingUninstallPluginId = ref('');
 const removePluginData = ref(false);
+const removePluginEngines = ref(false);
+const uninstallEngineNames = ref<string[]>([]);
+let uninstallPreviewRevision = 0;
 const busyPluginIds = ref<Set<string>>(new Set());
 const failedPluginIconIds = ref<Set<string>>(new Set());
 
@@ -231,20 +235,39 @@ const toggleSafeMode = async (enabled: boolean) => {
 };
 
 const requestUninstallPlugin = (pluginId: string) => {
+  const revision = ++uninstallPreviewRevision;
   removePluginData.value = false;
+  removePluginEngines.value = false;
+  uninstallEngineNames.value = [];
   pendingUninstallPluginId.value = pluginId;
+  const query = window.electron.plugins?.getUninstallEngines;
+  if (!query) return;
+  void query(pluginId)
+    .then((info) => {
+      if (revision !== uninstallPreviewRevision || pendingUninstallPluginId.value !== pluginId)
+        return;
+      uninstallEngineNames.value = info.names;
+      removePluginEngines.value = info.names.length > 0 && info.checked;
+    })
+    .catch(() => {
+      // 查询独占引擎失败时不展示复选框，不影响插件本身卸载。
+    });
 };
 
 const confirmUninstallPlugin = async () => {
   const target = pendingUninstallRecord.value;
   if (!target || isUninstalling.value) return;
   const pluginId = target.descriptor.id;
+  const removeEngines = uninstallEngineNames.value.length > 0 && removePluginEngines.value;
   const next = new Set(busyPluginIds.value);
   next.add(pluginId);
   busyPluginIds.value = next;
   isUninstalling.value = true;
   try {
-    await uninstallRuntimePlugin(pluginId, { removeData: removePluginData.value });
+    await uninstallRuntimePlugin(pluginId, {
+      removeData: removePluginData.value,
+      removeEngines,
+    });
     toastStore.actionCompleted('插件已卸载');
     pendingUninstallPluginId.value = '';
   } catch (error) {
@@ -260,7 +283,7 @@ const confirmUninstallPlugin = async () => {
 const getStatusLabel = (record: (typeof records.value)[number]) => {
   if (record.descriptor.invalid) return '无效';
   if (!record.descriptor.compatibility.compatible) {
-    return record.descriptor.compatibility.platformIncompatible ? '平台不支持' : '版本要求';
+    return getPluginCompatibilityFailureLabel(record.descriptor.compatibility);
   }
   if (getCurrentPluginCardFailure(record)) return record.status === 'error' ? '出错' : '异常';
   if (!record.descriptor.enabled) return '已停用';
@@ -699,6 +722,15 @@ const getPluginAccentStyle = (pluginId: string) => {
           @update:model-value="removePluginData = $event === true"
         />
         同时删除插件私有数据（用户授权目录中的文件会保留）
+      </label>
+      <label v-if="uninstallEngineNames.length" class="mt-3 flex items-center gap-2 text-sm">
+        <Checkbox
+          :model-value="removePluginEngines"
+          :disabled="isUninstalling"
+          aria-label="同时删除音效引擎"
+          @update:model-value="removePluginEngines = $event === true"
+        />
+        同时删除音效引擎「{{ uninstallEngineNames.join('、') }}」
       </label>
       <template #footer>
         <Button

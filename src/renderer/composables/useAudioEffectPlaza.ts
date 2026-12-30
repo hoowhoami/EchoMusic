@@ -5,6 +5,7 @@ import { useToastStore } from '@/stores/toast';
 import { ensureEffectPlazaSync, plazaSyncState } from '@/utils/effectPlazaSync';
 import { effectPlazaCacheState, plazaCacheRevision } from '@/stores/audioEffectPlazaCache';
 import type { AudioEffectSupport } from '../../shared/audioEffectSupport';
+import { normalizeArtistId } from '../../shared/artistAudioEffect';
 import {
   getArtistAudioEffects,
   getAudioEffectBrands,
@@ -224,10 +225,14 @@ export const useAudioEffectPlaza = () => {
   const downloadedEffect = (effect: CommunityAudioEffect) =>
     settings.impulseResponseFiles.find((file) => file.id === `community-effect-${effect.id}`);
   const isActive = (effect: CommunityAudioEffect) =>
-    settings.impulseResponseEnabled &&
-    settings.selectedImpulseResponseId === `community-effect-${effect.id}` &&
+    settings.getEffectiveImpulseResponseEnabled() &&
+    settings.getEffectiveSelectedImpulseResponse()?.id === `community-effect-${effect.id}` &&
     !!downloadedEffect(effect) &&
     getEffectSupport(effect).status === 'supported';
+  const artistEffectAutoSwitchEnabled = computed(() => settings.artistEffectAutoSwitchEnabled);
+  const setArtistEffectAutoSwitchEnabled = (value: boolean) => {
+    settings.artistEffectAutoSwitchEnabled = Boolean(value);
+  };
   const getEffectSupport = (effect: CommunityAudioEffect): AudioEffectSupport => {
     const unsupported = (reason: string): AudioEffectSupport => ({ status: 'unsupported', reason });
     if (effect.unavailableReason) return unsupported(effect.unavailableReason);
@@ -300,7 +305,17 @@ export const useAudioEffectPlaza = () => {
         vpfUrls: getCommunityVpfUrls(effect),
       });
       if (!result.file) throw new Error(result.error || '音效文件下载失败');
-      const file = { ...result.file, source: effect.source };
+      // 歌手音效记录歌手标识供自动匹配使用；其他分类不写入歌手字段。
+      const file = {
+        ...result.file,
+        source: effect.source,
+        ...(effect.source === 'artist'
+          ? {
+              artistId: normalizeArtistId(effect.artistId) || undefined,
+              artistName: effect.artistName?.trim() || undefined,
+            }
+          : {}),
+      };
       settings.addImpulseResponseFile(file, { select: false });
       toast.showAction(
         `已下载“${effect.name}”`,
@@ -352,6 +367,8 @@ export const useAudioEffectPlaza = () => {
     loadCommon,
     downloadedEffect,
     isActive,
+    artistEffectAutoSwitchEnabled,
+    setArtistEffectAutoSwitchEnabled,
     getEffectSupport,
     unavailableReason,
     typeLabel,

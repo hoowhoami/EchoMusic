@@ -15,6 +15,7 @@ import { useSettingStore } from '@/stores/setting';
 import { useToastStore } from '@/stores/toast';
 import { copyShareTarget, createPluginShareTarget, isPluginIdShareable } from '@/utils/share';
 import type { PluginMarketplacePlugin, PluginMarketplaceSource } from '../../../shared/plugins';
+import { getPluginCompatibilityFailureLabel } from '../../../shared/plugins';
 import { resolveMarketplacePluginForSource } from '../../../shared/pluginSource';
 import { getPluginInstallErrorMessage } from './pluginInstallErrors';
 
@@ -344,19 +345,30 @@ export const usePluginMarketplace = ({
 
   const getMarketplaceInstallLabel = (plugin: PluginMarketplacePlugin) => {
     if (!plugin.compatibility.compatible) return '不兼容';
+    if (plugin.reinstallAvailable) return '重新安装';
     if (plugin.updateAvailable) return '更新';
     if (plugin.installed) return plugin.replacementAvailable ? '覆盖安装' : '已安装';
     return '安装';
   };
 
-  const getMarketplaceCompatibilityMessage = (plugin: PluginMarketplacePlugin) =>
-    plugin.compatibility.compatible
+  const getMarketplaceCompatibilityMessage = (plugin: PluginMarketplacePlugin) => {
+    if (plugin.reinstallAvailable) {
+      return plugin.reinstallMessage || '已安装包与当前平台或架构不匹配，请在插件市场重新安装';
+    }
+    return plugin.compatibility.compatible
       ? ''
       : plugin.compatibility.message || '插件与当前 EchoMusic 主程序版本不兼容';
+  };
 
   const getMarketplaceStatusLabel = (plugin: PluginMarketplacePlugin) => {
+    if (plugin.reinstallAvailable) {
+      return getPluginCompatibilityFailureLabel({
+        ...plugin.compatibility,
+        installedPackageMismatch: true,
+      });
+    }
     if (!plugin.compatibility.compatible) {
-      return plugin.compatibility.platformIncompatible ? '平台不支持' : '版本要求';
+      return getPluginCompatibilityFailureLabel(plugin.compatibility);
     }
     if (plugin.updateAvailable) return '可更新';
     if (plugin.installed) return '已安装';
@@ -378,7 +390,10 @@ export const usePluginMarketplace = ({
 
   const canInstallMarketplacePlugin = (plugin: PluginMarketplacePlugin) =>
     plugin.compatibility.compatible &&
-    (!plugin.installed || plugin.updateAvailable || Boolean(plugin.replacementAvailable));
+    (!plugin.installed ||
+      plugin.updateAvailable ||
+      Boolean(plugin.reinstallAvailable) ||
+      Boolean(plugin.replacementAvailable));
 
   const openExternalUrl = (url: string) => {
     if (!url) return;

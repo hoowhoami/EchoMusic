@@ -510,6 +510,188 @@ test('CommentList template wires image grid and preview dialog', () => {
   assert.match(preview.template.content, /@keydown="handleImageKeydown"/);
   assert.match(preview.template.content, /tabindex="0"/);
   assert.match(preview.template.content, /复制图片/);
+  assert.match(preview.template.content, /@wheel\.prevent="handleWheel"/);
+  assert.match(preview.template.content, /@dblclick="resetZoom"/);
+  assert.match(preview.template.content, /:style="imageStyle"/);
+  // 平移边界依赖图片实际渲染尺寸，放大时显示倍率角标
+  assert.match(preview.template.content, /<img[\s\S]*?ref="imageRef"/);
+  assert.match(preview.template.content, /class="comment-image-scale"/);
+});
+
+test('CommentImagePreview supports wheel zoom, pan and reset on switch', async (t) => {
+  const images = [
+    { url: 'https://cmtimgbssdl.kugou.com/a.jpg', label: '图1' },
+    { url: 'https://cmtimgbssdl.kugou.com/b.jpg', label: '图2' },
+  ];
+  const f = fixture(t, 'CommentImagePreview', { open: true, images, startIndex: 0 });
+  f.view.stageRef.value = {
+    clientWidth: 800,
+    clientHeight: 600,
+    focus() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+  };
+  f.view.imageRef.value = { offsetWidth: 1000, offsetHeight: 800 };
+  assert.equal(f.view.zoomScale.value, 1);
+
+  // 以鼠标位置为锚点放大：指针相对舞台中心 (100, 0)
+  f.view.handleWheel({ deltaY: -100, clientX: 500, clientY: 300 });
+  assert.ok(Math.abs(f.view.zoomScale.value - 1.2) < 1e-6);
+  assert.ok(Math.abs(f.view.offsetX.value - -20) < 1e-6);
+  assert.ok(Math.abs(f.view.offsetY.value - 0) < 1e-6);
+
+  // 缩小回到 1 倍时位移归零
+  f.view.handleWheel({ deltaY: 100, clientX: 500, clientY: 300 });
+  assert.equal(f.view.zoomScale.value, 1);
+  assert.equal(f.view.offsetX.value, 0);
+  assert.equal(f.view.offsetY.value, 0);
+
+  // 最小/最大倍率限制（档数取整，约 0.48 倍到 6.19 倍）
+  for (let i = 0; i < 30; i++) f.view.handleWheel({ deltaY: 100, clientX: 400, clientY: 300 });
+  assert.equal(f.view.zoomScale.value, Number(Math.pow(1.2, -4).toFixed(4)));
+  for (let i = 0; i < 40; i++) f.view.handleWheel({ deltaY: -100, clientX: 400, clientY: 300 });
+  assert.equal(f.view.zoomScale.value, Number(Math.pow(1.2, 10).toFixed(4)));
+
+  // 双击/手动还原
+  f.view.resetZoom();
+  assert.equal(f.view.zoomScale.value, 1);
+
+  // 放大后左键拖拽平移，松开后停止拖拽
+  f.view.handleWheel({ deltaY: -100, clientX: 400, clientY: 300 });
+  f.view.handlePointerDown({ button: 0, clientX: 100, clientY: 100, preventDefault() {} });
+  assert.equal(f.view.isDragging.value, true);
+  f.windowMock.dispatch('pointermove', { clientX: 150, clientY: 130 });
+  assert.equal(f.view.offsetX.value, 50);
+  assert.equal(f.view.offsetY.value, 30);
+  f.windowMock.dispatch('pointerup', {});
+  assert.equal(f.view.isDragging.value, false);
+
+  // 1 倍（缩小态）不进入拖拽
+  f.view.resetZoom();
+  f.view.handleWheel({ deltaY: 100, clientX: 400, clientY: 300 });
+  f.view.handlePointerDown({ button: 0, clientX: 100, clientY: 100, preventDefault() {} });
+  assert.equal(f.view.isDragging.value, false);
+
+  // 切换图片自动重置缩放与位移
+  f.view.handleWheel({ deltaY: -100, clientX: 500, clientY: 300 });
+  f.view.go(1);
+  await flush();
+  assert.equal(f.view.currentIndex.value, 1);
+  assert.equal(f.view.zoomScale.value, 1);
+  assert.equal(f.view.offsetX.value, 0);
+
+  // 重新打开弹窗同样重置缩放
+  f.view.handleWheel({ deltaY: -100, clientX: 400, clientY: 300 });
+  f.props.open = false;
+  await flush();
+  f.props.open = true;
+  await flush();
+  assert.equal(f.view.zoomScale.value, 1);
+});
+
+test('CommentImagePreview pans within the image bounds, scales by wheel delta and returns exactly to 100%', async (t) => {
+  const images = [{ url: 'https://cmtimgbssdl.kugou.com/tall.jpg', label: '竖图' }];
+  const f = fixture(t, 'CommentImagePreview', { open: true, images, startIndex: 0 });
+  f.view.stageRef.value = {
+    clientWidth: 800,
+    clientHeight: 600,
+    focus() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+  };
+  // 竖图：295px 宽、撑满舞台高度
+  f.view.imageRef.value = { offsetWidth: 295, offsetHeight: 600 };
+  const wheel = (deltaY, extra = {}) =>
+    f.view.handleWheel({ deltaY, clientX: 400, clientY: 300, ...extra });
+  const pointer = (clientX, clientY) => ({ clientX, clientY, button: 0, preventDefault() {} });
+  const drag = (clientX, clientY) => f.windowMock.dispatch('pointermove', { clientX, clientY });
+
+  // 横向滚动（触控板横滑、Shift+滚轮）deltaY 为 0，不缩放
+  wheel(0, { deltaX: 40 });
+  assert.equal(f.view.zoomScale.value, 1);
+
+  // 触控板细碎滚动按滚动量累计：10 次 -10 相当于鼠标一格，不再每条事件放大一整档
+  for (let i = 0; i < 10; i++) wheel(-10);
+  assert.ok(Math.abs(f.view.zoomScale.value - 1.2) < 1e-3);
+  // 单条小幅滚动只缩小相应比例，不再直接退回上一整档
+  wheel(10);
+  assert.ok(f.view.zoomScale.value > 1.15 && f.view.zoomScale.value < 1.2);
+
+  // 放大到 1.73 倍（三格）：竖图仍窄于舞台，不能横向拖动，但可以纵向平移
+  f.view.resetZoom();
+  wheel(-100);
+  wheel(-100);
+  wheel(-100);
+  assert.ok(Math.abs(f.view.zoomScale.value - 1.728) < 1e-3);
+  f.view.handlePointerDown(pointer(400, 300));
+  drag(-5000, 300);
+  assert.equal(f.view.offsetX.value, 0);
+  drag(400, 5000);
+  const verticalLimit = (600 * 1.728 - 600) / 2;
+  assert.ok(Math.abs(f.view.offsetY.value - verticalLimit) < 1e-6);
+  drag(400, -5000);
+  assert.ok(Math.abs(f.view.offsetY.value + verticalLimit) < 1e-6);
+  f.windowMock.dispatch('pointerup', {});
+
+  // 宽图放大后横向可平移、纵向不可
+  f.view.resetZoom();
+  f.view.imageRef.value = { offsetWidth: 800, offsetHeight: 200 };
+  wheel(-100);
+  wheel(-100);
+  assert.ok(Math.abs(f.view.zoomScale.value - 1.44) < 1e-3);
+  f.view.handlePointerDown(pointer(400, 300));
+  drag(5000, 300);
+  assert.equal(f.view.offsetX.value, (800 * 1.44 - 800) / 2);
+  drag(400, 5000);
+  assert.equal(f.view.offsetY.value, 0);
+  f.windowMock.dispatch('pointerup', {});
+
+  // 放到最大再逐格缩回：档数对称，精确回到 100%，而不是停在 0.969 倍
+  f.view.imageRef.value = { offsetWidth: 1000, offsetHeight: 800 };
+  for (let i = 0; i < 40; i++) wheel(-100);
+  assert.equal(f.view.zoomScale.value, Number(Math.pow(1.2, 10).toFixed(4)));
+  for (let i = 0; i < 10; i++) wheel(100);
+  assert.equal(f.view.zoomScale.value, 1);
+  assert.equal(f.view.offsetX.value, 0);
+  assert.equal(f.view.offsetY.value, 0);
+});
+
+test('CommentImagePreview zooms from the keyboard and reset ends an active drag', async (t) => {
+  const f = fixture(t, 'CommentImagePreview', {
+    open: true,
+    images: [{ url: 'https://cmtimgbssdl.kugou.com/a.jpg' }],
+  });
+  f.view.stageRef.value = {
+    clientWidth: 800,
+    clientHeight: 600,
+    focus() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+  };
+  f.view.imageRef.value = { offsetWidth: 1000, offsetHeight: 800 };
+  const key = (keyName, extra = {}) =>
+    f.windowMock.dispatch('keydown', { key: keyName, preventDefault() {}, ...extra });
+  const near = (scale) => Math.abs(f.view.zoomScale.value - scale) < 1e-6;
+
+  key('+');
+  assert.ok(near(1.2));
+  key('=');
+  assert.ok(near(1.44));
+  key('-');
+  assert.ok(near(1.2));
+  // Ctrl/Cmd 组合键不触发缩放
+  key('+', { ctrlKey: true });
+  assert.ok(near(1.2));
+  key('0');
+  assert.equal(f.view.zoomScale.value, 1);
+
+  // 拖拽中双击或按 0 还原：立即结束拖拽，后续移动不再改变位移
+  key('+');
+  f.view.handlePointerDown({ button: 0, clientX: 100, clientY: 100, preventDefault() {} });
+  f.windowMock.dispatch('pointermove', { clientX: 300, clientY: 200 });
+  assert.equal(f.view.offsetX.value, 200);
+  f.view.resetZoom();
+  assert.equal(f.view.isDragging.value, false);
+  assert.equal(f.view.offsetX.value, 0);
+  f.windowMock.dispatch('pointermove', { clientX: 400, clientY: 300 });
+  assert.equal(f.view.offsetX.value, 0);
 });
 
 test('CommentComposer keeps images and draft when image upload fails', async (t) => {

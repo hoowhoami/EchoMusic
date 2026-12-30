@@ -2,8 +2,9 @@ import { computed, getCurrentInstance, inject, isRef, markRaw, shallowReactive }
 import type { Component, InjectionKey } from 'vue';
 import type { LyricsPageContext } from '../views/lyric/composables/useLyricsPageContext';
 import type { LyricSkinHandle } from '../views/lyric/composables/useLyricSkin';
+import { HOST_SKIN_PREFIX } from '../../shared/lyricSkin';
 
-export const HOST_SKIN_PREFIX = 'host:';
+export { HOST_SKIN_PREFIX };
 export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover' | 'ktv';
 
 /** 内置皮肤的功能分类，用于换肤面板分组展示。 */

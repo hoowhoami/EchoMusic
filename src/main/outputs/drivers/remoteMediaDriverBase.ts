@@ -49,7 +49,11 @@ export abstract class RemoteMediaDriverBase extends SessionDriverBase implements
     const backend = this.backend;
     if (ctx.shuttingDown || generation !== ctx.commands.current) return;
     if (ctx.link !== 'up' || !backend) throw new Error('设备已断开，已暂停。请重连或切回本机');
-    if (ctx.takenOver) throw new Error('播放已被其他控制端接管');
+    // 用户显式点击播放即明确要夺回控制权：解除接管标记并正常下发 Play，
+    // 避免误判接管后点播放只抛错导致会话彻底卡死（自动推进仍受 takenOver 门控保护）。
+    if (ctx.takenOver) {
+      ctx.applyPlaybackState({ takenOver: false });
+    }
     if (!ctx.originalUrl && ctx.trackSeq <= 0) {
       const message = '设备尚未加载音源，无法播放';
       ctx.log(

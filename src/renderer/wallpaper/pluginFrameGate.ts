@@ -1,5 +1,6 @@
 import { onWallpaperFrameModeChange, readWallpaperFrameMode } from './frameContract';
 import type { WallpaperFrameMode } from './frameContract';
+import { PLUGIN_FRAME_SELECTOR } from './paintMode';
 
 /**
  * 插件壁纸的帧率门控。
@@ -44,12 +45,13 @@ const postMode = (frame: HTMLIFrameElement, mode: WallpaperFrameMode): void => {
 };
 
 /**
- * 页面里的插件画面帧：插件自己把 iframe 插进壁纸页，宿主要发的就是这些帧。
+ * 页面里的插件画面帧：插件自绘面中可经 postMessage 下发契约的子集是 iframe
+ * （同文档插件画布没有 contentWindow，收不到 postMessage，其显隐由自绘面选择器统一负责）。
  * 不能按「跨源」来筛——开发时宿主是 http://、插件是 file:// 才算跨源；打包后宿主页面
  * 也是 file://，与插件帧同源，筛完一个都不剩，插件就永远收不到帧率与冻结信号。
  */
 export const pluginFrames = (root: Document): HTMLIFrameElement[] =>
-  Array.from(root.querySelectorAll('iframe'));
+  Array.from(root.querySelectorAll<HTMLIFrameElement>(PLUGIN_FRAME_SELECTOR));
 
 /**
  * 这个 iframe 是不是插件自绘面的合法 ack 来源。

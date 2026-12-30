@@ -18,7 +18,7 @@ import {
   iconTriangleAlert,
 } from '@/icons';
 import type { PluginMarketplacePlugin } from '../../../shared/plugins';
-import { PLUGIN_PLATFORMS } from '../../../shared/plugins';
+import { isPluginSupportFullCoverage } from '../../../shared/plugins';
 
 const props = defineProps<{
   plugin: PluginMarketplacePlugin;
@@ -46,17 +46,19 @@ const sourceDescription = computed(() =>
     : '',
 );
 
-// 仅在声明了部分平台时展示平台标签；未声明或全平台支持时无需提示
+// 仅在声明了部分平台或架构时展示平台标签；未声明或覆盖全部平台与架构时无需提示
 const platformTag = computed(() => {
-  const platforms = props.plugin.compatibility.platforms ?? [];
-  if (!platforms.length || platforms.length >= PLUGIN_PLATFORMS.length) return '';
-  return `仅 ${props.plugin.compatibility.platformLabel}`;
+  const compatibility = props.plugin.compatibility;
+  if (!compatibility.platforms?.length || isPluginSupportFullCoverage(props.plugin.manifest))
+    return '';
+  return `仅 ${compatibility.platformLabel}`;
 });
 
 const versionLabel = computed(() => {
   const plugin = props.plugin;
   if (!plugin.installed) return `v${plugin.version}`;
   const installedVersion = plugin.installedVersion ? `v${plugin.installedVersion}` : '版本未知';
+  if (plugin.reinstallAvailable) return installedVersion;
   return plugin.updateAvailable ? `${installedVersion} → v${plugin.version}` : installedVersion;
 });
 
@@ -114,7 +116,9 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
         >
         <Tag
           as-child
-          v-if="plugin.updateAvailable || !plugin.compatibility.compatible"
+          v-if="
+            plugin.updateAvailable || plugin.reinstallAvailable || !plugin.compatibility.compatible
+          "
           size="sm"
           class="plugin-status-badge is-warning"
           ><span v-tooltip="statusTitle !== statusLabel ? statusTitle : undefined">

@@ -656,3 +656,33 @@ test('batch stays busy until runtime refresh finishes before advancing to next i
   assert.equal(f.isUpdatingAllMarketplace.value, false);
   assert.equal(f.busyMarketplacePluginKeys.value.size, 0);
 });
+
+test('reinstall for platform/arch mismatch clears reinstall flags on merged item and matching offer', async (t) => {
+  const f = setup(t, {
+    install: () => Promise.resolve({ ok: true, plugin: { version: '1.0.0' } }),
+  });
+  const item = plugin('one', {
+    version: '1.0.0',
+    installedVersion: '1.0.0',
+    updateAvailable: false,
+    reinstallAvailable: true,
+    reinstallMessage: '已安装包为 Windows x64，请重新安装',
+    catalogOffers: [
+      plugin('one', {
+        version: '1.0.0',
+        installedVersion: '1.0.0',
+        updateAvailable: false,
+        reinstallAvailable: true,
+        reinstallMessage: '已安装包为 Windows x64，请重新安装',
+      }),
+    ],
+  });
+  f.marketplacePlugins.value = [item];
+  assert.equal(await bounded(f.installMarketplaceUpdate(item)), true);
+  const updated = f.marketplacePlugins.value[0];
+  assert.equal(updated.reinstallAvailable, false);
+  assert.equal(updated.reinstallMessage, '');
+  assert.equal(updated.updateAvailable, false);
+  assert.equal(updated.catalogOffers[0].reinstallAvailable, false);
+  assert.equal(updated.catalogOffers[0].reinstallMessage, '');
+});

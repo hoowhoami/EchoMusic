@@ -3,6 +3,8 @@ import { LYRIC_COVER_COLOR_VALUE } from '@/stores/lyric';
 import { LYRIC_PAGE_INK, resolveLyricPageIsDark, useSettingStore } from '@/stores/setting';
 import { getNormalizedAccent, DEFAULT_ACCENT } from '@/utils/color';
 
+export { HOST_SKIN_PREFIX } from '../../../../shared/lyricSkin';
+
 export const HOST_SKIN_KEYS = {
   cover: 'host:cover',
   portrait: 'host:portrait',

@@ -1,6 +1,7 @@
 import request from '@/utils/request';
 import { normalizeCommunityImpulseResponseUrl, normalizeCommunityVpfUrl } from '../../shared/audio';
 import type { OnlineAudioEffectSource } from '../../shared/audio';
+import { normalizeArtistId } from '../../shared/artistAudioEffect';
 
 export interface CommunityAudioEffect {
   id: number;
@@ -16,6 +17,7 @@ export interface CommunityAudioEffect {
   vpfUrls: string[];
   fileSize: number;
   source: OnlineAudioEffectSource;
+  artistId?: string;
   artistName?: string;
   brandName?: string;
   unavailableReason?: string;
@@ -111,6 +113,7 @@ const normalizeCommunityAudioEffect = (
     soundUrls: uniqueResourceUrls(record.sound_bk, record.sound),
     vpfUrls: uniqueResourceUrls(record.vpf_bk, record.vpf),
     fileSize: Math.max(0, Math.trunc(asNumber(record.filesize))),
+    artistId: normalizeArtistId(record.singerid) || undefined,
     artistName: asString(record.singername),
     unavailableReason:
       asNumber(record.privilege) > 0 || asNumber(record.singer_privilege) > 0

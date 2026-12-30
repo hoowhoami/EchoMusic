@@ -2,7 +2,7 @@ import { DEFAULT_THEME_ACCENT } from '../../../shared/themePalette';
 import { computed } from 'vue';
 import type { Pinia } from 'pinia';
 import { createPluginSpectrumSubscription } from './spectrumSubscription';
-import type { EchoPluginDescriptor } from '../../../shared/plugins';
+import type { EchoPluginDescriptor, PluginInstalledDspEngine } from '../../../shared/plugins';
 import type { PluginTaskApi } from '../../../shared/tasks';
 import { createFontApi } from '../../../shared/font';
 import {
@@ -429,6 +429,15 @@ export const createAudioApi = (descriptor: EchoPluginDescriptor, deps: RuntimeAp
   };
 
   return {
+    installDspEngine: (path: string, sha256: string): Promise<PluginInstalledDspEngine> => {
+      // 第一层门禁：未声明 dspInstall 同步抛错，绝不触达宿主 IPC。
+      if (descriptor.manifest.capabilities?.dspInstall !== true) {
+        throw new Error('插件未声明音效引擎安装能力');
+      }
+      const install = window.electron.plugins?.installDspEngine;
+      if (!install) return Promise.reject(new Error('音效引擎安装 API 不可用'));
+      return install(descriptor.id, path, sha256);
+    },
     spectrum: {
       getStatus: () => {
         requireAudioSpectrumCapability();

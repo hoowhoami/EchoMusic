@@ -150,6 +150,9 @@ import type {
   PluginSqliteQueryResult,
   PluginSqliteRunResult,
   PluginSqliteStatement,
+  PluginInstalledDspEngine,
+  PluginUninstallDspEngines,
+  PluginUninstallOptions,
   PluginUninstallResult,
   PluginWebServerCloseResult,
   PluginWebServerListenOptions,
@@ -596,9 +599,15 @@ export interface IElectronAPI {
       paths: string[],
       options?: PluginLocalInstallOptions,
     ) => Promise<PluginLocalInstallResult>;
+    installDspEngine: (
+      pluginId: string,
+      relativePath: string,
+      sha256: string,
+    ) => Promise<PluginInstalledDspEngine>;
+    getUninstallEngines: (pluginId: string) => Promise<PluginUninstallDspEngines>;
     uninstall: (
       pluginId: string,
-      options?: { removeData?: boolean },
+      options?: PluginUninstallOptions,
     ) => Promise<PluginUninstallResult>;
     markStartup: (pluginIds: string[]) => Promise<PluginReportFailureResult>;
     clearStartup: () => Promise<PluginReportFailureResult>;

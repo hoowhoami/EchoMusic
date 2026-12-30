@@ -562,9 +562,9 @@ export class OutputHost implements SessionDriverContext {
     };
   }
 
-  /** GENA 通知。旧会话的回调在替换 backend 后自然落到新门上会被拒绝。 */
-  ingestLastChange(xml: string): void {
-    this.dlnaDriver.ingestLastChange(xml);
+  /** GENA 通知。携带 SID 时校验当前订阅归属，旧会话的回调在替换 backend 后也会被拒绝。 */
+  ingestLastChange(xml: string, sid?: string): void {
+    this.dlnaDriver.ingestLastChange(xml, sid);
   }
 
   /** 退出时只停止远端，不恢复本机外放。 */

@@ -10,15 +10,26 @@ import {
 } from '@/icons';
 import { Icon } from '@iconify/vue';
 import { useSettingStore } from '@/stores/setting';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { WindowFrameState } from '../../shared/windowFrame';
+import { acquireWindowCaptionSnapSync } from './windowCaptionSnap';
 withDefaults(defineProps<{ showMiniPlayer?: boolean }>(), { showMiniPlayer: false });
 const settings = useSettingStore();
+// Win11 贴靠布局开启时隐藏最大化按钮自定义 tooltip，避免遮挡系统贴靠面板（对齐 Next）。
+// 能力以主进程 window:frame-state 下发的结论为准：透明窗口或原生能力不可用时仍显示 tooltip。
+const snapLayouts = ref(false);
+const syncCaptionSnapSync = (enabled: boolean) => {
+  if (enabled === Boolean(releaseCaptionSnapSync)) return;
+  releaseCaptionSnapSync?.();
+  releaseCaptionSnapSync = enabled ? acquireWindowCaptionSnapSync() : undefined;
+};
 const openMiniPlayer = () => {
   void window.electron.miniPlayer.show();
 };
 const toggleFullscreen = () => window.electron.windowControl('fullscreen');
 const isMac = window.electron.platform === 'darwin';
+let releaseCaptionSnapSync: (() => void) | undefined;
+let stopSnapWatch: (() => void) | undefined;
 const maximized = ref(false);
 const nativeFullscreen = ref(false);
 const htmlFullscreen = ref(false);
@@ -45,8 +56,10 @@ const onFrameState = (state: unknown) => {
     typeof state.maximized !== 'boolean'
   )
     return;
+  const fields = state as Record<string, unknown>;
   stateReceived = true;
   maximized.value = state.maximized;
+  if (typeof fields.snapLayouts === 'boolean') snapLayouts.value = fields.snapLayouts;
   // The fullscreen controller publishes authoritative early events, including
   // Windows emulated fullscreen. A later frame snapshot must not undo them.
   if (!fullscreenReceived && 'fullscreen' in state && typeof state.fullscreen === 'boolean')
@@ -66,7 +79,13 @@ onMounted(() => {
     })
     .catch(() => {});
 });
+onMounted(() => {
+  // 仅在确认贴靠可用后才启动渲染层按钮区域同步，避免能力缺失时空跑采样。
+  stopSnapWatch = watch(snapLayouts, syncCaptionSnapSync, { immediate: true });
+});
 onUnmounted(() => {
+  stopSnapWatch?.();
+  syncCaptionSnapSync(false);
   disposed = true;
   if (!isMac) {
     window.electron.ipcRenderer.off('window:frame-state-changed', onFrameState);
@@ -122,7 +141,8 @@ onUnmounted(() => {
         variant="unstyled"
         size="none"
         class="titlebar-icon-action window-caption-button"
-        :tooltip="maximized ? '还原' : '最大化'"
+        data-window-maximize
+        :tooltip="snapLayouts ? '' : maximized ? '还原' : '最大化'"
         tooltip-side="bottom"
         :aria-label="maximized ? '还原窗口' : '最大化窗口'"
         @click="control('maximize')"

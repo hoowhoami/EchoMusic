@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
 import * as support from '../src/shared/audioEffectSupport.ts';
+import * as artistAudioEffect from '../src/shared/artistAudioEffect.ts';
 
 const ir = {
   id: 'ir',
@@ -358,6 +359,8 @@ function plazaFixture(t, downloaded = []) {
     selectedImpulseResponseId: '',
     impulseResponseEnabled: false,
     impulseResponseFiles: downloaded,
+    artistAutoEffectOverrideId: null,
+    artistEffectAutoSwitchEnabled: false,
   });
   const selected = [],
     warnings = [],
@@ -368,6 +371,7 @@ function plazaFixture(t, downloaded = []) {
       const file = state.impulseResponseFiles.find((f) => f.id === id);
       if (!file || player.getSpatialAudioEffectSupport(file).status !== 'supported') return false;
       selected.push(id);
+      state.artistAutoEffectOverrideId = null;
       state.selectedImpulseResponseId = id;
       state.impulseResponseEnabled = true;
       return true;
@@ -375,6 +379,7 @@ function plazaFixture(t, downloaded = []) {
   };
   const { useAudioEffectPlaza } = loadModule('../src/renderer/composables/useAudioEffectPlaza.ts', {
     vue,
+    '../../shared/artistAudioEffect': artistAudioEffect,
     // 后台同步器与市场缓存不在本测试范围内，给不会触发网络/任务的空桩
     '@/utils/effectPlazaSync': {
       ensureEffectPlazaSync: () => Promise.resolve(),
@@ -395,6 +400,26 @@ function plazaFixture(t, downloaded = []) {
         get impulseResponseEnabled() {
           return state.impulseResponseEnabled;
         },
+        get artistAutoEffectOverrideId() {
+          return state.artistAutoEffectOverrideId;
+        },
+        get artistEffectAutoSwitchEnabled() {
+          return state.artistEffectAutoSwitchEnabled;
+        },
+        set artistEffectAutoSwitchEnabled(value) {
+          state.artistEffectAutoSwitchEnabled = value;
+        },
+        getEffectiveSelectedImpulseResponse: () =>
+          (state.artistAutoEffectOverrideId
+            ? state.impulseResponseFiles.find((f) => f.id === state.artistAutoEffectOverrideId)
+            : null) ??
+          state.impulseResponseFiles.find((f) => f.id === state.selectedImpulseResponseId) ??
+          null,
+        getEffectiveImpulseResponseEnabled: () =>
+          Boolean(
+            state.artistAutoEffectOverrideId &&
+            state.impulseResponseFiles.some((f) => f.id === state.artistAutoEffectOverrideId),
+          ) || state.impulseResponseEnabled,
         addImpulseResponseFile: (file) => state.impulseResponseFiles.push(file),
       }),
     },
@@ -543,4 +568,73 @@ test('download action rechecks capability after an engine change and retains dow
   f.actions[0].handler();
   assert.equal(f.selected.length, 0, 'a stale toast cannot select a removed download');
   assert.match(f.warnings.at(-1), /已移除/);
+});
+
+test('歌手音效下载记录歌手标识但不直接启用，开关与 effective 激活状态正确联动', async (t) => {
+  const f = plazaFixture(t);
+  f.state.engine = { kind: 'builtin' };
+  const artistEffect = {
+    ...online,
+    id: 9,
+    source: 'artist',
+    artistId: '6811',
+    artistName: '张韶涵',
+    impulseResponseUrls: ['https://a.kugou.com/singer.irs'],
+    vpfUrls: [],
+  };
+  const marketEffect = {
+    ...online,
+    id: 10,
+    source: 'market',
+    artistName: '张韶涵',
+    impulseResponseUrls: ['https://a.kugou.com/market.irs'],
+    vpfUrls: [],
+  };
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    electron: {
+      audioEffects: {
+        downloadCommunityAudioEffect: async ({ modelId }) => ({
+          file: {
+            ...ir,
+            id: `community-effect-${modelId}`,
+            name: modelId === 9 ? '张韶涵音效' : '市场音效',
+            impulseResponsePath: `/effect-${modelId}/impulse-response.wav`,
+          },
+        }),
+      },
+    },
+  };
+  t.after(() => {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  });
+
+  assert.equal(f.plaza.artistEffectAutoSwitchEnabled, false);
+  f.plaza.setArtistEffectAutoSwitchEnabled(true);
+  assert.equal(f.plaza.artistEffectAutoSwitchEnabled, true);
+  assert.equal(f.state.artistEffectAutoSwitchEnabled, true);
+
+  await f.plaza.actOnEffect(artistEffect);
+  const artistSaved = f.state.impulseResponseFiles.find((item) => item.id === 'community-effect-9');
+  assert.ok(artistSaved);
+  assert.equal(artistSaved.source, 'artist');
+  assert.equal(artistSaved.artistId, '6811');
+  assert.equal(artistSaved.artistName, '张韶涵');
+  assert.deepEqual(f.selected, [], 'composable 下载本身不直接手动启用，交给常驻自动切换器决定');
+
+  await f.plaza.actOnEffect(marketEffect);
+  const marketSaved = f.state.impulseResponseFiles.find(
+    (item) => item.id === 'community-effect-10',
+  );
+  assert.ok(marketSaved);
+  assert.equal(marketSaved.artistId, undefined);
+  assert.equal(marketSaved.artistName, undefined);
+
+  // 模拟常驻控制器设置内存覆盖：广场卡片显示使用中，但不改写底层选择。
+  f.state.artistAutoEffectOverrideId = artistSaved.id;
+  assert.equal(f.plaza.isActive(artistEffect), true);
+  assert.equal(f.plaza.isActive(marketEffect), false);
+  assert.equal(f.state.selectedImpulseResponseId, '');
+  assert.equal(f.state.impulseResponseEnabled, false);
 });

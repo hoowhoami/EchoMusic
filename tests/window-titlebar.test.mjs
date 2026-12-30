@@ -18,13 +18,14 @@ new Function(
 )(chromeModule);
 const { getMainWindowChrome } = chromeModule.exports;
 
-function setupComponent(filename, platform, props = {}, settings = {}) {
+function setupComponent(filename, platform, props = {}, settings = {}, electronExtras = {}) {
   const { descriptor } = parse(
     readFileSync(new URL(`../src/renderer/layouts/${filename}`, import.meta.url), 'utf8'),
   );
   const script = compileScript(descriptor, { id: filename, inlineTemplate: true });
   const { code } = transformSync(script.content, { loader: 'ts', format: 'cjs' });
   const calls = [];
+  const snapSync = { acquire: 0, release: 0 };
   const mounted = [],
     unmounted = [],
     listeners = new Map();
@@ -45,12 +46,22 @@ function setupComponent(filename, platform, props = {}, settings = {}) {
         ? { ...vue, onMounted: (fn) => mounted.push(fn), onUnmounted: (fn) => unmounted.push(fn) }
         : id === '@/stores/setting'
           ? { useSettingStore: () => settings }
-          : { default: { name: 'Stub' }, Icon: { name: 'Icon' } },
+          : id === './windowCaptionSnap'
+            ? {
+                acquireWindowCaptionSnapSync: () => {
+                  snapSync.acquire++;
+                  return () => {
+                    snapSync.release++;
+                  };
+                },
+              }
+            : { default: { name: 'Stub' }, Icon: { name: 'Icon' } },
     module,
     module.exports,
     {
       electron: {
         platform,
+        ...electronExtras,
         windowControl: (action) => calls.push(action),
         miniPlayer: { show: () => calls.push('mini') },
         ipcRenderer: {
@@ -83,6 +94,7 @@ function setupComponent(filename, platform, props = {}, settings = {}) {
   };
   return {
     calls,
+    snapSync,
     get buttons() {
       return collect();
     },
@@ -206,3 +218,31 @@ for (const platform of ['win32', 'linux']) {
     ui.unmount();
   });
 }
+
+test('maximize button hides custom tooltip only while the main window reports active snap layouts', async () => {
+  for (const platform of ['win32', 'linux']) {
+    const ui = setupComponent('WindowControls.vue', platform);
+    const maximize = ui.control('最大化窗口');
+    assert.equal('data-window-maximize' in maximize.props, true);
+    // 未收到主进程结论前按不具备能力处理：保留 tooltip，也不启动渲染层同步
+    assert.equal(maximize.props.tooltip, '最大化');
+    ui.mount();
+    assert.equal(ui.snapSync.acquire, 0);
+    // 能力结论变化经 watch 在下一拍生效，与真实渲染前的时序一致
+    ui.emitFrame({ maximized: true, snapLayouts: true });
+    await vue.nextTick();
+    assert.equal(ui.control('还原窗口').props.tooltip, '');
+    assert.equal(ui.snapSync.acquire, 1);
+    // 能力结论翻转为不可用（如原生能力缺失）时恢复 tooltip 并停止同步
+    ui.emitFrame({ maximized: false, snapLayouts: false });
+    await vue.nextTick();
+    assert.equal(ui.control('最大化窗口').props.tooltip, '最大化');
+    assert.equal(ui.snapSync.release, 1);
+    ui.emitFrame({ maximized: true });
+    await vue.nextTick();
+    assert.equal(ui.control('还原窗口').props.tooltip, '还原');
+    ui.unmount();
+    assert.equal(ui.snapSync.release, 1);
+    assert.equal(ui.listeners.size, 0);
+  }
+});

@@ -45,6 +45,7 @@ const event = (fields) =>
     .join('')}</InstanceID></Event>`;
 const setup = (action = async () => ({})) => {
   const bus = new EventEmitter();
+  let nowMs = 1234;
   const backend = new DlnaBackend({
     descriptionUrl: 'http://192.168.1.10/description.xml',
     targetId: 'renderer-1',
@@ -53,9 +54,21 @@ const setup = (action = async () => ({})) => {
     trackGeneration: 1,
     native: { action },
     bus,
-    now: () => 1234,
+    now: () => nowMs,
   });
-  return { backend, bus };
+  return {
+    backend,
+    bus,
+    advance(ms) {
+      nowMs += ms;
+    },
+  };
+};
+
+/** 模拟曲目已进入正常播放并越过指令保护窗口，使后续 STOPPED 参与 EOF 分类。 */
+const playPastGuard = (backend, advance, positionSec = 110) => {
+  backend.observeTransport({ transportState: 'PLAYING', positionSec, durationSec: 120 });
+  advance(3_000);
 };
 
 test('DLNA volume keeps device percentages in SOAP commands and snapshots', async () => {
@@ -105,10 +118,11 @@ test('DLNA snapshots use shared state values and source switching returns positi
 });
 
 test('DLNA EOF classification keeps the observed position and rejects duplicate/stale events', async () => {
-  const { backend, bus } = setup();
+  const { backend, bus, advance } = setup();
   let ended = 0;
   bus.on('playback-ended', () => ended++);
   await backend.load('http://example.test/song');
+  playPastGuard(backend, advance);
   const stopped = event({
     CurrentTrackURI: 'http://example.test/song',
     CurrentTrackDuration: '00:02:00',
@@ -124,12 +138,13 @@ test('DLNA EOF classification keeps the observed position and rejects duplicate/
 });
 
 test('STOPPED with an empty reported URI is classified by position rather than external takeover', async () => {
-  const { backend, bus } = setup();
+  const { backend, bus, advance } = setup();
   let ended = 0;
   let takenOver = 0;
   bus.on('playback-ended', () => ended++);
   bus.on('taken-over', () => takenOver++);
   await backend.load('http://example.test/song');
+  playPastGuard(backend, advance);
   backend.handleLastChange(
     event({
       CurrentTrackURI: '',
@@ -143,10 +158,11 @@ test('STOPPED with an empty reported URI is classified by position rather than e
 });
 
 test('user stop and an external URI near the end are not EOF', async () => {
-  const { backend, bus } = setup();
+  const { backend, bus, advance } = setup();
   let ended = 0;
   bus.on('playback-ended', () => ended++);
   await backend.load('http://example.test/song');
+  playPastGuard(backend, advance);
   backend.handleLastChange(
     event({
       CurrentTrackURI: 'http://example.test/other',
@@ -165,6 +181,152 @@ test('user stop and an external URI near the end are not EOF', async () => {
     }),
   );
   assert.equal(ended, 0);
+});
+
+test('WiiM 风格 STOPPED 位置归零时保留近尾位置判 EOF，且真 seek 到 0 不被误保留', async () => {
+  const { backend, bus, advance } = setup();
+  let ended = 0;
+  let takenOver = 0;
+  bus.on('playback-ended', () => ended++);
+  bus.on('taken-over', () => takenOver++);
+  await backend.setTrackMeta({ title: 'Song', durationMs: 120_000 });
+  await backend.load('https://cdn.example/song.mp3');
+  playPastGuard(backend, advance, 118.5);
+
+  // WiiM / LinkPlay 常见行为：自然播完进入 STOPPED 时 RelTime 直接清成 00:00:00，URI 为空。
+  backend.observeTransport(
+    { transportState: 'STOPPED', positionSec: 0, durationSec: 120, trackUri: '' },
+    undefined,
+    'poll',
+  );
+  assert.equal(ended, 1);
+  assert.equal((await backend.getState()).positionSec, 118.5);
+
+  // 下一曲装载后用户在曲尾附近 seek 回 0：seek 会先把基线置 0，随后 STOPPED 位置为 0 不得误报 EOF。
+  await backend.load('https://cdn.example/next.mp3');
+  playPastGuard(backend, advance, 119);
+  await backend.seek(0);
+  advance(3_000);
+  backend.observeTransport(
+    { transportState: 'STOPPED', positionSec: 0, durationSec: 120, trackUri: '' },
+    undefined,
+    'poll',
+  );
+  assert.equal(ended, 1);
+  assert.equal((await backend.getState()).positionSec, 0);
+  assert.equal(takenOver, 0);
+});
+
+test('classifyRemoteStop 与 DLNA STOPPED 位置清零保留共用曲尾余量常量', async () => {
+  const margin = logic.REMOTE_EOF_TAIL_MARGIN_SEC;
+  assert.equal(typeof margin, 'number');
+  const baseCtx = {
+    currentUri: 'http://example.test/song',
+    eventUri: 'http://example.test/song',
+    durationSec: 120,
+    reportedState: 'STOPPED',
+    pendingCommand: 'none',
+    sessionEpoch: 1,
+    activeEpoch: 1,
+    trackGeneration: 1,
+    activeGeneration: 1,
+    ceassedLastPoll: false,
+    nearEnd: false,
+  };
+  assert.equal(logic.classifyRemoteStop({ ...baseCtx, positionSec: 120 - margin }).kind, 'eof');
+  assert.equal(
+    logic.classifyRemoteStop({ ...baseCtx, positionSec: 120 - margin - 0.01 }).kind,
+    'user-stop',
+  );
+
+  for (const [lastPosition, expectedEnded] of [
+    [120 - margin, 1],
+    [120 - margin - 0.01, 0],
+  ]) {
+    const { backend, bus, advance } = setup();
+    let ended = 0;
+    bus.on('playback-ended', () => ended++);
+    await backend.setTrackMeta({ title: 'Song', durationMs: 120_000 });
+    await backend.load('https://cdn.example/song.mp3');
+    playPastGuard(backend, advance, lastPosition);
+    backend.observeTransport(
+      { transportState: 'STOPPED', positionSec: 0, durationSec: 120, trackUri: '' },
+      undefined,
+      'poll',
+    );
+    assert.equal(ended, expectedEnded);
+  }
+});
+
+test('GENA 携带内部或旧 CurrentTrackURI 时不触发接管锁死，也不改变后续轮询 EOF 判定', async () => {
+  const { backend, bus, advance } = setup();
+  let ended = 0;
+  let takenOver = 0;
+  bus.on('playback-ended', () => ended++);
+  bus.on('taken-over', () => takenOver++);
+  await backend.setTrackMeta({ title: 'Song', durationMs: 120_000 });
+  await backend.load('https://cdn.example/song.mp3');
+  playPastGuard(backend, advance, 118);
+
+  // GENA 推送 STOPPED，但 CurrentTrackURI 是渲染器内部 URI（或切歌边界的旧值），AVTransportURI 未上报。
+  backend.handleLastChange(
+    event({
+      CurrentTrackURI: 'linkplay://queue/track-1',
+      CurrentTrackDuration: '00:02:00',
+      TransportState: 'STOPPED',
+    }),
+  );
+  assert.equal(ended, 0);
+  assert.equal(takenOver, 0);
+
+  // 紧随其后的轮询里 TrackURI 因百分号编码/大小写归一化略有差异，不应误判接管，正常判 EOF。
+  backend.observeTransport(
+    {
+      transportState: 'STOPPED',
+      positionSec: 0,
+      durationSec: 120,
+      trackUri: 'https://cdn.example/song.mp3',
+    },
+    undefined,
+    'poll',
+  );
+  assert.equal(ended, 1);
+  assert.equal(takenOver, 0);
+
+  // 指令窗口内（load 后立即 STOPPED 残留旧近尾位置）不得误判提前 EOF。
+  await backend.load('https://cdn.example/next.mp3');
+  backend.observeTransport(
+    { transportState: 'STOPPED', positionSec: 119, durationSec: 120, trackUri: '' },
+    undefined,
+    'poll',
+  );
+  assert.equal(ended, 1);
+});
+
+test('URI 百分号编码差异经 sameUpnpUri 归一化后不误判外部接管', async () => {
+  const { backend, bus, advance } = setup();
+  let ended = 0;
+  let takenOver = 0;
+  bus.on('playback-ended', () => ended++);
+  bus.on('taken-over', () => takenOver++);
+  const rawUrl = 'https://cdn.example/%E6%AD%8C%E6%9B%B2.mp3?a=1%202';
+  await backend.setTrackMeta({ title: 'Song', durationMs: 120_000 });
+  await backend.load(rawUrl);
+  playPastGuard(backend, advance, 119);
+
+  backend.observeTransport(
+    {
+      transportState: 'STOPPED',
+      positionSec: 0,
+      durationSec: 120,
+      // 空格未编码且 %E6 等 hex 大小写不同：设备端常见归一化差异。
+      trackUri: decodeURIComponent('https://cdn.example/%E6%AD%8C%E6%9B%B2.mp3?a=1%202'),
+    },
+    undefined,
+    'poll',
+  );
+  assert.equal(ended, 1);
+  assert.equal(takenOver, 0);
 });
 
 test('failed SOAP commands reject without changing the session gate', async () => {

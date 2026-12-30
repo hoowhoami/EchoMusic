@@ -12,14 +12,26 @@ import type {
   EchoPluginCompatibility,
   EchoPluginDescriptor,
   EchoPluginManifest,
+  PluginArch,
+  PluginInstallSource,
   PluginPlatform,
   PluginWindowDescriptor,
   PluginWindowManifest,
 } from '../../shared/plugins';
 import {
+  validatePluginFeaturesRequirement,
+  PLUGIN_ARCH_LABELS,
+  PLUGIN_PLATFORM_LABELS,
   getManifestPluginPlatforms,
   getPluginPlatformLabel,
-  PLUGIN_PLATFORM_LABELS,
+  getPluginSupportLabel,
+  isPluginArchSupported,
+  isPluginDistributionActive,
+  isPluginInstallTargetMismatch,
+  normalizePluginArch,
+  normalizePluginPlatform,
+  pluginDistributionDeclaresArch,
+  validatePluginDistribution,
   validatePluginPlatformsRequirement,
 } from '../../shared/plugins';
 import {
@@ -193,8 +205,11 @@ const HOST_PLUGIN_PLATFORM_MAP: Record<string, PluginPlatform> = {
   linux: 'linux',
 };
 
-const getCurrentPluginPlatform = (): PluginPlatform | '' =>
+export const getCurrentPluginPlatform = (): PluginPlatform | '' =>
   HOST_PLUGIN_PLATFORM_MAP[process.platform] ?? '';
+
+/** 宿主架构取二进制的构建架构（模拟运行的进程仍按构建架构分包），非 x64/arm64 为空 */
+export const getCurrentPluginArch = (): PluginArch | '' => normalizePluginArch(process.arch);
 
 const normalizeEchoMusicVersionRequirement = (value: unknown) => {
   const text = String(value ?? '').trim();
@@ -269,6 +284,9 @@ const validateManifestCapabilities = (manifest: EchoPluginManifest) => {
   if (capabilities.process !== undefined && typeof capabilities.process !== 'boolean') {
     return 'manifest.capabilities.process 必须是布尔值';
   }
+  if (capabilities.dspInstall !== undefined && typeof capabilities.dspInstall !== 'boolean') {
+    return 'manifest.capabilities.dspInstall 必须是布尔值';
+  }
   if (capabilities.sqlite !== undefined && typeof capabilities.sqlite !== 'boolean') {
     return 'manifest.capabilities.sqlite 必须是布尔值';
   }
@@ -295,14 +313,30 @@ const validateManifestCapabilities = (manifest: EchoPluginManifest) => {
 
 export const getEchoMusicCompatibility = (
   manifest: EchoPluginManifest,
+  installSource?: PluginInstallSource,
 ): EchoPluginCompatibility => {
   const requirement = String(manifest.requires?.echoMusicVersion ?? '').trim();
   const hostVersion = getHostVersion();
   const currentPlatform = getCurrentPluginPlatform();
+  const currentArch = getCurrentPluginArch();
   const platforms = getManifestPluginPlatforms(manifest.requires?.platforms);
-  const platformLabel = getPluginPlatformLabel(platforms);
+  const archDeclared = isPluginDistributionActive(manifest);
+  const rawPlatformLabel = getPluginPlatformLabel(platforms);
+  const supportLabel = archDeclared ? getPluginSupportLabel(platforms, manifest) : rawPlatformLabel;
+  const platformLabel = supportLabel || rawPlatformLabel;
   const platformIncompatible =
     platforms.length > 0 && (!currentPlatform || !platforms.includes(currentPlatform));
+  // 平台被支持且 distribution 列出了该平台的架构包时，还要求提供当前架构的包
+  const archIncompatible =
+    !platformIncompatible &&
+    archDeclared &&
+    !isPluginArchSupported(manifest, currentPlatform, currentArch);
+  const currentArchListed =
+    Boolean(currentArch) && pluginDistributionDeclaresArch(manifest, currentPlatform);
+  const currentLabel = currentPlatform
+    ? PLUGIN_PLATFORM_LABELS[currentPlatform] +
+      (currentArchListed && currentArch ? ` ${PLUGIN_ARCH_LABELS[currentArch]}` : '')
+    : process.platform;
 
   let versionCompatible = true;
   let versionMessage = '';
@@ -322,12 +356,33 @@ export const getEchoMusicCompatibility = (
     }
   }
 
-  const compatible = versionCompatible && !platformIncompatible;
-  const message = platformIncompatible
-    ? `此插件仅支持 ${platformLabel}，当前平台为 ${
-        currentPlatform ? PLUGIN_PLATFORM_LABELS[currentPlatform] : process.platform
-      }`
-    : versionMessage;
+  const installedPackageMismatch = isPluginInstallTargetMismatch(
+    manifest,
+    installSource,
+    currentPlatform,
+    currentArch,
+  );
+  const installedPlatform = installSource ? normalizePluginPlatform(installSource.platform) : '';
+  const installedArch = installSource ? normalizePluginArch(installSource.arch) : '';
+  const installedTargetLabel = installedPlatform
+    ? `${PLUGIN_PLATFORM_LABELS[installedPlatform]}${installedArch ? ` ${PLUGIN_ARCH_LABELS[installedArch]}` : ''}`
+    : installedArch
+      ? PLUGIN_ARCH_LABELS[installedArch]
+      : '';
+  const compatible =
+    versionCompatible && !platformIncompatible && !archIncompatible && !installedPackageMismatch;
+  const message =
+    platformIncompatible || archIncompatible
+      ? supportLabel
+        ? `此插件仅支持 ${supportLabel}，当前平台为 ${currentLabel}`
+        : `此插件未提供适配当前平台架构的安装包，当前平台为 ${currentLabel}`
+      : installedPackageMismatch
+        ? `已安装包为 ${installedTargetLabel || '其他平台版本'}，与当前平台 ${currentLabel} 不匹配，${
+            installSource?.kind === 'marketplace'
+              ? '请在插件市场重新安装'
+              : '请重新安装适配当前平台的插件包'
+          }`
+        : versionMessage;
 
   return {
     compatible,
@@ -335,9 +390,13 @@ export const getEchoMusicCompatibility = (
     requiredEchoMusicVersion,
     message,
     currentPlatform,
+    currentArch,
     platforms,
     platformLabel,
     platformIncompatible,
+    archDeclared,
+    archIncompatible,
+    installedPackageMismatch,
   };
 };
 
@@ -361,13 +420,19 @@ export const validateManifest = (manifest: EchoPluginManifest, manifestError: st
     manifest.requires?.platforms,
   );
   if (platformsRequirementError) return platformsRequirementError;
-  return '';
+  const featuresRequirementError = validatePluginFeaturesRequirement(
+    manifest.requires?.features,
+    manifest.capabilities?.dspInstall === true,
+  );
+  if (featuresRequirementError) return featuresRequirementError;
+  return validatePluginDistribution(manifest);
 };
 
 export const toDescriptor = async (
   directory: string,
   directoryName: string,
   enabledState: Record<string, boolean>,
+  installSource?: PluginInstallSource,
 ): Promise<EchoPluginDescriptor> => {
   const manifestPath = join(directory, PLUGIN_MANIFEST_FILE);
   const { manifest, error: manifestError } = await readManifest(manifestPath);
@@ -398,7 +463,7 @@ export const toDescriptor = async (
     ? `${iconVersion}-${Math.round(stats.get(iconFile)!.mtimeMs)}`
     : iconVersion;
   const validationError = validateManifest(manifest, manifestError);
-  const compatibility = getEchoMusicCompatibility(manifest);
+  const compatibility = getEchoMusicCompatibility(manifest, installSource);
   const mainError = !validationError && mainFile && !exists(mainFile) ? '插件入口不存在' : '';
   const styleError =
     !validationError && styleFile && !exists(styleFile) ? '插件样式文件不存在' : '';
@@ -450,6 +515,7 @@ export const toDescriptor = async (
         ? appendUrlCacheKey(iconSource, iconCacheKey)
         : '',
     windows,
+    ...(installSource ? { installSource } : {}),
     enabled: !invalid && compatibility.compatible && Boolean(enabledState[id]),
     invalid,
     error,

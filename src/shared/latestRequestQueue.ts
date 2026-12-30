@@ -5,6 +5,8 @@ export function createLatestRequestQueue<T>(handlers: {
   applied: (value: T) => Promise<void>;
   failed: (value: T, error: unknown) => void;
   report: (error: unknown) => void;
+  /** 队列从空闲进入运行（含 pending 待办）与完全排空时回调，供 UI 锁定控件而不闪动。 */
+  pendingChange?: (pending: boolean) => void;
 }) {
   let revision = 0;
   let pending: { value: T; revision: number } | undefined;
@@ -37,6 +39,11 @@ export function createLatestRequestQueue<T>(handlers: {
       }
     } finally {
       running = false;
+      try {
+        handlers.pendingChange?.(false);
+      } catch (error) {
+        handlers.report(error);
+      }
     }
   };
   return {
@@ -44,6 +51,11 @@ export function createLatestRequestQueue<T>(handlers: {
       pending = { value, revision: ++revision };
       if (!running) {
         running = true;
+        try {
+          handlers.pendingChange?.(true);
+        } catch (error) {
+          handlers.report(error);
+        }
         void run().catch(handlers.report);
       }
     },

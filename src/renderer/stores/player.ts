@@ -843,27 +843,35 @@ export const usePlayerStore = defineStore(
       settingStore.dspProviderMode === 'headphone' ? 'headphone' : 'speaker';
     const configuredProviderPreset = () => settingStore.dspProviderPresetJson.trim() || undefined;
     const ensureConfiguredProviderPath = async () => {
-      if (!settingStore.dspProviderEnabled) return undefined;
-      const savedPath = configuredProviderPath();
+      const savedPath = settingStore.dspProviderPath.trim() || configuredProviderPath();
       const savedId = (settingStore.dspProviderId || '').trim();
       if (savedId && savedPath) return savedPath;
       const providers = await window.electron.player.listDspProviders();
-      if (!settingStore.dspProviderEnabled) return undefined;
       const selected = savedId
         ? providers.find((provider) => provider.providerId === savedId)
-        : savedPath
-          ? providers.find(
-              (provider) =>
-                provider.path === savedPath || provider.legacyPaths?.includes(savedPath),
-            )
-          : providers.length === 1
-            ? providers[0]
-            : undefined;
+        : !settingStore.dspProviderEnabled
+          ? undefined
+          : savedPath
+            ? providers.find(
+                (provider) =>
+                  provider.path === savedPath || provider.legacyPaths?.includes(savedPath),
+              )
+            : providers.length === 1
+              ? providers[0]
+              : undefined;
       if (!selected) {
         if (savedId || savedPath) settingStore.disableDspProvider();
         return undefined;
       }
-      settingStore.$patch(dspProviderRestorePatch(savedId, selected));
+      if (settingStore.dspProviderEnabled) {
+        settingStore.$patch(dspProviderRestorePatch(savedId, selected));
+      } else {
+        // 原声/关闭状态只补所选引擎的运行时路径，保留引擎选择与预设且不自动启用引擎。
+        settingStore.$patch({
+          dspProviderId: selected.providerId,
+          dspProviderPath: selected.path,
+        });
+      }
       return selected.path;
     };
     const refreshAudioGraphSnapshot = async () => {
@@ -875,34 +883,63 @@ export const usePlayerStore = defineStore(
           }
         : null;
     };
+    let resolveSpatialAudioReady: () => void = () => {};
+    const spatialAudioReady = new Promise<void>((resolve) => {
+      resolveSpatialAudioReady = resolve;
+    });
     const spatialAudioSupport = createSpatialAudioSupport({
       providerPath: configuredProviderPath,
       providerMode: configuredProviderMode,
       graph: () => state.playbackDiagnostics.graph,
-      selected: () => settingStore.getSelectedImpulseResponse(),
-      enabled: () => settingStore.impulseResponseEnabled,
+      selected: () => settingStore.getEffectiveSelectedImpulseResponse(),
+      enabled: () => settingStore.getEffectiveImpulseResponseEnabled(),
       inspect: (path) => window.electron.player.inspectDspProvider(path),
       unsupported: (file, reason) => {
-        settingStore.selectOriginalSpatialAudio();
+        // 歌手自动套用遇到能力不支持时只退出临时覆盖，保留用户底层选择且不弹手动回退提示。
+        if (settingStore.artistAutoEffectOverrideId === file.id) {
+          settingStore.setArtistAutoEffectOverride(null);
+          return;
+        }
+        settingStore.selectOriginalSpatialAudio({ manual: false });
         toastStore.warning(`“${file.name}”暂不可用：${reason}，已切换为原声，文件仍保留`, 5000);
       },
     });
     const getSpatialAudioEffectSupport = (file: SpatialAudioEffectEntry) =>
       spatialAudioSupport.support(file);
-    const selectSpatialAudioEffect = (id: string): boolean => {
+    const selectSpatialAudioEffect = (
+      id: string,
+      options?: { preferBuiltIn?: boolean },
+    ): boolean => {
       const file = settingStore.impulseResponseFiles.find((item) => item.id === id);
       if (!file) return false;
+      const pureIr =
+        !file.vpfPath && file.kind !== 'community-combined' && file.kind !== 'community-vpf';
+      // 「我的音效」纯 IR 优先交给内置卷积：即使当前第三方引擎不支持 IR 扩展也可选。
+      if (options?.preferBuiltIn && pureIr) {
+        if (!file.impulseResponsePath) {
+          toastStore.warning('音效文件不完整，请重新下载或导入');
+          return false;
+        }
+        settingStore.selectBuiltInImpulseResponse(id);
+        return true;
+      }
       const support = getSpatialAudioEffectSupport(file);
       if (support.status !== 'supported') {
         toastStore.warning(support.reason);
         return false;
       }
-      if (settingStore.impulseResponseEnabled && settingStore.selectedImpulseResponseId === id)
+      // 有歌手自动覆盖时，即使底层恰好也是该 id，也要走手动 action 清覆盖并触发手动优先。
+      if (
+        !settingStore.artistAutoEffectOverrideId &&
+        settingStore.impulseResponseEnabled &&
+        settingStore.selectedImpulseResponseId === id
+      ) {
         return true;
+      }
       settingStore.setSelectedImpulseResponse(id);
       return true;
     };
-    const getActiveSpatialAudioEffect = (): AudioEffectPlaybackOptions | null => {
+    const getBaseSpatialAudioEffect = (): AudioEffectPlaybackOptions | null => {
       const file = settingStore.getSelectedImpulseResponse();
       return spatialAudioEffectOptions({
         providerPath: configuredProviderPath(),
@@ -913,6 +950,29 @@ export const usePlayerStore = defineStore(
         support: file ? getSpatialAudioEffectSupport(file) : undefined,
         impulseResponseMix: file ? settingStore.getImpulseResponseMix(file.id) : undefined,
       });
+    };
+    const getActiveSpatialAudioEffect = (): AudioEffectPlaybackOptions | null => {
+      const overrideId = settingStore.artistAutoEffectOverrideId;
+      if (overrideId) {
+        const overrideFile = settingStore.impulseResponseFiles.find(
+          (item) => item.id === overrideId,
+        );
+        if (overrideFile) {
+          const support = getSpatialAudioEffectSupport(overrideFile);
+          // 引擎能力复检（checking）期间回落底层选择，防止 checking 分支丢掉底层预设/IR。
+          if (support.status === 'checking') return getBaseSpatialAudioEffect();
+          return spatialAudioEffectOptions({
+            providerPath: configuredProviderPath(),
+            providerMode: configuredProviderMode(),
+            providerPresetJson: configuredProviderPreset(),
+            enabled: true,
+            file: overrideFile,
+            support,
+            impulseResponseMix: settingStore.getImpulseResponseMix(overrideFile.id),
+          });
+        }
+      }
+      return getBaseSpatialAudioEffect();
     };
     const showPlaybackNotice = (code: string, track?: Song | null, error?: unknown) => {
       const userStore = useUserStore();
@@ -1546,12 +1606,20 @@ export const usePlayerStore = defineStore(
         JSON.stringify(getActiveSpatialAudioEffect()) !== JSON.stringify(failedEffect)
       )
         return;
+      // 歌手自动覆盖下发失败时只撤销临时覆盖并加入冷却，不动用户底层预设或 IR 开关。
+      if (settingStore.artistAutoEffectOverrideId) {
+        const failedOverrideId = settingStore.artistAutoEffectOverrideId;
+        settingStore.failArtistAutoEffectOverride(failedOverrideId);
+        spatialAudioEffectQueue.enqueue(getActiveSpatialAudioEffect());
+        toastStore.warning('当前歌手音效应用失败，已恢复原音效', 4200);
+        return;
+      }
       if (failedEffect?.providerPath) {
         if (configuredProviderPath() !== failedEffect.providerPath) return;
         if (failedEffect.providerResources?.length) {
           // A rejected file is not proof the engine itself cannot run. Unload
           // all of the file's resources, keep the engine and preserve downloads.
-          settingStore.selectOriginalSpatialAudio();
+          settingStore.selectOriginalSpatialAudio({ manual: false });
           spatialAudioEffectQueue.enqueue(getActiveSpatialAudioEffect());
           toastStore.warning('音效应用失败，已切换为原声，文件仍保留', 4200);
           return;
@@ -1613,6 +1681,9 @@ export const usePlayerStore = defineStore(
       applied: refreshAudioGraphSnapshot,
       failed: (effect) => disableActiveSpatialAudioEffect(effect),
       report: (error) => logger.warn('音效状态刷新失败', error),
+      pendingChange: (pending) => {
+        state.spatialAudioEffectApplying = pending;
+      },
     });
 
     const restorePlaybackSessionFromQueue = () => {
@@ -1855,18 +1926,22 @@ export const usePlayerStore = defineStore(
       engine.setEqualizer(state.equalizerGains);
       void (async () => {
         try {
-          await ensureConfiguredProviderPath();
-          await settingStore.reconcileSpatialAudioEffects();
-        } catch (error) {
-          logger.warn('音效设置恢复失败', error);
-        }
-        // Even a failed file reconciliation must not leave every library item
-        // stuck in the initial capability-checking state.
-        try {
-          await spatialAudioSupport.start();
-          spatialAudioEffectQueue.enqueue(getActiveSpatialAudioEffect());
-        } catch (error) {
-          logger.warn('音效能力检查失败', error);
+          try {
+            await ensureConfiguredProviderPath();
+            await settingStore.reconcileSpatialAudioEffects();
+          } catch (error) {
+            logger.warn('音效设置恢复失败', error);
+          }
+          // Even a failed file reconciliation must not leave every library item
+          // stuck in the initial capability-checking state.
+          try {
+            await spatialAudioSupport.start();
+            spatialAudioEffectQueue.enqueue(getActiveSpatialAudioEffect());
+          } catch (error) {
+            logger.warn('音效能力检查失败', error);
+          }
+        } finally {
+          resolveSpatialAudioReady();
         }
       })();
       engine.setVolumeNormalization(settingStore.volumeNormalization);
@@ -2339,6 +2414,7 @@ export const usePlayerStore = defineStore(
       playbackClock,
       playbackDisplayState,
       getSpatialAudioEffectSupport,
+      whenSpatialAudioReady: () => spatialAudioReady,
       dspProviderInspection: spatialAudioSupport.providerInspection,
       selectSpatialAudioEffect,
       // State-like (actually actions but Pinia treats them as actions)

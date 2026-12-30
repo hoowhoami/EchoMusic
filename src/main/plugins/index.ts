@@ -1,4 +1,9 @@
 import { findInstalledPluginCatalogTags } from '../../shared/pluginSource';
+import {
+  fillPluginTemplateUrl,
+  isPluginArchSupported,
+  isPluginDistributionActive,
+} from '../../shared/plugins';
 import { getPluginResources, peekPluginResources } from './resources';
 import { recoverInstallTransactions, withInstallLock } from './installTransaction';
 import { app, shell, type WebContents } from 'electron';
@@ -39,6 +44,7 @@ import type {
   PluginSqliteQueryResult,
   PluginSqliteRunResult,
   PluginSqliteStatement,
+  PluginUninstallOptions,
   PluginUninstallResult,
   PluginWebServerCloseResult,
   PluginWebServerListenOptions,
@@ -95,6 +101,12 @@ import { isSameMarketplacePublisher, mergeMarketplaceOffers } from './marketplac
 import { ensurePluginRoot, getPluginRoot, isPathInside } from './path';
 import { createPluginFileApi } from './fs';
 import { createPluginProcessApi } from './process';
+import {
+  clearPluginDspInstallConsents,
+  createPluginDspEngineApi,
+  restorePendingPluginDspRelease,
+  writePendingPluginDspRelease,
+} from './dspEngines';
 import { createPluginInstaller } from './installer';
 import { requestPluginNetwork } from './network';
 import { PluginTcpError, pluginTcpManager, setPluginTcpLookupProvider } from './tcp';
@@ -644,6 +656,12 @@ const scanPluginDescriptors = async (): Promise<EchoPluginDescriptor[]> => {
         EchoPluginDescriptor['installSource'] | null;
       if (source?.kind === 'local' || source?.kind === 'marketplace') {
         descriptor.installSource = source;
+        // 安装来源带平台/架构信息，挂载后重算已装包是否与当前宿主匹配
+        descriptor.compatibility = getEchoMusicCompatibility(descriptor.manifest, source);
+        descriptor.enabled =
+          !descriptor.invalid &&
+          descriptor.compatibility.compatible &&
+          Boolean(enabledState[descriptor.id]);
       }
       const savedTags = getKvStorage().get(getPluginTagsKey(descriptor.id));
       if (Array.isArray(savedTags)) {
@@ -744,6 +762,16 @@ registerPluginWebServerCleanup((handler) => {
 });
 
 export const getPluginDescriptor = (pluginId: string) => findPlugin(pluginId);
+
+const pluginDspEngineApi = createPluginDspEngineApi({
+  findPlugin,
+  getPluginSafeMode,
+  getCompatibilityError: getPluginCompatibilityError,
+});
+
+export const installPluginDspEngine = pluginDspEngineApi.installDspEngine;
+export const getPluginUninstallEngines = pluginDspEngineApi.getUninstallEngines;
+export const replayPendingPluginDspReleases = pluginDspEngineApi.replayPendingReleases;
 
 export const assertPluginTcpAccess = (pluginId: string) => {
   if (getPluginSafeMode()) throw new PluginTcpError('插件安全模式已开启');
@@ -1465,6 +1493,35 @@ const getMarketplaceEntryDownloadUrl = (
   normalizeMarketplaceDownloadUrl(manifest.downloadUrl) ||
   toGithubArchiveUrl(pluginRepo);
 
+/**
+ * 按系统和架构分包时的下载地址：仅在 hydrate 阶段按当前宿主解析，不写入目录缓存。
+ * distribution 激活且提供了 templateUrl 才接管：宿主平台与架构有对应分包且填充结果合法时返回模板地址，
+ * 否则清空下载地址避免装错包；未激活返回 null，沿用缓存中的默认下载地址与校验值。
+ */
+const resolveMarketplaceDistribution = (
+  manifest: EchoPluginManifest,
+  compatibility: ReturnType<typeof getEchoMusicCompatibility>,
+) => {
+  const templateUrl = manifest.distribution?.templateUrl;
+  if (!templateUrl || !isPluginDistributionActive(manifest)) return null;
+  if (
+    compatibility.compatible &&
+    compatibility.currentArch &&
+    isPluginArchSupported(manifest, compatibility.currentPlatform, compatibility.currentArch)
+  ) {
+    const downloadUrl = normalizeMarketplaceDownloadUrl(
+      fillPluginTemplateUrl(templateUrl, {
+        'plugins.id': manifest.id,
+        'plugins.version': manifest.version,
+        'plugins.platform': compatibility.currentPlatform,
+        'plugins.arch': compatibility.currentArch,
+      }),
+    );
+    if (downloadUrl) return { downloadUrl, checksum: '' };
+  }
+  return { downloadUrl: '', checksum: '' };
+};
+
 const resolveMarketplaceAssetUrl = (
   sourceRepo: GithubRepository,
   packagePath: string,
@@ -1534,7 +1591,7 @@ const normalizeMarketplaceIndexPlugin = async (
     resolveMarketplaceAssetUrl(pluginRepo, packagePath, icon),
     `${pluginId}-${version}`,
   );
-
+  // 目录缓存只保存与宿主无关的默认地址和校验值，分包地址统一在 hydrate 时按当前宿主解析
   return {
     id: pluginId,
     name,
@@ -1827,11 +1884,24 @@ const hydrateMarketplacePlugins = async (
       const samePublisher = installed
         ? isSameMarketplacePublisher(installed.installSource, plugin.repo)
         : false;
+      // 分包下载地址在 hydrate 时按当前宿主与已计算的兼容性解析一次，不改写目录缓存
+      const distribution = resolveMarketplaceDistribution(plugin.manifest, compatibility);
+      const reinstallAvailable = Boolean(
+        installed?.compatibility?.installedPackageMismatch && compatibility.compatible,
+      );
       return {
         ...plugin,
+        ...(distribution
+          ? { downloadUrl: distribution.downloadUrl, checksum: distribution.checksum }
+          : {}),
         iconUrl: applyGithubProxyUrl(plugin.iconUrl, githubProxyUrl),
         installed: Boolean(installed),
         installedVersion: installed?.version ?? '',
+        reinstallAvailable,
+        reinstallMessage: reinstallAvailable
+          ? installed?.compatibility?.message ||
+            '已安装包与当前平台或架构不匹配，请在插件市场重新安装'
+          : '',
         updateAvailable: installed
           ? // 目录版本不兼容（主程序版本或平台）时不视为可更新，由兼容性提示统一解释
             samePublisher &&
@@ -2373,7 +2443,7 @@ export const {
 
 export const uninstallPlugin = async (
   pluginId: string,
-  options?: { removeData?: boolean },
+  options?: PluginUninstallOptions,
 ): Promise<PluginUninstallResult> => {
   const plugin = findPlugin(pluginId);
   if (!plugin) return { ok: false, error: '插件不存在' };
@@ -2383,9 +2453,10 @@ export const uninstallPlugin = async (
   if (!isPathInside(root, directory) || directory === root) {
     return { ok: false, error: '插件目录非法' };
   }
+  const removeEngines = options?.removeEngines === true;
 
   try {
-    return await withInstallLock(plugin.id, () =>
+    const uninstallResult = await withInstallLock(plugin.id, () =>
       withPluginMetadataMutation(plugin.id, async () => {
         const nextState = getEnabledState();
         delete nextState[plugin.id];
@@ -2395,6 +2466,7 @@ export const uninstallPlugin = async (
         getKvStorage().delete(getPluginInstallSourceKey(plugin.id));
         getKvStorage().delete(getPluginTagsKey(plugin.id));
         clearPluginProcessConsents(plugin.id);
+        clearPluginDspInstallConsents(plugin.id);
         await peekPluginResources()?.uninstall(plugin.id, options?.removeData === true);
 
         pluginTcpManager.closeAll({ pluginId: plugin.id });
@@ -2410,11 +2482,38 @@ export const uninstallPlugin = async (
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
 
-        await fs.rm(directory, { recursive: true, force: true });
+        // 持久化释放决定后再删目录：写决定失败绝不触碰引擎归属；删目录失败回滚 pending 决定。
+        const pendingSnapshot = writePendingPluginDspRelease(plugin.id, removeEngines);
+        try {
+          await fs.rm(directory, { recursive: true, force: true });
+        } catch (error) {
+          try {
+            restorePendingPluginDspRelease(plugin.id, pendingSnapshot);
+          } catch (restoreError) {
+            log.warn('[Plugin] 回滚音效引擎待释放记录失败', restoreError);
+          }
+          throw error;
+        }
         clearPluginFailureRecord(plugin.id);
         return { ok: true as const, pluginId: plugin.id };
       }),
     );
+    // 目录与启用状态已提交卸载后，再解除归属/删除独占引擎；失败保留 pending 供下次启动重放。
+    let removedDspProviderIds: string[] = [];
+    try {
+      removedDspProviderIds = await pluginDspEngineApi.releaseAfterUninstall(
+        plugin.id,
+        removeEngines,
+      );
+    } catch (error) {
+      log.warn('[Plugin] 释放插件音效引擎归属失败，已保留待重放任务', {
+        pluginId: plugin.id,
+        error,
+      });
+    }
+    return removedDspProviderIds.length
+      ? { ...uninstallResult, removedDspProviderIds }
+      : uninstallResult;
   } catch (error) {
     return {
       ok: false,

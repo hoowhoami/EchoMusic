@@ -7,6 +7,8 @@ import type { AirplayTarget, DlnaTarget, XiaomiTarget } from './types';
 export const OFFLINE_LIMIT = 3;
 export const VOLUME_GUARD_MS = 1000;
 export const DLNA_POLL_LOG_INTERVAL_MS = 30_000;
+/** DLNA 轮询间隔：与 EchoMusicNext 一致取 1 秒，配合曲尾 2.5 秒窗口稳定捕获自然结束。 */
+export const DLNA_POLL_INTERVAL_MS = 1_000;
 
 export function clampVolume(volume: number): number {
   if (!Number.isFinite(volume)) return 0;

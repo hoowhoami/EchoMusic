@@ -133,6 +133,8 @@ const toImpulseResponseFilePayload = (file: SpatialAudioEffectEntry): SpatialAud
   format: file.format ? String(file.format) : undefined,
   kind: file.kind,
   source: file.source,
+  artistId: file.artistId,
+  artistName: file.artistName,
   impulseResponsePath: file.impulseResponsePath,
   vpfPath: file.vpfPath,
 });
@@ -277,6 +279,12 @@ export const useSettingStore = defineStore('setting', {
     selectedImpulseResponseId: '',
     impulseResponseFiles: [] as SpatialAudioEffectEntry[],
     impulseResponseMixById: {} as Record<string, number>,
+    // 歌手音效自动切换总开关（持久化，默认关闭）。
+    artistEffectAutoSwitchEnabled: false,
+    // 以下为歌手自动套用运行态，只在内存生效、不持久化，避免临时音效覆盖用户基线。
+    artistAutoEffectOverrideId: null as string | null,
+    artistAutoEffectManualRevision: 0,
+    artistAutoEffectCooldownIds: [] as string[],
     dspProviderEnabled: true,
     dspProviderId: '',
     // Runtime-resolved path. Kept in state for legacy hydration, but no longer persisted.
@@ -464,10 +472,53 @@ export const useSettingStore = defineStore('setting', {
       });
     },
     selectDspProviderPreset(presetJson: string, engineId?: string) {
+      // 先关文件音效再切引擎状态，避免 sync 能力复检在切换中间态误判旧 IR 不支持。
+      this.impulseResponseEnabled = false;
+      this.artistAutoEffectOverrideId = null;
       this.$patch(() => {
         this.setDspProviderPreset(presetJson, engineId);
-        this.impulseResponseEnabled = false;
+        this.dspProviderEnabled = true;
       });
+      // 手动选择引擎预设优先于歌手自动套用：递增手动版本号供控制器锁存。
+      this.artistAutoEffectManualRevision += 1;
+    },
+    /** 从音效面板顶部选择引擎：重新启用引擎；切到不同引擎时清空旧预设，同一引擎恢复其预设记忆。 */
+    enableDspProviderSelection(
+      provider: Pick<DspProviderRecord, 'providerId' | 'path'>,
+      mode: 'headphone' | 'speaker' = 'speaker',
+    ) {
+      const nextId = provider.providerId.trim();
+      const changedEngine = this.dspProviderId.trim() !== nextId;
+      if (!changedEngine) this.rememberDspProviderPreset(this.dspProviderId);
+      this.impulseResponseEnabled = false;
+      this.artistAutoEffectOverrideId = null;
+      this.dspProviderEnabled = true;
+      this.dspProviderId = nextId;
+      this.dspProviderPath = provider.path.trim();
+      this.dspProviderMode = mode;
+      if (changedEngine) this.dspProviderPresetJson = '';
+      this.artistAutoEffectManualRevision += 1;
+    },
+    /**
+     * 选择「原声」或关闭音效：同时旁路第三方引擎与文件音效，但保留已选引擎、预设 JSON 和参数库。
+     * 按先清覆盖、再关 IR、最后关引擎的顺序赋值，避免 sync 能力复检把原 VPF 误判为不支持而弹回退提示。
+     */
+    bypassSpatialAudioEffects(options?: { manual?: boolean }) {
+      this.artistAutoEffectOverrideId = null;
+      this.impulseResponseEnabled = false;
+      this.dspProviderEnabled = false;
+      if (options?.manual !== false) this.artistAutoEffectManualRevision += 1;
+    },
+    /** 「我的音效」纯 IR 使用内置卷积：关闭引擎旁路但保留引擎选择和预设记忆。 */
+    selectBuiltInImpulseResponse(id: string) {
+      const file = this.impulseResponseFiles.find((item) => item.id === id);
+      if (!file || !file.impulseResponsePath || file.vpfPath) return;
+      this.impulseResponseEnabled = false;
+      this.artistAutoEffectOverrideId = null;
+      this.selectedImpulseResponseId = id;
+      this.dspProviderEnabled = false;
+      this.impulseResponseEnabled = true;
+      this.artistAutoEffectManualRevision += 1;
     },
     saveDspProviderPresetSettings(presetJson: string, engineId: string) {
       this.$patch(dspPresetSettingsPatch(this, engineId, presetJson));
@@ -485,11 +536,14 @@ export const useSettingStore = defineStore('setting', {
           [dspPresetBankKey(engineId, this.dspProviderMode, presetId)]: this.dspProviderPresetJson,
         };
     },
-    selectOriginalSpatialAudio() {
+    selectOriginalSpatialAudio(options?: { manual?: boolean }) {
       this.$patch({
         dspProviderPresetJson: '',
         impulseResponseEnabled: false,
       });
+      this.artistAutoEffectOverrideId = null;
+      // 系统失败回退传 manual:false，不应被误判为用户手动干预而锁存当前歌手。
+      if (options?.manual !== false) this.artistAutoEffectManualRevision += 1;
     },
     async initWindowBackground() {
       const result = await window.electron?.ipcRenderer.invoke('window-background:get');
@@ -853,6 +907,9 @@ export const useSettingStore = defineStore('setting', {
         delete remaining[id];
         this.impulseResponseMixById = remaining;
       }
+      if (this.artistAutoEffectOverrideId === id) {
+        this.artistAutoEffectOverrideId = null;
+      }
       if (this.selectedImpulseResponseId === id) {
         // Deleting the selected effect means returning to the original sound. Do not select
         // the next list item implicitly; the player subscription will unload the active DSP.
@@ -871,6 +928,51 @@ export const useSettingStore = defineStore('setting', {
         selectedImpulseResponseId: id,
         impulseResponseEnabled: true,
       });
+      // 手动优先：覆盖与手动 revision 在底层选择落好后同步更新，避免控制器读到半完成状态。
+      this.artistAutoEffectOverrideId = null;
+      this.artistAutoEffectManualRevision += 1;
+    },
+    // 以下方法仅由歌手自动切换控制器调用，不递增 manualRevision，避免把自身动作误判为手动干预。
+    setArtistAutoEffectOverride(id: string | null) {
+      if (this.artistAutoEffectOverrideId === id) return;
+      if (id !== null && !this.impulseResponseFiles.some((item) => item.id === id)) return;
+      this.artistAutoEffectOverrideId = id;
+    },
+    failArtistAutoEffectOverride(id: string) {
+      if (this.artistAutoEffectOverrideId !== id) return;
+      if (!this.artistAutoEffectCooldownIds.includes(id)) {
+        this.artistAutoEffectCooldownIds = [...this.artistAutoEffectCooldownIds, id];
+      }
+      this.artistAutoEffectOverrideId = null;
+    },
+    clearArtistAutoEffectCooldown() {
+      if (this.artistAutoEffectCooldownIds.length) this.artistAutoEffectCooldownIds = [];
+    },
+    updateImpulseResponseArtistMetadata(
+      updates: Array<{ id: string; artistId?: string; artistName?: string }>,
+    ) {
+      if (!updates.length) return;
+      const byId = new Map(updates.map((item) => [item.id, item]));
+      let changed = false;
+      const nextFiles = this.impulseResponseFiles.map((file) => {
+        const update = byId.get(file.id);
+        if (!update || file.source !== 'artist') return file;
+        const nextArtistId =
+          file.artistId || (update.artistId ? String(update.artistId).trim() : '');
+        const nextArtistName =
+          file.artistName || (update.artistName ? String(update.artistName).trim() : '');
+        if (nextArtistId === (file.artistId || '') && nextArtistName === (file.artistName || '')) {
+          return file;
+        }
+        changed = true;
+        return {
+          ...file,
+          artistId: nextArtistId || undefined,
+          artistName: nextArtistName || undefined,
+        };
+      });
+      // 必须替换整个数组引用，sqlitePersist 的浅字段 watch 才能捕获并写入 SQLite。
+      if (changed) this.impulseResponseFiles = nextFiles;
     },
     renameImpulseResponseFile(id: string, name: string) {
       const normalizedName = getUniqueImpulseResponseName(
@@ -886,6 +988,24 @@ export const useSettingStore = defineStore('setting', {
       return (
         this.impulseResponseFiles.find((item) => item.id === this.selectedImpulseResponseId) ?? null
       );
+    },
+    getEffectiveSelectedImpulseResponse(): SpatialAudioEffectEntry | null {
+      if (this.artistAutoEffectOverrideId) {
+        const overrideFile = this.impulseResponseFiles.find(
+          (item) => item.id === this.artistAutoEffectOverrideId,
+        );
+        if (overrideFile) return overrideFile;
+      }
+      return this.getSelectedImpulseResponse();
+    },
+    getEffectiveImpulseResponseEnabled(): boolean {
+      if (
+        this.artistAutoEffectOverrideId &&
+        this.impulseResponseFiles.some((item) => item.id === this.artistAutoEffectOverrideId)
+      ) {
+        return true;
+      }
+      return this.impulseResponseEnabled;
     },
     getImpulseResponseMix(id: string): number {
       const saved = this.impulseResponseMixById?.[id];
@@ -962,6 +1082,9 @@ export const useSettingStore = defineStore('setting', {
   persist: {
     omit: [
       'dspProviderPath',
+      'artistAutoEffectOverrideId',
+      'artistAutoEffectManualRevision',
+      'artistAutoEffectCooldownIds',
       'windowBackground',
       'windowBackgroundActiveEnabled',
       'windowBackgroundActiveFrosted',

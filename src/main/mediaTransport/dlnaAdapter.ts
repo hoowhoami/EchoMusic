@@ -20,11 +20,13 @@ import {
   type OutputTrackMeta,
 } from '../../shared/playbackOutput';
 import {
+  REMOTE_EOF_TAIL_MARGIN_SEC,
   acceptsEvent,
   advanceGate,
   classifyRemoteStop,
   degradeCapability,
   detectRemoteLoopRestart,
+  sameUpnpUri,
   shouldEmitPlaybackEnded,
   type CommandResult,
   type EpochGate,
@@ -100,6 +102,12 @@ export const RENDERING_CONTROL_SERVICE = 'urn:schemas-upnp-org:service:Rendering
 
 const STOPPED_STATES = new Set(['STOPPED', 'NO_MEDIA_PRESENT', 'IDLE']);
 
+/** 指令（load / play / pause / seek）下发后的观测保护窗：覆盖设备 TRANSITIONING 与缓冲切换抖动。 */
+export const DLNA_COMMAND_WINDOW_MS = 2_500;
+
+/** 观测来源：轮询（poll）是状态分类主依据；GENA 推送（event）不作接管与回绕采样依据。 */
+export type TransportObserveSource = 'poll' | 'event';
+
 export { formatUpnpDuration } from './didlLite';
 
 function parseUpnpDuration(value: string | undefined): number | null {
@@ -160,6 +168,9 @@ export class DlnaBackend implements OutputBackendLike {
   private positionUpdatedAt = 0;
   private lastLoadedAt = 0;
   private lastSeekAt = 0;
+  private lastCommandAt = 0;
+  private seenPlaying = false;
+  private endedLatched = false;
   private lastPlayingPositionSec: number | null = null;
   private lastClassification: StopClassification = {
     kind: 'user-stop',
@@ -244,11 +255,29 @@ export class DlnaBackend implements OutputBackendLike {
     this.lastKnownPositionSec = 0;
     this.positionUpdatedAt = this.now();
     this.lastLoadedAt = this.now();
+    this.lastCommandAt = this.now();
     this.lastSeekAt = 0;
     this.lastPlayingPositionSec = null;
     this.lastKnownState = 'STOPPED';
     this.pendingCommand = 'none';
+    this.seenPlaying = false;
+    this.endedLatched = false;
     this.lastClassification = { kind: 'user-stop', proceed: false };
+  }
+
+  /** 是否处于指令下发后的观测保护窗口内（供驱动抑制过渡态覆盖播放标志）。 */
+  isInCommandWindow(): boolean {
+    return this.lastCommandAt > 0 && this.now() - this.lastCommandAt < DLNA_COMMAND_WINDOW_MS;
+  }
+
+  private emitPlaybackEnded(): void {
+    this.endedLatched = true;
+    this.lastClassification = { kind: 'eof', proceed: true };
+    this.bus.emit('playback-ended', {
+      targetId: this.deps.targetId,
+      trackGeneration: this.gate.trackGeneration,
+      routeEpoch: this.gate.routeEpoch,
+    });
   }
 
   async setTrackMeta(meta: OutputTrackMeta): Promise<void> {
@@ -269,17 +298,19 @@ export class DlnaBackend implements OutputBackendLike {
   }
 
   async play(): Promise<void> {
+    this.lastCommandAt = this.now();
     await this.soap(this.avTransportId, 'Play', { InstanceID: '0', Speed: '1' });
     this.pendingCommand = 'none';
     this.lastKnownState = 'PLAYING';
     this.lastPlayingPositionSec = null;
-    // EOF 后用户手动恢复当前曲（未重新 load）时，允许下一次结束再次上报 EOF。
-    if (this.lastClassification.kind === 'eof') {
-      this.lastClassification = { kind: 'user-stop', proceed: false };
-    }
+    this.seenPlaying = true;
+    // 重新下发 Play（含 EOF 后恢复或外部接管后用户手动重播）时重置结束闩锁与分类基准。
+    this.endedLatched = false;
+    this.lastClassification = { kind: 'user-stop', proceed: false };
   }
 
   async pause(): Promise<void> {
+    this.lastCommandAt = this.now();
     await this.soap(this.avTransportId, 'Pause', { InstanceID: '0' });
     this.lastKnownState = 'PAUSED_PLAYBACK';
   }
@@ -294,17 +325,20 @@ export class DlnaBackend implements OutputBackendLike {
     }
     this.lastKnownState = 'STOPPED';
     this.lastKnownPositionSec = 0;
+    this.seenPlaying = false;
+    this.endedLatched = false;
   }
 
   async seek(timeSec: number): Promise<void> {
+    this.lastCommandAt = this.now();
+    this.lastSeekAt = this.now();
+    this.lastPlayingPositionSec = null;
     await this.soap(this.avTransportId, 'Seek', {
       InstanceID: '0',
       Unit: 'REL_TIME',
       Target: formatUpnpDuration(timeSec) ?? '00:00:00',
     });
     this.lastKnownPositionSec = timeSec;
-    this.lastSeekAt = this.now();
-    this.lastPlayingPositionSec = null;
   }
 
   async setVolume(volume: number): Promise<void> {
@@ -374,8 +408,10 @@ export class DlnaBackend implements OutputBackendLike {
   }
 
   /**
-   * 轮询或 GENA 共用的观测入口。pending 命令只抑制这一次判定，
-   * 避免用户 Stop 之后把曲尾的下一次 STOPPED 永久当成非 EOF。
+   * 轮询或 GENA 共用的观测入口。
+   * - 指令保护窗内不判 EOF/接管；用户 Stop 或刚装载未见 PLAYING 时不判 EOF。
+   * - STOPPED 位置被设备清零时，若上一次有效位置贴近曲尾则保留该位置判自然结束（对齐 Next reset 语义）。
+   * - GENA（source = event）不触发 taken-over 与回绕检测；回绕只比较相邻轮询样本，避免推送乱序污染样本。
    */
   observeTransport(
     update: {
@@ -385,6 +421,7 @@ export class DlnaBackend implements OutputBackendLike {
       trackUri?: string | null;
     },
     eventGate: EpochGate = this.gate,
+    source: TransportObserveSource = 'poll',
   ): void {
     if (!acceptsEvent(this.gate, eventGate)) return;
     // 设备在切歌/停止边界可能上报 00:00:00 时长，不能覆盖已知的真实时长。
@@ -395,44 +432,44 @@ export class DlnaBackend implements OutputBackendLike {
     ) {
       this.durationSec = update.durationSec;
     }
-    if (update.positionSec != null && Number.isFinite(update.positionSec)) {
-      this.lastKnownPositionSec = update.positionSec;
+    const state = update.transportState;
+    const positionSec =
+      update.positionSec != null && Number.isFinite(update.positionSec) ? update.positionSec : null;
+    const stoppedResetPosition =
+      state != null &&
+      STOPPED_STATES.has(state) &&
+      positionSec === 0 &&
+      this.durationSec != null &&
+      this.durationSec > 0 &&
+      this.lastKnownPositionSec >= this.durationSec - REMOTE_EOF_TAIL_MARGIN_SEC;
+    if (positionSec !== null && !stoppedResetPosition) {
+      this.lastKnownPositionSec = positionSec;
       this.positionUpdatedAt = this.now();
     }
-    const state = update.transportState;
     if (!state) return;
     const prev = this.lastClassification;
     if (!STOPPED_STATES.has(state)) {
       this.lastKnownState = state;
       if (state === 'PLAYING') {
-        const positionSec =
-          update.positionSec != null && Number.isFinite(update.positionSec)
-            ? update.positionSec
-            : null;
-        const restarted =
-          this.lastPlayingPositionSec !== null &&
-          detectRemoteLoopRestart({
-            durationSec: this.durationSec,
-            previousPositionSec: this.lastPlayingPositionSec,
-            positionSec,
-            msSinceLoad: this.now() - this.lastLoadedAt,
-            msSinceSeek:
-              this.lastSeekAt > 0 ? this.now() - this.lastSeekAt : Number.POSITIVE_INFINITY,
-            pendingCommand: this.pendingCommand,
-          });
-        if (positionSec !== null) {
-          this.lastPlayingPositionSec = positionSec;
-        }
-        if (restarted) {
-          const next: StopClassification = { kind: 'eof', proceed: true };
-          if (shouldEmitPlaybackEnded(prev, next)) {
-            this.bus.emit('playback-ended', {
-              targetId: this.deps.targetId,
-              trackGeneration: this.gate.trackGeneration,
-              routeEpoch: this.gate.routeEpoch,
+        this.seenPlaying = true;
+        if (source === 'poll') {
+          const restarted =
+            this.lastPlayingPositionSec !== null &&
+            detectRemoteLoopRestart({
+              durationSec: this.durationSec,
+              previousPositionSec: this.lastPlayingPositionSec,
+              positionSec,
+              msSinceLoad: this.now() - this.lastLoadedAt,
+              msSinceSeek:
+                this.lastSeekAt > 0 ? this.now() - this.lastSeekAt : Number.POSITIVE_INFINITY,
+              pendingCommand: this.pendingCommand,
             });
+          if (positionSec !== null) {
+            this.lastPlayingPositionSec = positionSec;
           }
-          this.lastClassification = next;
+          if (restarted && !this.endedLatched) {
+            this.emitPlaybackEnded();
+          }
         }
       } else {
         // 暂停/过渡等非连续播放状态后重新积累位置样本，避免跨状态比较误判回绕。
@@ -449,6 +486,8 @@ export class DlnaBackend implements OutputBackendLike {
       positionSec: this.lastKnownPositionSec,
       reportedState: state,
       pendingCommand: this.pendingCommand,
+      commandWindowActive: this.isInCommandWindow(),
+      seenPlaying: this.seenPlaying,
       sessionEpoch: eventGate.routeEpoch,
       activeEpoch: this.gate.routeEpoch,
       trackGeneration: eventGate.trackGeneration,
@@ -457,31 +496,41 @@ export class DlnaBackend implements OutputBackendLike {
       nearEnd: false,
     });
     if (this.pendingCommand !== 'none') this.pendingCommand = 'none';
+    // GENA 的 CurrentTrackURI 在切歌/停止边界可能是设备内部 URI 或旧值：
+    // 推送侧 URI 不一致只跳过本次分类，不发 taken-over，也不污染后续轮询的分类基准。
+    if (next.kind === 'other-controller' && source !== 'poll') return;
     if (next.kind === 'other-controller' && prev.kind !== 'other-controller') {
       this.bus.emit('taken-over', { targetId: this.deps.targetId });
     }
-    if (shouldEmitPlaybackEnded(prev, next)) {
-      this.bus.emit('playback-ended', {
-        targetId: this.deps.targetId,
-        trackGeneration: this.gate.trackGeneration,
-        routeEpoch: this.gate.routeEpoch,
-      });
+    if (shouldEmitPlaybackEnded(prev, next) && !this.endedLatched) {
+      this.emitPlaybackEnded();
+    } else {
+      this.lastClassification = next;
     }
-    this.lastClassification = next;
   }
 
-  /** LastChange 上报：只做事件分类与纪元过滤，不在此重放命令。 */
+  /** LastChange 上报：更新进度展示并做受保护的分类，不在此重放命令。 */
   handleLastChange(payload: string, eventGate: EpochGate = this.gate): void {
     const parsed = parseLastChange(payload);
     if (!parsed) return;
+    const avUri = parsed.values.AVTransportURI || undefined;
+    const trackUri = parsed.values.CurrentTrackURI || undefined;
+    // SetAVTransportURI 对应的是 AVTransportURI；若其中一个与当前下发 URI 匹配则优先采用，
+    // 都不匹配时优先 AVTransportURI（CurrentTrackURI 可能是渲染器内部队列 URI）。
+    let uri: string | null = avUri ?? trackUri ?? null;
+    if (this.currentUri) {
+      if (avUri && sameUpnpUri(avUri, this.currentUri)) uri = avUri;
+      else if (trackUri && sameUpnpUri(trackUri, this.currentUri)) uri = trackUri;
+    }
     this.observeTransport(
       {
         transportState: parsed.values.TransportState,
         positionSec: parseUpnpDuration(parsed.values.RelativeTimePosition),
         durationSec: parseUpnpDuration(parsed.values.CurrentTrackDuration),
-        trackUri: parsed.values.CurrentTrackURI ?? parsed.values.AVTransportURI ?? null,
+        trackUri: uri,
       },
       eventGate,
+      'event',
     );
   }
 }

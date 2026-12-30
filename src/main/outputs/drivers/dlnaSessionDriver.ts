@@ -19,6 +19,7 @@ import {
 } from '../../mediaTransport/upnpClient';
 import { RemoteMediaDriverBase } from './remoteMediaDriverBase';
 import {
+  DLNA_POLL_INTERVAL_MS,
   DLNA_POLL_LOG_INTERVAL_MS,
   OFFLINE_LIMIT,
   describeUrlForLog,
@@ -51,6 +52,11 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
   private pendingCallbackToken: string | null = null;
   private pollTimer: CancelableTimer | null = null;
   private renewTimer: CancelableTimer | null = null;
+  /** 在途轮询所属会话令牌：防止同会话并发轮询乱序覆盖，同时允许新会话不被旧请求挂住。 */
+  private pollInFlightToken: number | null = null;
+  /** 正在装载音源的会话令牌与装载序号：装载期间不轮询，跨装载完成的旧轮询结果直接丢弃。 */
+  private loadInFlightToken: number | null = null;
+  private loadSequence = 0;
   private lastPollLogAt = 0;
   private lastPollLogKey = '';
 
@@ -451,22 +457,35 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     if (ctx.shuttingDown || token !== ctx.sessionToken) return;
     this.pollTimer = ctx.schedule(() => {
       void ctx.pollOnce();
-    }, 2000);
+    }, DLNA_POLL_INTERVAL_MS);
   }
 
-  ingestLastChange(xml: string): void {
+  private playingPatch(backend: DlnaBackend, state: string): { playing?: boolean } {
+    // 过渡态（TRANSITIONING 等映射为 unknown）不改变播放标志；
+    // 指令保护窗内不覆盖 ctx.playing，避免切歌/起播期间滞后事件把播放态打掉触发本机 pause 逻辑。
+    if (backend.isInCommandWindow()) return {};
+    if (state === 'playing') return { playing: true };
+    if (state === 'paused' || state === 'stopped') return { playing: false };
+    return {};
+  }
+
+  ingestLastChange(xml: string, sid?: string): void {
     const { ctx } = this;
     const backend = this.backend;
     if (!backend || ctx.mode !== 'dlna' || ctx.link !== 'up' || !xml) {
       return;
     }
+    // 丢弃旧订阅或其它订阅迟到的 NOTIFY，只消费当前会话订阅的事件。
+    if (sid && this.subscription && sid !== this.subscription.sid) return;
     const token = ctx.sessionToken;
+    const loadSeq = this.loadSequence;
     backend.handleLastChange(xml);
     void backend.getState().then((state) => {
       if (
         ctx.shuttingDown ||
         token !== ctx.sessionToken ||
         backend !== this.backend ||
+        loadSeq !== this.loadSequence ||
         ctx.mode !== 'dlna' ||
         ctx.link !== 'up'
       )
@@ -475,7 +494,7 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
         position: state.positionSec,
         duration: state.durationSec ?? ctx.duration,
         trackSeq: state.trackGeneration,
-        playing: state.state === 'playing',
+        ...this.playingPatch(backend, state.state),
       });
       if (ctx.trackSeq > 0) {
         ctx.emitPlayer('time-update', {
@@ -500,39 +519,64 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       return;
     }
     const token = ctx.sessionToken;
+    // 防重入（对齐 Next m_polling）与装载期间跳过观测（对齐 Next m_loading）。
+    if (this.pollInFlightToken === token || this.loadInFlightToken === token) return;
+    this.pollInFlightToken = token;
+    const loadSeq = this.loadSequence;
     const backend = this.backend;
     const device = this.device;
     const av = findService(device.services, 'AVTransport');
-    if (!av) return;
+    if (!av) {
+      this.pollInFlightToken = null;
+      return;
+    }
     try {
-      const transport = await ctx.deps.native.action(
-        device.descriptionUrl,
-        av.serviceId,
-        'GetTransportInfo',
-        { InstanceID: '0' },
-      );
-      if (ctx.shuttingDown || token !== ctx.sessionToken) return;
+      // 先取位置再取状态（对齐 Next）：STOPPED 时状态最新，配合后端保留的近尾位置判自然结束。
       const position = await ctx.deps.native.action(
         device.descriptionUrl,
         av.serviceId,
         'GetPositionInfo',
         { InstanceID: '0' },
       );
-      if (token !== ctx.sessionToken || ctx.link !== 'up') return;
+      if (ctx.shuttingDown || token !== ctx.sessionToken || loadSeq !== this.loadSequence) return;
+      const transport = await ctx.deps.native.action(
+        device.descriptionUrl,
+        av.serviceId,
+        'GetTransportInfo',
+        { InstanceID: '0' },
+      );
+      if (
+        ctx.shuttingDown ||
+        token !== ctx.sessionToken ||
+        ctx.link !== 'up' ||
+        loadSeq !== this.loadSequence ||
+        backend !== this.backend
+      )
+        return;
       ctx.applyPlaybackState({ offlineStreak: 0 });
-      backend.observeTransport({
-        transportState: transport.CurrentTransportState,
-        positionSec: parseUpnpTime(position.RelTime),
-        durationSec: parseUpnpTime(position.TrackDuration),
-        trackUri: position.TrackURI ?? null,
-      });
+      backend.observeTransport(
+        {
+          transportState: transport.CurrentTransportState,
+          positionSec: parseUpnpTime(position.RelTime),
+          durationSec: parseUpnpTime(position.TrackDuration),
+          trackUri: position.TrackURI ?? null,
+        },
+        undefined,
+        'poll',
+      );
       const state = await backend.getState();
-      if (ctx.shuttingDown || token !== ctx.sessionToken || backend !== this.backend) return;
+      if (
+        ctx.shuttingDown ||
+        token !== ctx.sessionToken ||
+        backend !== this.backend ||
+        loadSeq !== this.loadSequence
+      )
+        return;
       ctx.applyPlaybackState({
         position: state.positionSec,
         duration: state.durationSec ?? ctx.duration,
         trackSeq: state.trackGeneration,
-        playing: state.state === 'playing',
+        ...this.playingPatch(backend, state.state),
       });
       this.logDlnaPollState(
         transport.CurrentTransportState,
@@ -552,6 +596,8 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       if (!isTransportOffline(error)) return;
       const streak = ctx.notePollFailure();
       if (streak >= OFFLINE_LIMIT) await ctx.loseLink('device-offline');
+    } finally {
+      if (this.pollInFlightToken === token) this.pollInFlightToken = null;
     }
   }
 
@@ -561,6 +607,7 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     requestId?: number,
     trackId?: number | null,
     playerTrackSeqOverride?: number | null,
+    startPositionSec?: number,
   ): Promise<{ seq: number; duration: number } | null> {
     const { ctx } = this;
     if (ctx.shuttingDown || generation !== ctx.commands.current) return null;
@@ -568,50 +615,70 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       throw new Error('设备已断开，已暂停。请重连或切回本机');
     }
     if (requestId != null && requestId !== generation) return null;
+    const token = ctx.sessionToken;
     const backend = this.backend;
-    const plan = decideMediaDelivery({
-      url,
-      headers: ctx.trackMeta.headers,
-      mime: ctx.trackMeta.mime,
-      sinkProtocolInfo: this.sinkInfo,
-    });
-    if (!plan.ok) throw new Error(plan.reason);
-    const deliveryUrl =
-      plan.mode === 'direct' ? plan.url : await this.relay(plan.source, plan.mime, generation);
-    if (
-      !deliveryUrl ||
-      ctx.shuttingDown ||
-      generation !== ctx.commands.current ||
-      backend !== this.backend
-    )
-      return null;
-    ctx.applyPlaybackState({ takenOver: false });
-    await backend.setTrackMeta(ctx.trackMeta);
-    if (ctx.shuttingDown || generation !== ctx.commands.current || backend !== this.backend)
-      return null;
-    backend.setSourceHint({ mime: plan.mime, relayed: plan.mode === 'relay' });
-    const loaded =
-      trackId != null && trackId > 0
-        ? await backend.loadMkv(deliveryUrl, trackId)
-        : await backend.load(deliveryUrl);
-    if (!loaded || generation !== ctx.commands.current) {
-      await backend.stop().catch(() => undefined);
-      return null;
+    this.loadSequence += 1;
+    this.loadInFlightToken = token;
+    try {
+      const plan = decideMediaDelivery({
+        url,
+        headers: ctx.trackMeta.headers,
+        mime: ctx.trackMeta.mime,
+        sinkProtocolInfo: this.sinkInfo,
+      });
+      if (!plan.ok) throw new Error(plan.reason);
+      const deliveryUrl =
+        plan.mode === 'direct' ? plan.url : await this.relay(plan.source, plan.mime, generation);
+      if (
+        !deliveryUrl ||
+        ctx.shuttingDown ||
+        generation !== ctx.commands.current ||
+        backend !== this.backend
+      )
+        return null;
+      ctx.applyPlaybackState({ takenOver: false });
+      await backend.setTrackMeta(ctx.trackMeta);
+      if (ctx.shuttingDown || generation !== ctx.commands.current || backend !== this.backend)
+        return null;
+      backend.setSourceHint({ mime: plan.mime, relayed: plan.mode === 'relay' });
+      const loaded =
+        trackId != null && trackId > 0
+          ? await backend.loadMkv(deliveryUrl, trackId)
+          : await backend.load(deliveryUrl);
+      if (!loaded || generation !== ctx.commands.current) {
+        await backend.stop().catch(() => undefined);
+        return null;
+      }
+      ctx.applyPlaybackState({
+        originalUrl: url,
+        position: 0,
+        duration: loaded.duration,
+        trackSeq: loaded.seq,
+        playerTrackSeq:
+          playerTrackSeqOverride != null && playerTrackSeqOverride > 0
+            ? playerTrackSeqOverride
+            : loaded.seq,
+        playing: false,
+        sourceStale: false,
+      });
+      // 支持加载时指定起始位置（对齐 Next file-loaded 后按 resumePosition seek）；
+      // 完成后更新 ctx.position，外层 switchSource 不会重复补 seek。
+      if (
+        startPositionSec != null &&
+        Number.isFinite(startPositionSec) &&
+        startPositionSec > 0.5 &&
+        !ctx.shuttingDown &&
+        generation === ctx.commands.current &&
+        backend === this.backend
+      ) {
+        await this.seekBody(startPositionSec, generation);
+      }
+      if (generation !== ctx.commands.current || backend !== this.backend) return null;
+      ctx.publish();
+      return loaded;
+    } finally {
+      if (this.loadInFlightToken === token) this.loadInFlightToken = null;
     }
-    ctx.applyPlaybackState({
-      originalUrl: url,
-      position: 0,
-      duration: loaded.duration,
-      trackSeq: loaded.seq,
-      playerTrackSeq:
-        playerTrackSeqOverride != null && playerTrackSeqOverride > 0
-          ? playerTrackSeqOverride
-          : loaded.seq,
-      playing: false,
-      sourceStale: false,
-    });
-    ctx.publish();
-    return loaded;
   }
 
   private async relay(

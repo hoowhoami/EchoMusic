@@ -161,6 +161,10 @@ import type {
   PluginSqliteQueryResult,
   PluginSqliteRunResult,
   PluginSqliteStatement,
+  PluginInstalledDspEngine,
+  PluginInstallDspEngineResult,
+  PluginUninstallDspEngines,
+  PluginUninstallOptions,
   PluginUninstallResult,
   PluginWebServerCloseResult,
   PluginWebServerListenOptions,
@@ -1462,7 +1466,32 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke('plugins:set-safe-mode', enabled) as Promise<PluginSetSafeModeResult>,
     installLocal: (paths: string[], options?: PluginLocalInstallOptions) =>
       invokeWithPlainPayload<PluginLocalInstallResult>('plugins:install-local', paths, options),
-    uninstall: (pluginId: string, options?: { removeData?: boolean }) =>
+    installDspEngine: async (
+      pluginId: string,
+      relativePath: string,
+      sha256: string,
+    ): Promise<PluginInstalledDspEngine> => {
+      const result = (await ipcRenderer.invoke(
+        'plugins:audio:install-dsp-engine',
+        pluginId,
+        relativePath,
+        sha256,
+      )) as PluginInstallDspEngineResult;
+      if (result.ok) return result.engine;
+      const error = new Error(result.error);
+      error.name = 'PluginDspInstallError';
+      if (result.code)
+        Object.defineProperty(error, 'code', { value: result.code, enumerable: true });
+      if (result.canceled)
+        Object.defineProperty(error, 'canceled', { value: true, enumerable: true });
+      throw error;
+    },
+    getUninstallEngines: (pluginId: string) =>
+      ipcRenderer.invoke(
+        'plugins:dsp-engines:uninstall-preview',
+        pluginId,
+      ) as Promise<PluginUninstallDspEngines>,
+    uninstall: (pluginId: string, options?: PluginUninstallOptions) =>
       ipcRenderer.invoke('plugins:uninstall', pluginId, options) as Promise<PluginUninstallResult>,
     markStartup: (pluginIds: string[]) =>
       invokeWithPlainPayload<PluginReportFailureResult>('plugins:startup:mark', pluginIds),

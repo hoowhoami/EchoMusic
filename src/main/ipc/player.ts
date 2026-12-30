@@ -13,7 +13,11 @@ import type {
 import { restartPlayer } from '../player';
 import { getOutputHost } from '../outputs/outputHost';
 import { setPlayerAudioEffect } from '../player/audioEffectCommand';
-import { DspProviderRegistry } from '../player/dspProviderRegistry';
+import {
+  DspProviderRegistry,
+  deleteActiveDspProvider,
+  setActiveDspProviderRegistry,
+} from '../player/dspProviderRegistry';
 import log from '../logger';
 import { createPlayerSessionCache } from '../player/session';
 import type { PlayerRuntimeSession } from '../../shared/playerSession';
@@ -86,6 +90,11 @@ export function registerPlayerIpc(ref: PlayerRef): void {
       if (!controller) throw new Error('播放器未初始化');
       return (await controller.inspectDspProvider(providerPath)) as DspProviderInspection;
     },
+    (message, error) => log.warn(`[DspProviderRegistry] ${message}`, error),
+  );
+  setActiveDspProviderRegistry?.(
+    providerRegistry,
+    () => ref.current,
     (message, error) => log.warn(`[DspProviderRegistry] ${message}`, error),
   );
   ipcRegistry.registerHandler(
@@ -225,10 +234,16 @@ export function registerPlayerIpc(ref: PlayerRef): void {
         if (!controller) throw new Error('播放器未初始化');
         if (previous?.contentHash === candidate.contentHash) {
           await controller.setAudioEffect({ providerPath: previous.path, providerMode: mode });
-          return previous;
+          // 手动重导同一文件同样转为独立引擎，清除旧的插件归属；普通手动重复导入保持零写入。
+          return previous.pluginOwners?.length
+            ? providerRegistry.commit(previous, { collect: false, ownerPluginId: null })
+            : previous;
         }
         try {
-          const committed = await providerRegistry.commit(candidate, false);
+          const committed = await providerRegistry.commit(candidate, {
+            collect: false,
+            ownerPluginId: null,
+          });
           await controller.setAudioEffect({ providerPath: candidate.path, providerMode: mode });
           await providerRegistry.collect(candidate.providerId);
           return committed;
@@ -247,28 +262,7 @@ export function registerPlayerIpc(ref: PlayerRef): void {
     return (await ref.current?.inspectDspProvider(providerPath)) ?? null;
   });
   ipcRegistry.registerHandler('player:delete-dsp-provider', async (_e, providerId: string) => {
-    await providerRegistry.runExclusive(async () => {
-      const normalizedId = typeof providerId === 'string' ? providerId.trim() : '';
-      if (!normalizedId) throw new Error('Provider ID 无效');
-      const controller = ref.current;
-      const installed = await providerRegistry.current(normalizedId);
-      if (controller) {
-        let graph = null;
-        try {
-          graph = await controller.getAudioGraph();
-        } catch (error) {
-          log.warn('[DspProviderRegistry] 无法读取当前音频图，继续删除逻辑记录', error);
-        }
-        if (
-          graph &&
-          (graph.providerId === normalizedId ||
-            (installed && graph.providerPath === installed.path))
-        ) {
-          await controller.setAudioEffect(null);
-        }
-      }
-      await providerRegistry.delete(normalizedId);
-    });
+    await deleteActiveDspProvider(providerId);
   });
 
   ipcRegistry.registerHandler(

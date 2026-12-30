@@ -779,21 +779,107 @@ test('single natural EOF repeats through the common prepared commit path', async
   assert.deepEqual(e.calls.history, ['a']);
 });
 
-test('single natural EOF restarts from 0:00 instead of a stale tail resume position', async () => {
-  // #616：232s 的歌最后落盘在 230（未达到「已播完」守卫），续播位置会回退到 227。
-  // 单曲循环自然播完重播同一首时不能沿用它，否则每轮只播结尾几秒。
-  const e = setup({
-    resumePosition: (_state, id) => {
-      assert.equal(id, 'a');
-      return 97;
-    },
+for (const playMode of ['single', 'list']) {
+  test(`${playMode} natural EOF same-track repeat restarts from 0:00 instead of a stale tail resume position`, async () => {
+    // #616：232s 的歌最后落盘在 230（未达到「已播完」守卫），续播位置会回退到 227。
+    // 自然播完重播同一首（单曲循环，或列表循环仅剩一首可播而绕回自身）时不能沿用它，
+    // 否则每轮只播结尾几秒。
+    const e = setup({
+      playable: (song) => playMode === 'single' || song.id === 'a',
+      resumePosition: (_state, id) => {
+        assert.equal(id, 'a');
+        return 97;
+      },
+    });
+    e.state.playMode = playMode;
+    e.settings.effectiveTrackTransitionMode = 'none';
+    await naturalEndHandler(e)();
+    assert.equal(e.state.currentTrackId, 'a');
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+    assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: undefined }]);
+    assert.equal(e.state.currentTime, 0);
   });
+}
+
+test('same-track natural EOF fallback restarts from 0:00 without a committed prepared source', async () => {
+  // 过渡模式非 none，但预准备未就绪（未在窗口内 prepare）时回退到普通重载，也应从 0 起播。
+  const e = setup({ resumePosition: () => 97 });
   e.state.playMode = 'single';
-  e.settings.effectiveTrackTransitionMode = 'none';
+  e.settings.effectiveTrackTransitionMode = 'fade';
   await naturalEndHandler(e)();
   assert.equal(e.state.currentTrackId, 'a');
-  assert.equal(e.calls.loads.length, 1);
-  assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+  assert.deepEqual(e.calls.commits, []);
+  assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: undefined }]);
+  assert.equal(e.state.currentTime, 0);
+});
+
+test('natural EOF to a different track and manual next still use the resume position', async () => {
+  const resumePosition = (_state, id) => (id === 'b' ? 41 : 97);
+  const naturalList = setup({ resumePosition });
+  naturalList.state.playMode = 'list';
+  naturalList.settings.effectiveTrackTransitionMode = 'none';
+  await naturalEndHandler(naturalList)();
+  assert.equal(naturalList.state.currentTrackId, 'b');
+  assert.deepEqual(naturalList.calls.loadOptions, [{ force: true, startPosition: 41 }]);
+  assert.equal(naturalList.state.currentTime, 41);
+
+  // #111：单曲循环下手动点下一曲仍切到列表下一首，不触发同曲从头重播
+  const manualSingle = setup({ resumePosition });
+  manualSingle.state.playMode = 'single';
+  manualSingle.settings.effectiveTrackTransitionMode = 'none';
+  await manualSingle.manager.next();
+  assert.equal(manualSingle.state.currentTrackId, 'b');
+  assert.deepEqual(manualSingle.calls.loadOptions, [{ force: true, startPosition: 41 }]);
+  assert.equal(manualSingle.state.currentTime, 41);
+});
+
+test('invalidated gapless boundary fallback restarts a same-track repeat from 0:00', async () => {
+  // 原生把已失效的预准备源推到边界后回退普通重载：若目标仍是当前曲目，不能沿用尾部续播位置。
+  const e = setup({
+    playable: (song) => song.id === 'a',
+    resumePosition: () => 97,
+  });
+  e.state.playMode = 'list';
+  await e.manager.prepareGaplessNext();
+  await flush();
+  e.manager.clearGaplessPreparedSource();
+  assert.equal(e.manager.activateGaplessPreparedTransition(101), true);
+  await flush();
+  assert.ok(
+    e.calls.warnings.some(
+      (args) => args[1] === 'Invalidated gapless source reached playback boundary',
+    ),
+  );
+  assert.equal(e.state.currentTrackId, 'a');
+  assert.deepEqual(e.calls.adopted, []);
+  assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: undefined }]);
+  assert.equal(e.state.currentTime, 0);
+
+  // 对照：失效边界恢复目标是其它曲目时仍按续播位置起播
+  const other = setup({ resumePosition: (_state, id) => (id === 'b' ? 41 : 97) });
+  await other.manager.prepareGaplessNext();
+  await flush();
+  other.manager.clearGaplessPreparedSource();
+  assert.equal(other.manager.activateGaplessPreparedTransition(101), true);
+  await flush();
+  assert.equal(other.state.currentTrackId, 'b');
+  assert.deepEqual(other.calls.loadOptions, [{ force: true, startPosition: 41 }]);
+  assert.equal(other.state.currentTime, 41);
+});
+
+test('stale gapless boundary fallback restarts a same-track repeat from 0:00', async () => {
+  // 预准备目标与当前决策不一致（如队列/模式变化后目标又回到当前曲目），拒绝转正并回退重载。
+  const e = setup({ resumePosition: () => 97 });
+  e.state.playMode = 'list';
+  await e.manager.prepareGaplessNext();
+  await flush();
+  e.state.playMode = 'single';
+  assert.equal(e.manager.activateGaplessPreparedTransition(101), true);
+  await flush();
+  assert.ok(e.calls.warnings.some((args) => args[1] === 'Rejecting stale gapless transition'));
+  assert.equal(e.state.currentTrackId, 'a');
+  assert.deepEqual(e.calls.adopted, []);
   assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: undefined }]);
   assert.equal(e.state.currentTime, 0);
 });

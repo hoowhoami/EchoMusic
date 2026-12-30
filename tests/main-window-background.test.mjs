@@ -229,6 +229,12 @@ async function setup({
       },
     },
     './pointer': { installWindowPointerEvents: noop },
+    './captionSupport': { installWindowCaptionSupport: noop },
+    '../window/captionSupport': {
+      isWindowCaptionSnapLayoutsActive: () => false,
+      toggleWindowMaximize: noop,
+    },
+    '../../shared/windowFrame': { supportsWindowSnapLayouts: () => true },
     './windowsComposition': { supportsWindowsAccent: () => false, applyWindowsComposition: noop },
     './macComposition': { applyMacWindowBackground: noop },
     './hyprlandBackground': {},
@@ -637,6 +643,10 @@ test('plugin host show-on-top explicitly raises and waits for main window presen
       },
     },
     '../window/modeController': {},
+    '../window/captionSupport': {
+      isWindowCaptionSnapLayoutsActive: () => false,
+      toggleWindowMaximize: noop,
+    },
     '../miniPlayer': {},
     '../systemShutdown': {},
     '../window/fullscreen': {},

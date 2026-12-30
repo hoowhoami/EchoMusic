@@ -30,6 +30,7 @@ import { resolveMainWindowPlacement, resolveWaylandWindowSize } from '../windowS
 import { isWaylandWindowingBackend } from '../../shared/windowing';
 import { trackMainWindowState } from './state';
 import { installWindowPointerEvents } from './pointer';
+import { installWindowCaptionSupport } from './captionSupport';
 import {
   applyWindowsComposition,
   readWindowsCompositionDiagnostics,
@@ -48,6 +49,7 @@ import {
   setWindowFullscreen,
 } from './fullscreen';
 import { normalizeZoomLevel, zoomLevelToFactor } from '../../shared/windowZoom';
+import { supportsWindowSnapLayouts } from '../../shared/windowFrame';
 import {
   enterMacBackgroundMode,
   isMacBackgroundMode,
@@ -576,6 +578,13 @@ export async function createWindow() {
   installWindowPointerEvents(mainWindow, {
     emulatedMaximize: emulatedWindowChrome,
     isFullscreen: () => isWindowFullscreen(mainWindow),
+  });
+  installWindowCaptionSupport(mainWindow, {
+    isFullscreen: () => isWindowFullscreen(mainWindow),
+    // 透明窗口没有 WS_MAXIMIZEBOX，系统不会为它弹出贴靠面板，不报告该能力
+    snapLayouts:
+      supportsWindowSnapLayouts(process.platform, osBuild) && !activeComposition.transparent,
+    emulatedMaximize: emulatedWindowChrome,
   });
   windowStateTracker = trackMainWindowState(win, {
     initial: initialWindowState,
