@@ -301,6 +301,7 @@ test('授权等待期间插件停用/会话失效不写授权记录也不安装'
   const result = await api.installDspEngine(f.plugin.id, f.libRelative, f.digest);
   assert.equal(result.ok, false);
   assert.equal(result.code, 'PermissionDenied');
+  assert.equal(result.canceled, true);
   assert.equal(f.installs.length, 0);
   const consents = f.kv.get('plugins:dsp-install-consents');
   assert.deepEqual(consents ?? {}, {});
@@ -330,6 +331,38 @@ test('安装中插件被停用导致守卫拒绝时不写入引擎，活动异�
   });
   const busy = await busyApi.installDspEngine(f.plugin.id, f.libRelative, f.digest);
   assert.equal(busy.code, 'Busy');
+});
+
+test('取消标志只认结构化 canceled 字段而不匹配错误文案', async (t) => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.plugin.directory, { recursive: true, force: true }));
+
+  // message 不含「取消/失效」但带 canceled: true -> 识别为取消。
+  const markedApi = lib.createPluginDspEngineApi({
+    ...f.deps,
+    installBundled: async () => {
+      throw Object.assign(new Error('Operation aborted by host'), {
+        code: 'PermissionDenied',
+        canceled: true,
+      });
+    },
+  });
+  const marked = await markedApi.installDspEngine(f.plugin.id, f.libRelative, f.digest);
+  assert.equal(marked.code, 'PermissionDenied');
+  assert.equal(marked.canceled, true);
+
+  // message 含「取消」但无 canceled 字段 -> 不凭文案判为取消。
+  const unmarkedApi = lib.createPluginDspEngineApi({
+    ...f.deps,
+    installBundled: async () => {
+      throw Object.assign(new Error('权限校验未通过：用户未取消但服务端拒绝'), {
+        code: 'PermissionDenied',
+      });
+    },
+  });
+  const unmarked = await unmarkedApi.installDspEngine(f.plugin.id, f.libRelative, f.digest);
+  assert.equal(unmarked.code, 'PermissionDenied');
+  assert.notEqual(unmarked.canceled, true);
 });
 
 test('卸载预览只列独占引擎并按 feature 默认勾选；释放 pending 可重放且跳过仍安装插件', async (t) => {

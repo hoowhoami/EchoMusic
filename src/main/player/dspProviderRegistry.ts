@@ -737,8 +737,9 @@ const requireActiveDspRegistry = (): DspProviderRegistry => {
   return activeDspProviderRegistry;
 };
 
-const codedError = (message: string, code: string): Error =>
-  Object.assign(new Error(message), { code });
+// canceled 通过结构化字段传递，调用方不得依赖 message 文案判断取消语义。
+const codedError = (message: string, code: string, canceled = false): Error =>
+  Object.assign(new Error(message), { code, ...(canceled ? { canceled: true } : {}) });
 
 export const getActiveDspProviderDisplayName = (record: DspProviderRecord): string => {
   try {
@@ -797,7 +798,7 @@ export const installBundledActiveDspProvider = async (input: {
   return await registry.runExclusive(async () => {
     const digest = input.sha256.trim().toLowerCase();
     if (!(await input.isPermitted())) {
-      throw codedError('音效引擎安装已取消', 'PermissionDenied');
+      throw codedError('音效引擎安装已取消', 'PermissionDenied', true);
     }
     let candidate: DspProviderRecord | null = null;
     try {

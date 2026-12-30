@@ -323,7 +323,10 @@ export const createPluginDspEngineApi = (deps: PluginDspEngineApiDeps) => {
         !current.compatibility.compatible ||
         current.manifest.capabilities?.dspInstall !== true
       ) {
-        throw Object.assign(new Error('插件权限已失效'), { code: 'PermissionDenied' as const });
+        throw Object.assign(new Error('插件权限已失效'), {
+          code: 'PermissionDenied' as const,
+          canceled: true,
+        });
       }
     };
 
@@ -382,8 +385,8 @@ export const createPluginDspEngineApi = (deps: PluginDspEngineApiDeps) => {
         rawCode === 'Busy' || rawCode === 'PermissionDenied' || rawCode === 'InstallFailed'
           ? rawCode
           : 'InstallFailed';
-      const canceled =
-        code === 'PermissionDenied' && /失效|取消/.test(String((error as Error)?.message));
+      // 只认结构化 canceled 标记，不与上游错误文案正则耦合。
+      const canceled = (error as { canceled?: unknown } | null)?.canceled === true;
       return failResult(
         error instanceof Error ? error.message : '音效引擎安装失败',
         code,

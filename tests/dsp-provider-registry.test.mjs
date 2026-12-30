@@ -446,6 +446,17 @@ test('插件安装助手不自动激活、拒绝替换运行中异哈希库，�
   });
   assert.deepEqual((await registry.current('engine-x')).pluginOwners, ['plugin.one', 'plugin.two']);
 
+  // 权限守卫拒绝时通过结构化 canceled 字段标识取消，与错误文案解耦。
+  await assert.rejects(
+    installBundledActiveDspProvider({
+      sourcePath: libV1,
+      sha256: sha1,
+      ownerPluginId: 'plugin.one',
+      isPermitted: () => false,
+    }),
+    (error) => error?.code === 'PermissionDenied' && error?.canceled === true,
+  );
+
   // 激活该引擎后，尝试安装同 providerId 的新哈希库被拒绝且不替换元数据。
   graph = { providerId: 'engine-x', providerPath: firstPath };
   const libV2 = await sourceFile(workspace, 'one-v2', 'dsp.dll', 'engine-x|2');
