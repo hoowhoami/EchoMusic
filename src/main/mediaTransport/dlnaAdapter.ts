@@ -20,6 +20,7 @@ import {
   type OutputTrackMeta,
 } from '../../shared/playbackOutput';
 import {
+  REMOTE_EOF_TAIL_MARGIN_SEC,
   acceptsEvent,
   advanceGate,
   classifyRemoteStop,
@@ -440,7 +441,7 @@ export class DlnaBackend implements OutputBackendLike {
       positionSec === 0 &&
       this.durationSec != null &&
       this.durationSec > 0 &&
-      this.lastKnownPositionSec >= this.durationSec - 2.5;
+      this.lastKnownPositionSec >= this.durationSec - REMOTE_EOF_TAIL_MARGIN_SEC;
     if (positionSec !== null && !stoppedResetPosition) {
       this.lastKnownPositionSec = positionSec;
       this.positionUpdatedAt = this.now();

@@ -217,6 +217,47 @@ test('WiiM 风格 STOPPED 位置归零时保留近尾位置判 EOF，且真 seek
   assert.equal(takenOver, 0);
 });
 
+test('classifyRemoteStop 与 DLNA STOPPED 位置清零保留共用曲尾余量常量', async () => {
+  const margin = logic.REMOTE_EOF_TAIL_MARGIN_SEC;
+  assert.equal(typeof margin, 'number');
+  const baseCtx = {
+    currentUri: 'http://example.test/song',
+    eventUri: 'http://example.test/song',
+    durationSec: 120,
+    reportedState: 'STOPPED',
+    pendingCommand: 'none',
+    sessionEpoch: 1,
+    activeEpoch: 1,
+    trackGeneration: 1,
+    activeGeneration: 1,
+    ceassedLastPoll: false,
+    nearEnd: false,
+  };
+  assert.equal(logic.classifyRemoteStop({ ...baseCtx, positionSec: 120 - margin }).kind, 'eof');
+  assert.equal(
+    logic.classifyRemoteStop({ ...baseCtx, positionSec: 120 - margin - 0.01 }).kind,
+    'user-stop',
+  );
+
+  for (const [lastPosition, expectedEnded] of [
+    [120 - margin, 1],
+    [120 - margin - 0.01, 0],
+  ]) {
+    const { backend, bus, advance } = setup();
+    let ended = 0;
+    bus.on('playback-ended', () => ended++);
+    await backend.setTrackMeta({ title: 'Song', durationMs: 120_000 });
+    await backend.load('https://cdn.example/song.mp3');
+    playPastGuard(backend, advance, lastPosition);
+    backend.observeTransport(
+      { transportState: 'STOPPED', positionSec: 0, durationSec: 120, trackUri: '' },
+      undefined,
+      'poll',
+    );
+    assert.equal(ended, expectedEnded);
+  }
+});
+
 test('GENA 携带内部或旧 CurrentTrackURI 时不触发接管锁死，也不改变后续轮询 EOF 判定', async () => {
   const { backend, bus, advance } = setup();
   let ended = 0;

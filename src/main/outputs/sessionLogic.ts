@@ -44,6 +44,9 @@ export type StopClassification =
 
 const STOPPED_STATES = ['STOPPED', 'NO_MEDIA_PRESENT', 'IDLE'];
 
+/** 贴近曲尾的余量（秒）：位置距曲尾不超过该值视为到达曲尾；STOP 分类与 DLNA STOPPED 位置清零保留共用。 */
+export const REMOTE_EOF_TAIL_MARGIN_SEC = 2.5;
+
 /** URI 等价比较：容忍设备回读时对百分号编码的归一化差异（如 %20/空格、中文转义、hex 大小写）。 */
 export function sameUpnpUri(left: string, right: string): boolean {
   const a = left.trim();
@@ -89,7 +92,7 @@ export function classifyRemoteStop(ctx: RemoteStopContext): StopClassification {
     ctx.durationSec != null &&
     Number.isFinite(ctx.durationSec) &&
     ctx.durationSec > 0 &&
-    ctx.positionSec >= ctx.durationSec - 2.5;
+    ctx.positionSec >= ctx.durationSec - REMOTE_EOF_TAIL_MARGIN_SEC;
 
   if (ctx.nearEnd || atEnd) return { kind: 'eof', proceed: true };
   // 已知时长但停在中间：用户停止或外部控制。
