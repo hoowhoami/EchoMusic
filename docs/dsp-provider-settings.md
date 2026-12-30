@@ -1,5 +1,14 @@
 # 音效引擎与设置 UI
 
+## 音效面板分区与「原声」旁路
+
+音效弹窗一级侧栏依次为「歌曲音效」「均衡器」「音效引擎」「我的音效」「音效广场」，侧栏与正文共用背景：
+
+- 「音效引擎」顶部下拉框列出已安装的第三方引擎（`installedProviders`），值跟随 `settingStore.dspProviderId`；被旁路关闭后再次选择同一引擎会恢复启用并保留预设，选择不同引擎则切换引擎并清空旧预设。引擎预设网格第 0 格固定为宿主「原声」项（提示「关闭引擎预设和文件音效」，不提供参数设置图标），其余为 manifest 预设；状态灯在引擎未启用时显示「已关闭」。「原声」由播放器提供，点击调用 `settingStore.bypassSpatialAudioEffects()`：同时置 `dspProviderEnabled=false`、`impulseResponseEnabled=false`，保留 `dspProviderId`、运行时路径、`dspProviderPresetJson` 和参数库 `dspProviderPresetBank`，并结束歌手自动覆盖。均衡器锁定以引擎是否启用（`engineActive`）为准，旁路后立即恢复可调。
+- 「我的音效」只列文件音效（本地导入 / 歌手音效 / 耳机音效 / 音效市场），移除原「引擎预设 / 我的音效」二级页签。顶部汇总卡片展示当前文件音效、引擎预设、原声或未开启状态，右侧使用 Switch：原声仅显示为开且无选中文件时禁用；开启时选中当前/上次文件并按 `preferBuiltIn: true` 处理；关闭时同样调用 `bypassSpatialAudioEffects()` 同时关闭文件音效和引擎。点选文件或从 Switch 开启时，纯 IR（无配套 VPF）优先交给播放器内置卷积（关闭第三方引擎但保留其选择和预设），VPF / 组合音效保持原子能力检查并保留引擎处理。
+- 侧栏状态点：「音效引擎」在引擎预设实际生效（`providerEffectActive`）时显示，「我的音效」在有效文件音效开关开启时显示。
+- 预设参数设置：正在生效的引擎预设不显示「滑杆生效提示」；编辑非当前预设（或引擎已关闭）时才显示「参数自动保存，选用此音效时生效」。预设按钮、恢复默认与参数控件在原生应用队列 pending（`player.spatialAudioEffectApplying`）期间锁定输入，但 provider 所属卡片透明度保持 `1`、滑杆 `--slider-disabled-opacity: 1` 不降透明度、数值保持已提交的目标 JSON，避免松手闪烁；滑杆拖动只改本地草稿，松手先保存下发再清 dirty，期间外部旧快照不会把草稿拉回。
+
 EchoMusic 根据引擎 manifest 生成设置，不内置任何 Provider 的音效名称或专属参数逻辑。
 引擎负责算法、默认值、参数校验和实际值回显；播放器负责展示、保存和调用。
 ABI 仍是 v2，以下只是 JSON 的兼容扩展。
@@ -124,7 +133,7 @@ UI 同时核对预设 ID、引擎路径、设备模式、已送达 JSON 和实�
 定向回归：
 
 ```sh
-node --experimental-strip-types --test tests/audio-effect-support.test.mjs tests/effect-settings-navigation.test.mjs tests/dsp-provider-settings.test.ts tests/latest-request-queue.test.ts
+node --experimental-strip-types --test tests/audio-effect-support.test.mjs tests/effect-settings-navigation.test.mjs tests/dsp-provider-settings.test.ts tests/latest-request-queue.test.ts tests/spatial-original-bypass.test.mjs tests/dsp-provider-registry.test.mjs tests/plugin-dsp-engine.test.mjs
 ```
 
 ### 引擎预设参数保存

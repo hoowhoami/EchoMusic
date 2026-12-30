@@ -883,3 +883,58 @@ test('全覆盖平台与架构判定与兼容性失败标签', () => {
     '版本要求',
   );
 });
+
+test('manifest dspInstall 布尔类型与 requires.features 交叉依赖校验', () => {
+  const base = { id: 'test.dsp', name: 'DSP', version: '1.0.0' };
+  assert.equal(validateManifest({ ...base }, ''), '');
+  assert.match(
+    validateManifest({ ...base, capabilities: { dspInstall: 'yes' } as never }, ''),
+    /dspInstall 必须是布尔值/,
+  );
+  assert.match(
+    validateManifest(
+      {
+        ...base,
+        capabilities: { dspInstall: true },
+        requires: { features: ['ui.surfaces'] },
+      },
+      '',
+    ),
+    /audio\.dsp\.install/,
+  );
+  assert.equal(
+    validateManifest(
+      {
+        ...base,
+        capabilities: { dspInstall: true },
+        requires: { features: ['audio.dsp.install'] },
+      },
+      '',
+    ),
+    '',
+  );
+  assert.match(
+    validateManifest(
+      {
+        ...base,
+        requires: {
+          features: ['audio.dsp.install', 'audio.dsp.removeOnUninstall'],
+        },
+      },
+      '',
+    ),
+    /audio\.dsp\.removeOnUninstall/,
+  );
+  // 未知 feature 不判无效，避免跨 Next 插件声明其他特性被拒绝。
+  assert.equal(
+    validateManifest(
+      {
+        ...base,
+        capabilities: { dspInstall: true },
+        requires: { features: ['audio.dsp.install', 'navigation'] },
+      },
+      '',
+    ),
+    '',
+  );
+});

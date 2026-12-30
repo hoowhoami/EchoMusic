@@ -24,6 +24,7 @@ import { initPowerMonitor } from './powerMonitor';
 import {
   clearPluginRuntimeSession,
   refreshPluginMetadata,
+  replayPendingPluginDspReleases,
   setPluginSafeMode,
   terminatePluginProcesses,
 } from './plugins';
@@ -203,6 +204,12 @@ if (!gotTheLock) {
       log.error('[Plugin] Failed to initialize plugin metadata:', error);
       await setPluginSafeMode(true);
     }
+    // 重放卸载提交后中断的音效引擎归属释放（已重新安装的插件由内部过滤）。
+    try {
+      await replayPendingPluginDspReleases();
+    } catch (error) {
+      log.warn('[Plugin] 启动重放音效引擎释放失败:', error);
+    }
 
     // 注册频谱 IPC（渲染进程启动后立即可用，且拥有独立捕获生命周期）
     registerAudioSpectrumIpc(() => playerRef.current);
@@ -219,6 +226,12 @@ if (!gotTheLock) {
     ]);
 
     playerRef.current = playerInstance ?? null;
+    // 播放引擎就绪后再次兜底重放启动阶段未完成的引擎释放（例如仍有文件被占用）。
+    try {
+      await replayPendingPluginDspReleases();
+    } catch (error) {
+      log.warn('[Plugin] 启动后重放音效引擎释放任务失败:', error);
+    }
     try {
       initOutputRuntime(() => playerRef.current);
     } catch (error) {

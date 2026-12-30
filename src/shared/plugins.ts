@@ -884,6 +884,42 @@ export const validatePluginPlatformsRequirement = (value: unknown): string => {
   return '';
 };
 
+/** 插件包内原生音效引擎安装与卸载默认勾选特性名，与 Next 的 requires.features 对齐 */
+export const PLUGIN_DSP_INSTALL_FEATURE = 'audio.dsp.install';
+export const PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE = 'audio.dsp.removeOnUninstall';
+
+/**
+ * 校验 manifest.requires.features 格式及音效引擎交叉依赖。
+ * 未知 feature 名不判无效，避免跨 Next/Electron 共用的插件包因声明其他宿主特性而被拒。
+ */
+export const validatePluginFeaturesRequirement = (
+  value: unknown,
+  dspInstallDeclared: boolean,
+): string => {
+  if (value !== undefined) {
+    if (!Array.isArray(value) || value.length > 128) {
+      return 'requires.features 必须是不重复的非空字符串数组';
+    }
+    const seen = new Set<string>();
+    for (const item of value) {
+      if (typeof item !== 'string' || !item.trim() || item.length > 128 || seen.has(item)) {
+        return 'requires.features 必须是不重复的非空字符串数组';
+      }
+      seen.add(item);
+    }
+    const features = value as string[];
+    if (features.includes(PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE) && !dspInstallDeclared) {
+      return `${PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE} 需要声明 capabilities.dspInstall`;
+    }
+    if (dspInstallDeclared && !features.includes(PLUGIN_DSP_INSTALL_FEATURE)) {
+      return `dspInstall 需要在 requires.features 中声明 ${PLUGIN_DSP_INSTALL_FEATURE}`;
+    }
+  } else if (dspInstallDeclared) {
+    return `dspInstall 需要在 requires.features 中声明 ${PLUGIN_DSP_INSTALL_FEATURE}`;
+  }
+  return '';
+};
+
 /** 读取 manifest 声明的支持平台（保持声明顺序并去重）；未声明或全为非法项时为空数组 */
 export const getManifestPluginPlatforms = (value: unknown): PluginPlatform[] => {
   if (!Array.isArray(value)) return [];
@@ -1144,6 +1180,8 @@ export interface EchoPluginManifest {
     webServer?: boolean;
     /** 拦截主程序发往 server 的 API 请求（读取凭证与数据、修改、Mock、转发） */
     serverIntercept?: boolean;
+    /** 安装包内原生音效引擎（同时需要在 requires.features 声明 audio.dsp.install） */
+    dspInstall?: boolean;
   };
   contributes?: {
     windows?: PluginWindowManifest[];
@@ -1152,6 +1190,8 @@ export interface EchoPluginManifest {
     echoMusicVersion?: string;
     /** 声明插件支持的平台（windows/macos/linux），省略表示全部平台 */
     platforms?: PluginPlatform[];
+    /** 声明依赖的特性名（含音效引擎 audio.dsp.install / audio.dsp.removeOnUninstall） */
+    features?: string[];
   };
   /** 按系统和架构分包下载；仅在 requires.platforms 非空时生效 */
   distribution?: EchoPluginDistribution;
@@ -1447,10 +1487,47 @@ export type PluginSetSafeModeResult =
       error: string;
     };
 
+export interface PluginUninstallOptions {
+  removeData?: boolean;
+  removeEngines?: boolean;
+}
+
+/** 卸载确认框中展示的可删除独占引擎信息。 */
+export interface PluginUninstallDspEngines {
+  names: string[];
+  checked: boolean;
+}
+
+/** 插件安装包内音效引擎成功后的返回对象（键集合固定为 id/name/version）。 */
+export interface PluginInstalledDspEngine {
+  id: string;
+  name: string;
+  version: string;
+}
+
+export type PluginDspInstallErrorCode =
+  | 'CapabilityDenied'
+  | 'Unavailable'
+  | 'InvalidArgument'
+  | 'PermissionDenied'
+  | 'Busy'
+  | 'InstallFailed';
+
+export type PluginInstallDspEngineResult =
+  | { ok: true; engine: PluginInstalledDspEngine }
+  | {
+      ok: false;
+      error: string;
+      code?: PluginDspInstallErrorCode;
+      canceled?: boolean;
+    };
+
 export type PluginUninstallResult =
   | {
       ok: true;
       pluginId: string;
+      /** 本次卸载随独占归属一并退役的音效引擎 providerId，供渲染层同步本地引擎选择。 */
+      removedDspProviderIds?: string[];
     }
   | {
       ok: false;

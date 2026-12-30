@@ -10,6 +10,8 @@ export const PLUGIN_INSTALL_TIMES_KEY = 'plugins:install-times';
 export const PLUGIN_MARKETPLACE_SOURCES_KEY = 'plugins:marketplace:sources';
 export const PLUGIN_MARKETPLACE_CACHE_KEY = 'plugins:marketplace:cache';
 export const PLUGIN_PROCESS_CONSENTS_KEY = 'plugins:process-consents';
+export const PLUGIN_DSP_INSTALL_CONSENTS_KEY = 'plugins:dsp-install-consents';
+export const PLUGIN_DSP_PENDING_RELEASES_KEY = 'plugins:pending-dsp-releases';
 export const PLUGIN_MANIFEST_FILE = 'manifest.json';
 export const PLUGIN_MARKETPLACE_INDEX_FILE = 'echo-plugins.json';
 // v6：目录缓存不再保存按宿主架构填写的分包下载地址，避免跨架构复用旧地址

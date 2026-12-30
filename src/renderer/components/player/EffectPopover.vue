@@ -70,8 +70,7 @@ const {
   setAudioEffect,
 } = usePlayerControls();
 
-type EffectTab = 'effect' | 'eq' | 'irs' | 'plaza';
-type ImpulseResponseLibraryTab = 'mine' | 'engine';
+type EffectTab = 'effect' | 'eq' | 'engine' | 'myEffects' | 'plaza';
 
 const activeTab = ref<EffectTab>('effect');
 const internalOpen = ref(false);
@@ -92,11 +91,6 @@ const installedProvidersLoading = ref(false);
 const installedProvidersLoaded = ref(false);
 const installedProvidersError = ref('');
 const activatingProviderId = ref('');
-const activeImpulseResponseLibraryTab = ref<ImpulseResponseLibraryTab>(
-  settingStore.dspProviderEnabled && (settingStore.dspProviderId || settingStore.dspProviderPath)
-    ? 'engine'
-    : 'mine',
-);
 const audioEffectOptions: readonly { value: AudioEffectValue; label: string }[] = [
   { value: 'piano', label: '钢琴' },
   { value: 'subwoofer', label: '骨笛' },
@@ -198,11 +192,18 @@ const impulseResponseActive = computed(
     !!selectedImpulseResponse.value &&
     player.getSpatialAudioEffectSupport(selectedImpulseResponse.value).status === 'supported',
 );
+// Next engineActive：所选引擎存在且未被原声旁路关闭；与文件音效开关相互独立。
 const providerConfigured = computed(
   () =>
     settingStore.dspProviderEnabled &&
     !!(settingStore.dspProviderId?.trim() || settingStore.dspProviderPath?.trim()),
 );
+const engineActive = providerConfigured;
+const selectedProviderId = computed(() => settingStore.dspProviderId?.trim() || '');
+const engineEffectPending = computed(
+  () => Boolean(player.spatialAudioEffectApplying) || Boolean(activatingProviderId.value),
+);
+const impulseEnabledEffective = computed(() => settingStore.getEffectiveImpulseResponseEnabled());
 const impulseResponseSelectionKey = computed(() =>
   settingStore.getEffectiveImpulseResponseEnabled() && selectedImpulseResponse.value
     ? JSON.stringify([
@@ -288,23 +289,6 @@ const installedProviderManifest = (provider: DspProviderRecord) =>
   parseProviderManifestJson(provider.manifestJson);
 const installedProviderDisplayName = (provider: DspProviderRecord) =>
   installedProviderManifest(provider)?.displayName?.trim() || provider.providerId || '音效引擎';
-const installedProviderSummary = (provider: DspProviderRecord) => {
-  const manifest = installedProviderManifest(provider);
-  const resources = manifest?.resources ?? [];
-  const labels: string[] = [];
-  if (
-    resources.some(
-      (resource) =>
-        resource.kind.toLowerCase() === 'vpf' ||
-        resource.extensions?.some((extension) => extension.toLowerCase() === '.vpf'),
-    )
-  ) {
-    labels.push('支持 VPF');
-  }
-  if (manifest?.presets?.length) labels.push(`${manifest.presets.length} 个预设`);
-  if (provider.maxChannels > 0) labels.push(`最高 ${provider.maxChannels} 声道`);
-  return labels;
-};
 const refreshInstalledProviders = async () => {
   if (
     installedProvidersLoading.value ||
@@ -325,27 +309,29 @@ const refreshInstalledProviders = async () => {
     installedProvidersLoaded.value = true;
   }
 };
-const activateInstalledProvider = async (provider: DspProviderRecord) => {
-  if (activatingProviderId.value) return;
+const selectedProviderRecord = computed(
+  () =>
+    installedProviders.value.find((provider) => provider.providerId === selectedProviderId.value) ??
+    null,
+);
+const enginePickerOptions = computed(() =>
+  installedProviders.value.map((provider) => ({
+    label: installedProviderDisplayName(provider),
+    value: provider.providerId,
+  })),
+);
+const activateInstalledProvider = (provider: DspProviderRecord) => {
+  if (engineEffectPending.value || installedProvidersLoading.value) return;
   const mode = settingStore.dspProviderMode === 'headphone' ? 'headphone' : 'speaker';
-  activatingProviderId.value = provider.providerId;
   installedProvidersError.value = '';
-  try {
-    await window.electron.player.setAudioEffect({
-      providerPath: provider.path,
-      providerMode: mode,
-    });
-    settingStore.configureDspProvider(provider, mode);
-    const graph = await window.electron.player.getAudioGraph();
-    player.playbackDiagnostics.graph = graph ? { ...graph, updatedAt: Date.now() } : null;
-  } catch (error) {
-    installedProvidersError.value =
-      error instanceof Error
-        ? error.message
-        : `无法开启“${installedProviderDisplayName(provider)}”`;
-  } finally {
-    activatingProviderId.value = '';
-  }
+  settingStore.enableDspProviderSelection(provider, mode);
+};
+const selectEngineFromPicker = (value: string | number | (string | number)[]) => {
+  const id = Array.isArray(value) ? String(value[0] ?? '') : String(value ?? '');
+  if (!id) return;
+  if (id === selectedProviderId.value && engineActive.value) return;
+  const provider = installedProviders.value.find((item) => item.providerId === id);
+  if (provider) activateInstalledProvider(provider);
 };
 // Native graph rebuilds temporarily clear the runtime descriptor. Retain only
 // presentation metadata for this configured engine, never its runtime state.
@@ -371,6 +357,14 @@ const liveProviderPresentation = computed(() => {
       id: inspection.info.providerId,
       version: inspection.info.providerVersion || '',
       manifest: parseProviderManifestJson(inspection.info.manifestJson),
+    };
+  }
+  // 引擎被原声旁路时不在运行图中也不触发原生 inspect，回退到已安装清单里的 manifest 供预设与设置浏览。
+  if (selectedProviderRecord.value) {
+    return {
+      id: selectedProviderRecord.value.providerId,
+      version: selectedProviderRecord.value.providerVersion || '',
+      manifest: installedProviderManifest(selectedProviderRecord.value),
     };
   }
   return null;
@@ -410,7 +404,7 @@ const providerDisplayName = computed(
 );
 const providerVersion = computed(() => providerPresentation.value?.version || '');
 const providerChecking = computed(
-  () => providerConfigured.value && !providerPresentation.value && !providerInspectionFailed.value,
+  () => engineActive.value && !providerPresentation.value && !providerInspectionFailed.value,
 );
 const activeProviderMode = computed(() => settingStore.dspProviderMode);
 const providerVpfSupport = computed<'supported' | 'unsupported' | 'unknown'>(() => {
@@ -441,13 +435,21 @@ const editingProviderPreset = computed(() =>
 );
 const providerEngineId = computed(
   () =>
-    (player.playbackDiagnostics.graph?.providerId ??
-      player.dspProviderInspection?.info?.providerId ??
-      settingStore.dspProviderId) ||
+    settingStore.dspProviderId?.trim() ||
+    (player.dspProviderInspection?.info?.providerId ??
+      player.playbackDiagnostics.graph?.providerId ??
+      '') ||
     '',
+);
+const providerEffectActive = computed(
+  () =>
+    engineActive.value &&
+    !settingStore.artistAutoEffectOverrideId &&
+    effectiveProviderPresetJson.value.length > 0,
 );
 const editingProviderPresetActive = computed(
   () =>
+    providerEffectActive.value &&
     !impulseResponseActive.value &&
     !!editingProviderPresetId.value &&
     editingProviderPresetId.value === activeProviderPresetId.value,
@@ -458,6 +460,8 @@ const editingProviderPresetJson = computed(() =>
     : settingStore.getDspProviderPreset(providerEngineId.value, editingProviderPresetId.value),
 );
 const providerValues = ref<DspControlValues>({});
+// 拖动尚未松手/提交完成的控件保留本地草稿，外部状态刷新不得把滑块拉回旧值（对齐 Next dirty 契约）。
+const dirtyProviderControlIds = new Set<string>();
 watch(
   [
     editingProviderPresetJson,
@@ -468,10 +472,11 @@ watch(
     activeProviderMode,
   ],
   () => {
-    providerValues.value = presetControlValues(
-      providerControls.value,
-      editingProviderPresetJson.value,
-    );
+    const next = presetControlValues(providerControls.value, editingProviderPresetJson.value);
+    for (const id of dirtyProviderControlIds) {
+      if (providerValues.value[id] !== undefined) next[id] = providerValues.value[id];
+    }
+    providerValues.value = next;
   },
   { immediate: true },
 );
@@ -488,17 +493,6 @@ const providerRuntimeCurrent = computed(
 const visibleProviderControls = computed(() =>
   providerControls.value.filter((c) => controlVisible(c, providerValues.value)),
 );
-const providerSettingsApplied = computed(
-  () =>
-    providerRuntimeCurrent.value &&
-    providerControls.value.every(
-      (c) =>
-        c.ownership === 'host' ||
-        c.ownership === 'disabled' ||
-        JSON.stringify(providerRuntimeState.value?.controls?.[c.id]?.value) ===
-          JSON.stringify(providerValues.value[c.id]?.value),
-    ),
-);
 const providerControlLabel = (control: DspProviderControl) => {
   const value = providerControlValue(control);
   return (
@@ -506,20 +500,24 @@ const providerControlLabel = (control: DspProviderControl) => {
     (typeof value === 'boolean' ? (value ? '开启' : '关闭') : String(value))
   );
 };
-const providerEffectActive = computed(
+const showProviderPresetSavedNote = computed(
   () =>
-    activeProviderPresetId.value.length > 0 || effectiveProviderPresetJson.value.trim().length > 0,
+    !providerEffectActive.value || editingProviderPresetId.value !== activeProviderPresetId.value,
 );
 const providerControlValue = (control: DspProviderControl): DspJsonValue =>
   providerValues.value[control.id]?.value ?? controlDefault(control);
 const providerControlDisabled = (control: DspProviderControl) =>
   !providerSettingsOpen.value ||
+  engineEffectPending.value ||
   control.ownership === 'disabled' ||
   control.ownership === 'host' ||
   (providerRuntimeCurrent.value &&
     ['disabled', 'host'].includes(
       providerRuntimeState.value?.controls?.[control.id]?.ownership ?? '',
     ));
+// 卡片透明度只随归属（provider/host/disabled）决定，pending 只锁输入不压暗整张卡，避免松手闪烁。
+const providerControlDimmed = (control: DspProviderControl) =>
+  control.ownership === 'disabled' || control.ownership === 'host';
 const providerBooleanLabel = (control: DspProviderControl, value: boolean) =>
   control.options?.find((option) => option.value === value)?.label ?? (value ? '开启' : '关闭');
 const providerBooleanDisabled = (control: DspProviderControl) => {
@@ -530,7 +528,8 @@ const providerBooleanDisabled = (control: DspProviderControl) => {
   return !targetOption || targetOption.disabled === true;
 };
 const setProviderMode = (mode: 'headphone' | 'speaker') => {
-  if (!player.playbackDiagnostics.graph?.providerPath || activeProviderMode.value === mode) return;
+  if (engineEffectPending.value || !selectedProviderId.value || activeProviderMode.value === mode)
+    return;
   const id = activeProviderPresetId.value;
   settingStore.rememberDspProviderPreset(providerEngineId.value);
   settingStore.$patch(() => {
@@ -547,14 +546,20 @@ const setProviderMode = (mode: 'headphone' | 'speaker') => {
   });
 };
 const previewProviderControl = (control: DspProviderControl, value: DspJsonValue) => {
-  if (!providerControlDisabled(control) && validControlValue(control, value)) {
+  if (
+    !providerSettingsOpen.value ||
+    control.ownership === 'disabled' ||
+    control.ownership === 'host'
+  )
+    return;
+  if (validControlValue(control, value)) {
+    dirtyProviderControlIds.add(control.id);
     providerValues.value = { ...providerValues.value, [control.id]: { value } };
   }
 };
 const setProviderControl = (control: DspProviderControl, value: DspJsonValue) => {
   if (
     providerControlDisabled(control) ||
-    !player.playbackDiagnostics.graph?.providerPath ||
     !editingProviderPresetId.value ||
     !validControlValue(control, value)
   ) {
@@ -572,8 +577,13 @@ const setProviderControl = (control: DspProviderControl, value: DspJsonValue) =>
       },
     }),
   );
-  if (presetJson !== editingProviderPresetJson.value)
-    settingStore.saveDspProviderPresetSettings(presetJson, providerEngineId.value);
+  try {
+    if (presetJson !== editingProviderPresetJson.value)
+      settingStore.saveDspProviderPresetSettings(presetJson, providerEngineId.value);
+  } finally {
+    // 先下发保存再清 dirty，避免清标记瞬间被旧快照覆盖（对齐 Next onPressedChanged 顺序）。
+    dirtyProviderControlIds.delete(control.id);
+  }
 };
 const providerSelectOptions = (control: DspProviderControl) =>
   (control.options ?? []).map((option) => ({
@@ -591,11 +601,13 @@ const setProviderSelect = (
   if (option) setProviderControl(control, option.value);
 };
 const resetProviderControls = () => {
-  if (!editingProviderPresetId.value || !providerSettingsOpen.value) return;
+  if (!editingProviderPresetId.value || !providerSettingsOpen.value || engineEffectPending.value)
+    return;
   const json = makeDspPresetJson(
     editingProviderPresetId.value,
     presetControls(providerManifest.value, editingProviderPresetId.value),
   );
+  dirtyProviderControlIds.clear();
   providerValues.value = presetControlValues(providerControls.value, json);
   if (json !== editingProviderPresetJson.value)
     settingStore.saveDspProviderPresetSettings(json, providerEngineId.value);
@@ -616,8 +628,10 @@ const closeProviderSettings = async () => {
 watch(
   effectPopoverOpen,
   (open) => {
-    if (!open) providerSettingsOpen.value = false;
-    else void refreshInstalledProviders();
+    if (!open) {
+      providerSettingsOpen.value = false;
+      dirtyProviderControlIds.clear();
+    } else void refreshInstalledProviders();
   },
   { immediate: true },
 );
@@ -631,25 +645,32 @@ watch(
   ],
   () => {
     providerSettingsOpen.value = false;
+    dirtyProviderControlIds.clear();
   },
 );
 watch(providerControls, (controls) => {
   if (!controls.length) providerSettingsOpen.value = false;
 });
 const setProviderPreset = (presetId: string) => {
-  // A rejected downloaded resource can temporarily leave the runtime graph
-  // without a Provider descriptor. The configured and inspected engine is
-  // still a valid target and must remain selectable for recovery.
-  if (!providerConfigured.value || providerInspectionFailed.value) return;
+  if (!selectedProviderId.value || providerInspectionFailed.value || engineEffectPending.value)
+    return;
   const preset = providerPresets.value.find((item) => item.id === presetId);
   if (!preset) return;
   if (
     !settingStore.artistAutoEffectOverrideId &&
+    engineActive.value &&
     !impulseResponseActive.value &&
     providerEffectActive.value &&
     activeProviderPresetId.value === presetId
   ) {
     return;
+  }
+  // 从原声旁路状态点预设时先补齐所选引擎路径，再原子启用引擎并切换预设。
+  if (selectedProviderRecord.value) {
+    settingStore.$patch({
+      dspProviderId: selectedProviderRecord.value.providerId,
+      dspProviderPath: selectedProviderRecord.value.path,
+    });
   }
   settingStore.rememberDspProviderPreset(providerEngineId.value);
   settingStore.selectDspProviderPreset(
@@ -662,10 +683,8 @@ const setProviderPreset = (presetId: string) => {
   );
 };
 const providerEqLocked = computed(() => {
-  // A Provider owns the complete DSP graph. The Host keeps the user's EQ
-  // values for later, but DspChain deliberately bypasses Host EQ while the
-  // Provider is active so preset-owned EQ is never applied twice.
-  return providerConfigured.value || !!player.playbackDiagnostics.graph?.providerPath;
+  // Provider 启用期间独占 DSP 图、锁定宿主 EQ；被原声旁路后立即恢复内置 EQ 调节。
+  return engineActive.value;
 });
 const isAudioEffectOptionActive = (effect: AudioEffectValue) =>
   isResolvedCloudSource.value ? effect === 'none' : player.audioEffect === effect;
@@ -699,18 +718,29 @@ const resetGains = () => {
   player.setEq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 };
 
-const resetImpulseResponse = () => {
-  // A pending saved selection can also be canceled before capability discovery
-  // completes; checking must not make the original-sound button a no-op.
-  // 自动覆盖生效期间底层也可能是原声，必须按 effective 判断以保证手动点原声能结束套用。
-  if (!settingStore.getEffectiveImpulseResponseEnabled() && !providerEffectActive.value) return;
+// 预设列表第 0 项「原声」：关闭引擎预设和文件音效，保留引擎选择与预设参数。
+const selectOriginalSound = () => {
+  if (engineEffectPending.value) return;
   settingStore.rememberDspProviderPreset(providerEngineId.value);
-  settingStore.selectOriginalSpatialAudio();
+  settingStore.bypassSpatialAudioEffects();
 };
+const originalPresetActive = computed(() => !engineActive.value && !impulseEnabledEffective.value);
 
 const selectImpulseResponse = (id: string) => {
-  player.selectSpatialAudioEffect(id);
+  // 「我的音效」卡片点选：纯 IR 优先内置卷积，VPF/组合音效保留当前引擎处理。
+  player.selectSpatialAudioEffect(id, { preferBuiltIn: true });
 };
+const isPureImpulseFile = (file: SpatialAudioEffectEntry) =>
+  !file.vpfPath && file.kind !== 'community-combined' && file.kind !== 'community-vpf';
+const myEffectFileDisabled = (file: SpatialAudioEffectEntry) => {
+  if (engineEffectPending.value) return true;
+  if (isPureImpulseFile(file)) return !file.impulseResponsePath;
+  return impulseResponseSupport(file).status !== 'supported';
+};
+const myEffectFileReason = (file: SpatialAudioEffectEntry) =>
+  isPureImpulseFile(file) ? '' : impulseResponseSupport(file).reason;
+const isMyEffectFileActive = (file: SpatialAudioEffectEntry) =>
+  impulseResponseSelected.value && selectedImpulseResponse.value?.id === file.id;
 const setArtistEffectAutoSwitch = (enabled: boolean) => {
   settingStore.artistEffectAutoSwitchEnabled = Boolean(enabled);
 };
@@ -730,68 +760,83 @@ const getMyEffectSource = (file: SpatialAudioEffectEntry): MyEffectSource => {
 };
 const getMyEffectSourceLabel = (source: MyEffectSource) =>
   myEffectSources.find((item) => item.id === source)?.label ?? '我的音效';
+const myEffectLibraryContainsActive = computed(
+  () => impulseEnabledEffective.value && !!selectedImpulseResponse.value,
+);
 const activeMyEffectSourceId = computed<MyEffectSource | null>(() =>
-  impulseResponseSelected.value && selectedImpulseResponse.value
+  myEffectLibraryContainsActive.value && selectedImpulseResponse.value
     ? getMyEffectSource(selectedImpulseResponse.value)
     : null,
 );
-const myEffectLibraryContainsActive = computed(() => activeMyEffectSourceId.value !== null);
-const engineLibraryContainsActive = computed(
-  () => !impulseResponseSelected.value && providerEffectActive.value,
-);
-const spatialEffectActive = computed(
-  () => myEffectLibraryContainsActive.value || engineLibraryContainsActive.value,
-);
+const engineLibraryContainsActive = computed(() => providerEffectActive.value);
 const isMyEffectSourceActive = (source: MyEffectSource) => activeMyEffectSourceId.value === source;
+const myEffectShowingPreset = computed(
+  () => !myEffectLibraryContainsActive.value && providerEffectActive.value,
+);
+const myEffectShowingOriginal = computed(
+  () => !myEffectShowingPreset.value && !selectedImpulseResponse.value,
+);
+const myEffectSummaryTitle = computed(() => {
+  if (myEffectShowingPreset.value) {
+    return (
+      providerPresets.value.find((preset) => preset.id === activeProviderPresetId.value)?.label ||
+      providerDisplayName.value
+    );
+  }
+  if (myEffectShowingOriginal.value || !selectedImpulseResponse.value) return '原声';
+  return getImpulseResponseDisplayName(selectedImpulseResponse.value.name);
+});
+const myEffectSummaryDetail = computed(() => {
+  let detail = '';
+  if (myEffectLibraryContainsActive.value && selectedImpulseResponse.value) {
+    detail = getMyEffectSourceLabel(getMyEffectSource(selectedImpulseResponse.value));
+  } else if (myEffectShowingPreset.value) {
+    detail = `正在使用 ${providerDisplayName.value}`;
+  } else if (myEffectShowingOriginal.value) {
+    detail = '未选择音效';
+  } else {
+    detail = '音效已关闭';
+  }
+  return settingStore.artistAutoEffectOverrideId ? `歌手自动启用 · ${detail}` : detail;
+});
+const myEffectSwitchChecked = computed(
+  () => myEffectShowingOriginal.value || impulseEnabledEffective.value,
+);
+const myEffectSwitchDisabled = computed(
+  () =>
+    engineEffectPending.value ||
+    !(
+      impulseEnabledEffective.value ||
+      (selectedImpulseResponse.value && !myEffectFileDisabled(selectedImpulseResponse.value))
+    ),
+);
+const toggleMyEffectEnabled = (enabled: boolean) => {
+  if (myEffectSwitchDisabled.value) return;
+  if (enabled && selectedImpulseResponse.value) {
+    player.selectSpatialAudioEffect(selectedImpulseResponse.value.id, { preferBuiltIn: true });
+  } else {
+    settingStore.bypassSpatialAudioEffects();
+  }
+};
 
 const currentPlaybackEffectSelection = computed(() => {
-  if (impulseResponseSelected.value && selectedImpulseResponse.value) {
+  if (myEffectLibraryContainsActive.value && selectedImpulseResponse.value) {
     const effect = selectedImpulseResponse.value;
-    const type = effect.kind === 'imported-ir' ? '本地音效' : '在线音效';
     const source = getMyEffectSource(effect);
     return {
       active: true,
-      name: getImpulseResponseDisplayName(effect.name),
-      type,
+      name: myEffectSummaryTitle.value,
+      type: effect.kind === 'imported-ir' ? '本地音效' : '在线音效',
       location: `我的音效 · ${getMyEffectSourceLabel(source)}`,
-      detail: `${settingStore.artistAutoEffectOverrideId ? '歌手自动启用 · ' : ''}${
-        providerConfigured.value || player.playbackDiagnostics.graph?.providerId
-          ? `由 ${providerDisplayName.value} 处理`
-          : '由内置音效引擎处理'
-      }`,
+      detail: myEffectSummaryDetail.value,
     };
   }
-
-  const presetId = activeProviderPresetId.value;
-  const preset = providerPresets.value.find((item) => item.id === presetId);
-  if (presetId && preset) {
-    return {
-      active: true,
-      name: preset.label,
-      type: '引擎预设',
-      location: '引擎预设',
-      detail: providerDisplayName.value,
-    };
-  }
-
-  if (providerEffectActive.value) {
-    return {
-      active: true,
-      name: '自定义调节',
-      type: '引擎音效',
-      location: '引擎预设',
-      detail: providerDisplayName.value,
-    };
-  }
-
   return {
-    active: false,
-    name: '原声',
-    type: '原声',
-    location: '',
-    detail: player.playbackDiagnostics.graph?.providerId
-      ? `${providerDisplayName.value} 已就绪`
-      : '内置音效引擎',
+    active: myEffectShowingPreset.value,
+    name: myEffectSummaryTitle.value,
+    type: '引擎预设',
+    location: '音效引擎',
+    detail: myEffectSummaryDetail.value,
   };
 });
 
@@ -811,20 +856,18 @@ const myEffectGroups = computed(() =>
 const plaza = useAudioEffectPlaza();
 const selectTab = (tab: EffectTab) => {
   providerSettingsOpen.value = false;
+  dirtyProviderControlIds.clear();
   activeTab.value = tab;
   if (tab === 'plaza') plaza.ensureLoaded();
-};
-const selectImpulseResponseLibraryTab = (tab: ImpulseResponseLibraryTab) => {
-  activeImpulseResponseLibraryTab.value = tab;
+  if (tab === 'engine' || tab === 'myEffects') void refreshInstalledProviders();
 };
 const showCurrentSpatialEffect = () => {
   providerSettingsOpen.value = false;
-  activeTab.value = 'irs';
   if (activeMyEffectSourceId.value) {
-    activeImpulseResponseLibraryTab.value = 'mine';
+    activeTab.value = 'myEffects';
     activeMyEffectSource.value = activeMyEffectSourceId.value;
   } else if (engineLibraryContainsActive.value) {
-    activeImpulseResponseLibraryTab.value = 'engine';
+    activeTab.value = 'engine';
   }
 };
 // Tab 自动定位只跟踪底层手动选择，忽略歌手自动覆盖的变化，避免自动切换抢走用户正在浏览的分类。
@@ -915,17 +958,34 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
           均衡器
         </button>
         <button
-          v-tooltip="spatialEffectActive ? '当前正在使用空间音效' : undefined"
+          v-tooltip="providerEffectActive ? '当前正在使用引擎预设' : undefined"
           class="sidebar-item"
           :class="{
-            'is-active': activeTab === 'irs',
-            'contains-active': spatialEffectActive,
+            'is-active': activeTab === 'engine',
+            'contains-active': providerEffectActive,
           }"
-          :aria-label="spatialEffectActive ? '当前正在使用空间音效' : undefined"
-          @click="selectTab('irs')"
+          :aria-label="providerEffectActive ? '当前正在使用引擎预设' : '音效引擎'"
+          @click="selectTab('engine')"
         >
-          <span>音效</span>
-          <span v-if="spatialEffectActive" class="sidebar-current-dot" aria-hidden="true"></span>
+          <span>音效引擎</span>
+          <span v-if="providerEffectActive" class="sidebar-current-dot" aria-hidden="true"></span>
+        </button>
+        <button
+          v-tooltip="impulseEnabledEffective ? '当前正在使用文件音效' : undefined"
+          class="sidebar-item"
+          :class="{
+            'is-active': activeTab === 'myEffects',
+            'contains-active': impulseEnabledEffective,
+          }"
+          :aria-label="impulseEnabledEffective ? '当前正在使用文件音效' : '我的音效'"
+          @click="selectTab('myEffects')"
+        >
+          <span>我的音效</span>
+          <span
+            v-if="impulseEnabledEffective"
+            class="sidebar-current-dot"
+            aria-hidden="true"
+          ></span>
         </button>
         <button
           type="button"
@@ -936,7 +996,6 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
           音效广场
         </button>
       </div>
-
       <!-- 右侧主内容 -->
       <div v-show="!providerSettingsOpen" class="effect-main">
         <EffectPlaza v-if="activeTab === 'plaza'" :plaza="plaza" />
@@ -1079,237 +1138,70 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
           </div>
         </div>
 
-        <!-- IR 面板 -->
-        <div v-if="activeTab === 'irs'" class="panel-content irs-panel-content">
-          <div class="panel-header irs-panel-header">
-            <span class="panel-title">音效</span>
-          </div>
-
-          <div
-            class="current-spatial-effect"
-            :class="{ 'is-active': currentPlaybackEffectSelection.active }"
-          >
-            <div class="current-spatial-effect-copy">
-              <button
-                v-tooltip="`定位到${currentPlaybackEffectSelection.location}`"
-                v-if="currentPlaybackEffectSelection.active"
-                type="button"
-                class="current-effect-location"
-                :aria-label="`定位到${currentPlaybackEffectSelection.location}`"
-                @click="showCurrentSpatialEffect"
-              >
-                <span>{{ currentPlaybackEffectSelection.name }}</span>
-              </button>
-              <strong v-else>{{ currentPlaybackEffectSelection.name }}</strong>
-              <small>{{ currentPlaybackEffectSelection.detail }}</small>
-            </div>
-            <div class="current-spatial-effect-actions">
-              <button
-                v-tooltip="
-                  currentPlaybackEffectSelection.active
-                    ? '切换为原声；保留均衡器设置'
-                    : '当前为原声'
-                "
-                type="button"
-                class="original-effect-button app-focus-ring-soft echo-button-sized echo-button-standard"
-                :class="[
-                  !currentPlaybackEffectSelection.active
-                    ? 'soft-accent-action'
-                    : 'soft-neutral-action',
-                  { 'is-active': !currentPlaybackEffectSelection.active },
-                ]"
-                :aria-pressed="!currentPlaybackEffectSelection.active"
-                :disabled="!currentPlaybackEffectSelection.active"
-                :aria-label="
-                  currentPlaybackEffectSelection.active
-                    ? '切换为原声；保留均衡器设置'
-                    : '当前为原声'
-                "
-                @click="resetImpulseResponse"
-              >
-                <span>原声</span>
-              </button>
-            </div>
-          </div>
-
-          <section v-if="builtinAudioEngineActive" class="basic-dsp-mix-control">
-            <div class="basic-dsp-mix-heading">
-              <span>
-                <strong>音效强度</strong>
-                <small>{{
-                  basicDspConvolutionActive ? '原声与当前音效的混合比例' : '启用空间音效后可调节'
-                }}</small>
-              </span>
-            </div>
-            <Slider
-              class="basic-dsp-mix-slider"
-              :model-value="convolutionMixPercent"
-              :min="0"
-              :max="100"
-              :step="1"
-              show-value
-              value-suffix="%"
-              :disabled="!basicDspConvolutionActive"
-              aria-label="音效强度"
-              @update:model-value="previewConvolutionMix"
-              @value-commit="commitConvolutionMix"
+        <!-- 音效引擎面板 -->
+        <div v-if="activeTab === 'engine'" class="panel-content irs-panel-content">
+          <div class="panel-header engine-panel-header">
+            <span class="panel-title">音效引擎</span>
+            <Select
+              v-if="enginePickerOptions.length"
+              :model-value="selectedProviderId"
+              :options="enginePickerOptions"
+              size="small"
+              content-align="start"
+              placeholder="选择音效引擎"
+              class="engine-picker-select"
+              aria-label="切换音效引擎"
+              :disabled="engineEffectPending || installedProvidersLoading"
+              @update:model-value="selectEngineFromPicker"
             />
-            <div class="basic-dsp-mix-labels" aria-hidden="true">
-              <span>原声</span>
-              <span>完整音效</span>
-            </div>
-          </section>
-
-          <div class="irs-library-nav">
-            <CustomTabBar
-              class="irs-library-tabs"
-              size="sm"
-              :tabs="['引擎预设', '我的音效']"
-              :model-value="activeImpulseResponseLibraryTab === 'engine' ? 0 : 1"
-              aria-label="音效库"
-              @update:model-value="
-                selectImpulseResponseLibraryTab($event === 0 ? 'engine' : 'mine')
-              "
-            >
-              <template #tab="{ label, index }">
-                <span>{{ label }}</span>
-                <span
-                  v-if="index === 0 ? engineLibraryContainsActive : myEffectLibraryContainsActive"
-                  class="library-current-dot"
-                  role="img"
-                  :aria-label="`当前音效位于${label}`"
-                ></span>
-              </template>
-            </CustomTabBar>
           </div>
-
-          <TabsRoot
-            v-if="activeImpulseResponseLibraryTab === 'mine'"
-            v-model="activeMyEffectSource"
-            class="my-effect-library"
-          >
-            <TabsList variant="equal" class="my-effect-source-tabs" aria-label="我的音效分类">
-              <TabsTrigger
-                v-for="group in myEffectGroups"
-                :key="group.id"
-                :value="group.id"
-                class="my-effect-source-tab"
-                :data-highlighted="isMyEffectSourceActive(group.id) || undefined"
-              >
-                <span class="my-effect-source-label badge-label">
-                  <span>{{ group.label }}</span>
-                  <span
-                    v-if="isMyEffectSourceActive(group.id)"
-                    class="my-effect-source-current"
-                    role="img"
-                    :aria-label="`当前音效位于${group.label}`"
-                  ></span>
-                  <Badge
-                    :count="group.files.length"
-                    :tone="
-                      activeMyEffectSource === group.id || isMyEffectSourceActive(group.id)
-                        ? 'accent'
-                        : 'neutral'
-                    "
-                  />
-                </span>
-              </TabsTrigger>
-            </TabsList>
-            <TabsContent
-              v-for="group in myEffectGroups"
-              :key="group.id"
-              :value="group.id"
-              class="my-effect-tab-panel"
-            >
-              <div v-if="group.id === 'artist'" class="artist-auto-switch-row">
-                <div class="artist-auto-switch-copy">
-                  <span>歌手音效自动切换</span>
-                  <small>匹配歌手自动启用（多歌手歌曲除外），离开或停止后恢复原音效</small>
-                </div>
-                <Switch
-                  size="sm"
-                  :model-value="settingStore.artistEffectAutoSwitchEnabled"
-                  aria-label="歌手音效自动切换"
-                  @update:model-value="setArtistEffectAutoSwitch"
-                />
-              </div>
-              <Scrollbar
-                class="panel-scroll irs-panel-scroll"
-                :content-props="{ class: 'irs-scroll-wrap' }"
-              >
-                <div v-if="group.files.length" class="effect-preset-grid">
-                  <Tooltip
-                    v-for="file in group.files"
-                    :key="file.id"
-                    :content="getImpulseResponseDisplayName(file.name)"
-                    :description="impulseResponseSupport(file).reason"
-                    ><Button
-                      type="button"
-                      size="none"
-                      :variant="
-                        file.id === selectedImpulseResponse?.id && impulseResponseSelected
-                          ? 'soft-primary'
-                          : 'soft-secondary'
-                      "
-                      class="effect-preset-button irs-preset-item"
-                      :aria-pressed="
-                        file.id === selectedImpulseResponse?.id && impulseResponseSelected
-                      "
-                      :aria-label="
-                        impulseResponseSupport(file).reason ||
-                        getImpulseResponseDisplayName(file.name)
-                      "
-                      :disabled="impulseResponseSupport(file).status !== 'supported'"
-                      @click="selectImpulseResponse(file.id)"
-                    >
-                      <span class="effect-preset-label irs-preset-label" data-tooltip-label>
-                        {{ getImpulseResponseDisplayName(file.name) }}
-                      </span>
-                    </Button></Tooltip
-                  >
-                </div>
-                <div v-else class="my-effect-empty">
-                  <span>{{
-                    group.id === 'local' ? '暂无本地导入音效' : '此分类暂无已下载音效'
-                  }}</span>
-                  <small v-if="group.id === 'local'">在「设置 → 音效管理」中导入音效文件</small>
-                  <template v-else>
-                    <small>前往音效广场，找到喜欢的音效</small>
-                    <button
-                      type="button"
-                      class="soft-neutral-action echo-button-sized echo-button-standard"
-                      @click="openMyEffectPlaza(group.id)"
-                    >
-                      去音效广场
-                    </button>
-                  </template>
-                </div>
-              </Scrollbar>
-            </TabsContent>
-          </TabsRoot>
 
           <Scrollbar
-            v-else
             class="panel-scroll provider-panel-scroll"
             :content-props="{ class: 'provider-scroll-wrap' }"
           >
-            <div v-if="providerChecking" class="provider-panel-empty">
+            <div
+              v-if="
+                !installedProviders.length &&
+                (!installedProvidersLoaded || installedProvidersLoading)
+              "
+              class="provider-panel-empty"
+            >
+              <strong>正在查找音效引擎</strong>
+              <span>正在读取已安装的第三方音效引擎</span>
+            </div>
+            <div v-else-if="!installedProviders.length" class="provider-panel-empty">
+              <strong>{{
+                installedProvidersError ? '音效引擎读取失败' : '尚未导入音效引擎'
+              }}</strong>
+              <span>{{
+                installedProvidersError || '请前往“设置 → 音效管理”导入第三方音效引擎'
+              }}</span>
+            </div>
+            <div v-else-if="!selectedProviderId" class="provider-panel-empty">
+              <strong>请从上方下拉框选择音效引擎</strong>
+            </div>
+            <div v-else-if="providerChecking" class="provider-panel-empty">
               <strong>正在加载音效引擎</strong>
               <span>正在读取引擎能力和预设，请稍候</span>
             </div>
-            <div v-else-if="providerInspectionFailed" class="provider-panel-empty">
-              <strong>音效引擎信息读取失败</strong>
-              <span>请前往“设置 → 音效管理”检查或重新导入引擎</span>
-            </div>
-            <div v-else-if="providerConfigured" class="provider-panel-body">
+            <div v-else class="provider-panel-body">
               <section class="spatial-provider-card">
                 <div class="provider-card-heading">
                   <span class="provider-card-copy">
                     <strong>{{ providerDisplayName }}</strong>
                     <small v-if="providerVersion"> v{{ providerVersion }} </small>
                   </span>
-                  <span class="provider-status-dot">
-                    {{ player.playbackDiagnostics.graph?.providerId ? '运行中' : '已就绪' }}
+                  <span class="provider-status-dot" :class="{ 'is-off': !engineActive }">
+                    {{
+                      engineEffectPending
+                        ? '加载中'
+                        : !engineActive
+                          ? '已关闭'
+                          : player.playbackDiagnostics.graph?.providerId
+                            ? '运行中'
+                            : '已就绪'
+                    }}
                   </span>
                 </div>
 
@@ -1351,19 +1243,39 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                 </div>
               </section>
 
-              <section v-if="providerPresets.length > 0" class="provider-section">
+              <section class="provider-section">
                 <div class="provider-section-heading">
                   <strong>引擎预设</strong>
-                  <span>由当前音效引擎提供</span>
+                  <span>原声由播放器提供</span>
                 </div>
                 <div class="provider-preset-grid">
+                  <!-- 第 0 格是宿主「原声」动作，不属于任何引擎 presetId -->
+                  <div
+                    class="provider-preset-option soft-neutral-action"
+                    :class="{ 'soft-accent-action': originalPresetActive }"
+                    data-testid="dspOriginalOption"
+                  >
+                    <Tooltip content="原声" description="关闭引擎预设和文件音效">
+                      <button
+                        type="button"
+                        class="provider-preset-button soft-selection-trigger"
+                        :aria-pressed="originalPresetActive"
+                        aria-label="原声"
+                        title="关闭引擎预设和文件音效"
+                        :disabled="engineEffectPending"
+                        @click="selectOriginalSound"
+                      >
+                        <span class="provider-preset-label">原声</span>
+                      </button>
+                    </Tooltip>
+                  </div>
                   <div
                     v-for="preset in providerPresets"
                     :key="preset.id"
                     class="provider-preset-option soft-neutral-action"
                     :class="{
                       'soft-accent-action':
-                        !impulseResponseSelected && activeProviderPresetId === preset.id,
+                        providerEffectActive && activeProviderPresetId === preset.id,
                     }"
                   >
                     <Tooltip
@@ -1372,10 +1284,9 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                       ><button
                         type="button"
                         class="provider-preset-button soft-selection-trigger"
-                        :aria-pressed="
-                          !impulseResponseSelected && activeProviderPresetId === preset.id
-                        "
+                        :aria-pressed="providerEffectActive && activeProviderPresetId === preset.id"
                         :aria-label="preset.label"
+                        :disabled="engineEffectPending"
                         @click="setProviderPreset(preset.id)"
                       >
                         <span class="provider-preset-label" data-tooltip-label>{{
@@ -1387,13 +1298,14 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                       </button></Tooltip
                     >
                     <button
-                      v-tooltip="`${preset.label}设置`"
+                      v-tooltip="preset.label + '设置'"
                       v-if="configurablePresetControls(providerManifest, preset.id).length"
                       type="button"
                       class="action-icon provider-preset-settings echo-button-sized echo-button-icon"
-                      :aria-label="`${preset.label}设置`"
+                      :aria-label="preset.label + '设置'"
                       :aria-controls="providerSettingsPanelId"
                       :aria-expanded="providerSettingsOpen && editingProviderPresetId === preset.id"
+                      :disabled="engineEffectPending"
                       @click.stop="openProviderSettings(preset.id, $event)"
                     >
                       <Icon :icon="iconSettings" width="15" height="15" aria-hidden="true" />
@@ -1401,75 +1313,180 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                   </div>
                 </div>
               </section>
-
               <div v-if="providerPresets.length === 0" class="provider-empty-note">
                 当前引擎没有声明额外预设。
               </div>
-            </div>
-            <div
-              v-else-if="!installedProvidersLoaded || installedProvidersLoading"
-              class="provider-panel-empty"
-            >
-              <strong>正在查找音效引擎</strong>
-              <span>正在读取已安装的第三方音效引擎</span>
-            </div>
-            <div v-else-if="installedProviders.length" class="provider-panel-body">
-              <section
-                v-for="provider in installedProviders"
-                :key="provider.providerId"
-                class="spatial-provider-card installed-provider-card"
-              >
-                <div class="provider-card-heading">
-                  <span class="provider-card-copy">
-                    <strong>{{ installedProviderDisplayName(provider) }}</strong>
-                    <small v-if="provider.providerVersion">v{{ provider.providerVersion }}</small>
-                  </span>
-                  <span class="provider-status-dot is-installed">已安装</span>
-                </div>
-                <p
-                  v-if="installedProviderManifest(provider)?.description"
-                  class="installed-provider-description"
-                >
-                  {{ installedProviderManifest(provider)?.description }}
-                </p>
-                <div v-if="installedProviderSummary(provider).length" class="provider-capabilities">
-                  <span
-                    v-for="summary in installedProviderSummary(provider)"
-                    :key="summary"
-                    class="provider-capability"
-                  >
-                    {{ summary }}
-                  </span>
-                </div>
-                <div class="installed-provider-actions">
-                  <Tooltip :content="provider.originalFileName"
-                    ><span>{{ provider.originalFileName }}</span></Tooltip
-                  >
-                  <Button
-                    variant="outline"
-                    size="compact"
-                    type="button"
-                    :loading="activatingProviderId === provider.providerId"
-                    :disabled="!!activatingProviderId"
-                    @click="activateInstalledProvider(provider)"
-                  >
-                    开启
-                  </Button>
-                </div>
-              </section>
               <p v-if="installedProvidersError" class="installed-provider-error" role="alert">
                 {{ installedProvidersError }}
               </p>
             </div>
-            <div v-else class="provider-panel-empty">
-              <strong>{{
-                installedProvidersError ? '音效引擎读取失败' : '尚未导入音效引擎'
-              }}</strong>
-              <span>{{
-                installedProvidersError || '请前往“设置 → 音效管理”导入第三方音效引擎'
-              }}</span>
-            </div>
           </Scrollbar>
+        </div>
+
+        <!-- 我的音效面板：只承载脉冲响应 / VPF 文件音效 -->
+        <div v-if="activeTab === 'myEffects'" class="panel-content irs-panel-content">
+          <div class="panel-header">
+            <span class="panel-title">我的音效</span>
+          </div>
+
+          <div
+            class="current-spatial-effect"
+            :class="{ 'is-active': myEffectLibraryContainsActive }"
+          >
+            <div class="current-spatial-effect-copy">
+              <button
+                v-if="myEffectLibraryContainsActive"
+                type="button"
+                class="current-effect-location"
+                aria-label="查看当前音效所在分类"
+                @click="activeMyEffectSourceId && (activeMyEffectSource = activeMyEffectSourceId)"
+              >
+                <span>{{ currentPlaybackEffectSelection.name }}</span>
+              </button>
+              <strong v-else>{{ currentPlaybackEffectSelection.name }}</strong>
+              <small>{{ currentPlaybackEffectSelection.detail }}</small>
+            </div>
+            <div class="current-spatial-effect-actions">
+              <Switch
+                :model-value="myEffectSwitchChecked"
+                :disabled="myEffectSwitchDisabled"
+                aria-label="启用音效"
+                @update:model-value="toggleMyEffectEnabled"
+              />
+            </div>
+          </div>
+
+          <section
+            v-if="
+              !engineActive &&
+              (!selectedImpulseResponse || !!selectedImpulseResponse.impulseResponsePath)
+            "
+            class="basic-dsp-mix-control"
+          >
+            <div class="basic-dsp-mix-heading">
+              <span>
+                <strong>音效强度</strong>
+                <small>{{
+                  myEffectShowingOriginal
+                    ? '选择音效后可调节'
+                    : !impulseEnabledEffective
+                      ? '启用音效后可调节'
+                      : '原声与当前音效的混合比例'
+                }}</small>
+              </span>
+            </div>
+            <Slider
+              class="basic-dsp-mix-slider"
+              :model-value="convolutionMixPercent"
+              :min="0"
+              :max="100"
+              :step="1"
+              show-value
+              value-suffix="%"
+              :disabled="!basicDspConvolutionActive"
+              aria-label="音效强度"
+              @update:model-value="previewConvolutionMix"
+              @value-commit="commitConvolutionMix"
+            />
+            <div class="basic-dsp-mix-labels" aria-hidden="true">
+              <span>原声</span>
+              <span>完整音效</span>
+            </div>
+          </section>
+
+          <TabsRoot v-model="activeMyEffectSource" class="my-effect-library">
+            <TabsList variant="equal" class="my-effect-source-tabs" aria-label="我的音效分类">
+              <TabsTrigger
+                v-for="group in myEffectGroups"
+                :key="group.id"
+                :value="group.id"
+                class="my-effect-source-tab"
+                :data-highlighted="isMyEffectSourceActive(group.id) || undefined"
+              >
+                <span class="my-effect-source-label badge-label">
+                  <span>{{ group.label }}</span>
+                  <span
+                    v-if="isMyEffectSourceActive(group.id)"
+                    class="my-effect-source-current"
+                    role="img"
+                    :aria-label="'当前音效位于' + group.label"
+                  ></span>
+                  <Badge
+                    :count="group.files.length"
+                    :tone="
+                      activeMyEffectSource === group.id || isMyEffectSourceActive(group.id)
+                        ? 'accent'
+                        : 'neutral'
+                    "
+                  />
+                </span>
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent
+              v-for="group in myEffectGroups"
+              :key="group.id"
+              :value="group.id"
+              class="my-effect-tab-panel"
+            >
+              <div v-if="group.id === 'artist'" class="artist-auto-switch-row">
+                <div class="artist-auto-switch-copy">
+                  <span>歌手音效自动切换</span>
+                  <small>匹配歌手自动启用（多歌手歌曲除外），离开或停止后恢复原音效</small>
+                </div>
+                <Switch
+                  size="sm"
+                  :model-value="settingStore.artistEffectAutoSwitchEnabled"
+                  aria-label="歌手音效自动切换"
+                  @update:model-value="setArtistEffectAutoSwitch"
+                />
+              </div>
+              <Scrollbar
+                class="panel-scroll irs-panel-scroll"
+                :content-props="{ class: 'irs-scroll-wrap' }"
+              >
+                <div v-if="group.files.length" class="effect-preset-grid">
+                  <Tooltip
+                    v-for="file in group.files"
+                    :key="file.id"
+                    :content="getImpulseResponseDisplayName(file.name)"
+                    :description="myEffectFileReason(file)"
+                    ><Button
+                      type="button"
+                      size="none"
+                      :variant="isMyEffectFileActive(file) ? 'soft-primary' : 'soft-secondary'"
+                      class="effect-preset-button irs-preset-item"
+                      :aria-pressed="isMyEffectFileActive(file)"
+                      :aria-label="
+                        myEffectFileReason(file) || getImpulseResponseDisplayName(file.name)
+                      "
+                      :disabled="myEffectFileDisabled(file)"
+                      @click="selectImpulseResponse(file.id)"
+                    >
+                      <span class="effect-preset-label irs-preset-label" data-tooltip-label>
+                        {{ getImpulseResponseDisplayName(file.name) }}
+                      </span>
+                    </Button></Tooltip
+                  >
+                </div>
+                <div v-else class="my-effect-empty">
+                  <span>{{
+                    group.id === 'local' ? '暂无本地导入音效' : '此分类暂无已下载音效'
+                  }}</span>
+                  <small v-if="group.id === 'local'">在「设置 → 音效管理」中导入音效文件</small>
+                  <template v-else>
+                    <small>前往音效广场，找到喜欢的音效</small>
+                    <button
+                      type="button"
+                      class="soft-neutral-action echo-button-sized echo-button-standard"
+                      @click="openMyEffectPlaza(group.id)"
+                    >
+                      去音效广场
+                    </button>
+                  </template>
+                </div>
+              </Scrollbar>
+            </TabsContent>
+          </TabsRoot>
         </div>
       </div>
       <section
@@ -1498,27 +1515,29 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
               {{ activeProviderMode === 'headphone' ? '耳机' : '扬声器' }}</small
             >
           </div>
-          <Button variant="secondary" size="compact" @click="resetProviderControls"
+          <Button
+            variant="secondary"
+            size="compact"
+            :disabled="engineEffectPending"
+            class="provider-reset-button"
+            @click="resetProviderControls"
             >恢复默认</Button
           >
         </div>
         <Scrollbar class="panel-scroll provider-settings-scroll">
           <section class="provider-settings-panel">
-            <p class="provider-settings-note" role="status">
-              {{
-                editingProviderPresetActive
-                  ? providerSettingsApplied
-                    ? '已应用 · 滑杆松手后生效'
-                    : '等待应用 · 滑杆松手后生效'
-                  : '参数自动保存，选用此音效时生效'
-              }}
+            <p v-if="showProviderPresetSavedNote" class="provider-settings-note" role="status">
+              参数自动保存，选用此音效时生效
             </p>
             <div class="provider-controls">
               <div
                 v-for="control in visibleProviderControls"
                 :key="control.id"
                 class="provider-control"
-                :class="{ 'is-disabled': providerControlDisabled(control) }"
+                :class="{
+                  'is-disabled': providerControlDimmed(control),
+                  'is-pending-locked': engineEffectPending && !providerControlDimmed(control),
+                }"
               >
                 <label class="provider-control-label">
                   <span>{{ control.label || control.id }}</span>
@@ -1744,6 +1763,19 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
   content: '';
 }
 
+.provider-status-dot.is-off {
+  color: var(--color-text-secondary);
+}
+
+.engine-picker-select {
+  width: 224px;
+  max-width: none;
+}
+
+.provider-reset-button {
+  opacity: 1;
+}
+
 .provider-status-dot.is-installed {
   color: var(--color-text-secondary);
 }
@@ -1839,10 +1871,10 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 
 /* 侧边栏 */
 .effect-sidebar {
-  width: 88px;
+  width: 108px;
   box-sizing: border-box;
-  flex: 0 0 88px;
-  background: var(--control-muted-bg);
+  flex: 0 0 108px;
+  background: transparent;
   display: flex;
   flex-direction: column;
   padding: 12px 6px;
@@ -2186,43 +2218,6 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
   gap: 16px;
 }
 
-.original-effect-button {
-  --button-height: 26px;
-  --button-padding-x: 10px;
-  position: relative;
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  min-width: 46px;
-  border-radius: var(--radius-control);
-  font-size: 10px;
-  font-weight: 700;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.original-effect-button.is-active {
-  cursor: default;
-}
-
-.original-effect-button.is-active::after {
-  height: 4px;
-  position: absolute;
-  top: 3px;
-  right: 3px;
-  width: 4px;
-  border-radius: 50%;
-  background: var(--color-primary);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 14%, transparent);
-  content: '';
-}
-
-.original-effect-button:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 2px;
-}
-
 .current-spatial-effect {
   display: flex;
   width: auto;
@@ -2306,8 +2301,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
   color: color-mix(in srgb, var(--color-primary-text) 78%, var(--color-text-main));
 }
 
-.current-effect-location:focus-visible,
-.original-effect-button:focus-visible {
+.current-effect-location:focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: 2px;
 }
@@ -2412,8 +2406,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
   gap: 6px;
 }
 
-.my-effect-source-current,
-.library-current-dot {
+.my-effect-source-current {
   flex: 0 0 auto;
   width: 5px;
   height: 5px;
@@ -2484,20 +2477,6 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 .irs-panel-empty small {
   font-size: 10px;
   font-weight: 500;
-}
-
-.irs-library-nav {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px 8px;
-}
-
-.irs-library-tabs {
-  min-width: 0;
-  flex: 1;
 }
 
 .provider-panel-scroll,
@@ -2635,6 +2614,15 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 .provider-control.is-disabled {
   --slider-disabled-opacity: 1;
   opacity: 0.42;
+}
+
+.provider-control .provider-slider {
+  --slider-disabled-opacity: 1;
+}
+
+.provider-control.is-pending-locked .provider-switch-control .switch-root[data-disabled],
+.provider-control.is-pending-locked .provider-select[data-disabled] {
+  opacity: 1;
 }
 
 .provider-control-label {

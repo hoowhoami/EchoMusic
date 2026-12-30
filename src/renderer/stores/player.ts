@@ -843,27 +843,35 @@ export const usePlayerStore = defineStore(
       settingStore.dspProviderMode === 'headphone' ? 'headphone' : 'speaker';
     const configuredProviderPreset = () => settingStore.dspProviderPresetJson.trim() || undefined;
     const ensureConfiguredProviderPath = async () => {
-      if (!settingStore.dspProviderEnabled) return undefined;
-      const savedPath = configuredProviderPath();
+      const savedPath = settingStore.dspProviderPath.trim() || configuredProviderPath();
       const savedId = (settingStore.dspProviderId || '').trim();
       if (savedId && savedPath) return savedPath;
       const providers = await window.electron.player.listDspProviders();
-      if (!settingStore.dspProviderEnabled) return undefined;
       const selected = savedId
         ? providers.find((provider) => provider.providerId === savedId)
-        : savedPath
-          ? providers.find(
-              (provider) =>
-                provider.path === savedPath || provider.legacyPaths?.includes(savedPath),
-            )
-          : providers.length === 1
-            ? providers[0]
-            : undefined;
+        : !settingStore.dspProviderEnabled
+          ? undefined
+          : savedPath
+            ? providers.find(
+                (provider) =>
+                  provider.path === savedPath || provider.legacyPaths?.includes(savedPath),
+              )
+            : providers.length === 1
+              ? providers[0]
+              : undefined;
       if (!selected) {
         if (savedId || savedPath) settingStore.disableDspProvider();
         return undefined;
       }
-      settingStore.$patch(dspProviderRestorePatch(savedId, selected));
+      if (settingStore.dspProviderEnabled) {
+        settingStore.$patch(dspProviderRestorePatch(savedId, selected));
+      } else {
+        // 原声/关闭状态只补所选引擎的运行时路径，保留引擎选择与预设且不自动启用引擎。
+        settingStore.$patch({
+          dspProviderId: selected.providerId,
+          dspProviderPath: selected.path,
+        });
+      }
       return selected.path;
     };
     const refreshAudioGraphSnapshot = async () => {
@@ -898,9 +906,23 @@ export const usePlayerStore = defineStore(
     });
     const getSpatialAudioEffectSupport = (file: SpatialAudioEffectEntry) =>
       spatialAudioSupport.support(file);
-    const selectSpatialAudioEffect = (id: string): boolean => {
+    const selectSpatialAudioEffect = (
+      id: string,
+      options?: { preferBuiltIn?: boolean },
+    ): boolean => {
       const file = settingStore.impulseResponseFiles.find((item) => item.id === id);
       if (!file) return false;
+      const pureIr =
+        !file.vpfPath && file.kind !== 'community-combined' && file.kind !== 'community-vpf';
+      // 「我的音效」纯 IR 优先交给内置卷积：即使当前第三方引擎不支持 IR 扩展也可选。
+      if (options?.preferBuiltIn && pureIr) {
+        if (!file.impulseResponsePath) {
+          toastStore.warning('音效文件不完整，请重新下载或导入');
+          return false;
+        }
+        settingStore.selectBuiltInImpulseResponse(id);
+        return true;
+      }
       const support = getSpatialAudioEffectSupport(file);
       if (support.status !== 'supported') {
         toastStore.warning(support.reason);
@@ -1659,6 +1681,9 @@ export const usePlayerStore = defineStore(
       applied: refreshAudioGraphSnapshot,
       failed: (effect) => disableActiveSpatialAudioEffect(effect),
       report: (error) => logger.warn('音效状态刷新失败', error),
+      pendingChange: (pending) => {
+        state.spatialAudioEffectApplying = pending;
+      },
     });
 
     const restorePlaybackSessionFromQueue = () => {

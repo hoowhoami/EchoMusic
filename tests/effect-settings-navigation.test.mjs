@@ -46,6 +46,16 @@ function withEffectiveSpatialStore(store) {
       return Boolean(store.impulseResponseEnabled);
     };
   }
+  if (typeof store.rememberDspProviderPreset !== 'function') {
+    store.rememberDspProviderPreset = () => {};
+  }
+  if (typeof store.bypassSpatialAudioEffects !== 'function') {
+    store.bypassSpatialAudioEffects = function () {
+      this.artistAutoEffectOverrideId = null;
+      this.impulseResponseEnabled = false;
+      this.dspProviderEnabled = false;
+    };
+  }
   return store;
 }
 
@@ -460,6 +470,7 @@ test('my-effects buttons disable unsupported downloads and use the guarded playe
       if (audioSupport.audioEffectSupport(file, state.engine).status === 'supported')
         selected.push(id);
     },
+    spatialAudioEffectApplying: false,
   });
   const { api, descriptor } = setupComponent(
     t,
@@ -477,10 +488,8 @@ test('my-effects buttons disable unsupported downloads and use the guarded playe
   assert.equal(api.impulseResponseSupport(file).status, 'unsupported');
   api.selectImpulseResponse(file.id);
   assert.equal(selected.length, 0);
-  assert.match(
-    descriptor.template.content,
-    /:disabled="impulseResponseSupport\(file\)\.status !== 'supported'"/,
-  );
+  assert.equal(api.myEffectFileDisabled(file), true);
+  assert.match(descriptor.template.content, /:disabled="myEffectFileDisabled\(file\)"/);
   state.engine = {
     kind: 'provider',
     manifest: { resources: [{ kind: 'vpf' }, { kind: 'impulse-response' }] },
@@ -499,7 +508,7 @@ test('my-effects buttons disable unsupported downloads and use the guarded playe
   );
   state.engine = { kind: 'checking' };
   assert.equal(api.impulseResponseSelected.value, false, 'a rejected selection is not revived');
-  api.resetImpulseResponse();
+  api.selectOriginalSound();
   assert.equal(store.impulseResponseEnabled, false, 'original cancels a pending saved selection');
 });
 
@@ -551,7 +560,7 @@ test('Basic DSP convolution exposes a per-effect mix and providers hide the host
   assert.equal(api.convolutionMixPercent.value, 73);
   api.commitConvolutionMix(73);
   assert.equal(mixes[file.id], 0.73);
-  assert.match(descriptor.template.content, /v-if="builtinAudioEngineActive"/);
+  assert.match(descriptor.template.content, /!engineActive\s*&&\s*\(!selectedImpulseResponse/);
   assert.match(descriptor.template.content, /:disabled="!basicDspConvolutionActive"/);
 
   store.impulseResponseEnabled = false;
@@ -584,6 +593,7 @@ test('the current spatial effect is locatable without locking manual tab browsin
   ];
   const store = vue.reactive({
     dspProviderEnabled: true,
+    dspProviderId: 'provider',
     dspProviderPath: '/provider',
     dspProviderMode: 'speaker',
     dspProviderPresetJson: '',
@@ -637,16 +647,15 @@ test('the current spatial effect is locatable without locking manual tab browsin
     },
   );
 
-  assert.equal(api.activeTab.value, 'irs');
-  assert.equal(api.activeImpulseResponseLibraryTab.value, 'mine');
+  assert.equal(api.activeTab.value, 'myEffects');
   assert.equal(api.activeMyEffectSource.value, 'headphone');
-  assert.equal(api.currentPlaybackEffectSelection.value.location, '我的音效 · 耳机音效');
+  assert.equal(api.currentPlaybackEffectSelection.value.name, '耳机空间');
   assert.equal(api.isMyEffectSourceActive('headphone'), true);
 
-  api.selectImpulseResponseLibraryTab('engine');
+  api.selectTab('engine');
   api.activeMyEffectSource.value = 'local';
   await vue.nextTick();
-  assert.equal(api.activeImpulseResponseLibraryTab.value, 'engine');
+  assert.equal(api.activeTab.value, 'engine');
   assert.equal(api.activeMyEffectSource.value, 'local');
 
   for (const mode of ['headphone', 'speaker']) {
@@ -655,21 +664,12 @@ test('the current spatial effect is locatable without locking manual tab browsin
     assert.equal(api.impulseResponseActive.value, false, 'mode change rechecks capability');
     assert.equal(api.impulseResponseSelected.value, true, 'the selected effect stays highlighted');
     assert.equal(api.currentPlaybackEffectSelection.value.name, '耳机空间');
-    assert.equal(
-      api.currentPlaybackEffectSelection.value.active,
-      true,
-      'no flash to original sound',
-    );
-    assert.equal(api.myEffectLibraryContainsActive.value, true);
-    assert.equal(api.activeImpulseResponseLibraryTab.value, 'engine');
+    assert.equal(api.currentPlaybackEffectSelection.value.active, true);
+    assert.equal(api.activeTab.value, 'engine');
     player.playbackDiagnostics.graph.providerMode = mode;
     await vue.nextTick();
     assert.equal(api.impulseResponseActive.value, true);
-    assert.equal(
-      api.activeImpulseResponseLibraryTab.value,
-      'engine',
-      'recovery is not a new selection',
-    );
+    assert.equal(api.activeTab.value, 'engine');
     assert.equal(api.activeMyEffectSource.value, 'local');
   }
 
@@ -678,59 +678,32 @@ test('the current spatial effect is locatable without locking manual tab browsin
   await vue.nextTick();
   player.playbackDiagnostics.graph.providerMode = 'speaker';
   await vue.nextTick();
-  assert.equal(
-    api.activeTab.value,
-    'eq',
-    'capability recovery preserves the current top-level tab',
-  );
+  assert.equal(api.activeTab.value, 'eq', 'capability recovery preserves manual top-level tab');
 
   store.selectedImpulseResponseId = files[1].id;
   await vue.nextTick();
-  assert.equal(api.activeImpulseResponseLibraryTab.value, 'mine');
+  assert.equal(api.activeTab.value, 'myEffects');
   assert.equal(api.activeMyEffectSource.value, 'artist');
   assert.equal(api.isMyEffectSourceActive('artist'), true);
 
   store.impulseResponseEnabled = false;
   store.dspProviderPresetJson = '{"presetId":"stage"}';
   await vue.nextTick();
-  assert.equal(api.activeImpulseResponseLibraryTab.value, 'engine');
-  assert.equal(api.engineLibraryContainsActive.value, true);
+  assert.equal(api.activeTab.value, 'engine');
+  assert.equal(api.providerEffectActive.value, true);
   assert.equal(api.currentPlaybackEffectSelection.value.name, '现场');
   assert.equal(api.providerEqLocked.value, true);
-  assert.equal(
-    api.impulseResponseSelected.value,
-    false,
-    'choosing a preset clears the file highlight',
-  );
+  assert.equal(api.impulseResponseSelected.value, false);
 
   assert.match(descriptor.template.content, /class="current-spatial-effect-actions"/);
-  assert.doesNotMatch(descriptor.template.content, /当前音效\s*·/);
-  assert.match(
-    descriptor.template.content,
-    /class="current-effect-location"[\s\S]*currentPlaybackEffectSelection\.name/,
-  );
-  assert.doesNotMatch(descriptor.template.content, /iconArrowRight/);
-  assert.doesNotMatch(descriptor.template.content, /iconCheckMark/);
-  assert.doesNotMatch(descriptor.template.content, /original-effect-dot/);
-  assert.match(descriptor.template.content, /:disabled="!currentPlaybackEffectSelection\.active"/);
-  assert.match(descriptor.styles[0].content, /\.original-effect-button\.is-active::after\s*{/);
+  assert.match(descriptor.template.content, /aria-label="启用音效"/);
+  assert.match(descriptor.template.content, /:model-value="myEffectSwitchChecked"/);
   assert.match(
     descriptor.styles[0].content,
     /\.current-spatial-effect\s*{[\s\S]*min-height:\s*59px/,
   );
-  assert.match(
-    descriptor.styles[0].content,
-    /\.current-spatial-effect-copy strong\s*{[\s\S]*min-height:\s*26px/,
-  );
   assert.match(descriptor.template.content, /当前由音效引擎自动处理/);
-  assert.doesNotMatch(descriptor.template.content, /已保存的 EQ 设置/);
-  assert.match(descriptor.template.content, /class="library-current-dot"/);
   assert.match(descriptor.template.content, /class="my-effect-source-current"/);
-  assert.match(
-    descriptor.template.content,
-    /group\.label[\s\S]*class="my-effect-source-current"[\s\S]*<Badge[\s\S]*:count="group\.files\.length"/,
-  );
-  assert.doesNotMatch(descriptor.template.content, />\s*使用中\s*</);
 });
 
 test('provider panel loads once and survives transient metadata loss during mode switches', async (t) => {
@@ -766,8 +739,8 @@ test('provider panel loads once and survives transient metadata loss during mode
   assert.equal(api.providerConfigured.value, true);
   assert.equal(api.providerChecking.value, true);
   assert.equal(api.providerInspectionFailed.value, false);
-  assert.match(descriptor.template.content, /v-if="providerChecking"/);
-  assert.match(descriptor.template.content, /v-else-if="providerConfigured"/);
+  assert.match(descriptor.template.content, /v-else-if="providerChecking"/);
+  assert.match(descriptor.template.content, /<div v-else class="provider-panel-body">/);
 
   player.dspProviderInspection = {
     path: '/provider',
@@ -846,7 +819,7 @@ test('provider panel loads once and survives transient metadata loss during mode
   assert.equal(api.providerChecking.value, false);
 });
 
-test('installed providers can be discovered and enabled from the effect popover', async (t) => {
+test('installed providers are switched by engine picker and original sound keeps preset memory', async (t) => {
   const previousWindow = globalThis.window;
   const provider = {
     providerId: 'installed-provider',
@@ -866,22 +839,10 @@ test('installed providers can be discovered and enabled from the effect popover'
     contentHash: 'hash',
     importedAt: 1,
   };
-  const setAudioEffectCalls = [];
-  let setAudioEffectError = null;
   globalThis.window = {
     electron: {
       player: {
         listDspProviders: async () => [provider],
-        setAudioEffect: async (effect) => {
-          if (setAudioEffectError) throw setAudioEffectError;
-          setAudioEffectCalls.push(effect);
-        },
-        getAudioGraph: async () => ({
-          providerId: provider.providerId,
-          providerPath: provider.path,
-          providerMode: 'headphone',
-          providerManifestJson: provider.manifestJson,
-        }),
       },
     },
   };
@@ -889,6 +850,7 @@ test('installed providers can be discovered and enabled from the effect popover'
     globalThis.window = previousWindow;
   });
 
+  const activationModes = [];
   const store = vue.reactive({
     dspProviderEnabled: false,
     dspProviderId: '',
@@ -901,11 +863,23 @@ test('installed providers can be discovered and enabled from the effect popover'
     getSelectedImpulseResponse: () => null,
     getDspProviderPreset: () => '',
     getImpulseResponseMix: () => 0.5,
-    configureDspProvider(selected, mode) {
+    rememberDspProviderPreset() {},
+    $patch(patch) {
+      Object.assign(this, patch);
+    },
+    enableDspProviderSelection(selected, mode) {
+      activationModes.push([selected.providerId, mode]);
+      if (this.dspProviderId !== selected.providerId) this.dspProviderPresetJson = '';
       this.dspProviderEnabled = true;
       this.dspProviderId = selected.providerId;
       this.dspProviderPath = selected.path;
       this.dspProviderMode = mode;
+      this.impulseResponseEnabled = false;
+    },
+    selectDspProviderPreset(json) {
+      this.dspProviderEnabled = true;
+      this.impulseResponseEnabled = false;
+      this.dspProviderPresetJson = json;
     },
   });
   const player = vue.reactive({
@@ -925,30 +899,50 @@ test('installed providers can be discovered and enabled from the effect popover'
     },
   );
 
+  api.selectTab('engine');
+  await vue.nextTick();
   await api.refreshInstalledProviders();
   assert.equal(api.installedProvidersLoaded.value, true);
   assert.equal(api.installedProviders.value.length, 1);
-  assert.equal(api.installedProviderDisplayName(provider), '已安装引擎');
-  assert.deepEqual(api.installedProviderSummary(provider), ['支持 VPF', '1 个预设', '最高 8 声道']);
-
-  await api.activateInstalledProvider(provider);
-  assert.deepEqual(setAudioEffectCalls, [
-    { providerPath: provider.path, providerMode: 'headphone' },
+  assert.deepEqual(api.enginePickerOptions.value, [
+    { label: '已安装引擎', value: 'installed-provider' },
   ]);
+  assert.equal(api.selectedProviderId.value, '');
+  assert.equal(api.originalPresetActive.value, true);
+  assert.match(descriptor.template.content, /aria-label="切换音效引擎"/);
+  assert.match(descriptor.template.content, /请从上方下拉框选择音效引擎/);
+  assert.match(descriptor.template.content, /data-testid="dspOriginalOption"/);
+  assert.match(descriptor.template.content, /原声由播放器提供/);
+
+  api.selectEngineFromPicker(provider.providerId);
+  assert.deepEqual(activationModes, [['installed-provider', 'headphone']]);
   assert.equal(store.dspProviderEnabled, true);
   assert.equal(store.dspProviderId, provider.providerId);
-  assert.equal(player.playbackDiagnostics.graph.providerId, provider.providerId);
+  assert.equal(store.dspProviderPath, provider.path);
+  assert.equal(api.engineActive.value, true);
 
-  store.dspProviderEnabled = false;
-  store.dspProviderId = '';
-  setAudioEffectError = new Error('播放器未初始化');
-  await api.activateInstalledProvider(provider);
-  assert.equal(store.dspProviderEnabled, false);
-  assert.equal(store.dspProviderId, '');
-  assert.equal(api.installedProvidersError.value, '播放器未初始化');
+  // 已启用且同一引擎时重复选择不重复下发。
+  api.selectEngineFromPicker(provider.providerId);
+  assert.equal(activationModes.length, 1);
 
-  assert.match(descriptor.template.content, /@click="activateInstalledProvider\(provider\)"/);
-  assert.match(descriptor.template.content, />\s*开启\s*<\/Button>/);
+  api.setProviderPreset('room');
+  assert.equal(api.providerEffectActive.value, true);
+  assert.match(store.dspProviderPresetJson, /"room"/);
+
+  // 点「原声」旁路引擎但保留引擎选择与预设 JSON；再从下拉选回同一引擎恢复预设。
+  api.selectOriginalSound();
+  assert.equal(api.engineActive.value, false);
+  assert.equal(api.originalPresetActive.value, true);
+  assert.equal(api.providerEffectActive.value, false);
+  assert.equal(store.dspProviderId, provider.providerId);
+  assert.match(store.dspProviderPresetJson, /"room"/);
+  assert.equal(api.originalPresetActive.value, true);
+  assert.equal(api.providerEqLocked.value, false);
+
+  api.selectEngineFromPicker(provider.providerId);
+  assert.equal(activationModes.length, 2);
+  assert.equal(api.engineActive.value, true);
+  assert.match(store.dspProviderPresetJson, /"room"/);
 });
 
 test('download cards disable by capability status, even if an unavailable reason is empty', (t) => {
@@ -1372,8 +1366,8 @@ test('歌手自动覆盖在音效弹窗中按 effective 展示、可手动切原
   assert.equal(api.activeTab.value, 'plaza', '自动套用不得把用户从音效广场切走');
   assert.equal(store.selectedImpulseResponseId, '', '底层手动选择保持不变');
 
-  // 底层是原声时点击原声按钮也必须能结束自动覆盖。
-  api.resetImpulseResponse();
+  // 底层是原声时点击原声也必须能结束自动覆盖。
+  api.selectOriginalSound();
   assert.equal(store.artistAutoEffectOverrideId, null);
   assert.equal(api.currentPlaybackEffectSelection.value.active, false);
 
@@ -1395,4 +1389,119 @@ test('歌手自动覆盖在音效弹窗中按 effective 展示、可手动切原
   assert.match(plazaSource, /:model-value="plaza\.artistEffectAutoSwitchEnabled"/);
   assert.match(plazaSource, /@update:model-value="plaza\.setArtistEffectAutoSwitchEnabled"/);
   assert.ok(!plazaSource.includes('不会按歌曲歌手自动切换'));
+});
+test('provider preset slider keeps dirty value during pending and never dims provider cards', async (t) => {
+  const control = {
+    id: 'aging',
+    label: '老化程度',
+    type: 'number',
+    ownership: 'provider',
+    defaultValue: 0,
+    range: { min: 0, max: 100, step: 1 },
+  };
+  const writes = [];
+  const bankJson = '{"presetId":"wide","controls":{"aging":{"value":7}}}';
+  const store = vue.reactive({
+    dspProviderEnabled: true,
+    dspProviderId: 'engine',
+    dspProviderPath: '/engine',
+    dspProviderMode: 'speaker',
+    dspProviderPresetJson: '{"presetId":"record","controls":{"aging":{"value":20}}}',
+    impulseResponseEnabled: false,
+    selectedImpulseResponseId: '',
+    impulseResponseFiles: [
+      { id: 'local-ir', name: '本地混响', kind: 'imported-ir', impulseResponsePath: '/ir.wav' },
+    ],
+    artistAutoEffectOverrideId: null,
+    getSelectedImpulseResponse: () => null,
+    getDspProviderPreset: (_engine, id) => (id === 'wide' ? bankJson : ''),
+    saveDspProviderPresetSettings(json) {
+      writes.push(json);
+      this.dspProviderPresetJson = json;
+    },
+    rememberDspProviderPreset() {},
+    selectDspProviderPreset() {},
+  });
+  const player = vue.reactive({
+    spatialAudioEffectApplying: false,
+    playbackDiagnostics: {
+      graph: {
+        providerId: 'engine',
+        providerPath: '/engine',
+        providerMode: 'speaker',
+        providerPresetJson: store.dspProviderPresetJson,
+        providerStateJson: JSON.stringify({
+          presetId: 'record',
+          controls: { aging: { value: 20, ownership: 'provider' } },
+        }),
+        providerManifestJson: JSON.stringify({
+          displayName: '测试引擎',
+          presets: [
+            { id: 'record', label: '唱片', controls: [control] },
+            { id: 'wide', label: '宽广', controls: [control] },
+          ],
+        }),
+      },
+    },
+    dspProviderInspection: null,
+    getSpatialAudioEffectSupport: () => ({ status: 'unsupported', reason: '当前引擎不支持 IR' }),
+    selectSpatialAudioEffectCalls: [],
+    selectSpatialAudioEffect(id, options) {
+      this.selectSpatialAudioEffectCalls.push([id, options]);
+      return true;
+    },
+  });
+  const { api, descriptor } = setupComponent(
+    t,
+    '../src/renderer/components/player/EffectPopover.vue',
+    {},
+    {
+      '@/composables/usePlayerControls': {
+        usePlayerControls: () => ({ player, settingStore: store }),
+      },
+      '@/composables/useAudioEffectPlaza': { useAudioEffectPlaza: () => ({}) },
+    },
+  );
+
+  await api.openProviderSettings('record', { currentTarget: null });
+  assert.equal(api.providerSettingsOpen.value, true);
+  assert.equal(api.showProviderPresetSavedNote.value, false, '正在生效的预设不显示滑杆提示');
+  assert.doesNotMatch(descriptor.template.content, /滑杆松手后生效/);
+  assert.match(descriptor.template.content, /参数自动保存，选用此音效时生效/);
+
+  // 拖动中外部快照短暂回到旧值，dirty 草稿不被覆盖。
+  api.previewProviderControl(control, 55);
+  assert.equal(api.providerControlValue(control), 55);
+  store.dspProviderPresetJson = '{"presetId":"record","controls":{"aging":{"value":30}}}';
+  await vue.nextTick();
+  assert.equal(api.providerControlValue(control), 55, 'dirty slider does not snap back');
+
+  // pending 期间锁输入但卡片不降透明度、数值保持已提交目标。
+  player.spatialAudioEffectApplying = true;
+  assert.equal(api.providerControlDisabled(control), true);
+  assert.equal(api.providerControlDimmed(control), false);
+  const writeCountBeforePending = writes.length;
+  api.setProviderControl(control, 80);
+  assert.equal(writes.length, writeCountBeforePending);
+  assert.match(descriptor.template.content, /'is-disabled': providerControlDimmed\(control\)/);
+  assert.match(descriptor.styles[0].content, /--slider-disabled-opacity:\s*1/);
+
+  player.spatialAudioEffectApplying = false;
+  api.setProviderControl(control, 60);
+  assert.equal(api.providerControlValue(control), 60);
+  assert.equal(JSON.parse(writes.at(-1)).controls.aging.value, 60);
+
+  await api.closeProviderSettings();
+  await api.openProviderSettings('wide', { currentTarget: null });
+  assert.equal(api.showProviderPresetSavedNote.value, true, '非当前预设显示自动保存提示');
+
+  // 纯 IR 即使当前引擎不支持 IR 也可选（交给内置卷积），并传 preferBuiltIn:true。
+  const pureIr = store.impulseResponseFiles[0];
+  assert.equal(api.myEffectFileDisabled(pureIr), false);
+  assert.equal(api.myEffectFileReason(pureIr), '');
+  api.selectImpulseResponse(pureIr.id);
+  assert.deepEqual(player.selectSpatialAudioEffectCalls.at(-1), [
+    pureIr.id,
+    { preferBuiltIn: true },
+  ]);
 });

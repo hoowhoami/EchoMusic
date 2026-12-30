@@ -89,3 +89,25 @@ test('new settings submitted during diagnostics are applied after refresh comple
   await tick();
   assert.deepEqual(calls, [1, 3]);
 });
+
+test('pendingChange 在入队开始与整队排空时各回调一次', async () => {
+  const gate = deferred();
+  const events: string[] = [];
+  const queue = createLatestRequestQueue<number>({
+    apply: async (value) => {
+      events.push(`apply:${value}`);
+      if (value === 1) await gate.promise;
+    },
+    applied: async () => {},
+    failed: assert.fail,
+    report: assert.fail,
+    pendingChange: (pending) => events.push(pending ? 'pending:true' : 'pending:false'),
+  });
+  assert.deepEqual(events, []);
+  queue.enqueue(1);
+  assert.deepEqual(events, ['pending:true', 'apply:1']);
+  queue.enqueue(2);
+  gate.resolve();
+  await tick();
+  assert.deepEqual(events, ['pending:true', 'apply:1', 'apply:2', 'pending:false']);
+});

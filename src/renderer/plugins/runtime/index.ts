@@ -3,6 +3,7 @@ import type {
   EchoPluginDescriptor,
   PluginFailureRecord,
   PluginListResult,
+  PluginUninstallOptions,
 } from '../../../shared/plugins';
 import { isAbortError } from '../../../shared/abortError';
 import { logger } from '@/utils/logger';
@@ -609,12 +610,20 @@ export const clearRuntimePluginFailure = async (pluginId?: string) => {
 
 export const uninstallRuntimePlugin = async (
   pluginId: string,
-  options?: { removeData?: boolean },
+  options?: PluginUninstallOptions,
 ) => {
   await deactivatePlugin(pluginId);
   const result = await window.electron.plugins?.uninstall(pluginId, options);
   if (!result?.ok) {
     throw new Error(result?.error || '插件卸载失败');
+  }
+  // 主进程退役了独占引擎后，若本地仍指向被删引擎则切回内置原声（由 store watch 触发音频图刷新）。
+  const removedEngines = result.removedDspProviderIds ?? [];
+  if (removedEngines.length) {
+    const settingStore = useSettingStore();
+    if (removedEngines.includes(settingStore.dspProviderId)) {
+      settingStore.disableDspProvider();
+    }
   }
   // 仅卸载路径清理皮肤配置：禁用/启用（refreshPlugins 走 deactivatePlugin）必须保留用户设置
   useSettingStore().removeLyricSkinConfigsWhere((key) => isLyricsPageKeyOwnedBy(key, pluginId));

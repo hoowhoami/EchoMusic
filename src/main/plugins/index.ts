@@ -44,6 +44,7 @@ import type {
   PluginSqliteQueryResult,
   PluginSqliteRunResult,
   PluginSqliteStatement,
+  PluginUninstallOptions,
   PluginUninstallResult,
   PluginWebServerCloseResult,
   PluginWebServerListenOptions,
@@ -100,6 +101,12 @@ import { isSameMarketplacePublisher, mergeMarketplaceOffers } from './marketplac
 import { ensurePluginRoot, getPluginRoot, isPathInside } from './path';
 import { createPluginFileApi } from './fs';
 import { createPluginProcessApi } from './process';
+import {
+  clearPluginDspInstallConsents,
+  createPluginDspEngineApi,
+  restorePendingPluginDspRelease,
+  writePendingPluginDspRelease,
+} from './dspEngines';
 import { createPluginInstaller } from './installer';
 import { requestPluginNetwork } from './network';
 import { PluginTcpError, pluginTcpManager, setPluginTcpLookupProvider } from './tcp';
@@ -755,6 +762,16 @@ registerPluginWebServerCleanup((handler) => {
 });
 
 export const getPluginDescriptor = (pluginId: string) => findPlugin(pluginId);
+
+const pluginDspEngineApi = createPluginDspEngineApi({
+  findPlugin,
+  getPluginSafeMode,
+  getCompatibilityError: getPluginCompatibilityError,
+});
+
+export const installPluginDspEngine = pluginDspEngineApi.installDspEngine;
+export const getPluginUninstallEngines = pluginDspEngineApi.getUninstallEngines;
+export const replayPendingPluginDspReleases = pluginDspEngineApi.replayPendingReleases;
 
 export const assertPluginTcpAccess = (pluginId: string) => {
   if (getPluginSafeMode()) throw new PluginTcpError('插件安全模式已开启');
@@ -2426,7 +2443,7 @@ export const {
 
 export const uninstallPlugin = async (
   pluginId: string,
-  options?: { removeData?: boolean },
+  options?: PluginUninstallOptions,
 ): Promise<PluginUninstallResult> => {
   const plugin = findPlugin(pluginId);
   if (!plugin) return { ok: false, error: '插件不存在' };
@@ -2436,9 +2453,10 @@ export const uninstallPlugin = async (
   if (!isPathInside(root, directory) || directory === root) {
     return { ok: false, error: '插件目录非法' };
   }
+  const removeEngines = options?.removeEngines === true;
 
   try {
-    return await withInstallLock(plugin.id, () =>
+    const uninstallResult = await withInstallLock(plugin.id, () =>
       withPluginMetadataMutation(plugin.id, async () => {
         const nextState = getEnabledState();
         delete nextState[plugin.id];
@@ -2448,6 +2466,7 @@ export const uninstallPlugin = async (
         getKvStorage().delete(getPluginInstallSourceKey(plugin.id));
         getKvStorage().delete(getPluginTagsKey(plugin.id));
         clearPluginProcessConsents(plugin.id);
+        clearPluginDspInstallConsents(plugin.id);
         await peekPluginResources()?.uninstall(plugin.id, options?.removeData === true);
 
         pluginTcpManager.closeAll({ pluginId: plugin.id });
@@ -2463,11 +2482,38 @@ export const uninstallPlugin = async (
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
 
-        await fs.rm(directory, { recursive: true, force: true });
+        // 持久化释放决定后再删目录：写决定失败绝不触碰引擎归属；删目录失败回滚 pending 决定。
+        const pendingSnapshot = writePendingPluginDspRelease(plugin.id, removeEngines);
+        try {
+          await fs.rm(directory, { recursive: true, force: true });
+        } catch (error) {
+          try {
+            restorePendingPluginDspRelease(plugin.id, pendingSnapshot);
+          } catch (restoreError) {
+            log.warn('[Plugin] 回滚音效引擎待释放记录失败', restoreError);
+          }
+          throw error;
+        }
         clearPluginFailureRecord(plugin.id);
         return { ok: true as const, pluginId: plugin.id };
       }),
     );
+    // 目录与启用状态已提交卸载后，再解除归属/删除独占引擎；失败保留 pending 供下次启动重放。
+    let removedDspProviderIds: string[] = [];
+    try {
+      removedDspProviderIds = await pluginDspEngineApi.releaseAfterUninstall(
+        plugin.id,
+        removeEngines,
+      );
+    } catch (error) {
+      log.warn('[Plugin] 释放插件音效引擎归属失败，已保留待重放任务', {
+        pluginId: plugin.id,
+        error,
+      });
+    }
+    return removedDspProviderIds.length
+      ? { ...uninstallResult, removedDspProviderIds }
+      : uninstallResult;
   } catch (error) {
     return {
       ok: false,

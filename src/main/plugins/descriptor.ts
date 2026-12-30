@@ -19,6 +19,7 @@ import type {
   PluginWindowManifest,
 } from '../../shared/plugins';
 import {
+  validatePluginFeaturesRequirement,
   PLUGIN_ARCH_LABELS,
   PLUGIN_PLATFORM_LABELS,
   getManifestPluginPlatforms,
@@ -283,6 +284,9 @@ const validateManifestCapabilities = (manifest: EchoPluginManifest) => {
   if (capabilities.process !== undefined && typeof capabilities.process !== 'boolean') {
     return 'manifest.capabilities.process 必须是布尔值';
   }
+  if (capabilities.dspInstall !== undefined && typeof capabilities.dspInstall !== 'boolean') {
+    return 'manifest.capabilities.dspInstall 必须是布尔值';
+  }
   if (capabilities.sqlite !== undefined && typeof capabilities.sqlite !== 'boolean') {
     return 'manifest.capabilities.sqlite 必须是布尔值';
   }
@@ -416,6 +420,11 @@ export const validateManifest = (manifest: EchoPluginManifest, manifestError: st
     manifest.requires?.platforms,
   );
   if (platformsRequirementError) return platformsRequirementError;
+  const featuresRequirementError = validatePluginFeaturesRequirement(
+    manifest.requires?.features,
+    manifest.capabilities?.dspInstall === true,
+  );
+  if (featuresRequirementError) return featuresRequirementError;
   return validatePluginDistribution(manifest);
 };
 

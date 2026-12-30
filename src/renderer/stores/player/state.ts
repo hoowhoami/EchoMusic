@@ -164,6 +164,7 @@ export const createPlayerState = () => ({
   autoNextSuppressed: false,
   audioEffectError: '',
   audioEffectApplying: false,
+  spatialAudioEffectApplying: false,
   playbackNotice: null as PlaybackNotice | null,
   mvAudioFallbackFailureReason: '',
   shuffleQueue: null as number[] | null,

@@ -264,6 +264,35 @@ transactions are serialized in the main process. Legacy flat-file migration runs
 process because inspection loads native code. Retirement retries are bounded, deduplicated, and log a
 final failure for the next startup to retry.
 
+## Plugin-Bundled Providers and Ownership
+
+Plugins declaring `capabilities.dspInstall: true` and `requires.features` containing
+`audio.dsp.install` can call `ctx.audio.installDspEngine(relativePath, sha256)` after
+activation to install a native library shipped inside the plugin package. The host checks
+package-relative clean paths, the current platform's library extension (`.dll` / `.dylib` /
+`.so`), a 1-byte to 256 MiB size limit, and the SHA-256 digest before committing. User consent
+is persisted per plugin id, package-relative path, plugin version, and digest in the main
+process KV store. Installed metadata records `pluginOwners: string[]` (plugin ids) at the
+top level of `provider.json`:
+
+- A plugin install on a brand-new provider record or a record that already has plugin
+  owners appends the plugin id. A plugin can never claim a pre-existing manual or
+  pre-tracking engine (no `pluginOwners`).
+- Manual import/reimport passes `ownerPluginId: null` to `commit`, clearing `pluginOwners`
+  so the binary becomes an independent engine; ordinary `commit` / `rollback` calls with
+  omitted `ownerPluginId` preserve existing ownership. The registry also removes
+  `pluginOwners` when manual IPC reimports identical bytes of a plugin-owned library.
+- Exclusive ownership for plugin `P` means `pluginOwners` is exactly `[P]`. Releasing an
+  installation removes `P` from every `pluginOwners` list and retires an engine binary
+  only when `remove` is `true` and no other owners remain. The release is idempotent and
+  replayed from the KV `plugins:pending-dsp-releases` map after an interrupted uninstall.
+- Bundled plugin installation prepares, hashes, and ABI-inspects through the same registry
+  transaction queue but never calls `setAudioEffect` to switch playback. Replacing a
+  currently running `providerId` with a different content hash is rejected as `Busy`.
+  If an active engine is retired during uninstall it is first switched to the built-in
+  graph (`setAudioEffect(null)`); renderer settings pointing to retired providers are
+  cleared back to built-in original sound after uninstall completes.
+
 ## IPC Compatibility
 
 The `setAudioEffect` IPC keeps its existing optional fields. A request without `providerPath` still

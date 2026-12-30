@@ -52,6 +52,7 @@ import type {
   PluginSqliteStatement,
   PluginReportFailureResult,
   PluginSetSafeModeResult,
+  PluginUninstallOptions,
   PluginUninstallResult,
   PluginWebServerCloseResult,
   PluginWebServerListenOptions,
@@ -76,6 +77,8 @@ import {
   deletePluginFile,
   getPluginData,
   getPluginDirectory,
+  getPluginUninstallEngines,
+  installPluginDspEngine,
   getPluginFileUrl,
   getPluginWebServerStatusForPlugin,
   installPluginsFromLocal,
@@ -660,11 +663,20 @@ export const registerPluginHandlers = (context: IpcContext) => {
     },
   );
   ipcRegistry.registerHandler(
+    'plugins:audio:install-dsp-engine',
+    async (_event, pluginId: string, relativePath: string, sha256: string) =>
+      installPluginDspEngine(pluginId, relativePath, sha256),
+  );
+  ipcRegistry.registerHandler(
+    'plugins:dsp-engines:uninstall-preview',
+    async (_event, pluginId: string) => getPluginUninstallEngines(pluginId),
+  );
+  ipcRegistry.registerHandler(
     'plugins:uninstall',
     async (
       _event,
       pluginId: string,
-      options?: { removeData?: boolean },
+      options?: PluginUninstallOptions,
     ): Promise<PluginUninstallResult> => {
       closePluginWindows(pluginId);
       const result = await uninstallPlugin(pluginId, options);

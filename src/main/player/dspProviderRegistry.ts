@@ -2,12 +2,50 @@ import { createHash, randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
-import type { DspProviderInspection, DspProviderRecord } from '../../shared/audio';
+import type {
+  AudioEffectPlaybackOptions,
+  DspProviderInspection,
+  DspProviderRecord,
+} from '../../shared/audio';
 
 const METADATA_FILE = 'provider.json';
 const PROVIDER_EXTENSIONS = new Set(['.dll', '.dylib', '.so']);
 const RETIRE_DELAYS_MS = [50, 150, 500, 1_500, 5_000, 15_000, 60_000] as const;
 const CONTENT_HASH_PATTERN = /^[0-9a-f]{64}$/u;
+const MAX_BUNDLED_PROVIDER_BYTES = 256 * 1024 * 1024;
+
+const isValidOwnerId = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  value.length > 0 &&
+  value.length <= 256 &&
+  value.trim() === value &&
+  !/[\u0000-\u001f\u007f]/u.test(value);
+
+const normalizeOwners = (value: unknown): string[] => {
+  if (!Array.isArray(value)) return [];
+  const owners: string[] = [];
+  for (const item of value) {
+    if (isValidOwnerId(item) && !owners.includes(item)) owners.push(item);
+  }
+  return owners;
+};
+
+/** 独占引擎：归属数组精确等于仅包含当前插件安装标识。 */
+export const getExclusiveDspProviderIds = (
+  records: Array<{ providerId: string; pluginOwners?: string[] }>,
+  installation: string,
+): string[] =>
+  records
+    .filter((record) => {
+      const owners = record.pluginOwners ?? [];
+      return owners.length === 1 && owners[0] === installation;
+    })
+    .map((record) => record.providerId);
+
+export const hasDspProviderInstallation = (
+  records: Array<{ pluginOwners?: string[] }>,
+  installation: string,
+): boolean => records.some((record) => (record.pluginOwners ?? []).includes(installation));
 
 interface ProviderMetadata {
   schemaVersion: 1;
@@ -20,6 +58,8 @@ interface ProviderMetadata {
     inspection: DspProviderInspection;
   };
   legacyPaths?: string[];
+  /** 安装过当前引擎的插件 id 列表；手动导入或无插件归属时省略。 */
+  pluginOwners?: string[];
 }
 
 type InspectProvider = (providerPath: string) => Promise<DspProviderInspection>;
@@ -86,6 +126,7 @@ const recordFromMetadata = (
   originalFileName: metadata.current.originalFileName,
   importedAt: metadata.current.importedAt,
   legacyPaths: metadata.legacyPaths,
+  pluginOwners: metadata.pluginOwners?.length ? [...metadata.pluginOwners] : undefined,
 });
 
 const readMetadata = async (providerDirectory: string): Promise<MetadataReadResult> => {
@@ -107,10 +148,20 @@ const readMetadata = async (providerDirectory: string): Promise<MetadataReadResu
       !CONTENT_HASH_PATTERN.test(value.current?.contentHash ?? '') ||
       !PROVIDER_EXTENSIONS.has(value.current?.extension) ||
       path.basename(providerDirectory) !== hashText(providerId) ||
-      normalizeProviderId(value.current?.inspection?.providerId) !== providerId
+      normalizeProviderId(value.current?.inspection?.providerId) !== providerId ||
+      (value.pluginOwners !== undefined &&
+        (!Array.isArray(value.pluginOwners) ||
+          value.pluginOwners.some((item) => !isValidOwnerId(item))))
     )
       throw new Error('Provider 元数据格式或目录身份无效');
-    return { status: 'valid', metadata: value };
+    const pluginOwners = normalizeOwners(value.pluginOwners);
+    return {
+      status: 'valid',
+      metadata: {
+        ...value,
+        ...(pluginOwners.length ? { pluginOwners } : { pluginOwners: undefined }),
+      },
+    };
   } catch (error) {
     return {
       status: 'invalid',
@@ -227,12 +278,28 @@ export class DspProviderRegistry {
     }
   }
 
-  async prepareImport(sourcePath: string): Promise<DspProviderRecord> {
+  async prepareImport(
+    sourcePath: string,
+    expectedContentHash?: string,
+  ): Promise<DspProviderRecord> {
     await this.ready;
+    const expectedHash = expectedContentHash?.trim().toLowerCase() ?? '';
+    if (expectedContentHash !== undefined && !CONTENT_HASH_PATTERN.test(expectedHash)) {
+      throw new Error('音效引擎 SHA-256 校验值无效');
+    }
     const extension = path.extname(sourcePath).toLowerCase();
     if (!PROVIDER_EXTENSIONS.has(extension)) throw new Error('不支持的 Provider 文件格式');
+    if (expectedHash) {
+      const stat = await fs.promises.stat(sourcePath).catch(() => null);
+      if (!stat?.isFile() || stat.size <= 0 || stat.size > MAX_BUNDLED_PROVIDER_BYTES) {
+        throw new Error('请选择当前平台的音效引擎动态库（最大256 MiB）');
+      }
+    }
     await fs.promises.mkdir(this.root, { recursive: true });
     const sourceHash = await hashFile(sourcePath);
+    if (expectedHash && sourceHash !== expectedHash) {
+      throw new Error('音效引擎文件与授权时的校验值不一致');
+    }
     const installed = await this.findCurrentByContentHash(sourceHash);
     if (installed) return installed;
     const stagingPath = path.join(this.root, `.import-${randomUUID()}${extension}`);
@@ -240,6 +307,9 @@ export class DspProviderRegistry {
       // Preserve zero-write duplicate imports, but hash the actual copied byte stream again so
       // replacing the selected source during import can never mismatch the installed filename.
       const contentHash = await copyFileAndHash(sourcePath, stagingPath);
+      if (expectedHash && contentHash !== expectedHash) {
+        throw new Error('音效引擎文件与授权时的校验值不一致');
+      }
       const installedAfterCopy = await this.findCurrentByContentHash(contentHash);
       if (installedAfterCopy) {
         await fs.promises.unlink(stagingPath);
@@ -272,12 +342,38 @@ export class DspProviderRegistry {
     }
   }
 
-  async commit(record: DspProviderRecord, collect = true): Promise<DspProviderRecord> {
+  /**
+   * ownerPluginId 三态：
+   * - undefined（默认/回滚）：保留既有 pluginOwners，不在回滚时丢归属；
+   * - null（手动导入）：清除 pluginOwners，使引擎成为独立引擎；
+   * - 非空字符串（插件安装）：新记录或已有插件归属时追加；已存在的手动/历史独立引擎不被认领。
+   */
+  async commit(
+    record: DspProviderRecord,
+    options: boolean | { collect?: boolean; ownerPluginId?: string | null } = true,
+  ): Promise<DspProviderRecord> {
     await this.ready;
     this.assertManagedRecordPath(record);
+    const collect = typeof options === 'boolean' ? options : (options.collect ?? true);
+    const ownerPluginId = typeof options === 'boolean' ? undefined : options.ownerPluginId;
     const providerDirectory = path.join(this.root, hashText(record.providerId));
     const existing = await this.readProviderMetadata(providerDirectory);
     if (existing.status === 'invalid') throw existing.error;
+    const existingOwners =
+      existing.status === 'valid' ? normalizeOwners(existing.metadata.pluginOwners) : [];
+    let pluginOwners: string[] = existingOwners;
+    if (ownerPluginId === null) {
+      pluginOwners = [];
+    } else if (typeof ownerPluginId === 'string' && isValidOwnerId(ownerPluginId.trim())) {
+      const normalizedOwner = ownerPluginId.trim();
+      if (existing.status !== 'valid' || existingOwners.length > 0) {
+        pluginOwners = existingOwners.includes(normalizedOwner)
+          ? [...existingOwners]
+          : [...existingOwners, normalizedOwner];
+      } else {
+        pluginOwners = [];
+      }
+    }
     const extension = path.extname(record.path).toLowerCase();
     const metadata: ProviderMetadata = {
       schemaVersion: 1,
@@ -290,7 +386,10 @@ export class DspProviderRegistry {
         inspection: normalizeInspection(record),
       },
       legacyPaths: existing.status === 'valid' ? existing.metadata.legacyPaths : undefined,
+      ...(pluginOwners.length ? { pluginOwners } : { pluginOwners: undefined }),
     };
+    // 旧版本异步回收的 rmdir 可能刚移除空目录，提交元数据前确保目录存在。
+    await fs.promises.mkdir(providerDirectory, { recursive: true });
     await writeMetadata(providerDirectory, metadata);
     if (collect)
       await collectOldVersions(
@@ -402,6 +501,53 @@ export class DspProviderRegistry {
     const result = await this.readProviderMetadata(providerDirectory);
     if (result.status === 'invalid') throw result.error;
     if (result.status === 'missing' || result.metadata.providerId !== normalizedId) return;
+    await this.retireMetadata(providerDirectory);
+  }
+
+  /**
+   * 从所有包含 installation 的引擎移除该归属；仅当 remove 为 true 且移除后无其他归属时才退役引擎。
+   * 可重复执行：中断后重放会跳过已处理项并完成剩余项，返回本次退役的 providerId 列表。
+   */
+  async releaseInstallation(installation: string, remove: boolean): Promise<string[]> {
+    await this.ready;
+    const normalizedInstallation = installation.trim();
+    if (!isValidOwnerId(normalizedInstallation)) throw new Error('插件归属标识无效');
+    const entries = await fs.promises.readdir(this.root, { withFileTypes: true }).catch(() => []);
+    const changes: Array<{ directory: string; metadata: ProviderMetadata; nextOwners?: string[] }> =
+      [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const providerDirectory = path.join(this.root, entry.name);
+      const result = await this.readProviderMetadata(providerDirectory);
+      if (result.status !== 'valid') continue;
+      const owners = result.metadata.pluginOwners ?? [];
+      if (!owners.includes(normalizedInstallation)) continue;
+      const remaining = owners.filter((owner) => owner !== normalizedInstallation);
+      changes.push({
+        directory: providerDirectory,
+        metadata: result.metadata,
+        nextOwners: remaining.length ? remaining : undefined,
+      });
+    }
+    const retiredIds: string[] = [];
+    for (const change of changes) {
+      if (remove && !change.nextOwners) {
+        await this.retireMetadata(change.directory);
+        retiredIds.push(change.metadata.providerId);
+      } else {
+        await fs.promises.mkdir(change.directory, { recursive: true });
+        await writeMetadata(change.directory, {
+          ...change.metadata,
+          ...(change.nextOwners
+            ? { pluginOwners: change.nextOwners }
+            : { pluginOwners: undefined }),
+        });
+      }
+    }
+    return retiredIds;
+  }
+
+  private async retireMetadata(providerDirectory: string): Promise<void> {
     await fs.promises
       .unlink(metadataPath(providerDirectory))
       .catch((error: NodeJS.ErrnoException) => {
@@ -561,3 +707,181 @@ export class DspProviderRegistry {
     }
   }
 }
+
+// ── 跨插件系统共享的注册表单例入口 ─────────────────────────────
+// 主进程 player IPC 与插件卸载/安装共用同一份注册表实例，避免两份 operationQueue 竞争同一目录。
+
+interface ActiveDspPlayerController {
+  getAudioGraph(): Promise<{ providerId?: string | null; providerPath?: string | null } | null>;
+  setAudioEffect(options: AudioEffectPlaybackOptions | null): Promise<void>;
+}
+
+type ReportHostIssue = (message: string, error?: unknown) => void;
+
+let activeDspProviderRegistry: DspProviderRegistry | null = null;
+let activeDspControllerGetter: (() => ActiveDspPlayerController | null) | null = null;
+let reportActiveDspIssue: ReportHostIssue = (message, error) => console.warn(message, error);
+
+export const setActiveDspProviderRegistry = (
+  registry: DspProviderRegistry,
+  getController: () => ActiveDspPlayerController | null,
+  reportIssue?: ReportHostIssue,
+): void => {
+  activeDspProviderRegistry = registry;
+  activeDspControllerGetter = getController;
+  if (reportIssue) reportActiveDspIssue = reportIssue;
+};
+
+const requireActiveDspRegistry = (): DspProviderRegistry => {
+  if (!activeDspProviderRegistry) throw new Error('音效引擎注册表未初始化');
+  return activeDspProviderRegistry;
+};
+
+const codedError = (message: string, code: string): Error =>
+  Object.assign(new Error(message), { code });
+
+export const getActiveDspProviderDisplayName = (record: DspProviderRecord): string => {
+  try {
+    const manifest = JSON.parse(record.manifestJson || '{}') as { displayName?: unknown };
+    const displayName =
+      typeof manifest?.displayName === 'string' ? manifest.displayName.trim() : '';
+    if (displayName) return displayName;
+  } catch {
+    // 回退到 providerId，与既有 UI 展示口径一致。
+  }
+  return record.providerId;
+};
+
+export const listActiveDspProviders = async (): Promise<DspProviderRecord[]> => {
+  const registry = requireActiveDspRegistry();
+  return await registry.runExclusive(() => registry.list());
+};
+
+/** 删除已安装引擎；若正在运行先切回内置音频图，再移除逻辑记录并异步回收二进制。 */
+export const deleteActiveDspProvider = async (providerId: string): Promise<void> => {
+  const registry = requireActiveDspRegistry();
+  await registry.runExclusive(async () => {
+    const normalizedId = typeof providerId === 'string' ? providerId.trim() : '';
+    if (!normalizedId) throw new Error('Provider ID 无效');
+    const installed = await registry.current(normalizedId);
+    const controller = activeDspControllerGetter?.() ?? null;
+    if (controller) {
+      let graph = null;
+      try {
+        graph = await controller.getAudioGraph();
+      } catch (error) {
+        reportActiveDspIssue('无法读取当前音频图，继续删除逻辑记录', error);
+      }
+      if (
+        graph &&
+        (graph.providerId === normalizedId || (installed && graph.providerPath === installed.path))
+      ) {
+        await controller.setAudioEffect(null);
+      }
+    }
+    await registry.delete(normalizedId);
+  });
+};
+
+/**
+ * 安装插件包内引擎：仅导入、校验 ABI/manifest 并记录归属，绝不自动切换当前播放音效。
+ * 若正在运行的同 providerId 引擎二进制与目标摘要不一致，拒绝在背后替换运行库。
+ */
+export const installBundledActiveDspProvider = async (input: {
+  sourcePath: string;
+  sha256: string;
+  ownerPluginId: string;
+  isPermitted: (providerId?: string) => boolean | Promise<boolean>;
+}): Promise<{ id: string; name: string; version: string }> => {
+  const registry = requireActiveDspRegistry();
+  return await registry.runExclusive(async () => {
+    const digest = input.sha256.trim().toLowerCase();
+    if (!(await input.isPermitted())) {
+      throw codedError('音效引擎安装已取消', 'PermissionDenied');
+    }
+    let candidate: DspProviderRecord | null = null;
+    try {
+      candidate = await registry.prepareImport(input.sourcePath, digest);
+      if (!(await input.isPermitted(candidate.providerId))) {
+        throw codedError('音效引擎安装已取消或引擎正在使用', 'InstallFailed');
+      }
+      const controller = activeDspControllerGetter?.() ?? null;
+      if (controller) {
+        const activeInstalled = await registry.current(candidate.providerId);
+        const graph = await controller.getAudioGraph().catch(() => null);
+        if (
+          graph?.providerPath &&
+          (graph.providerId === candidate.providerId ||
+            graph.providerPath === activeInstalled?.path)
+        ) {
+          const activeHash = path
+            .basename(graph.providerPath, path.extname(graph.providerPath))
+            .toLowerCase();
+          if (CONTENT_HASH_PATTERN.test(activeHash) && activeHash !== candidate.contentHash) {
+            throw codedError('正在使用的音效引擎不能替换为不同版本', 'Busy');
+          }
+        }
+      }
+      const committed = await registry.commit(candidate, {
+        collect: true,
+        ownerPluginId: input.ownerPluginId,
+      });
+      return {
+        id: committed.providerId,
+        name: getActiveDspProviderDisplayName(committed),
+        version: committed.providerVersion,
+      };
+    } catch (error) {
+      // commit 前任何失败只回收候选文件；commit 后没有可抛错的后续步骤。
+      if (candidate) {
+        const installed = await registry.current(candidate.providerId).catch(() => null);
+        if (!installed || installed.contentHash !== candidate.contentHash) {
+          await registry.discard(candidate).catch(() => undefined);
+        }
+      }
+      throw error;
+    }
+  });
+};
+
+/**
+ * 释放插件对引擎的归属；remove 为 true 时先停用仍由该插件独占的活动引擎再退役记录与文件。
+ * 失败向上抛出，由调用方保留持久化 pending 记录供稍后/下次启动重放。
+ */
+export const releasePluginDspProviders = async (
+  pluginId: string,
+  remove: boolean,
+): Promise<string[]> => {
+  const registry = requireActiveDspRegistry();
+  return await registry.runExclusive(async () => {
+    const records = await registry.list();
+    const retiringExclusiveIds = remove
+      ? new Set(getExclusiveDspProviderIds(records, pluginId))
+      : new Set<string>();
+    if (retiringExclusiveIds.size > 0) {
+      const controller = activeDspControllerGetter?.() ?? null;
+      if (controller) {
+        let graph = null;
+        try {
+          graph = await controller.getAudioGraph();
+        } catch (error) {
+          reportActiveDspIssue('释放插件音效引擎前读取音频图失败', error);
+        }
+        const activeExclusive = records.find(
+          (record) =>
+            retiringExclusiveIds.has(record.providerId) &&
+            graph &&
+            (graph.providerId === record.providerId || graph.providerPath === record.path),
+        );
+        if (activeExclusive) {
+          try {
+            await controller.setAudioEffect(null);
+          } catch (error) {
+            throw new Error('未能停用音效引擎，将在下次启动时重试移除', { cause: error });
+          }
+        }
+      }
+    }
+    return await registry.releaseInstallation(pluginId, remove);
+  });
+};

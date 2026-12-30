@@ -308,7 +308,7 @@ const refresh = () => {
         </template>
       </div>
     </Scrollbar>
-    <footer class="plaza-footer">下载后可在「音效 · 我的音效」中使用；歌手音效支持自动切换</footer>
+    <footer class="plaza-footer">下载后可在「我的音效」中使用；歌手音效支持自动切换</footer>
   </section>
 </template>
 

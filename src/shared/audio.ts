@@ -73,6 +73,8 @@ export interface DspProviderRecord extends DspProviderInspection {
   originalFileName: string;
   importedAt: number;
   legacyPaths?: string[];
+  /** 安装过该引擎的插件 id 列表；缺省表示手动导入或未被插件认领的独立引擎。 */
+  pluginOwners?: string[];
 }
 
 const AUDIO_EFFECT_DISPLAY_EXTENSION =

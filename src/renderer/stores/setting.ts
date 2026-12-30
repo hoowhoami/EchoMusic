@@ -472,12 +472,52 @@ export const useSettingStore = defineStore('setting', {
       });
     },
     selectDspProviderPreset(presetJson: string, engineId?: string) {
+      // 先关文件音效再切引擎状态，避免 sync 能力复检在切换中间态误判旧 IR 不支持。
+      this.impulseResponseEnabled = false;
+      this.artistAutoEffectOverrideId = null;
       this.$patch(() => {
         this.setDspProviderPreset(presetJson, engineId);
-        this.impulseResponseEnabled = false;
+        this.dspProviderEnabled = true;
       });
-      // 手动选择引擎预设优先于歌手自动套用：清除覆盖并递增手动版本号供控制器锁存。
+      // 手动选择引擎预设优先于歌手自动套用：递增手动版本号供控制器锁存。
+      this.artistAutoEffectManualRevision += 1;
+    },
+    /** 从音效面板顶部选择引擎：重新启用引擎；切到不同引擎时清空旧预设，同一引擎恢复其预设记忆。 */
+    enableDspProviderSelection(
+      provider: Pick<DspProviderRecord, 'providerId' | 'path'>,
+      mode: 'headphone' | 'speaker' = 'speaker',
+    ) {
+      const nextId = provider.providerId.trim();
+      const changedEngine = this.dspProviderId.trim() !== nextId;
+      if (!changedEngine) this.rememberDspProviderPreset(this.dspProviderId);
+      this.impulseResponseEnabled = false;
       this.artistAutoEffectOverrideId = null;
+      this.dspProviderEnabled = true;
+      this.dspProviderId = nextId;
+      this.dspProviderPath = provider.path.trim();
+      this.dspProviderMode = mode;
+      if (changedEngine) this.dspProviderPresetJson = '';
+      this.artistAutoEffectManualRevision += 1;
+    },
+    /**
+     * 选择「原声」或关闭音效：同时旁路第三方引擎与文件音效，但保留已选引擎、预设 JSON 和参数库。
+     * 按先清覆盖、再关 IR、最后关引擎的顺序赋值，避免 sync 能力复检把原 VPF 误判为不支持而弹回退提示。
+     */
+    bypassSpatialAudioEffects(options?: { manual?: boolean }) {
+      this.artistAutoEffectOverrideId = null;
+      this.impulseResponseEnabled = false;
+      this.dspProviderEnabled = false;
+      if (options?.manual !== false) this.artistAutoEffectManualRevision += 1;
+    },
+    /** 「我的音效」纯 IR 使用内置卷积：关闭引擎旁路但保留引擎选择和预设记忆。 */
+    selectBuiltInImpulseResponse(id: string) {
+      const file = this.impulseResponseFiles.find((item) => item.id === id);
+      if (!file || !file.impulseResponsePath || file.vpfPath) return;
+      this.impulseResponseEnabled = false;
+      this.artistAutoEffectOverrideId = null;
+      this.selectedImpulseResponseId = id;
+      this.dspProviderEnabled = false;
+      this.impulseResponseEnabled = true;
       this.artistAutoEffectManualRevision += 1;
     },
     saveDspProviderPresetSettings(presetJson: string, engineId: string) {
