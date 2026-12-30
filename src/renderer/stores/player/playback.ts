@@ -1339,10 +1339,8 @@ export const createPlaybackManager = (
           );
           void playTrack(recovery.targetTrackId, recovery.list, {
             sourceQueueId: recovery.sourceQueueId,
-            // 原生已把预准备源推到播放边界，同曲恢复等同自然重播，须从头开始而非沿用尾部续播位置
-            ...(String(recovery.targetTrackId) === String(state.currentTrackId)
-              ? { startTime: 0 }
-              : {}),
+            // 原生已把预准备源推到播放边界，同曲恢复等同自然重播
+            ...sameTrackReplayOptions(recovery.targetTrackId),
           });
         } else {
           setPlaybackIntentPlayback(state, false);
@@ -1380,10 +1378,8 @@ export const createPlaybackManager = (
         );
         void playTrack(currentDecision.targetTrackId, currentDecision.list, {
           sourceQueueId: currentDecision.sourceQueueId,
-          // 同上：边界处回退重载若仍是当前曲目，显式从 0 起播
-          ...(String(currentDecision.targetTrackId) === String(state.currentTrackId)
-            ? { startTime: 0 }
-            : {}),
+          // 同上：边界处回退重载按同曲重播处理
+          ...sameTrackReplayOptions(currentDecision.targetTrackId),
         });
       } else if (!state.awaitingTrackLoad) {
         setPlaybackIntentPlayback(state, false);
@@ -1874,6 +1870,13 @@ export const createPlaybackManager = (
     const queue = playlistStore.playbackQueues.find((item) => item.id === id);
     return queue?.resumeScope ?? null;
   };
+
+  // 同曲重播须显式从 0:00 开始，不能沿用续播位置：续播进度按秒落盘且有「变化不足 3 秒不更新」
+  // 的节流，最后一条记录常停在 [总长-3, 总长-1) 内，此时 resolveResumePosition 的「已播完」守卫
+  // 不触发，回退 3 秒后正好落在结尾前几秒，形成每轮只播结尾几秒的死循环。
+  // enabled 供调用方附加触发条件（如 next 仅限 automatic 自然播完，手动切回同曲仍沿用续播位置）。
+  const sameTrackReplayOptions = (targetTrackId: string | number, enabled = true) =>
+    enabled && String(targetTrackId) === String(state.currentTrackId) ? { startTime: 0 } : {};
 
   const playTrack = async (
     id: string,
@@ -2703,20 +2706,14 @@ export const createPlaybackManager = (
       decision.sourceQueueId ?? undefined,
     );
     // 自然播完且下一目标仍是当前曲目（单曲循环，或列表循环下其余曲目均不可播而绕回自身）
-    // 重播时显式从 0:00 开始，不能沿用续播位置：续播进度按秒落盘且有「变化不足 3 秒不更新」
-    // 的节流，最后一条记录常常停在 [总长-3, 总长-1) 内，此时 resolveResumePosition 的
-    // 「已播完」守卫不触发，回退 3 秒后正好落在结尾前几秒，形成每轮只播结尾几秒的死循环。
-    // 预准备提交成功时已在上面 return；超时、未就绪或提交失败回退重载时同样会走到这里，
-    // 同曲重播也应从头开始。
-    const restartFromZero =
-      automatic && String(decision.targetTrackId) === String(state.currentTrackId);
+    // 走同曲重播从 0 起播；预准备提交成功时已在上面 return，超时、未就绪或提交失败回退重载同样适用。
     await playTrack(decision.targetTrackId, decision.list, {
       sourceQueueId: decision.sourceQueueId,
       // 三路混音过渡原生提交失败时必须走完整三路重载：
       // 单路预解析结果会让 lanes 会话试图用 switchSource 替换主轨而被拒绝。
       preResolved: prepared?.stemMix ? undefined : prepared?.resolved,
       preserveFailureChain: options?.preserveFailureChain,
-      ...(restartFromZero ? { startTime: 0 } : {}),
+      ...sameTrackReplayOptions(decision.targetTrackId, automatic),
     });
   };
 
